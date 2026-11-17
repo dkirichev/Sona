@@ -266,11 +266,46 @@ document.addEventListener('click', hideCtx);
 document.addEventListener('contextmenu', (e) => { if (!e.target.closest('.conv')) hideCtx(); });
 
 // Long-press support (Android / touch): fire the same menu as right-click.
+//
+// Three things a bare "550 ms timer, cancelled by any touchmove" gets wrong on a real
+// phone, each of which read as "long-press sometimes just doesn't work":
+//   • a resting finger is never perfectly still — a pixel of jitter fired touchmove and
+//     silently cancelled the hold. Movement now has to exceed a small slop to count;
+//   • a touch the system takes over (scroll, notification shade, palm) ends in
+//     touchcancel, not touchend, and left the timer armed to fire with no finger down;
+//   • lifting the finger after the hold fired produced an ordinary click on whatever
+//     was underneath — a held reaction chip opened its details AND toggled the reaction.
+//     The click that follows a fired hold is swallowed.
+const PRESS_HOLD_MS = 500, PRESS_HOLD_SLOP = 10;
 function onHold(el, fn) {
-  let t;
-  el.addEventListener('touchstart', (e) => { t = setTimeout(() => fn(e.touches[0].clientX, e.touches[0].clientY), 550); }, { passive: true });
-  el.addEventListener('touchend', () => clearTimeout(t));
-  el.addEventListener('touchmove', () => clearTimeout(t));
+  let t = null, sx = 0, sy = 0, fired = false;
+  const clear = () => { clearTimeout(t); t = null; };
+  el.addEventListener('touchstart', (e) => {
+    clear();
+    fired = false;
+    if (e.touches.length !== 1) return; // a pinch is not a press
+    sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+    t = setTimeout(() => {
+      t = null;
+      if (!el.isConnected) return; // repainted away while the finger was down
+      fired = true;
+      fn(sx, sy);
+    }, PRESS_HOLD_MS);
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    if (t === null) return;
+    const p = e.touches[0];
+    if (!p || Math.hypot(p.clientX - sx, p.clientY - sy) > PRESS_HOLD_SLOP) clear();
+  }, { passive: true });
+  // Not every webview sends a click after a long press; do not leave the swallow armed
+  // for some later, unrelated click.
+  el.addEventListener('touchend', () => { clear(); if (fired) setTimeout(() => { fired = false; }, 400); });
+  el.addEventListener('touchcancel', () => { clear(); fired = false; });
+  el.addEventListener('click', (e) => {
+    if (!fired) return;
+    fired = false;
+    e.preventDefault(); e.stopImmediatePropagation();
+  }, true);
 }
 
 // Stable per-user hue so every contact gets their own avatar color.
@@ -408,6 +443,10 @@ async function probeInviteField() {
 }
 
 async function prefillConnect() {
+  // The proxy in force, so the field shows what the first request will actually use.
+  if (!$('#cx-proxy').value.trim()) {
+    try { $('#cx-proxy').value = (await invoke('socks_proxy')) || ''; } catch (_) {}
+  }
   const el = $('#cx-server');
   // Never clobber something the user already typed this session.
   if (el.value.trim() && el.value.trim() !== '127.0.0.1:5002') return;
@@ -418,6 +457,7 @@ async function prefillConnect() {
     $('#cx-scheme').value = m[1].toLowerCase();
     el.value = m[2];
     if (!$('#cx-pin').value.trim()) $('#cx-pin').value = inv.kt;
+    syncOnionUi();
   } catch (_) { /* not configured yet — leave the defaults */ }
 }
 $$('[data-goto]').forEach((el) => (el.onclick = () => show(el.dataset.goto)));

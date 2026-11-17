@@ -101,6 +101,76 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
     }
 }
 
+/// Datagram queue depth, in bytes: eight 20 ms voice frames (~2.2 kB).
+///
+/// quinn's default is **1 MiB**, and on a stream that runs at 14 kB/s that is not a
+/// buffer, it is *seventy-four seconds* of voice. Datagrams are congestion-controlled
+/// like everything else in QUIC, so on a path whose window has collapsed quinn keeps
+/// accepting frames into that queue and dribbles them out as the window allows — the far
+/// end hears a long silence and then a burst of audio from the past, and the frames that
+/// finally overflow the queue are dropped after having been held for a minute. Measured
+/// 2026-08-02: one leg delivering 52 of 250 frames in a window while its sender reported
+/// 250 handed over successfully, with the receiver's jitter buffer trimming bursts.
+///
+/// Voice is worthless late. Eight frames is enough to ride out a scheduling hiccup in the
+/// UDP socket and short enough that anything the path cannot carry is discarded while it
+/// is still recent — the same discipline [`crate::callmedia::LossySender`] applies one
+/// layer up, which was pointless while the layer below held a minute of backlog.
+const DATAGRAM_QUEUE_BYTES: usize = 8 * crate::call::WIRE_FRAME;
+
+/// Per-window packet loss, in percent, at which this network is judged UDP-hostile.
+///
+/// Fifteen percent is far past anything a codec can paper over — Opus' in-band FEC
+/// carries one frame back, so it covers isolated losses and nothing like this — and far
+/// past what any sane path does to a 112 kbit/s stream. A link this bad is not jittering,
+/// it is dropping.
+const LOSS_DEMOTE_RATIO: u64 = 15;
+/// Loss so far past argument that one window is enough. Measured 2026-08-02: 53–62 %,
+/// every window, for the whole call — a link doing this is not having a moment.
+const LOSS_DEMOTE_NOW: u64 = 40;
+/// Consecutive bad windows before demoting at [`LOSS_DEMOTE_RATIO`]. Two, so one burst
+/// does not condemn a path that is otherwise fine.
+const LOSS_DEMOTE_WINDOWS: u32 = 2;
+/// How long a demotion lasts. Long enough to cover the rest of a conversation and the
+/// call after it; short enough that a network fixed at the router comes back on its own.
+const DEMOTE_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// When the QUIC media path was last measured as unusable, if it has been.
+static QUIC_DEMOTED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Record that UDP is not carrying media on this network.
+///
+/// Measured 2026-08-02 on a real pair: one leg's QUIC connection lost 160 of every 340
+/// packets it sent — 47 % — for the whole call, while the *same machine minutes earlier*
+/// on the WebSocket path delivered 251 frames of 251 with none missing. quinn had put
+/// every datagram on the wire (`frame_tx.datagram` matched what the engine handed over);
+/// the network simply ate half of them. Nothing above the transport can fix that, and the
+/// transport that works was already implemented — so use it.
+fn demote_quic_media() {
+    if let Ok(mut at) = QUIC_DEMOTED_AT.lock() {
+        *at = Some(std::time::Instant::now());
+    }
+}
+
+/// Whether the QUIC media path is currently out of favour (see [`demote_quic_media`]).
+pub(crate) fn quic_media_demoted() -> bool {
+    QUIC_DEMOTED_AT
+        .lock()
+        .ok()
+        .and_then(|at| *at)
+        .is_some_and(|at| at.elapsed() < DEMOTE_FOR)
+}
+
+/// Transport settings for a call: real-time media, not a bulk transfer.
+fn realtime_transport() -> quinn::TransportConfig {
+    let mut t = quinn::TransportConfig::default();
+    t.datagram_send_buffer_size(DATAGRAM_QUEUE_BYTES);
+    // A call that has gone quiet on the wire is a call that is over; without this the
+    // connection would sit idle for quinn's default 30 s after the peer vanished.
+    t.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+    t
+}
+
 /// The reliable-send half of a QUIC leg (see [`QuicMedia::cells`]).
 #[derive(Clone)]
 pub(crate) struct QuicCells {
@@ -122,6 +192,24 @@ impl QuicCells {
         let _ = s.finish();
         Ok(())
     }
+
+    /// Loss-tolerant send from a cloned handle — the same datagram write as
+    /// [`QuicMedia::send_lossy`], reachable from wherever the voice cadence lives.
+    pub(crate) fn send_lossy(&self, frame: Vec<u8>) -> Result<()> {
+        send_datagram(&self.conn, frame)
+    }
+}
+
+/// One loss-tolerant frame onto a QUIC connection. Dropped frames are fine; a dead
+/// connection is not — that's the only error surfaced.
+fn send_datagram(conn: &quinn::Connection, frame: Vec<u8>) -> Result<()> {
+    match conn.send_datagram(frame.into()) {
+        Ok(()) => Ok(()),
+        Err(quinn::SendDatagramError::ConnectionLost(e)) => {
+            Err(ClientError::Ws(format!("quic: {e}")))
+        }
+        Err(_) => Ok(()), // too large / not supported: drop, engine cadence continues
+    }
 }
 
 /// One QUIC call leg: the connection (for sending) plus a unified event queue fed by
@@ -129,6 +217,13 @@ impl QuicCells {
 /// `next_event` cancel-safe — dropping its future loses nothing.
 pub(crate) struct QuicMedia {
     conn: quinn::Connection,
+    /// `(sent, lost)` at the previous [`QuicMedia::stats`] call, so each report is a rate
+    /// over its own window rather than a lifetime total nobody can read at a glance.
+    /// `Cell` because the report is taken through a shared reference from inside a
+    /// `select!` arm that has already lent the connection out.
+    last_path: std::cell::Cell<(u64, u64)>,
+    /// Consecutive windows whose loss was over [`LOSS_DEMOTE_RATIO`].
+    bad_windows: std::cell::Cell<u32>,
     events: tokio::sync::mpsc::UnboundedReceiver<CallWireEvent>,
     /// Keeps the endpoint (and its UDP socket) alive for the call's lifetime.
     _endpoint: quinn::Endpoint,
@@ -157,10 +252,11 @@ impl QuicMedia {
             }))
             .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN.to_vec()];
-        let cfg = quinn::ClientConfig::new(Arc::new(
+        let mut cfg = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(tls)
                 .map_err(|e| err(e.to_string()))?,
         ));
+        cfg.transport_config(Arc::new(realtime_transport()));
         let bind: std::net::SocketAddr = if addr.is_ipv4() {
             "0.0.0.0:0".parse().expect("addr")
         } else {
@@ -299,6 +395,8 @@ impl QuicMedia {
 
         let mut media = QuicMedia {
             conn,
+            last_path: std::cell::Cell::new((0, 0)),
+            bad_windows: std::cell::Cell::new(0),
             events,
             _endpoint: endpoint,
             pending: None,
@@ -363,13 +461,7 @@ impl QuicMedia {
     /// Loss-tolerant send (voice / screen audio). Dropped frames are fine; a dead
     /// connection is not — that's the only error surfaced.
     pub(crate) fn send_lossy(&self, frame: Vec<u8>) -> Result<()> {
-        match self.conn.send_datagram(frame.into()) {
-            Ok(()) => Ok(()),
-            Err(quinn::SendDatagramError::ConnectionLost(e)) => {
-                Err(ClientError::Ws(format!("quic: {e}")))
-            }
-            Err(_) => Ok(()), // too large / not supported: drop, engine cadence continues
-        }
+        send_datagram(&self.conn, frame)
     }
 
     /// A send-only handle for the reliable path, cheap to clone.
@@ -382,6 +474,62 @@ impl QuicMedia {
         QuicCells {
             conn: self.conn.clone(),
         }
+    }
+
+    /// What QUIC itself thinks happened on this path, for the periodic call diagnostic.
+    ///
+    /// `send_datagram` returning `Ok` means "queued", not "sent" — so our own frame
+    /// counter cannot tell a wire that dropped audio from a transport that never put it
+    /// on the wire. These are the numbers that can: `dgram` is datagram frames quinn
+    /// actually transmitted, and if it trails the frames handed over, the loss is in
+    /// here. `lost`/`cong` and a collapsed `cwnd` say the path is the reason.
+    pub(crate) fn stats(&self) -> String {
+        let s = self.conn.stats();
+        let (prev_sent, prev_lost) = self
+            .last_path
+            .replace((s.path.sent_packets, s.path.lost_packets));
+        let sent = s.path.sent_packets.saturating_sub(prev_sent);
+        let lost = s.path.lost_packets.saturating_sub(prev_lost);
+        // Loss over *this* window, which is the number that decides anything. A lifetime
+        // total keeps climbing after a path recovers and reads the same as one that never
+        // did.
+        let pct = lost.saturating_mul(100).checked_div(sent).unwrap_or(0);
+
+        let demoted = if pct >= LOSS_DEMOTE_RATIO {
+            let n = self.bad_windows.get() + 1;
+            self.bad_windows.set(n);
+            // Catastrophic loss demotes on the spot. Waiting out a second window is a
+            // reasonable caution at 15 %; at 60 % it just means a call short enough to
+            // end first never records what it learned, and the next one starts over on
+            // the same dead path.
+            let now = n == LOSS_DEMOTE_WINDOWS || pct >= LOSS_DEMOTE_NOW;
+            if now && !quic_media_demoted() {
+                demote_quic_media();
+                true
+            } else {
+                false
+            }
+        } else {
+            self.bad_windows.set(0);
+            false
+        };
+
+        format!(
+            "quic: dgram tx {} rx {} | udp tx {} rx {} | this window: {lost}/{sent} \
+             packets lost ({pct} %) | {} congestion event(s) total | cwnd {} B, rtt {} ms{}",
+            s.frame_tx.datagram,
+            s.frame_rx.datagram,
+            s.udp_tx.datagrams,
+            s.udp_rx.datagrams,
+            s.path.congestion_events,
+            s.path.cwnd,
+            s.path.rtt.as_millis(),
+            if demoted {
+                " — UDP is unusable here; later calls will use the WebSocket path"
+            } else {
+                ""
+            },
+        )
     }
 
     /// Next room/media event. Cancel-safe (pumps own the sockets).

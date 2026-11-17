@@ -14,8 +14,8 @@ mod x11;
 /// What the screen-share track points at.
 ///
 /// The default is the platform's primary monitor — the behaviour before there was a
-/// picker, what Android (a single MediaProjection of the whole device) always does, and
-/// the only sane fallback when a chosen window closes mid-share.
+/// picker, and what Android (a single MediaProjection of the whole device) always does.
+/// It is **not** where a share goes when its window closes: see [`share_lost`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScreenTarget {
     #[default]
@@ -51,6 +51,22 @@ pub fn set_screen_target(t: ScreenTarget) {
 #[cfg(not(target_os = "android"))]
 fn screen_target() -> ScreenTarget {
     TARGET.lock().map(|t| *t).unwrap_or_default()
+}
+
+/// The shared window has been closed: end the share rather than show something else.
+///
+/// This used to fall back to the primary monitor, which is the one thing a person who
+/// picked a single window was saying they did not want — close the game and the peer is
+/// suddenly looking at the whole desktop, with whatever is on it. So the capture loop
+/// publishes nothing more and the UI is told to take the track down, the same way it
+/// would if the user had pressed the button.
+///
+/// Only for a window that is *gone*. One that is merely minimised or dragged off screen
+/// is still the thing that was picked, and the share waits for it on its last frame.
+#[cfg(not(target_os = "android"))]
+fn share_lost(id: u32) {
+    crate::diag!("[media] shared window {id} was closed — ending the share");
+    crate::state::eng().emit("call", serde_json::json!({ "kind": "share_lost" }));
 }
 
 /// One pickable share source, with a still preview for the picker.
@@ -257,41 +273,46 @@ pub(super) fn capture_screen(
     shared: &SlotShared,
     width: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 ) -> Result<(), String> {
-    /// Consecutive failed grabs before a shared window is written off. X11 refuses to
-    /// read a window that has been minimised or dragged off the visible screen
-    /// (`BadMatch`), and that is a state the user can leave as fast as they entered it
-    /// — so tolerate a second of it rather than tearing their share down over a
-    /// mis-drag, and give up after that instead of failing at the frame rate forever.
-    const GIVE_UP_AFTER: u32 = 20;
-
     let mut g = x11::Grabber::open()?;
     let mut epoch = u64::MAX;
     let mut area: Option<x11::Area> = None;
     let mut failures = 0u32;
+    // The picked window was closed. Nothing is published until a new target is chosen
+    // (which bumps the epoch) — the UI is already taking the track down.
+    let mut lost = false;
     while shared.wanted() {
         let t = Instant::now();
         let now = TARGET_EPOCH.load(Ordering::Relaxed);
-        if now != epoch || area.is_none() {
+        let target = screen_target();
+        if now != epoch {
             epoch = now;
-            area = x11::resolve(&g, screen_target());
+            lost = false;
+            failures = 0;
+            area = None;
+        }
+        if lost {
+            std::thread::sleep(SCREEN_FPS_INTERVAL);
+            continue;
         }
         // A shared window is resized and moved while it is being shared; re-reading its
         // geometry each frame is one round trip and the alternative is a torn grab.
-        if let Some(a) = area.as_ref().filter(|a| a.track_geometry) {
-            let id = a.drawable;
-            area = x11::geometry_of(&g, id).or_else(|| {
-                crate::diag!(
-                    "[media] shared window {id} is gone — falling back to the primary screen"
-                );
-                set_screen_target(ScreenTarget::Primary);
-                x11::resolve(&g, ScreenTarget::Primary)
-            });
+        // Monitors only need resolving once per target.
+        if area.as_ref().is_none_or(|a| a.track_geometry) {
+            area = x11::resolve(&g, target);
         }
         let Some(a) = area.as_ref() else {
+            // No geometry for a window means it was destroyed — or is momentarily too
+            // small to grab, which is not the same thing, so ask before giving up.
+            if let ScreenTarget::Window(id) = target {
+                if !x11::window_open(&g, id) {
+                    share_lost(id);
+                    lost = true;
+                }
+            }
             std::thread::sleep(SCREEN_FPS_INTERVAL);
             continue;
         };
-        let (w, h, window) = (a.w as usize, a.h as usize, a.track_geometry);
+        let (w, h) = (a.w as usize, a.h as usize);
         let d = decim_for(w, target_width(&width));
         match g.grab(a) {
             // Z_PIXMAP depth-24 on little-endian X: B,G,R,X per pixel.
@@ -303,11 +324,20 @@ pub(super) fn capture_screen(
             }
             Err(e) => {
                 failures += 1;
-                if window && failures >= GIVE_UP_AFTER {
-                    crate::diag!("[media] shared window is unreadable ({e}) — falling back to the primary screen");
-                    set_screen_target(ScreenTarget::Primary);
-                } else if failures == 1 {
+                if failures == 1 {
                     crate::diag!("[media] screen grab: {e}");
+                }
+                // X11 refuses to read a window that has been minimised or dragged off
+                // the visible screen (`BadMatch`). That is a state the user can leave as
+                // fast as they entered it, so the share simply waits on its last frame —
+                // it never swaps in the desktop. A window that was *withdrawn* (closed
+                // without being destroyed, as some toolkits do) fails the same way, and
+                // that one is over.
+                if let ScreenTarget::Window(id) = target {
+                    if !x11::window_open(&g, id) {
+                        share_lost(id);
+                        lost = true;
+                    }
                 }
                 area = None; // re-resolve on the next tick
             }
@@ -387,36 +417,64 @@ pub(super) fn capture_screen(
                 .cloned()
                 .map(Src::Mon)
                 .or_else(primary),
+            // No fallback: a window that is not there resolves to nothing, and the loop
+            // ends the share (see `share_lost`).
             ScreenTarget::Window(id) => xcap::Window::all()
                 .ok()
                 .and_then(|w| w.into_iter().find(|w| w.id().is_ok_and(|i| i == id)))
-                .map(Src::Win)
-                .or_else(|| {
-                    crate::diag!(
-                        "[media] shared window {id} is gone — falling back to the primary screen"
-                    );
-                    set_screen_target(ScreenTarget::Primary);
-                    primary()
-                }),
+                .map(Src::Win),
         }
     }
+    /// Is this window still open? Enumeration only — no per-window queries — so it is
+    /// cheap enough to ask once a second. An enumeration that *fails* says nothing
+    /// about the window, and must not end anyone's share.
+    fn window_open(id: u32) -> bool {
+        xcap::Window::all()
+            .map(|w| w.iter().any(|w| w.id().is_ok_and(|i| i == id)))
+            .unwrap_or(true)
+    }
 
-    /// Consecutive failed grabs before the target is written off — the same tolerance
-    /// the X11 path uses, for the same reason (a window can be minimised and restored
-    /// faster than a share should react).
+    /// Consecutive failed grabs (one second's worth) before the target is looked up
+    /// again, and the interval at which a shared window is checked for still being open.
     const GIVE_UP_AFTER: u32 = 20;
 
     let mut epoch = u64::MAX;
     let mut src: Option<Src> = None;
     let mut failures = 0u32;
+    // The picked window was closed. Nothing is published until a new target is chosen
+    // (which bumps the epoch) — the UI is already taking the track down.
+    let mut lost = false;
+    let mut ticks = 0u32;
     #[cfg(target_os = "windows")]
     let mut stream: Option<Stream> = None;
     while shared.wanted() {
         let t = Instant::now();
         let now = TARGET_EPOCH.load(Ordering::Relaxed);
-        if now != epoch || src.is_none() {
+        let target = screen_target();
+        if now != epoch {
             epoch = now;
-            src = resolve(screen_target());
+            lost = false;
+            failures = 0;
+            src = None;
+        }
+        if lost {
+            std::thread::sleep(SCREEN_FPS_INTERVAL);
+            continue;
+        }
+        // A closed window does not reliably fail its grab — the handle can go on
+        // answering with a stale or empty picture — so ask outright, once a second.
+        ticks = ticks.wrapping_add(1);
+        if let (ScreenTarget::Window(id), true) = (target, ticks % GIVE_UP_AFTER == 0) {
+            if !window_open(id) {
+                src = None; // falls into the resolve below, which reports the loss
+            }
+        }
+        if src.is_none() {
+            src = resolve(target);
+            if let (None, ScreenTarget::Window(id)) = (src.as_ref(), target) {
+                share_lost(id);
+                lost = true;
+            }
             // Drop the old session before opening the new one: two duplication
             // sessions on one output is a needless second copy of every frame.
             #[cfg(target_os = "windows")]
@@ -478,12 +536,19 @@ pub(super) fn capture_screen(
                     crate::diag!("[media] screen grab: {e}");
                 }
                 if failures >= GIVE_UP_AFTER {
-                    crate::diag!(
-                        "[media] shared source is unreadable — falling back to the primary screen"
-                    );
-                    set_screen_target(ScreenTarget::Primary);
-                    src = None;
                     failures = 0;
+                    match target {
+                        // A window that is still open but cannot be read is minimised
+                        // or occluded: wait for it on its last frame. Never swap in the
+                        // desktop — that is not what was picked.
+                        ScreenTarget::Window(_) => src = None,
+                        _ => {
+                            crate::diag!(
+                                "[media] shared screen is unreadable — falling back to the primary screen"
+                            );
+                            set_screen_target(ScreenTarget::Primary);
+                        }
+                    }
                 }
             }
         }

@@ -36,9 +36,19 @@ use crate::call::{
 };
 use crate::{ClientError, Result};
 
-/// Max buffered playout frames per leg (60 ms): enough to ride out scheduling jitter,
-/// small enough that a slow leg can't build audible lag before frames are dropped.
-const JITTER_FRAMES: usize = 3;
+/// Max buffered playout frames per leg (200 ms): enough to ride out a real network
+/// hiccup, small enough that a slow leg can't build audible lag before frames are
+/// dropped. Was 60 ms, which is under one round of ordinary internet jitter — the leg
+/// ran dry, and a leg that runs dry contributes silence to the mix.
+const JITTER_FRAMES: usize = 10;
+
+/// Frames a leg must hold before it is mixed at all, and again after it runs dry (60 ms).
+///
+/// Without a cushion a leg alternates one-frame-then-nothing forever: the mix pops
+/// everything it has on the tick it arrives, finds nothing on the next, and the peer is
+/// heard as a chop on every syllable. The same cushion the 1:1 shells keep in front of
+/// the sound card, applied where the group mix does its own popping.
+const JITTER_PREFILL: usize = 3;
 
 /// One pair leg handed to the engine: an already-joined room plus the pair's ticket
 /// material. `caller` = we minted the ticket (we are the pair's owner) and picks the
@@ -73,6 +83,9 @@ struct LegState {
     out_tx: UnboundedSender<Vec<u8>>,
     /// Decoded frames awaiting playout (jitter queue, capped at [`JITTER_FRAMES`]).
     playout: std::collections::VecDeque<[i16; SAMPLES_PER_FRAME]>,
+    /// Whether this leg's queue has built its [`JITTER_PREFILL`] cushion. False until it
+    /// has, and again from the moment it runs dry.
+    playing: bool,
     /// The peer's socket is in the room (stream only then — same rule as 1:1).
     peer_here: bool,
     connected_reported: bool,
@@ -170,8 +183,9 @@ pub async fn run_group_call(
     let mut playout = [0i16; SAMPLES_PER_FRAME];
     let mut decode_buf = [0i16; SAMPLES_PER_FRAME];
 
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Absolute-deadline send clock, as in 1:1 — and it matters more here, not less: one
+    // slipped cadence chops every leg of the mesh at once. See [`crate::call::VoicePacer`].
+    let mut pacer = crate::call::VoicePacer::new();
 
     loop {
         tokio::select! {
@@ -191,6 +205,7 @@ pub async fn run_group_call(
                         decoder,
                         out_tx,
                         playout: std::collections::VecDeque::new(),
+                        playing: false,
                         peer_here: false,
                         connected_reported: false,
                     });
@@ -228,9 +243,14 @@ pub async fn run_group_call(
                 }
             }
 
-            _ = tick.tick() => {
+            slot = pacer.tick() => {
                 // ── Capture → encode once → seal per live leg. ──
                 if legs.values().any(|l| l.peer_here) {
+                    // Queued from before the gap the resync just closed (the wait for the
+                    // first leg to answer, or a starved task): latency, not audio.
+                    if slot.resync {
+                        audio.drop_stale_capture();
+                    }
                     if muted.load(std::sync::atomic::Ordering::Relaxed)
                         || !audio.read_frame(&mut capture)
                     {
@@ -247,6 +267,15 @@ pub async fn run_group_call(
                 let mut mix = [0i32; SAMPLES_PER_FRAME];
                 let mut any = false;
                 for leg in legs.values_mut() {
+                    if !leg.playing {
+                        leg.playing = leg.playout.len() >= JITTER_PREFILL;
+                    }
+                    if !leg.playing {
+                        continue; // still building its cushion — silence, briefly, once
+                    }
+                    if leg.playout.is_empty() {
+                        leg.playing = false; // ran dry: re-cushion rather than stutter
+                    }
                     if let Some(mut frame) = leg.playout.pop_front() {
                         // Per-peer volume *before* the sum, which is the only place it
                         // can go: once legs are mixed there is no separating them again.

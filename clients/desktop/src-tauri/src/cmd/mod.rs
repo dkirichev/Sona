@@ -7,6 +7,8 @@ pub mod forward;
 pub mod groups;
 pub mod notes;
 pub mod pins;
+pub mod reactions;
+pub(crate) mod relay_url;
 pub mod requests;
 pub mod search;
 pub mod security;

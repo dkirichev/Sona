@@ -364,10 +364,35 @@ wire  = seq(8, BE) || XChaCha20-Poly1305(key = HKDF(call_key, direction-label),
                                          plaintext = len(2, BE) || opus || zero-pad)
 ```
 
-`plaintext` is padded to 256 bytes (Opus is CBR 24 kbps, so ~60 bytes of codec output);
-`seq` must strictly increase — anything else (replay, reorder, forgery) is dropped.
+`plaintext` is padded to 256 bytes (Opus is CBR 32 kbps, so ~80 bytes of codec output —
+the padding is what the wire sees, so the codec bitrate is free to move inside it).
+Opus **in-band FEC** is on: each packet carries a low-bitrate copy of the previous frame,
+and a receiver that sees exactly one sequence number missing rebuilds it from the packet
+that follows. Frame size and cadence are unchanged by any of this, so it costs nothing in
+metadata.
+Each `seq` is accepted **at most once**, enforced by a sliding 64-frame replay window
+rather than by demanding arrival in order — voice rides QUIC unreliable datagrams, where
+reordering is the network working normally. (It *was* "must strictly increase", which on
+a datagram transport does not merely tolerate reordering badly, it amplifies it: one
+frame arriving early advances the mark and every frame still in flight behind it is then
+refused as a replay, so a reorder of depth five discards 100 ms of speech at once.)
+Forgery and out-of-window frames are dropped.
 Direction labels: `sona-call-v1 caller->callee` / `callee->caller`. Keys exist only in
 call memory; a new call mints a new id and key.
+
+**Clocking.** The cadence above is a claim about the wire, so it has to be true of the
+sender's clock and not merely of its intent. Frames are paced off **absolute deadlines**
+advanced by exactly one period, with catch-up bounded to 160 ms and a resync past that:
+a stall is worked off frame by frame rather than subtracted from the rate, and a
+suspended device wakes to one gap instead of a flood. (An interval timer that re-bases on
+the late tick — the obvious implementation, and the one shipped through v0.1.54 — loses
+that time permanently, so a single hitch leaves the sender a hair under 50 fps for the
+rest of the call. That is a leak of local scheduling into an otherwise content-free
+stream, as well as the reason calls chopped.) Receivers hold an **adaptive jitter
+buffer**, 60 ms deep on a clean link and up to 200 ms on one that keeps running dry, and
+fill genuine gaps with libopus' concealment rather than silence. Neither depth is
+observable on the wire: the cadence, the frame size and the padding are the same whatever
+the buffer is doing.
 
 ## Locked call delivery (the call-control layer)
 
@@ -445,7 +470,7 @@ ticket is ignored and its lonely room is reaped by the relay GC (§ voice calls)
 pair converges on exactly one two-member room with zero extra round trips.
 
 Security is the 1:1 call's, inherited per pair: per-direction HKDF keys, AEAD-bound
-strictly-increasing sequence numbers, constant-size CBR frames. There is **no shared
+per-leg replay windows, constant-size CBR frames. There is **no shared
 group key** — a member removed from (or declining) a call simply never receives new pair
 tickets, and each leg's keys die with the call. Recipients honor a `GroupCallOfferV2` only
 from a ratchet-authenticated sender on the (locally stored) group roster; anyone else's
@@ -550,14 +575,31 @@ is transport armor only — media above it is end-to-end encrypted regardless.
   frames deliver their reason atomically; a control line could still be unflushed).
 * *Loss-tolerant frames* — voice (first wire byte `0`) and screen-audio cells (first
   byte `3`) — ride **unreliable datagrams**: a lost frame plays as 20 ms of silence
-  and never stalls the stream. Receivers already tolerate gaps (sequence numbers must
-  only increase, not be contiguous); a late/reordered frame is dropped as a replay.
+  and never stalls the stream. The datagram send queue is held to eight frames
+  (~160 ms): QUIC congestion-controls datagrams like everything else, and quinn's 1 MiB
+  default is seventy-four seconds of voice on a 14 kB/s stream — a path whose window has
+  collapsed then buffers a minute of speech and dribbles it out, which the far end hears
+  as long silences followed by bursts of the past. Voice is worthless late, so the
+  transport drops it while it is still recent. Receivers tolerate gaps *and* reordering: voice runs a
+  sliding replay window, so a datagram that overtakes its neighbours costs nothing and
+  the ones behind it still open. (Screen-audio cells still use a high-water mark and do
+  drop reordered cells — same class of fault, a separate fix.)
 * *Loss-intolerant cells* — video (`1`/`2`) and control (`15`) — travel in groups on
   **one short unidirectional stream per encoded frame**, each cell prefixed
   `u16 BE len`. Reliable within a frame, independent between frames: a retransmit
   delays only its own frame and the H.264 reference chain never breaks.
 * *Bridging*: toward a WS member each cell becomes its own binary frame; toward a
   QUIC member the relay applies the same datagram/stream policy by first wire byte.
+* *Demotion*: a leg measuring **≥15 % packet loss for two consecutive 5 s windows**
+  marks this network UDP-hostile and the next quarter-hour of calls skip QUIC entirely.
+  Measured 2026-08-02: one client's connection lost 160 of every 340 packets it sent for
+  a whole call, while the same machine minutes earlier on the WebSocket path delivered
+  251 frames of 251. quinn had transmitted every datagram — the network ate them. A
+  transport whose only advantage is latency is worth nothing on a link that is not
+  delivering, so the always-works path takes over.
+* *Pinning the fallback*: `SONA_CALL_TRANSPORT=ws` skips the QUIC attempt entirely. An
+  escape hatch for UDP-hostile networks, and the controlled comparison that says whether
+  a bad call is bad **because** of the transport — no log can answer that from one leg.
 
 **Isolation is part of the mapping, not an implementation detail.** Splitting the two
 classes across datagrams and streams buys nothing unless every party — sender, relay,

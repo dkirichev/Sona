@@ -284,6 +284,37 @@ fn normalize_proxy(proxy: Option<String>) -> Option<String> {
     Some(format!("socks5h://{rest}"))
 }
 
+#[cfg(test)]
+mod onion_tests;
+
+/// Where Tor listens when nobody says otherwise: the `tor` daemon's default SOCKS port,
+/// which is also Orbot's on Android. (Tor Browser's bundled Tor uses 9150 — that one
+/// has to be entered by hand.)
+pub const TOR_DEFAULT_PROXY: &str = "socks5h://127.0.0.1:9050";
+
+/// Is this relay address a Tor onion service?
+pub fn is_onion_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.ends_with(".onion") && host.len() > ".onion".len()
+}
+
+/// The proxy a connection to `base_url` actually uses.
+///
+/// An onion address exists only inside Tor, so a relay at one is **never** dialled
+/// directly: with no proxy configured it goes to [`TOR_DEFAULT_PROXY`]. That is not a
+/// convenience so much as the only safe reading of "no proxy" here — a direct attempt
+/// cannot succeed, and before failing it hands the onion name to the system's DNS
+/// resolver, telling whoever runs that resolver which hidden service this device was
+/// trying to reach (RFC 7686 forbids exactly that lookup). If Tor is not running the
+/// connection is refused on loopback and nothing leaves the machine.
+fn effective_proxy(base_url: &str, proxy: Option<String>) -> Option<String> {
+    normalize_proxy(proxy).or_else(|| is_onion_url(base_url).then(|| TOR_DEFAULT_PROXY.to_string()))
+}
+
 /// A handle to one relay. `pinned_kt_key` is the server's Key Transparency public key,
 /// shipped to the client out-of-band (config/build) — the root of all key-binding trust.
 pub struct Client {
@@ -320,22 +351,27 @@ impl Client {
         access_token: Option<String>,
     ) -> Self {
         let access_token = access_token.filter(|t| !t.trim().is_empty());
+        let base_url = base_url.into();
+        // An onion relay is proxied from the first request, whether or not the caller
+        // goes on to call `with_proxy` (see `effective_proxy`).
+        let proxy = effective_proxy(&base_url, None);
         Self {
-            http: build_http(access_token.as_deref(), None),
-            base_url: base_url.into(),
+            http: build_http(access_token.as_deref(), proxy.as_deref()),
+            base_url,
             ws_url: ws_url.into(),
             pinned_kt_key: pinned_kt_key.into(),
             access_token,
-            proxy: None,
+            proxy,
         }
     }
 
     /// Route every relay connection (HTTP + WebSocket) through a SOCKS5 proxy —
     /// typically Tor (`socks5://127.0.0.1:9050`, Orbot on Android). Consuming builder:
-    /// call right after construction. `None`/empty clears. See the `proxy` field for
-    /// the QUIC-disable side effect.
+    /// call right after construction. `None`/empty clears — except for an onion relay,
+    /// which falls back to [`TOR_DEFAULT_PROXY`] and is never dialled directly. See the
+    /// `proxy` field for the QUIC-disable side effect.
     pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
-        self.proxy = normalize_proxy(proxy);
+        self.proxy = effective_proxy(&self.base_url, proxy);
         self.http = build_http(self.access_token.as_deref(), self.proxy.as_deref());
         self
     }

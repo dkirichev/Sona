@@ -6,7 +6,8 @@ let cur = { kind: 'chat', peer: null, username: null, verified: false, safety: '
 // ── Per-chat drafts ────────────────────────────────────────────────────────────
 // Composer text, reply state and queued attachments are saved per conversation and
 // restored on reopen — switching chats can never send chat A's draft into chat B.
-// In-memory only (a draft never touches disk unencrypted; lock drops it with the rest).
+// In-memory only: a draft never touches disk. It survives a lock (see scrubDecryptedUi)
+// — it is the user's own unsent text, and an idle lock eating it would be a bug.
 const drafts = new Map(); // draft key -> { text, replyTo, replyText, queue }
 function draftKey() {
   if (!cur.username && !cur.peer) return null;

@@ -284,6 +284,10 @@
             </div>
           </label>
 
+          <p class="hint" id="cx-onion-hint" hidden>Onion address: Sona reaches this relay
+            through Tor and nowhere else. Tor (or Orbot on Android) has to be running — by
+            default on 127.0.0.1:9050; a different port goes under Advanced.</p>
+
           <details class="disclosure" id="cx-adv">
             <summary>Advanced</summary>
             <label class="field">
@@ -293,6 +297,14 @@
             <p class="hint">Only needed when the relay isn't public. Whoever runs a private
               relay gives you this token — usually inside an invite QR, which fills
               everything here automatically.</p>
+            <label class="field">
+              <span>Tor / SOCKS proxy</span>
+              <input id="cx-proxy" type="text" placeholder="socks5://127.0.0.1:9050" autocomplete="off" spellcheck="false" autocapitalize="none" />
+            </label>
+            <p class="hint">Optional. Routes everything — this first connection included —
+              through a SOCKS5 proxy, so the relay never sees your address. Needed for a
+              .onion relay only when Tor is not on its default port (Tor Browser uses
+              9150).</p>
             <label class="field">
               <span>Pinned KT public key</span>
               <textarea id="cx-pin" rows="2" placeholder="base64 public key (optional — fetched on Continue)" autocomplete="off" spellcheck="false"></textarea>
@@ -938,6 +950,7 @@
     <script src="js/62-callsettings.js"></script>
     <script src="js/63-delivery.js"></script>
     <script src="js/70-applock.js"></script>
+    <script src="js/78-calltones.js"></script>
     <script src="js/79-callvideo.js"></script>
     <script src="js/80-calls.js"></script>
     <script src="js/81-callmini.js"></script>

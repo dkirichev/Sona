@@ -343,6 +343,9 @@ interface and the port doesn't exist publicly (`IP_ALLOWLIST` complements that s
   HTTP and WebSocket, hostnames resolved at the proxy so DNS never leaks — and while
   set, the QUIC call-media path is disabled (UDP would bypass the proxy) in favor of
   relay-bridged WebSocket media. Running/choosing the proxy remains the user's job.
+  A relay may itself be an onion service (`docs/DEPLOYMENT.md`): such a relay is routed
+  through Tor unconditionally — with no proxy chosen, to Tor's default port — and is
+  never dialled directly, so its name is never handed to a DNS resolver.
 * Defending a rooted/compromised endpoint.
 * Federation across multiple trust domains.
 * Protecting *availability* against a hostile server.
