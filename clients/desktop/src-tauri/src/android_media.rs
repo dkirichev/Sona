@@ -51,6 +51,17 @@ const VOICE_SAMPLES: usize = client_core::call::SAMPLES_PER_FRAME;
 static VOICE_PLAYOUT: Mutex<VecDeque<[i16; VOICE_SAMPLES]>> = Mutex::new(VecDeque::new());
 const VOICE_PLAYOUT_QUEUE_FRAMES: usize = 6;
 
+/// The AudioTrack reported new underruns since anyone last looked.
+///
+/// The jitter buffer lives in `audio.rs`, but the thing it is protecting is the track's
+/// own 200 ms buffer, and only the track knows when that ran dry: the Kotlin writer
+/// blocks, so from Rust a healthy call and a starving one look identical (frames go out,
+/// frames are accepted). `AudioTrack.getUnderrunCount` is the one honest signal, and
+/// without it the cushion could be built once and then silently lost for the rest of the
+/// call. Set by the Kotlin playout thread, consumed once by the pump.
+static VOICE_PLAYOUT_UNDERRUN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Engine-side drain for the camera/screen slots.
 pub fn take_frame(camera: bool) -> Option<video::Frame> {
     let slot = if camera { &CAMERA_SLOT } else { &SCREEN_SLOT };
@@ -77,6 +88,13 @@ pub fn read_voice_frame(buf: &mut [i16; VOICE_SAMPLES]) -> bool {
         }
         None => false,
     }
+}
+
+/// Whether the AudioTrack has run dry since this was last called, clearing the flag.
+///
+/// Consumed by the playout pump in `audio.rs`, which answers by rebuilding its cushion.
+pub fn take_playout_underrun() -> bool {
+    VOICE_PLAYOUT_UNDERRUN.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Queue one mixed 20 ms playout frame for the Kotlin AudioTrack thread.
@@ -329,6 +347,17 @@ pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeVoicePlayoutFra
         Ok(()) => (VOICE_SAMPLES * 2) as jint,
         Err(_) => 0,
     }
+}
+
+/// The Kotlin playout thread reports that `AudioTrack.getUnderrunCount` moved: the
+/// track's buffer ran dry and whatever cushion it held is gone. See
+/// [`VOICE_PLAYOUT_UNDERRUN`].
+#[no_mangle]
+pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeVoicePlayoutUnderrun(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    VOICE_PLAYOUT_UNDERRUN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 // ── Rust → Kotlin control calls ─────────────────────────────────────────────────────

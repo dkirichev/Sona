@@ -136,6 +136,11 @@ pub(crate) async fn spawn_call(
     };
     crate::diag!("[call] media setup: audio devices up");
     let transport = media.transport();
+    // Which pipe this leg got, in the log rather than only in the UI. The two transports
+    // have genuinely different failure modes — QUIC voice rides unreliable datagrams (loss
+    // and reordering are normal), WebSocket rides TCP (head-of-line stalls instead) — so a
+    // report of choppy audio cannot be read at all without knowing which one was in use.
+    crate::diag!("[call] media transport: {transport}");
 
     let media_ui = &eng().media_ui;
     let toggles = client_core::media::MediaToggles::default();

@@ -50,6 +50,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # "verify" pulls the same ring already in the tree via rustls.
 x509-parser = { version = "0.16", features = ["verify"] }
 
+[dev-dependencies.tokio]
+# `start_paused` — the voice pacer's tests assert an exact frame grid across a simulated
+# stall, which is only meaningful against a clock the test controls.
+workspace = true
+features = ["test-util"]
+
 [dev-dependencies.rcgen]
 # attest.rs unit tests mint a synthetic attestation chain (root + leaf with the
 # Android attestation extension) instead of shipping a real device's certificates.

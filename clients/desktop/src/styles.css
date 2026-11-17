@@ -1263,6 +1263,11 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   padding: 3px 4px; border-radius: 8px;
 }
 .react-picker button:hover { background: var(--panel); transform: scale(1.15); }
+/* The desktop quick-react bar borrows the #ctxmenu node and swaps its class for
+   .react-picker — which drops everything .ctxmenu gave it, `position: fixed` included.
+   Without this the bar was an ordinary in-flow element: the left/top the script computes
+   did nothing and it landed wherever the document put it, usually the top of the window. */
+#ctxmenu.react-picker { position: fixed; z-index: 45; animation: pop .12s ease; }
 
 /* ── Long-press message sheet (touch): dim + blur everything, keep the pressed
       bubble in focus, emoji row above it, actions below (positioned from JS). ── */

@@ -38,6 +38,11 @@ pub enum CallWireEvent {
 /// head-of-line blocking: lost voice frames become silence, not stalls; each video
 /// frame rides its own short reliable stream); WebSocket is the always-works fallback
 /// for old relays and UDP-hostile networks. Same blind room, same E2E media.
+///
+/// "Preferred", not "assumed better". A network that drops half its UDP demotes itself
+/// out of the QUIC path for the next quarter of an hour — see
+/// [`crate::quicmedia::quic_media_demoted`] — because a transport whose only advantage is
+/// latency is worth nothing on a link that is not delivering.
 pub struct CallMedia {
     inner: MediaTransport,
     /// The relay's `joined`, consumed by the join itself and handed to the session on its
@@ -96,6 +101,79 @@ enum CellTransport {
     Quic(crate::quicmedia::QuicCells),
 }
 
+/// Frames the WebSocket lossy pump may hold before it starts shedding (500 ms).
+///
+/// Deep enough that an ordinary TCP hiccup is absorbed rather than heard, shallow enough
+/// that a wire which cannot carry 112 kbit/s is not allowed to build a queue nobody will
+/// ever want played. Nothing waits on this queue by design.
+const LOSSY_QUEUE: usize = 25;
+
+/// Send handle for the **loss-tolerant** path (voice, screen audio) that never makes the
+/// caller wait.
+///
+/// The voice tick has 20 ms to capture, encode, seal, send, decode whatever arrived and
+/// service the video negotiation. On the QUIC transport a lossy send is one
+/// fire-and-forget datagram and costs nothing. On the WebSocket fallback
+/// [`CallMedia::send_lossy`] is a full TCP write **and flush**, behind the very mutex the
+/// reliable path takes to push video cells — so the tick could sit there waiting on
+/// congestion control or on a 40 kB screen-share frame, and while it waited it captured
+/// nothing, sent nothing and decoded nothing. That is a stall in *both* directions, and
+/// with the old drifting tick it also permanently cost the cadence the time it burned.
+///
+/// The pump task takes that wait. A frame that cannot be queued is dropped, which is
+/// what "lossy" means: 20 ms of concealed silence at the far end beats a stalled call.
+#[derive(Clone)]
+pub struct LossySender {
+    inner: LossyPath,
+    /// Set by the pump when the transport is gone. The session ends on the read side
+    /// too, but the tick must not keep encoding into a dead socket until it notices.
+    dead: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+enum LossyPath {
+    /// A datagram send is a socket write that already cannot block; a task in front of
+    /// it would only add a hop and a queue to fall behind in.
+    Quic(crate::quicmedia::QuicCells),
+    Ws(tokio::sync::mpsc::Sender<Vec<u8>>),
+}
+
+impl LossySender {
+    /// Queue one loss-tolerant frame. Never blocks, never awaits.
+    ///
+    /// `false` means the transport is gone and the session should end — the same signal
+    /// the awaiting `send_lossy` used to give by returning `Err`.
+    pub fn send(&self, wire: Vec<u8>) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.dead.load(Ordering::Relaxed) {
+            return false;
+        }
+        match &self.inner {
+            LossyPath::Quic(q) => {
+                if q.send_lossy(wire).is_err() {
+                    self.dead.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            // A full queue is a wire that is already behind; the newest frame is the one
+            // with the best chance of still being wanted, but so is every frame ahead of
+            // it, and there is nothing to gain by reordering them. A *closed* one is the
+            // pump having found the socket dead.
+            LossyPath::Ws(tx) => {
+                use tokio::sync::mpsc::error::TrySendError;
+                match tx.try_send(wire) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Closed(_)) => {
+                        self.dead.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 impl CellSender {
     /// Send a group of cells that must arrive intact (one encoded video frame's
     /// fragments, or a control cell).
@@ -118,6 +196,23 @@ impl CellSender {
             CellTransport::Quic(q) => q.send_cells(cells).await,
         }
     }
+}
+
+/// Whether `SONA_CALL_TRANSPORT=ws` is set, pinning media to the WebSocket path.
+///
+/// An escape hatch, and a way to answer a question no log can: whether a bad call is bad
+/// *because* of the transport. Measured 2026-08-02 on one pair of machines, back to back
+/// — the leg on WebSocket delivered 251 frames of every 251, and the same machine on QUIC
+/// minutes later delivered 52 of 250 while reporting all 250 handed over successfully.
+/// One flag turns that from a suspicion into a controlled comparison, and meanwhile it
+/// gives anyone on a UDP-hostile network a call that works.
+///
+/// Read per join rather than cached: a call placed after the variable changed should
+/// honour it, and this is not on a hot path.
+fn force_ws_media() -> bool {
+    std::env::var("SONA_CALL_TRANSPORT")
+        .map(|v| v.eq_ignore_ascii_case("ws"))
+        .unwrap_or(false)
 }
 
 /// The relay's QUIC discovery document (`GET /v1/call/quic`).
@@ -202,7 +297,13 @@ impl Client {
         // SOCKS proxy set: QUIC is UDP, which neither SOCKS5-over-TCP nor Tor carries —
         // a direct connect would bypass the proxy and leak the real IP it is hiding.
         // Skip straight to the relay-bridged WebSocket media path (proxied).
-        if self.proxy_active() {
+        if self.proxy_active() || force_ws_media() {
+            return None;
+        }
+        // This network has already been measured losing UDP outright (see
+        // `quicmedia::demote_quic_media`). Trying it again costs the first ten seconds of
+        // the next call before it fails the same way.
+        if crate::quicmedia::quic_media_demoted() {
             return None;
         }
         tokio::time::timeout(crate::quicmedia::CONNECT_TIMEOUT, async {
@@ -270,6 +371,48 @@ impl CallMedia {
                 .map_err(|e| ClientError::Ws(e.to_string())),
             MediaTransport::Quic(q) => q.send_lossy(wire),
         }
+    }
+
+    /// What the transport itself reports about this leg, when it keeps such a thing.
+    ///
+    /// `None` on WebSocket, which has nothing of the sort to offer — TCP hides its own
+    /// losses by definition, and a stall there shows up as latency rather than as a
+    /// number. On QUIC it is the only way to tell "the wire dropped our audio" from "the
+    /// transport never sent it", which our own counters cannot distinguish: a datagram
+    /// send that returns `Ok` has been *queued*, not transmitted.
+    pub fn transport_stats(&self) -> Option<String> {
+        match &self.inner {
+            MediaTransport::Quic(q) => Some(q.stats()),
+            MediaTransport::Ws { .. } => None,
+        }
+    }
+
+    /// A handle for the lossy path that cannot block the voice cadence, spawning the
+    /// WebSocket pump task if this leg needs one. See [`LossySender`].
+    ///
+    /// One per session: each call mints a fresh queue and (on WebSocket) a fresh task,
+    /// which lives until the handle and the session's frames stop coming.
+    pub fn lossy_sender(&self) -> LossySender {
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = match &self.inner {
+            MediaTransport::Quic(q) => LossyPath::Quic(q.cells()),
+            MediaTransport::Ws { sink, .. } => {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSY_QUEUE);
+                let sink = sink.clone();
+                let dead = dead.clone();
+                tokio::spawn(async move {
+                    while let Some(wire) = rx.recv().await {
+                        let sent = sink.lock().await.send(WsMessage::Binary(wire)).await;
+                        if sent.is_err() {
+                            dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+                LossyPath::Ws(tx)
+            }
+        };
+        LossySender { inner, dead }
     }
 
     /// A handle for the reliable path, to be driven from its own task. See [`CellSender`]
@@ -369,6 +512,30 @@ mod tests {
             started.elapsed() < crate::quicmedia::CONNECT_TIMEOUT,
             "the proxy check must short-circuit before the discovery timeout"
         );
+    }
+
+    /// The escape hatch has to actually be reachable, and it has to be exact: a typo'd
+    /// or unset variable must leave the QUIC path alone rather than silently disabling
+    /// the low-latency transport for everyone.
+    #[test]
+    fn only_an_explicit_ws_pin_disables_the_quic_media_path() {
+        // Not a global mutation the rest of the suite can see — each case is set and
+        // cleared around its own assertion.
+        for (value, want) in [
+            (Some("ws"), true),
+            (Some("WS"), true),
+            (Some("quic"), false),
+            (Some(""), false),
+            (Some("websocket"), false),
+            (None, false),
+        ] {
+            match value {
+                Some(v) => std::env::set_var("SONA_CALL_TRANSPORT", v),
+                None => std::env::remove_var("SONA_CALL_TRANSPORT"),
+            }
+            assert_eq!(force_ws_media(), want, "SONA_CALL_TRANSPORT={value:?}");
+        }
+        std::env::remove_var("SONA_CALL_TRANSPORT");
     }
 
     /// `socks5://` is normalized to `socks5h://` — the relay hostname must be resolved

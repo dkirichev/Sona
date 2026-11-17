@@ -306,6 +306,14 @@ impl TrackOpen {
             return Err(ClientError::Crypto("bad cell".into()));
         }
         let seq = u64::from_be_bytes(wire[1..9].try_into().expect("8 bytes"));
+        // NOTE: a high-water mark, unlike voice, which moved to a sliding window
+        // (`crate::call::REPLAY_WINDOW`) once reordering on QUIC datagrams was found to
+        // be discarding real audio. The same applies to **screen-audio** cells, which
+        // ride datagrams too and are single (never fragmented) — a window would be
+        // correct there. It is not applied yet because this opener is shared with video,
+        // whose cells reassemble across `self.partial` and therefore genuinely require
+        // order; splitting the rule by track needs a test round with a live share, and
+        // this one is about voice.
         if self.last_seq.is_some_and(|last| seq <= last) {
             self.partial.clear();
             return Err(ClientError::Crypto("replayed media cell".into()));
@@ -1178,6 +1186,11 @@ where
     let mut voice_frames_seen: u64 = 0;
     let mut voice_frames_unopened: u64 = 0;
     let mut conceal = crate::call::Conceal::default();
+    let mut fec = crate::call::FecGap::default();
+    let mut recovered = [0i16; SAMPLES_PER_FRAME];
+    // Ticks until the next transport report. Same five-second cadence as the shell's
+    // voice line so the two read as one picture.
+    let mut until_stats: u32 = crate::call::TRANSPORT_STATS_TICKS;
     // Hoisted out of the tick: the listener's volume for this peer, read once per frame.
     let voice_gain = toggles.voice_gain.clone();
     let mut relay_media2 = false;
@@ -1193,8 +1206,13 @@ where
     let mut peer_seen: [Option<std::time::Instant>; 2] = [None, None];
     let mut peer_on = [false; 2];
 
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The wire, off the cadence — see [`CallMedia::lossy_sender`]. Both this loop's
+    // outbound paths (voice and screen audio) hand frames over and move on; awaiting a
+    // WebSocket flush inside the tick stalled capture, send and decode at once.
+    let lossy = media.lossy_sender();
+    // Absolute-deadline send clock. `tokio::time::interval` cannot hold 50 fps across a
+    // stall and is why calls chopped — see [`crate::call::VoicePacer`].
+    let mut pacer = crate::call::VoicePacer::new();
 
     // Armed once, for the whole session: the deadline by which the peer must have joined the
     // room. Disarmed by its own `if !connected_sent` guard the moment they do.
@@ -1238,7 +1256,13 @@ where
                     }));
                 }
 
-                _ = tick.tick(), if peer_here => {
+                slot = pacer.tick(), if peer_here => {
+                    // The callee answered after a ring-out, or this task was starved past
+                    // the point where the backlog is worth sending: what the microphone has
+                    // queued is from before that, and forwarding it only buys latency.
+                    if slot.resync {
+                        audio.drop_stale_capture();
+                    }
                     // E-7. Both parties are in the room and not one frame has opened. Voice
                     // is sent at a constant cadence whether or not the peer is muted — a
                     // muted peer sends encoded silence, not nothing — so this is not a quiet
@@ -1268,8 +1292,14 @@ where
                         Ok(w) => w,
                         Err(e) => break 'session Err(e),
                     };
-                    if media.send_lossy(wire).await.is_err() {
+                    if !lossy.send(wire) {
                         break 'session Ok(());
+                    }
+                    crate::call::note_sent();
+                    until_stats -= 1;
+                    if until_stats == 0 {
+                        until_stats = crate::call::TRANSPORT_STATS_TICKS;
+                        crate::call::publish_transport_stats(media.transport_stats());
                     }
                     // Nothing arrived this tick and the speaker has run dry: conceal
                     // the gap rather than hand playout a hole (clicks at both edges).
@@ -1342,7 +1372,7 @@ where
                             Ok(c) => c,
                             Err(e) => break 'session Err(e),
                         };
-                        if media.send_lossy(cell).await.is_err() {
+                        if !lossy.send(cell) {
                             break 'session Ok(());
                         }
                     }
@@ -1390,11 +1420,12 @@ where
                             // but counted, because "frames arrive and none of them open" is
                             // a key disagreement while "no frames arrive" is the relay or the
                             // room, and silently dropping made those two indistinguishable.
-                            let opened = voice_keys.open_frame(&wire);
+                            let opened = voice_keys.open_frame_seq(&wire);
                             if opened.is_err() {
                                 voice_frames_unopened += 1;
+                                crate::call::note_unopened();
                             }
-                            if let Ok(opus_bytes) = opened {
+                            if let Ok((seq, opus_bytes)) = opened {
                                 // The first frame that actually opened. Everything upstream
                                 // of here — the room, the relay, the direction-derived track
                                 // keys — has just been proved to agree, which is the only
@@ -1403,7 +1434,23 @@ where
                                     voice_flowing_sent = true;
                                     let _ = events.send(MediaEvent::VoiceFlowing);
                                 }
+                                // Exactly one frame missing before this one: Opus'
+                                // in-band FEC carries a copy of it inside this packet, so
+                                // the hole is filled with what the peer actually said
+                                // rather than with an extrapolation of the frame before.
+                                if fec.arrived(seq)
+                                    && voice_dec.decode_fec(&opus_bytes, &mut recovered).is_ok()
+                                {
+                                    crate::call::note_decoded(true);
+                                    conceal.on_frame();
+                                    crate::call::apply_gain(
+                                        &mut recovered,
+                                        voice_gain.load(Ordering::Relaxed),
+                                    );
+                                    audio.write_frame(&recovered);
+                                }
                                 if voice_dec.decode(&opus_bytes, &mut playout).is_ok() {
+                                    crate::call::note_decoded(false);
                                     conceal.on_frame();
                                     crate::call::apply_gain(
                                         &mut playout,

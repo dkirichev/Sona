@@ -25,22 +25,49 @@ $('#th-file').onchange = () => {
   if (files.length && cur.username) enqueueFiles(files);
 };
 
-// Drag-and-drop onto the thread → enqueue, with a visible drop zone.
+// Drag-and-drop a file anywhere on the open conversation → enqueue, with a visible
+// drop zone. (Needs `dragDropEnabled: false` on the window in tauri.conf.json: with
+// Tauri's own file-drop handler on, the webview never sees these events on Windows or
+// Linux at all.)
 (() => {
-  const zone = $('#th-thread');
+  const zone = $('#th-thread').parentElement; // the whole pane: thread, composer, header
   const overlay = $('#th-drop');
   let depth = 0;
-  const show = () => { if (cur.peer && !cur.keyChanged && !cur.left) overlay.hidden = false; };
-  const hide = () => { overlay.hidden = true; };
-  zone.addEventListener('dragenter', (e) => { e.preventDefault(); depth++; show(); });
-  zone.addEventListener('dragover', (e) => { e.preventDefault(); });
-  zone.addEventListener('dragleave', (e) => { e.preventDefault(); if (--depth <= 0) { depth = 0; hide(); } });
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  const open = () => !!cur.peer && !cur.keyChanged && !cur.left;
+  const hide = () => { depth = 0; overlay.hidden = true; };
+  zone.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth++;
+    if (open()) overlay.hidden = false;
+  });
+  zone.addEventListener('dragover', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = open() ? 'copy' : 'none';
+  });
+  zone.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    if (--depth <= 0) hide();
+  });
   zone.addEventListener('drop', (e) => {
-    e.preventDefault(); depth = 0; hide();
-    if (!cur.peer || cur.left) return;
+    if (!hasFiles(e)) return;
+    e.preventDefault(); e.stopPropagation(); hide();
+    if (!open()) return;
     const files = [...(e.dataTransfer?.files || [])];
     if (files.length) enqueueFiles(files);
   });
+  // A file dropped anywhere else must not be *opened*: a webview's default for a
+  // dropped file is to navigate to it, which replaces the app with the picture.
+  for (const ev of ['dragover', 'drop']) {
+    window.addEventListener(ev, (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (ev === 'drop') hide();
+      else if (!zone.contains(e.target)) e.dataTransfer.dropEffect = 'none';
+    });
+  }
+  window.addEventListener('dragend', hide);
 })();
 
 // Paste an image (or any file) from the clipboard → enqueue. This is also how

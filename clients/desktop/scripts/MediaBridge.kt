@@ -80,6 +80,12 @@ object MediaBridge {
   // Pulls one 20 ms playout frame (1920 bytes, mono PCM16 LE) from Rust into `out`;
   // returns the bytes written, or 0 when nothing is buffered (write silence instead).
   @JvmStatic external fun nativeVoicePlayoutFrame(out: ByteArray): Int
+  // The AudioTrack ran dry: its buffer — and with it the jitter cushion the Rust pump
+  // built — is gone, so the pump must build a new (deeper) one instead of resuming a
+  // frame at a time into an empty track. `getUnderrunCount` is the only honest signal
+  // here: the writer below blocks, so from Rust a starving track and a healthy one look
+  // exactly alike.
+  @JvmStatic external fun nativeVoicePlayoutUnderrun()
 
   /** Call-audio route changed (device plugged/unplugged, auto-switch): JSON of
    *  audioRoutesJson, pushed so the in-call UI adapts live. */
@@ -690,6 +696,7 @@ object MediaBridge {
       track.play()
       voicePlayThread = Thread({
         val buf = ByteArray(1920) // one 20 ms mono frame
+        var underruns = 0
         while (voicePlayWanted && voiceTrack === track) {
           if (nativeVoicePlayoutFrame(buf) > 0) {
             // Blocking write paces the loop at 20 ms. A negative result is
@@ -699,10 +706,20 @@ object MediaBridge {
               ui { if (voicePlayWanted && voiceTrack === track) { releaseVoicePlayout(); ensureVoicePlayout(0) } }
               break
             }
+            // Cheap (a counter read on the track), and checked here rather than in the
+            // branch below because a track can starve while frames are still arriving —
+            // which is precisely the choppy call, not the silent one.
+            val n = track.underrunCount
+            if (n > underruns) {
+              underruns = n
+              nativeVoicePlayoutUnderrun()
+            }
           } else {
-            // Underrun: let the track drain (brief silence) instead of stuffing
-            // zero frames — writing silence would keep the 200 ms track buffer
-            // permanently full, freezing that much extra latency into the call.
+            // Nothing to hand over: either the pump is holding frames back while it
+            // rebuilds its cushion, or the far end has genuinely gone quiet. Let the
+            // track play out what it holds instead of stuffing zero frames — writing
+            // silence would keep the 200 ms track buffer permanently full, freezing
+            // that much extra latency into the call.
             Thread.sleep(5)
           }
         }

@@ -75,6 +75,8 @@ pub async fn fetch_kt_pubkey(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
+    // Before anything leaves the machine: this request already carries the access token.
+    crate::cmd::relay_url::check(&base_url)?;
     // Honor an already-configured SOCKS proxy: the bootstrap fetch happening outside
     // Tor would leak the relay hostname and the user's IP before the pin is even set.
     let proxy = state.inner.lock().await.prefs.socks_proxy.clone();
@@ -82,6 +84,10 @@ pub async fn fetch_kt_pubkey(
         .await
         .map_err(|e| e.to_string())
 }
+
+/// The proxy setting an onion relay gets when none was chosen: Tor's default SOCKS
+/// port (the `tor` daemon, and Orbot on Android), in the form the Settings field shows.
+const TOR_PROXY_SETTING: &str = "socks5://127.0.0.1:9050";
 
 /// Point the app at a relay and pin its KT public key. Persists `config.json` and builds
 /// the client. Derives the WebSocket URL from the base URL.
@@ -100,6 +106,7 @@ pub async fn configure(
     if base_url.is_empty() || pinned_kt_key.is_empty() {
         return Err("relay URL and pinned KT key are both required".into());
     }
+    crate::cmd::relay_url::check(&base_url)?;
     let ws_url = base_url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1)
@@ -111,6 +118,16 @@ pub async fn configure(
         access_token: access_token.clone(),
     };
     let mut s = state.inner.lock().await;
+    // An onion relay is only reachable through Tor. The client would route it there
+    // regardless (`client_core::TOR_DEFAULT_PROXY`), but making it the *setting* does
+    // two things that matters to someone who picked an onion relay to hide their
+    // address: it is visible and editable in Settings rather than implicit, and the
+    // rest of the app's traffic — the update check, which talks to a different host —
+    // follows it instead of going out directly.
+    if client_core::is_onion_url(&base_url) && s.prefs.socks_proxy.is_none() {
+        s.prefs.socks_proxy = Some(TOR_PROXY_SETTING.to_string());
+        s.save_prefs()?;
+    }
     // Owner-only: this carries the relay's shared access token (SP-15).
     crate::privfile::write_private(
         &s.config_path(),
@@ -157,6 +174,19 @@ pub async fn set_socks_proxy(
         }
     }
     let mut s = state.inner.lock().await;
+    // Turning the proxy off under an onion relay would not make the relay reachable —
+    // it would only take the update check (and anything else that follows this
+    // setting) off Tor while the relay traffic stays on it. Say so instead.
+    if proxy.is_none()
+        && s.config
+            .as_ref()
+            .is_some_and(|c| client_core::is_onion_url(&c.base_url))
+    {
+        return Err(
+            "this relay is a .onion address and can only be reached through Tor —              change the proxy address instead of turning it off"
+                .into(),
+        );
+    }
     s.prefs.socks_proxy = proxy;
     s.save_prefs()?;
     if let Some(cfg) = s.config.clone() {

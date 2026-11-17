@@ -115,6 +115,49 @@ self-signed certificate that clients pin via `GET /v1/call/quic`). If the port i
 unreachable, calls silently use the WebSocket path — video/voice still work, just
 with TCP's head-of-line blocking on lossy links.
 
+## Onion service (reachable over Tor only, or as well)
+
+A relay can be published as a Tor onion service — instead of a public domain, or next
+to one. Users then need no trust in DNS or a certificate authority, the relay never
+learns anyone's network address, and the relay's own location is hidden from its users.
+
+**Server.** Tor publishes the service and hands connections to a loopback port:
+
+```
+# /etc/tor/torrc
+HiddenServiceDir /var/lib/tor/sona/
+HiddenServicePort 80 127.0.0.1:8480
+HiddenServiceExportCircuitID haproxy
+```
+
+`systemctl restart tor`, then `cat /var/lib/tor/sona/hostname` is the relay's address.
+Back up `HiddenServiceDir`: its key *is* the address, and losing it means every user
+has to be given a new one.
+
+Port 8480 is `deploy/Caddyfile.onion`, a small plain-HTTP site that forwards to the
+relay. Do **not** point `HiddenServicePort` straight at the relay, and do not drop the
+`HiddenServiceExportCircuitID` line: Tor delivers every onion connection from
+`127.0.0.1`, so without the per-circuit address that line provides, all onion users
+look like one client and share one rate-limit bucket and one `MAX_WS_PER_IP` allowance
+(16 sockets, for everybody). The comments in that file explain the mechanism.
+
+Nothing else changes. `PROD=1` stays on. QUIC media is not offered over Tor (it is UDP);
+calls use the WebSocket media path, which works but with Tor's latency. Push wakes
+(FCM / UnifiedPush) are outbound requests the relay makes itself and are unaffected —
+though a relay that hides its location should think about whether it wants to make
+them at all.
+
+**Clients.** Enter the address on the connect screen; `http://` is selected
+automatically, because the onion service is the encrypted channel and there is no
+certificate to check. Sona routes an onion relay through Tor and never tries it
+directly — Tor (desktop) or Orbot (Android) must be running, by default on
+`127.0.0.1:9050`; a different port (Tor Browser's is 9150) goes under *Advanced → Tor /
+SOCKS proxy*. The relay invite QR works unchanged and carries the onion address.
+
+An onion address is self-authenticating, but the Key Transparency key is still pinned
+and still worth confirming out-of-band: it is what detects a relay that lies about
+users' keys, which reaching the right server does not rule out.
+
 ## Private relays (ACCESS_MODE)
 
 By default anyone who finds your relay can use it. If you run it for a closed circle,

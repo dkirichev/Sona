@@ -18,7 +18,9 @@ impl Client {
         access_token: Option<&str>,
         proxy: Option<&str>,
     ) -> Result<String> {
-        let proxy = normalize_proxy(proxy.map(str::to_string));
+        // Same rule as every other connection: an onion relay is reached through Tor
+        // or not at all, including this very first request.
+        let proxy = crate::effective_proxy(base_url, proxy.map(str::to_string));
         let v: Value = build_http(
             access_token.filter(|t| !t.trim().is_empty()),
             proxy.as_deref(),

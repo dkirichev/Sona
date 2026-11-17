@@ -19,6 +19,9 @@ const callUi = {
   reconnecting: false,
   // Android: call audio routed to the loudspeaker (earpiece is the default).
   speakerOn: false,
+  // The user tapped the loudspeaker button before the call connected. Kept apart from
+  // `speakerOn` on purpose: that one also mirrors the platform's route once connected.
+  speakerArmed: false,
   // Minimised into the corner bubble (the rest of the app is in use).
   collapsed: false,
   // Android audio routes: {bt, bt_name, route} from the backend; null off-call.
@@ -36,7 +39,12 @@ function updateRouteBtn() {
     b.setAttribute('aria-label', 'Audio output');
     b.classList.toggle('on', r.route === 'bluetooth' || r.route === 'speaker');
   } else {
-    if (r) callUi.speakerOn = r.route === 'speaker';
+    // Mirror the platform's route only once audio is up. Before that the reported
+    // route is not the call's: while a phone rings, the system has the ringtone on the
+    // loudspeaker and says so. Reading that as "the user wants speaker" is how an
+    // answered call used to come up on the loudspeaker, button lit, with nobody having
+    // touched it — the connect step below then asked for exactly that.
+    if (r && callUi.mode === 'connected') callUi.speakerOn = r.route === 'speaker';
     b.innerHTML = icon('vol');
     b.setAttribute('aria-label', 'Loudspeaker');
     b.classList.toggle('on', callUi.speakerOn);
@@ -47,81 +55,6 @@ async function refreshRoutes() {
   if (!IS_ANDROID || !callUi.mode) return;
   try { callUi.routes = await invoke('call_audio_routes'); } catch (_) { return; }
   updateRouteBtn();
-}
-
-// ── Call progress tones: outgoing ringback + end-of-call beep ────────────────────
-// Android plays them natively on the voice-call stream (webview audio is silent in
-// MODE_IN_COMMUNICATION); the desktop webview synthesizes the same tones with WebAudio.
-let ringbackOn = false;
-let toneCtx = null, ringbackTimer = null, ringNodes = null;
-function toneBeep(freq, at, dur, gain = 0.12) {
-  const o = toneCtx.createOscillator(), g = toneCtx.createGain();
-  o.frequency.value = freq;
-  g.gain.setValueAtTime(0, at);
-  g.gain.linearRampToValueAtTime(gain, at + 0.02);
-  g.gain.setValueAtTime(gain, at + dur - 0.03);
-  g.gain.linearRampToValueAtTime(0, at + dur);
-  o.connect(g).connect(toneCtx.destination);
-  o.start(at); o.stop(at + dur + 0.01);
-  return g;
-}
-function startRingback() {
-  if (ringbackOn) return;
-  ringbackOn = true;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'ringback' }).catch(() => {}); return; }
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    // ETSI ringback: 425 Hz, 1 s on / 4 s off.
-    const cycle = () => { ringNodes = toneBeep(425, toneCtx.currentTime + 0.05, 1.0); };
-    cycle();
-    ringbackTimer = setInterval(cycle, 5000);
-  } catch (_) {}
-}
-function stopRingback() {
-  if (!ringbackOn) return;
-  ringbackOn = false;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'stop' }).catch(() => {}); return; }
-  clearInterval(ringbackTimer); ringbackTimer = null;
-  if (ringNodes) { try { ringNodes.disconnect(); } catch (_) {} ringNodes = null; }
-}
-function endBeep() {
-  stopRingback();
-  stopIncomingRing();
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'end' }).catch(() => {}); return; }
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    const t = toneCtx.currentTime + 0.02;
-    toneBeep(425, t, 0.14); toneBeep(425, t + 0.22, 0.14);
-  } catch (_) {}
-}
-// Incoming ring for the IN-APP overlay: the native ring (notification + system
-// ringtone) is skipped while the app is on screen, so the overlay must sound itself.
-// Android asks the backend, which plays the system ringtone — and refuses when a
-// native ring is already sounding (opened from the ring notification), so the two
-// never overlap. Desktop synthesizes a classic dual-tone ring.
-let inRingOn = false, inRingTimer = null, inRingNodes = null;
-function startIncomingRing() {
-  if (inRingOn) return;
-  inRingOn = true;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'ring' }).catch(() => {}); return; }
-  if (!document.hasFocus()) return; // desktop: unfocused = the native notification rings
-  try {
-    toneCtx = toneCtx || new AudioContext();
-    const cycle = () => { // 440+480 Hz, 2 s on / 4 s off
-      const t = toneCtx.currentTime + 0.05;
-      inRingNodes = [toneBeep(440, t, 2.0, 0.09), toneBeep(480, t, 2.0, 0.09)];
-    };
-    cycle();
-    inRingTimer = setInterval(cycle, 6000);
-  } catch (_) {}
-}
-function stopIncomingRing() {
-  if (!inRingOn) return;
-  inRingOn = false;
-  if (IS_ANDROID) { invoke('call_tone', { kind: 'stop' }).catch(() => {}); return; }
-  clearInterval(inRingTimer); inRingTimer = null;
-  (inRingNodes || []).forEach((g) => { try { g.disconnect(); } catch (_) {} });
-  inRingNodes = null;
 }
 
 // One frame from the backend: track(1) || w(2 BE) || h(2 BE) || I420. w=h=0 → off.
@@ -350,8 +283,15 @@ function showCall(mode, username) {
       callUi.pendingRoute = null;
       invoke('call_set_route', { route: want })
         .then((r) => { callUi.routes = r; updateRouteBtn(); }).catch(() => {});
-    } else if (IS_ANDROID && callUi.speakerOn && !(callUi.routes && callUi.routes.bt)) {
+    } else if (IS_ANDROID && callUi.speakerArmed && !(callUi.routes && callUi.routes.bt)) {
+      // The loudspeaker only because the user tapped it while the call was ringing —
+      // never because of what the route happened to read at that point.
+      callUi.speakerArmed = false;
       invoke('call_set_speaker', { on: true }).catch(() => {});
+    } else if (IS_ANDROID) {
+      // Nothing was asked for: the button starts unlit, and `refreshRoutes` below
+      // lights it only if the live call really is on the loudspeaker.
+      callUi.speakerOn = false;
     }
     refreshRoutes();
   }
@@ -402,7 +342,7 @@ function hideCall() {
   callUi.muted = false;
   callUi.group = false; callUi.peers = new Set();
   callUi.reconnecting = false;
-  callUi.speakerOn = false;
+  callUi.speakerOn = false; callUi.speakerArmed = false;
   callUi.routes = null; callUi.pendingRoute = null;
   $('#call-speaker').classList.remove('on');
   $('#call-speaker').innerHTML = icon('vol');
@@ -485,7 +425,7 @@ $('#call-speaker').onclick = async () => {
     const r = callUi.routes;
     const current = callUi.pendingRoute || r.route;
     const opts = [
-      ['bluetooth', `Bluetooth — ${r.bt_name || 'headset'}`],
+      ['bluetooth', `Bluetooth — ${escapeHtml(r.bt_name || 'headset')}`], // a device's advertised name is not ours
       ['speaker', 'Loudspeaker'],
       ['earpiece', 'Phone earpiece'],
     ];
@@ -518,7 +458,7 @@ $('#call-speaker').onclick = async () => {
   const want = !callUi.speakerOn;
   callUi.speakerOn = want;
   $('#call-speaker').classList.toggle('on', want);
-  if (callUi.mode !== 'connected') return; // armed — applied when audio starts
+  if (callUi.mode !== 'connected') { callUi.speakerArmed = want; return; } // applied when audio starts
   try {
     const on = await invoke('call_set_speaker', { on: want });
     callUi.speakerOn = on;
@@ -719,6 +659,14 @@ function onCallEvent(ev) {
       if (p.track === 'screen') setCallButtons();
       break;
     }
+    // The window we were sharing was closed. The backend has already stopped sending
+    // it (and will not substitute the desktop); take the track down like a manual stop.
+    case 'share_lost':
+      if (callUi.screenOn) {
+        setScreenShare(false);
+        toast('Screen share ended — the shared window was closed');
+      }
+      break;
     // Answered via the headset button while the incoming overlay was up.
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
