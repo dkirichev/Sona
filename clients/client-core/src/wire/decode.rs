@@ -64,7 +64,14 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                 .decode(&wire)
                 .ok()
                 .and_then(|padded| padding::unpad(&padded))
-                .and_then(|json| serde_json::from_slice::<ChatPayload>(&json).ok());
+                .and_then(|json| serde_json::from_slice::<ChatPayload>(&json).ok())
+                .map(|mut payload| {
+                    // Call deadlines arrive in the relay's time; everything downstream
+                    // compares them against the local clock, so bring them back to it
+                    // here — the one place every inbound signal passes (see `relayclock`).
+                    payload.rebase_call_times(-crate::relayclock::offset_secs());
+                    payload
+                });
             let event = match parsed {
                 Some(ChatPayload::Text {
                     body,

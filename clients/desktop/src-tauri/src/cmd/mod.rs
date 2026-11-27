@@ -2,6 +2,7 @@ pub mod chat;
 pub mod contacts;
 pub mod delivery;
 pub mod devices;
+pub(crate) mod filedrop;
 pub mod files;
 pub mod forward;
 pub mod groups;

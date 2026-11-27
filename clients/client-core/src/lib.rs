@@ -56,6 +56,7 @@ pub mod media;
 pub mod multidevice;
 mod padding;
 mod quicmedia;
+pub mod relayclock;
 mod subscribe;
 mod types;
 mod wire;
@@ -355,6 +356,9 @@ impl Client {
         // An onion relay is proxied from the first request, whether or not the caller
         // goes on to call `with_proxy` (see `effective_proxy`).
         let proxy = effective_proxy(&base_url, None);
+        // Call deadlines are spoken in this relay's time (see `relayclock`); a reading
+        // taken from some other relay must not carry over to it.
+        relayclock::global().bind(&base_url);
         Self {
             http: build_http(access_token.as_deref(), proxy.as_deref()),
             base_url,
@@ -487,6 +491,14 @@ pub(crate) fn seal_payload_to(
     payload: &ChatPayload,
     msg_id: &str,
 ) -> Result<Envelope> {
+    // A call deadline leaves this device in the RELAY's time, not ours: the recipient's
+    // clock and the relay's own expiry check are then compared against a clock they
+    // share with us, instead of one they are merely assumed to agree with (see
+    // `relayclock`). This is the single choke point every sealed payload passes, so no
+    // call signal can be built around it. A no-op for anything that is not a call
+    // signal, and for a device whose clock already agrees with the relay.
+    let rebased = payload.in_relay_time(relayclock::offset_secs());
+    let payload = rebased.as_ref().unwrap_or(payload);
     let json = serde_json::to_vec(payload).map_err(|e| ClientError::Protocol(e.to_string()))?;
     let wire = STANDARD_NO_PAD.encode(padding::pad(&json));
     let cipher = account
@@ -511,13 +523,10 @@ pub(crate) fn seal_payload_to(
 pub(crate) type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Current unix time in seconds.
+/// Current unix time in seconds, on this device's clock (see
+/// [`relayclock::device_now`] for the one case where that is not the system clock).
 fn now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    relayclock::device_now()
 }
 
 /// A random 32-hex-char (128-bit) message id for dedup / delivery receipts. 128 bits

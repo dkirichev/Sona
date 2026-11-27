@@ -216,7 +216,13 @@ acknowledgement names an exact device from the KT-verified roster.
 deadline and a call-scale envelope TTL, so a control captured and released later is
 dead on arrival rather than able to ring a phone or revive a finished call. Terminal
 outcomes write bounded tombstones, so a delayed offer that lost its race is
-acknowledged and silently discarded instead of ringing for its full timeout.
+acknowledged and silently discarded instead of ringing for its full timeout. Those
+deadlines are expressed in the relay's time, which each device reads from a signed tree
+head (see PROTOCOL.md): two devices whose own clocks disagree still judge a signal's
+freshness identically. This adds no trust in the relay — it could always delay or drop a
+call signal, and a relay that lies about the time can do no more than that: make a ring
+late, or keep a dead offer alive long enough to ring for a call nobody is on. It cannot
+forge, replay or redirect one.
 
 ### Video calls & screen share
 *Can:* an observer/relay try to learn who shares what with whom; a hostile relay try to

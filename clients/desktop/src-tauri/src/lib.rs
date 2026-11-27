@@ -499,12 +499,36 @@ pub fn run() {
             let _ = w.set_focus();
         }
     }));
+    // The window only ever shows the app's own page (see `cmd::filedrop::is_app_url`):
+    // a file or link dragged onto it must never be *loaded* in place of the app.
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("stay-on-app")
+            .on_navigation(|_webview, url| {
+                let ours = cmd::filedrop::is_app_url(url);
+                if !ours {
+                    crate::diag!(
+                        "[nav] refused a navigation away from the app ({})",
+                        url.scheme()
+                    );
+                }
+                ours
+            })
+            .build(),
+    );
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
+        .manage(cmd::filedrop::DropGrants::default())
         .on_window_event(|window, event| {
             match event {
+                // A file was dropped on the window. The toolkit — not the page — says
+                // which paths, and those are the only ones `dropped_file` will read.
+                #[cfg(not(target_os = "android"))]
+                tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                    window.state::<cmd::filedrop::DropGrants>().grant(paths);
+                }
                 // Desktop-authoritative focus. On Android the activity lifecycle
                 // (`nativeActivityState`) is authoritative instead — tao's Focused
                 // events stop arriving once the activity dies.
@@ -749,6 +773,7 @@ pub fn run() {
             cmd::delivery::up_select,
             cmd::delivery::up_clear,
             cmd::files::clipboard_image,
+            cmd::filedrop::dropped_file,
             cmd::delivery::app_background,
             call::cmd::call_status,
             call::unlock::answer_with_app_credential,

@@ -40,9 +40,11 @@ pub(crate) async fn apply_answer_claim(
         // claim: the callee stamps `expires_at` from *its* clock and this is checked
         // against ours (E-14).
         crate::diag!(
-            "[call] claim REFUSED: expiry {expires_at} invalid against local now {} \
-             (clock skew between the devices?)",
-            now_secs()
+            "[call] claim REFUSED: its expiry is {}s from this device's now, outside what \
+             a live signal may carry (clock offset to relay {}s — a claim this far out \
+             means one of the two devices has no reading of the relay's clock)",
+            expires_at as i64 - now_secs() as i64,
+            client_core::relayclock::offset_secs()
         );
         return;
     }

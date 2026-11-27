@@ -337,6 +337,27 @@ generic 30-day default (45 s ring, 60 s signal TTL, one shared constant). A dupl
 never extends the original deadline, and a peer cannot ring longer by claiming a
 far-future one.
 
+**Deadlines cross the wire in the relay's time.** They are absolute, so they are only as
+good as the clocks they are compared on, and three machines are involved: the sender
+that stamps one, the relay that expires the envelope against it, and the recipient that
+judges it. Devices do not agree on the time — a desktop that syncs weekly drifts by
+seconds, a dual-boot machine can be hours out — and compared raw, one slow clock was
+enough to break calls in a way that looked like a platform bug: the slow device refused
+every offer as "created in the future" (it never rang), and refused the *answer* to its
+own calls as expiring too far ahead (the callee sat on "connecting" while the caller
+rang out). So each device measures how far its clock is from the relay's — from the
+timestamp of a signed tree head, verified under the pinned log key like any other — and
+converts at the edge: a call deadline is shifted into relay time as the signal is sealed
+and back into local time as one is opened. Everything in between, and every comparison
+the call state machine makes, stays on the local clock; only the wire changed. The
+envelope's expiry is taken from the converted payload, so the relay is handed a deadline
+on its own clock. A device within a second or so of the relay converts nothing and puts
+exactly the same bytes on the wire as before; a device with no reading of the relay's
+clock compares raw, with a 15 s allowance (`CALL_CLOCK_SKEW_SECS`) that otherwise only
+has to cover the measurement. Capsules follow the same rule: minted in relay time,
+judged on the relay's clock, read back in local time. Only call deadlines are converted —
+message timestamps and disappearing-message timers keep the clock they always used.
+
 **Wake classes.** Fresh offers are a ring wake; winners, cancellations and every terminal
 control are an **urgent silent** wake — a sleeping phone must wake to *stop* ringing, not
 only to start. Resume offers and stale controls never ring.
