@@ -522,6 +522,9 @@ async fn group_call_start_inner(inner: &Arc<Mutex<Session>>, group_id: &str) -> 
         warm_call_routes(inner, &client, &member.username).await;
     }
     warm_call_routes(inner, &client, &me).await;
+    // The deadlines stamped below leave this device in the relay's time (see
+    // `sync_call_clock`); normally a no-op.
+    sync_call_clock(&client, std::time::Duration::from_millis(2500)).await;
 
     let call_instance = client_core::call::CallTicket::mint().call_id;
     let ring_id = client_core::callstate::random_call_id();

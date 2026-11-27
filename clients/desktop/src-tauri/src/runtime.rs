@@ -351,6 +351,9 @@ pub(crate) fn spawn_delivery_loop(
             backoff.reset();
             emit_conn(&alias, true);
 
+            // The relay's clock, for the call deadlines in the frames to come (`call/route.rs`).
+            sync_clock_on_connect(&client, drain, alias.is_none()).await;
+
             // Drain mode: disconnect after the backlog is flushed and the socket has
             // been idle this long (the `ready` frame itself resets the timer, so the
             // window starts once the flush is done).
@@ -387,6 +390,9 @@ pub(crate) fn spawn_delivery_loop(
                         }
                     }
                 };
+
+                // A stepped wall clock or a sleep makes that reading stale mid-connection.
+                refresh_stale_clock(&client, !drain && alias.is_none()).await;
 
                 // Short critical section: decrypt, apply, prepare the receipt, re-seal.
                 let mut ack_id: Option<String> = None;

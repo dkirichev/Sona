@@ -236,7 +236,14 @@ async fn call_start_inner(inner: &Arc<Mutex<Session>>, username: &str) -> Result
     // Off-lock: refresh the callee's verified device roster (so every linked device is
     // rung) and our own (so the terminal self-sync reaches our siblings), then resolve the
     // contact. Preparation below is network-free because of this.
-    warm_call_routes_with_self(inner, &client, username).await;
+    // Alongside it, make sure the reading of the relay's clock is good: the deadlines
+    // stamped below leave this device in relay time, and a stale offset would mistime
+    // every one of them. Normally there is nothing to do; when there is, it rides the
+    // same wait as the roster refresh instead of adding to it.
+    tokio::join!(
+        warm_call_routes_with_self(inner, &client, username),
+        sync_call_clock(&client, std::time::Duration::from_millis(2500)),
+    );
     let contact = resolve_call_contact(inner, &client, username).await?;
 
     let ticket = client_core::call::CallTicket::mint();

@@ -25,49 +25,112 @@ $('#th-file').onchange = () => {
   if (files.length && cur.username) enqueueFiles(files);
 };
 
-// Drag-and-drop a file anywhere on the open conversation → enqueue, with a visible
-// drop zone. (Needs `dragDropEnabled: false` on the window in tauri.conf.json: with
-// Tauri's own file-drop handler on, the webview never sees these events on Windows or
-// Linux at all.)
+// ── Drag-and-drop a file onto the window → attachment queue ─────────────────────
+//
+// On desktop the SHELL takes the drop, not the page (Tauri's native drag-and-drop,
+// which is the window default — `dragDropEnabled` must stay unset in tauri.conf.json).
+// The page cannot do it: WebKitGTK, the Linux webview, hands a page a dragged file as
+// a `text/uri-list` and never as `Files`, with `dataTransfer.files` empty even on
+// `drop` — so an HTML5 drop zone never fires there, and the webview's own default for
+// a dropped file is to *load it*, which replaced the whole app with the picture (or
+// pasted the path into the composer). The native handler is given real paths by the
+// toolkit before the webview is involved, tells us with `tauri://drag-*` events, and
+// the file is then read by the backend (`dropped_file`, which only ever reads a path
+// the toolkit reported for that drop). Same path on Windows and Linux.
+//
+// The files join the same queue the picker and paste feed: any type, 10 MB each.
+const DROP_IMG_MIME = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', avif: 'image/avif', bmp: 'image/bmp',
+};
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 (() => {
-  const zone = $('#th-thread').parentElement; // the whole pane: thread, composer, header
   const overlay = $('#th-drop');
-  let depth = 0;
-  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
-  const open = () => !!cur.peer && !cur.keyChanged && !cur.left;
-  const hide = () => { depth = 0; overlay.hidden = true; };
-  zone.addEventListener('dragenter', (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault(); depth++;
-    if (open()) overlay.hidden = false;
+  const hideDrop = () => { overlay.hidden = true; };
+  // A conversation is open and it is the screen being looked at (not Settings, not
+  // the lock screen — locking clears `cur`).
+  const threadOpen = () => current === 'thread' && !!cur.peer;
+  const canAttach = () => threadOpen() && !cur.keyChanged && !cur.left;
+  // The native handler reports whatever the drag's URI list held, so a dragged link
+  // or an image dragged from inside the page arrives here too. Only an absolute local
+  // path is a file: /unix/path, C:\windows\path, \\server\share.
+  const isFilePath = (p) => typeof p === 'string'
+    && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\'));
+  const isWebLink = (p) => typeof p === 'string' && /^https?:\/\/\S+$/i.test(p);
+  const baseName = (p) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'file';
+
+  async function attachDropped(paths) {
+    if (!threadOpen()) {
+      // Signed in but no chat open: say where it goes. Anywhere else (locked,
+      // onboarding) a drop is simply not for us.
+      if (ORDER.indexOf(current) >= ORDER.indexOf('chats')) toast('Open a chat first, then drop the file on it');
+      return;
+    }
+    if (cur.keyChanged) { toast('Verify the new key first', 'err'); return; }
+    if (cur.left) { toast("You're no longer in this group", 'err'); return; }
+    const into = draftKey();
+    const files = [];
+    for (const p of paths) {
+      try {
+        const f = await invoke('dropped_file', { path: p });
+        const ext = ((/\.([A-Za-z0-9]+)$/.exec(f.name) || [])[1] || '').toLowerCase();
+        files.push(new File([b64ToBytes(f.data_b64)], f.name, { type: DROP_IMG_MIME[ext] || '' }));
+      } catch (e) {
+        toast(`Can't attach "${baseName(p)}": ${say(e)}`, 'err');
+      }
+    }
+    // The reads were async — only queue into the conversation they were dropped on.
+    if (files.length && threadOpen() && draftKey() === into) enqueueFiles(files);
+  }
+
+  listen('tauri://drag-enter', (ev) => {
+    if (((ev.payload && ev.payload.paths) || []).some(isFilePath) && canAttach()) overlay.hidden = false;
   });
-  zone.addEventListener('dragover', (e) => {
+  listen('tauri://drag-leave', hideDrop);
+  listen('tauri://drag-drop', (ev) => {
+    hideDrop();
+    const dropped = (ev.payload && ev.payload.paths) || [];
+    const paths = dropped.filter(isFilePath);
+    if (paths.length) { attachDropped(paths); return; }
+    // A link dragged in from a browser: the native handler swallowed the drop, so put
+    // the address where the webview would have — in the message being written.
+    const links = dropped.filter(isWebLink);
+    if (links.length && canAttach()) {
+      const inp = $('#th-input');
+      const lead = inp.value && !/\s$/.test(inp.value.slice(0, inp.selectionStart ?? inp.value.length)) ? ' ' : '';
+      insertAtCaret(inp, lead + links.join(' '));
+      inp.focus();
+    }
+  });
+
+  // Webviews that DO give the page real File objects (Android, or any shell running
+  // without the native handler) take the ordinary HTML5 route. On desktop these never
+  // fire for a file — the native handler has the drop — and a drag that carries no
+  // `Files` is deliberately left alone: cancelling it would tell the toolkit the
+  // window refuses the drop, and the native handler would then never be given it.
+  const hasFiles = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes('Files');
+  window.addEventListener('dragover', (e) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
-    e.dataTransfer.dropEffect = open() ? 'copy' : 'none';
+    e.dataTransfer.dropEffect = canAttach() ? 'copy' : 'none';
+    if (canAttach()) overlay.hidden = false;
   });
-  zone.addEventListener('dragleave', (e) => {
-    if (!hasFiles(e)) return;
-    if (--depth <= 0) hide();
+  window.addEventListener('dragleave', (e) => {
+    if (hasFiles(e) && !e.relatedTarget) hideDrop(); // left the window, not just an element
   });
-  zone.addEventListener('drop', (e) => {
+  window.addEventListener('drop', (e) => {
     if (!hasFiles(e)) return;
-    e.preventDefault(); e.stopPropagation(); hide();
-    if (!open()) return;
-    const files = [...(e.dataTransfer?.files || [])];
+    e.preventDefault(); hideDrop();
+    if (!canAttach()) return;
+    const files = [...((e.dataTransfer && e.dataTransfer.files) || [])];
     if (files.length) enqueueFiles(files);
   });
-  // A file dropped anywhere else must not be *opened*: a webview's default for a
-  // dropped file is to navigate to it, which replaces the app with the picture.
-  for (const ev of ['dragover', 'drop']) {
-    window.addEventListener(ev, (e) => {
-      if (!hasFiles(e)) return;
-      e.preventDefault();
-      if (ev === 'drop') hide();
-      else if (!zone.contains(e.target)) e.dataTransfer.dropEffect = 'none';
-    });
-  }
-  window.addEventListener('dragend', hide);
+  window.addEventListener('dragend', hideDrop);
 })();
 
 // Paste an image (or any file) from the clipboard → enqueue. This is also how
@@ -119,10 +182,7 @@ async function nativeClipboardImage() {
   try {
     const r = await invoke('clipboard_image');
     if (!r || !r.b64) return [];
-    const bin = atob(r.b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return [new File([bytes], r.name || 'pasted.png', { type: r.mime || 'image/png' })];
+    return [new File([b64ToBytes(r.b64)], r.name || 'pasted.png', { type: r.mime || 'image/png' })];
   } catch (_) { return []; }
 }
 function handleClipboardPaste(e) {

@@ -47,6 +47,7 @@ pub(crate) async fn call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         expires_at,
     )?;
     s.persist()?;
+    crate::diag!("[call] answered here: claim sent to the caller, waiting for its winner");
     let timeout = ClaimTimeout {
         claim_nonce: claim_nonce.clone(),
         call_instance_id: offer.call_instance_id.clone(),

@@ -18,6 +18,107 @@ pub(crate) fn is_current(s: &Session, client: &Arc<Client>) -> bool {
         .is_some_and(|current| Arc::ptr_eq(current, client))
 }
 
+/// Make sure this device knows how far its clock is from the relay's before it stamps, or
+/// judges, a call deadline.
+///
+/// Call deadlines are absolute, and they used to be compared across three clocks — the
+/// caller's, the callee's and the relay's — that were assumed to agree to within five
+/// seconds. One desktop a few seconds slow could then neither be rung nor have its own
+/// call answered, and from the outside that looked like "calls to that platform are
+/// broken" (reported 2026-11 as Linux→Windows not ringing and Windows→Linux never
+/// connecting). `client_core::relayclock` has the full account; the short of it is that
+/// the wire now speaks the relay's time and each device converts at the edge.
+///
+/// This is the shell's side of that: read the relay's clock when the reading is missing,
+/// old or suspect, and never wait longer than `budget` for it. Without a reading nothing
+/// is converted and deadlines are compared raw, exactly as before — so a relay that
+/// cannot be read costs the improvement, not the call.
+pub(crate) async fn sync_call_clock(client: &Arc<Client>, budget: std::time::Duration) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    /// The offset last reported, so the log gains a line when the answer changes rather
+    /// than on every connection. `i64::MIN` = nothing reported yet.
+    static REPORTED: AtomicI64 = AtomicI64::new(i64::MIN);
+    /// Reported as "could not be read" — distinct from every real offset.
+    const UNREADABLE: i64 = i64::MIN + 1;
+
+    let clock = client_core::relayclock::global();
+    let had_to_ask = clock.needs_sync();
+    let usable = client.ensure_relay_clock(budget).await;
+    if !usable {
+        if had_to_ask && REPORTED.swap(UNREADABLE, Ordering::Relaxed) != UNREADABLE {
+            crate::diag!(
+                "[clock] the relay's clock could not be read — call deadlines are compared \
+                 on this device's own clock, unconverted"
+            );
+        }
+        return;
+    }
+    let offset = clock.offset_secs();
+    if REPORTED.swap(offset, Ordering::Relaxed) == offset {
+        return;
+    }
+    let Some(status) = clock.status() else {
+        return;
+    };
+    if offset == 0 {
+        crate::diag!(
+            "[clock] this device's clock agrees with the relay's ({} ms apart, measured \
+             ±{} ms) — call deadlines go out unconverted",
+            status.offset_ms,
+            status.uncertainty_ms
+        );
+    } else {
+        crate::diag!(
+            "[clock] this device's clock is {} s {} the relay's (measured ±{} ms) — call \
+             deadlines are converted to and from relay time",
+            offset.abs(),
+            if offset > 0 { "BEHIND" } else { "AHEAD OF" },
+            status.uncertainty_ms
+        );
+    }
+}
+
+/// [`sync_call_clock`] for a delivery connection that has just come up.
+///
+/// Call deadlines arrive in the relay's time and are converted as each frame is decoded,
+/// so the reading of the relay's clock should be in hand before the first frame is. A live
+/// connection waits for it — bounded, and only when there is no usable reading. A
+/// push-woken drain must not: it exists to ring a phone *now*, phones keep good time, and
+/// a ring delayed by a round trip is worse than one converted a moment late.
+///
+/// `main` is false for a secondary drain (a former username's mailbox): the clock is the
+/// process's, and the main connection is the one that keeps it.
+pub(crate) async fn sync_clock_on_connect(client: &Arc<Client>, drain: bool, main: bool) {
+    if !main {
+        return;
+    }
+    if drain {
+        let client = client.clone();
+        eng().spawn(async move {
+            sync_call_clock(&client, std::time::Duration::from_secs(4)).await;
+        });
+    } else {
+        sync_call_clock(client, std::time::Duration::from_secs(3)).await;
+    }
+}
+
+/// [`sync_call_clock`] for a connection that has stayed up, called before each frame is
+/// decoded.
+///
+/// The reading goes stale underneath a live connection when the wall clock is stepped — a
+/// correction shortly after boot is the usual one — or the machine sleeps. A call offer in
+/// the next frame would then be converted with an offset that no longer holds and refused
+/// as mistimed. Free when the reading is good (one comparison of two clocks); bounded and
+/// rationed when it is not.
+///
+/// `live` is false where this must never wait: a push-woken drain (see
+/// [`sync_clock_on_connect`]) and a secondary mailbox.
+pub(crate) async fn refresh_stale_clock(client: &Arc<Client>, live: bool) {
+    if live && client_core::relayclock::global().needs_sync() {
+        sync_call_clock(client, std::time::Duration::from_secs(3)).await;
+    }
+}
+
 /// Refresh one account's verified device roster and open any missing device session,
 /// without ever holding `Session` across a network wait.
 ///

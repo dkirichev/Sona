@@ -51,24 +51,43 @@ pub(crate) async fn handle_call_signal(
             resume_of,
         } => {
             let mut s = inner.lock().await;
-            if !valid_offer_shape(
+            // Each check reported separately, like the claim path (E-14). An offer refused
+            // here is a call that never rings, and it used to be refused in silence: the
+            // callee's log said nothing at all, on the one device where the cause was
+            // visible. That is how a clock a few seconds out went undiagnosed — the
+            // deadline check below is the one it trips.
+            let now = now_secs();
+            let shape_ok = valid_offer_shape(
                 &[&call_instance_id, &offer_id],
                 &call_id,
                 &key_b64,
                 created_at,
                 ring_expires_at,
                 expires_at,
-                now_secs(),
-            ) || (!resume_of.is_empty() && !client_core::callstate::valid_call_id(&resume_of))
-                || !verified_sender_route(
-                    client,
-                    &s.history,
-                    &sender_username,
-                    &sender_identity_key,
-                    &caller_device_id,
-                    &reply_to_mailbox,
-                )
-            {
+                now,
+            );
+            let resume_ok =
+                resume_of.is_empty() || client_core::callstate::valid_call_id(&resume_of);
+            let route_ok = verified_sender_route(
+                client,
+                &s.history,
+                &sender_username,
+                &sender_identity_key,
+                &caller_device_id,
+                &reply_to_mailbox,
+            );
+            if !shape_ok || !resume_ok || !route_ok {
+                crate::diag!(
+                    "[call] offer REFUSED — well_formed_and_timely={shape_ok} (created {}s \
+                     ago, ring ends in {}s, signal expires in {}s, by this device's clock \
+                     after conversion; clock offset to relay {}s) resume_ok={resume_ok} \
+                     verified_sender_route={route_ok} (roster_pinned={})",
+                    now as i64 - created_at as i64,
+                    ring_expires_at as i64 - now as i64,
+                    expires_at as i64 - now as i64,
+                    client_core::relayclock::offset_secs(),
+                    s.history.pinned_roster(&sender_username).is_some(),
+                );
                 return;
             }
             // A reconnect-marked offer NEVER rings and is never declined: it either
@@ -163,11 +182,21 @@ pub(crate) async fn handle_call_signal(
             match decision {
                 client_core::callstate::OfferDecision::Ring => {}
                 client_core::callstate::OfferDecision::Duplicate if adopted.is_some() => {}
-                client_core::callstate::OfferDecision::Duplicate
-                | client_core::callstate::OfferDecision::Suppressed(_)
+                // The same ring arriving twice (direct copy + fan copy) is the ordinary
+                // case and says nothing.
+                client_core::callstate::OfferDecision::Duplicate => return,
+                refused @ (client_core::callstate::OfferDecision::Suppressed(_)
                 | client_core::callstate::OfferDecision::Expired
                 | client_core::callstate::OfferDecision::Invalid
-                | client_core::callstate::OfferDecision::Capacity => return,
+                | client_core::callstate::OfferDecision::Capacity) => {
+                    crate::diag!(
+                        "[call] offer NOT RUNG: {refused:?} (created {}s ago, ring ends in \
+                         {}s by this device's clock)",
+                        now_secs() as i64 - created_at as i64,
+                        ring_expires_at as i64 - now_secs() as i64,
+                    );
+                    return;
+                }
             }
             // Opaque, single-use, and never the media room id: this is what the
             // notification, the Telecom call, and every cancellation are keyed by.
@@ -219,6 +248,12 @@ pub(crate) async fn handle_call_signal(
                 expires_at,
                 caps,
             });
+            // The one line that says an offer arrived *and* was accepted. Its absence used
+            // to be indistinguishable from the offer never reaching this device at all.
+            crate::diag!(
+                "[call] incoming call: ringing for {}s",
+                ring_expires_at.saturating_sub(now_secs())
+            );
             eng().emit(
                 "call",
                 serde_json::json!({ "kind": "incoming", "username": username }),
@@ -295,6 +330,14 @@ pub(crate) async fn handle_call_signal(
         } => {
             let mut s = inner.lock().await;
             if !client_core::callstate::valid_control_expiry(expires_at, now_secs()) {
+                // The callee's half of the same failure the claim path reports: a winner
+                // refused here leaves this device on "connecting" until its claim expires.
+                crate::diag!(
+                    "[call] winner REFUSED: its expiry is {}s from this device's now \
+                     (clock offset to relay {}s)",
+                    expires_at as i64 - now_secs() as i64,
+                    client_core::relayclock::offset_secs()
+                );
                 return;
             }
             let my_device_id = s.history.self_device_id();

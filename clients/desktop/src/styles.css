@@ -1309,6 +1309,10 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .aq-chip .aq-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .aq-chip .aq-rm { border: none; background: none; color: var(--faint); cursor: pointer; display: inline-flex; padding: 2px; border-radius: 6px; flex: none; }
 .aq-chip .aq-rm:hover { color: var(--danger); background: var(--panel); }
+/* Every icon holder sizes its own <svg>; without these the file glyph and the remove
+   button collapse to nothing in WebKitGTK and a queued file cannot be taken back out. */
+.aq-chip .aq-ico svg { width: 18px; height: 18px; }
+.aq-chip .aq-rm svg { width: 14px; height: 14px; }
 .drop-overlay {
   position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--brand) 14%, rgba(0,0,0,.55)); backdrop-filter: blur(2px);

@@ -53,6 +53,36 @@ impl Client {
         Ok(sth)
     }
 
+    /// Read the relay's clock, so call deadlines can be spoken in a time both ends of a
+    /// call share (see [`crate::relayclock`]). Returns `relay - local` in whole seconds.
+    ///
+    /// The reading is the timestamp of a freshly signed tree head: the relay stamps one
+    /// with its current time on every request, and it is verified against the pinned log
+    /// key before it is believed, so this is the relay's own statement of the time rather
+    /// than a header any hop could have rewritten.
+    pub async fn sync_relay_clock(&self) -> Result<i64> {
+        let clock = crate::relayclock::global();
+        let sent = crate::relayclock::Reading::now();
+        let head = self.fetch_tree_head().await?;
+        clock.observe(head.timestamp, sent, crate::relayclock::Reading::now());
+        Ok(clock.offset_secs())
+    }
+
+    /// [`sync_relay_clock`](Self::sync_relay_clock), but only when the reading in hand
+    /// is missing, old, or suspect — and never for longer than `budget`, and never more
+    /// than one attempt in a short while. Cheap enough to call before anything that
+    /// depends on a call deadline; returns whether a usable reading is in hand afterwards.
+    ///
+    /// A relay whose clock cannot be read leaves things exactly as they were: deadlines
+    /// are compared on the raw local clock, as they always used to be.
+    pub async fn ensure_relay_clock(&self, budget: std::time::Duration) -> bool {
+        let clock = crate::relayclock::global();
+        if clock.needs_sync() && clock.begin_attempt() {
+            let _ = tokio::time::timeout(budget, self.sync_relay_clock()).await;
+        }
+        !clock.needs_sync()
+    }
+
     async fn fetch_consistency(&self, from: u64) -> Result<(String, SignedTreeHead)> {
         let v: Value = self
             .http

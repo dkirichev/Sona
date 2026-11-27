@@ -96,6 +96,19 @@ bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb
 Clients then update via Settings → "Check for updates" (Windows/Android) or
 `apt upgrade` (Linux, self-enrolled by the deb).
 
+**From a second build machine.** The apt archive key exists only on the machine it was
+generated on (`--init`), and never travels — so a laptop that was handed the minisign key
+can build and sign, but cannot publish the apt repository, and must not run `--init`
+(that mints a *new* archive key, which every installed deb would reject). There:
+
+```sh
+./deploy/publish-updates.sh --mirror-only    # signed artifacts -> GitHub release, nothing else
+```
+
+That puts the deb/exe/apk on the GitHub release for manual install and leaves the update
+channel on the previous version, so no client is offered a build whose apt package does
+not exist. Follow it with an ordinary publish from the machine that holds both keys.
+
 ## Verifying it's up
 
 ```sh
