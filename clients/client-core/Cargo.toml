@@ -3,7 +3,7 @@ name = "client-core"
 version = "0.0.0"
 edition = "2021"
 description = "Headless Sona client SDK: account lifecycle, KT-verified contact discovery, sealed-sender messaging, and the relay transport. UI-agnostic so Tauri desktop and Android share one tested core."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 crypto-core = { workspace = true }

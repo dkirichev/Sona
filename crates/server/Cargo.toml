@@ -3,7 +3,7 @@ name = "server"
 version = "0.0.0"
 edition = "2021"
 description = "Sona blind relay: Axum WS + REST over a hash-addressed, zero-knowledge message store. Never sees plaintext or sender identity."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 protocol-types = { path = "../protocol-types" }
