@@ -58,7 +58,7 @@ Sona's answer isn't a legal argument. It's the same structure as everything abov
   messages and no counterparty to serve an order to.
 - **Nothing to hand over.** The relay stores ciphertext, one-way recipient hashes and
   padded cells. A scanning order against it has nothing to scan.
-- **A scanner can't be added quietly.** Every crate is AGPL-3.0-or-later and the whole
+- **A scanner can't be added quietly.** Every crate is GPL-3.0-or-later and the whole
   source is here. [Reproducible builds](docs/REPRODUCIBLE_BUILDS.md) let anyone check
   that the binary they run is the source they read — so a build with a scanner in it is
   a *different* build, and provably so.

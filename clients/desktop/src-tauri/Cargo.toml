@@ -3,7 +3,7 @@ name = "sona-desktop"
 version = "0.0.0"
 edition = "2021"
 description = "Sona desktop/Android app (Tauri 2). Thin shell over the headless client-core SDK."
-license = "AGPL-3.0-or-later"
+license = "GPL-3.0-or-later"
 
 # `sona-desktop` is a DETACHED package (own [workspace] below): it is built with
 # `cargo tauri` using the platform webview/Android toolchains, not as part of the client
