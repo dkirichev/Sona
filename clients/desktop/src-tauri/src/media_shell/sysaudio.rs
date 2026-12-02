@@ -42,6 +42,33 @@ fn system_audio_device() -> Option<cpal::Device> {
     }
 }
 
+/// Is the call's playout going into the device this share captures — so that the far
+/// end's voice can be in the capture at all?
+///
+/// Only Windows can say no. There the share captures the *default* output (WASAPI
+/// loopback), whichever device the call was told to play into; if those differ, the far
+/// end is simply not in what is captured, the canceller never finds them (correctly),
+/// and a floor that turns the share down "until the canceller locks" would turn it
+/// down whenever they speak, for the whole share. On Linux the capture is the monitor
+/// of the very sink the playout is attached to (see [`pulse_monitor_source`]), so it is
+/// the same device by construction. Unknown is treated as yes: the floor exists for the
+/// case where the echo is there and nothing else is handling it.
+#[cfg(not(target_os = "android"))]
+fn plays_into(source: &Option<String>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        match (source, crate::audio::playout_id()) {
+            (Some(source), Some(playout)) => *source == playout,
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = source;
+        true
+    }
+}
+
 /// The monitor source to capture a screen share's system audio from.
 ///
 /// The default (ALSA) host cannot enumerate monitor sources at all, so this goes through
@@ -211,14 +238,13 @@ fn system_audio_thread(
     let ch = cfg.channels() as usize;
     // The other half of the comparison logged by `crate::audio` when it opens the playout.
     // These two names have to refer to the same device, or there is no echo to find.
-    {
+    let source_id = {
         use cpal::traits::DeviceTrait;
-        let name = device
-            .id()
-            .map(|i| i.id().to_string())
-            .unwrap_or_else(|_| "<unnamed>".into());
+        let id = device.id().map(|i| i.id().to_string()).ok();
+        let name = id.clone().unwrap_or_else(|| "<unnamed>".into());
         crate::diag!("[media] share-audio capture source: {name} @ {rate} Hz, {ch} ch");
-    }
+        id
+    };
 
     let framed = capture_config(cfg.into());
 
@@ -326,6 +352,25 @@ fn system_audio_thread(
     let reference = crate::aec::reference();
     let mut reader = crate::aec::RefReader::default();
     let mut suppressor = crate::aec::EchoSuppressor::new();
+    // The suppressor searches half a second for the echo. If it is not in there, this
+    // looks three seconds back and moves the reader to meet it — see `crate::aec::wide`
+    // for why "not in the range" must never again be allowed to look like "not there".
+    let mut wide = crate::aec::WideScan::new();
+    let mut last_wide = Instant::now();
+    // The floor under the canceller: see `aec::duck`.
+    let mut duck = crate::aec::Duck::new();
+    // ... which only has anything to stand under if the far end's voice can be in this
+    // capture. Looked at again with each report: the call's playout can be moved to
+    // another device while a share is running.
+    let mut echo_possible = plays_into(&source_id);
+    if !echo_possible {
+        crate::diag!(
+            "[media] share-audio echo: the call is playing into a different device from the one the share captures — the far end's voice is not in this capture, so there is nothing to cancel and nothing is turned down"
+        );
+    }
+    // A lock that removes nothing while the far end is talking is not to be trusted
+    // with the wide scan switched off (set from the periodic report below).
+    let mut idle_lock = false;
     let mut refblk = [0.0f32; SAMPLES_PER_FRAME];
     // Say out loud, periodically, whether the echo canceller is actually cancelling.
     // Its total-failure mode (no lock → pass-through) is silent and looks exactly like
@@ -354,6 +399,7 @@ fn system_audio_thread(
                 crate::diag!("[media] audio frames lost in the last 5 s: {lost}");
             }
             loss_base = crate::audio::probe::snapshot();
+            echo_possible = plays_into(&source_id);
             let r = suppressor.report();
             // `corr`/`peak` are the two numbers that say whether the *estimator* had
             // anything to work with, which is the question the delay alone cannot answer:
@@ -366,6 +412,17 @@ fn system_audio_thread(
             // is supposed to survive, so it reads far below the actual ERLE.
             let (seen_ahead, seen_behind) =
                 (std::mem::take(&mut ahead), std::mem::take(&mut behind));
+            // Far end audible for the whole of the last period, a lock held, and nothing
+            // taken out: either their voice is not in this capture at all, or the lock
+            // is on the wrong delay. The wide scan tells the two apart.
+            idle_lock = r.lag.is_some() && r.ref_rms > 2.0 && r.db < 0.3;
+            let ducked = duck.take_ducked();
+            if ducked > 0 {
+                crate::diag!(
+                    "[media] share-audio echo: no lock while the far end was audible — the share's sound was sent 20 dB down for {} ms rather than send their voice back to them",
+                    ducked * 20
+                );
+            }
             match r.lag {
                 Some(lag) => crate::diag!(
                     "[media] share-audio echo: locked at {:.0} ms, removed {:.1} dB \
@@ -379,10 +436,19 @@ fn system_audio_thread(
                     seen_ahead,
                     seen_behind
                 ),
+                // Nothing played out from the far end: nothing to find, and nothing
+                // that could go back to them.
+                None if r.ref_rms < 2.0 => crate::diag!(
+                    "[media] share-audio echo: far end quiet, nothing to cancel \
+                     (ref {:.1}, cap {:.1})",
+                    r.ref_rms,
+                    r.cap_rms
+                ),
                 None => crate::diag!(
                     "[media] share-audio echo: NOT LOCKED (corr {:.2}, peak {:.1}x, \
-                     ref {:.1}, cap {:.1}, reseat a{}/b{}) — no delay stood out, so the audio \
-                     passes through untouched and the peer may hear themselves",
+                     ref {:.1}, cap {:.1}, reseat a{}/b{}) — no delay stood out; while \
+                     the far end is audible the share's sound goes out 20 dB down \
+                     instead",
                     r.corr,
                     r.dominance,
                     r.ref_rms,
@@ -398,14 +464,16 @@ fn system_audio_thread(
                         s: &mut crate::aec::EchoSuppressor,
                         blk: &mut [f32; SAMPLES_PER_FRAME]| {
             match reader.pull_detail(reference, blk) {
-                crate::aec::Pull::Aligned => {}
+                crate::aec::Pull::Aligned => false,
                 crate::aec::Pull::ReseatAhead => {
                     ahead += 1;
                     s.reset_alignment();
+                    true
                 }
                 crate::aec::Pull::ReseatBehind => {
                     behind += 1;
                     s.reset_alignment();
+                    true
                 }
             }
         };
@@ -414,7 +482,9 @@ fn system_audio_thread(
         // or every dropped frame slides the two timelines a block further apart.
         let missed = dropped.swap(0, Ordering::Relaxed);
         for _ in 0..missed {
-            step(&mut reader, &mut suppressor, &mut refblk);
+            if step(&mut reader, &mut suppressor, &mut refblk) {
+                wide.restart();
+            }
         }
 
         // Every captured frame is processed. None are skipped.
@@ -445,9 +515,25 @@ fn system_audio_thread(
             {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            step(&mut reader, &mut suppressor, &mut refblk);
+            if step(&mut reader, &mut suppressor, &mut refblk) {
+                // The reference timeline moved: what the wide scan has gathered was
+                // measured against the old one.
+                wide.restart();
+            }
+            wide.push(&frame);
             if !bypass {
                 suppressor.process(&mut frame, &refblk);
+                // Until the reader has been seated the echo may trail the reference by
+                // anything the wide scan can find; after that, by the search range.
+                let reach = if suppressor.locked() {
+                    0
+                } else {
+                    (3 * client_core::call::SAMPLE_RATE as usize + crate::aec::MAX_LAG_SAMPLES)
+                        / SAMPLES_PER_FRAME
+                };
+                if echo_possible {
+                    duck.apply(&mut frame, &refblk, suppressor.locked(), reach);
+                }
             }
             // Full → drop; latency beats backlog. Counted, because the engine polls this
             // once per 20 ms tick while the monitor delivers in bursts, so "full" is not
@@ -457,6 +543,30 @@ fn system_audio_thread(
                 crate::audio::probe::SYS_OUT_DROP.bump();
             } else {
                 crate::audio::probe::SYS_OUT.bump();
+            }
+        }
+        // No lock for a while: is the echo simply further away than the suppressor
+        // looks? Every two seconds, never on the frame path, and only while unlocked —
+        // a canceller that is working has nothing to learn from this.
+        if !bypass
+            && (!suppressor.locked() || idle_lock)
+            && last_wide.elapsed() >= Duration::from_secs(2)
+        {
+            last_wide = Instant::now();
+            if let Some(lag) = wide.look(reference, reader.position()) {
+                // Leave it a tenth of a second inside the range rather than at its edge.
+                const INSIDE: usize = 4800;
+                if lag + INSIDE > crate::aec::MAX_LAG_SAMPLES {
+                    reader.shift_back((lag - INSIDE) as u64);
+                    suppressor.reset_alignment();
+                    wide.restart();
+                    crate::diag!(
+                        "[media] share-audio echo: found {:.0} ms away — outside the {:.0} ms the canceller searches. Reading the reference that much older so it can lock.",
+                        lag as f64 * 1000.0 / client_core::call::SAMPLE_RATE as f64,
+                        crate::aec::MAX_LAG_SAMPLES as f64 * 1000.0
+                            / client_core::call::SAMPLE_RATE as f64,
+                    );
+                }
             }
         }
         // Well under the 20 ms frame cadence, so the extra hop costs no real latency.

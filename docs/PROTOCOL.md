@@ -516,9 +516,11 @@ format above.
 
 **Negotiation (three-way, degrade-to-voice):**
 * `CallOfferV2`/`CallAnswerClaimV2` carry `caps: ["media2", …]`.
-* The relay's `joined` message gains `"media": 2`. Old relays close connections on
-  video-sized frames, so clients enable video tracks only when **both** the peer's caps
-  and the relay's media level say v2. Anything less runs a plain voice call.
+* The relay's `joined` message carries a media level. `"media": 2`: it forwards
+  video-sized frames (older relays close connections on them), so clients enable video
+  tracks only when **both** the peer's caps and the relay's level say v2 — anything
+  less runs a plain voice call. `"media": 3`: it also keeps reliable groups in order
+  (see "Reliable groups, and their order" below).
 
 **Track wire format.** A v1 voice frame's first byte is the high byte of a 64-bit
 sequence counter — zero for any realistic call — so v2 cells are distinguished by a
@@ -532,17 +534,161 @@ cell  = track(1) || seq(8, BE) || XChaCha20-Poly1305(
 ```
 
 Tracks: `1` camera video, `2` screen video, `3` screen audio, `15` control. Each
-track×direction has its own HKDF-derived key and its own strictly-increasing sequence
-(replay/regression ⇒ drop). Video cells pad to a 1 KiB grid, cap at 16 KiB plaintext,
-and fragment larger encoded frames (`more = 1` on all but the last cell; reassembly is
-bounded at 256 KiB). Control and screen-audio cells are constant-size (128 B / 256 B
+track×direction has its own HKDF-derived key and its own sequence, and each sequence is
+accepted **at most once**. For video and screen audio that is enforced as
+strictly-increasing (regression ⇒ drop): video cells are fragments of a frame and mean
+nothing out of order. The **control** track instead runs the same 64-wide sliding replay
+window as voice — its cells are whole messages, each travels as its own reliable group,
+and a relay that forwards two groups out of order must not cost the one that arrived
+second. (What must still be ordered is ordered by the receiver: a `track_on`/`track_off`
+is applied only if its control sequence is above the last one applied for that track.) Video cells pad to a 1 KiB grid, cap at 16 KiB plaintext, and fragment larger
+encoded frames (`more = 1` on all but the last cell; reassembly is bounded at 256 KiB).
+The cell size *below* that cap is the sender's choice and the receiver reassembles
+whatever arrives. Control and screen-audio cells are constant-size (128 B / 256 B
 plaintext).
 
-**Codecs.** Video is H.264 (OpenH264, built from source) in realtime mode — camera and
-screen-content tunings, zero frame lag, no B-frames, periodic IDR every 300 frames.
-Screen audio is Opus stereo 64 kb/s CBR at the same 20 ms cadence as voice. Control
-cells carry `track_on` / `track_off` / `keyframe_req` (a decoder that lost sync asks
-the sender to force an IDR, rate-limited to 1/s/track).
+**Codecs.** Video is H.264 (OpenH264, built from source) in realtime mode, zero frame
+lag, no B-frames, ordinary bitrate rate control for the screen as for the camera — every
+frame is sent, coarser while things move and refined back to sharp when they stop. (The
+encoder's "screen content" mode holds a fixed quantiser and meets its bitrate only by
+skipping frames, which made a ladder of bitrates meaningless and moving content a
+slideshow at any of them.) There are **no periodic keyframes**: the transport is
+reliable, the receiver asks when its decoder needs one, and a track whose peer does not
+report (below) is sent one every 15 s by the session. Screen audio is Opus stereo
+64 kb/s CBR at the same 20 ms cadence as voice. Control cells carry `track_on` /
+`track_off` / `keyframe_req` (a decoder that lost sync asks the sender to force an IDR,
+rate-limited to 1/s/track), plus the three below. A client drops any control message it
+does not recognise, which is what lets new ones be added without a version handshake.
+
+**Keeping video inside the link (`probe` / `probe_ack` / `va`).** Video rides a reliable
+transport, so a link too small for it never *fails* — every byte it cannot carry is
+accepted by a buffer (the kernel's TCP send buffer, QUIC's send window, the relay's
+forwarding queue) and delivered late. An encoder aimed at a fixed bitrate therefore
+falls further behind for as long as it runs; measured through an 800 kbit/s uplink the
+picture was nine seconds old within fifteen seconds, and the voice — which shares that
+bottleneck whatever the transport — went with it. The sender cannot fix what it cannot
+see, so the receiver tells it:
+
+* `probe {n}` → `probe_ack {n}` — "do you report on video?" Sent when a local video
+  track starts (three attempts, a second apart), never before: a call that carries no
+  video carries no control cells. No answer means an older client, whose track runs
+  unsteered exactly as before. The first frame of a track waits up to 1.2 s for the
+  answer. Answers are rate-limited (one per 250 ms), so a flood of probes is not a flood
+  of replies.
+* `va {k, s?, h?, v, l?, g?, q?}` — the report, sent every 100 ms while the peer has a
+  video track on, and at once (≥ 40 ms apart) when a frame arrives whole or the voice
+  goes missing. Only ever sent to a peer that has itself sent or answered a `probe`.
+  `k` track; `s` highest cell sequence of that track opened so far; `h` ms since it was
+  opened; `v` voice frames opened so far; `l` the least *arrival − nominal send time*
+  among voice frames since the last report (ms, receiver clock; the sender uses only
+  differences); `g` ms since a voice frame last arrived; `q` bytes waiting for the
+  decoder.
+
+The voice is the measuring instrument. It is a numbered frame every 20 ms through the
+same bottleneck as the video, so how late it arrives *is* the queue — and is also the
+harm to be prevented. (How long a video frame takes to be acknowledged cannot serve: a
+keyframe through a slow link takes seconds with nothing queued at all.) From the
+reports the sender keeps one picture of the path per call, shared by both video tracks:
+
+* *A verified rate*: the highest rate at which a large enough stretch of video has been
+  seen to arrive while the voice stayed on time. Raised only on that evidence.
+* *What a stretch of video says about the link.* So many bytes crossed in so long — but
+  that is the link's capacity only if there was a queue in front of them the whole
+  time, and the voice is what says so: late when the sample was taken *and still late at
+  the next report*. On time at either, the bytes crossed as fast as they were sent, and
+  the figure is only a lower bound. Nothing is timed across a report that showed the
+  voice *missing* with no video arriving either (the path had stopped; what crossed it
+  was timed by the stop), nor across a report that was itself held up on its way back.
+  Frames acknowledged by one report are timed together, as one stretch; with camera
+  and screen both on, a stretch is of everything that crossed in it, both tracks'. And
+  it takes two such figures that agree before the link counts as *measured*: on a path
+  whose latency jumps about, a stretch that spans a jump is timed by the jump.
+* *Pacing.* All video leaves through one pacer at a small multiple of the verified rate,
+  in cells the link takes about one voice interval to carry, so what the link cannot
+  take waits in the sending process — where voice never queues behind it — instead of
+  in a buffer on the path. On QUIC as on WebSocket: datagrams do not queue behind
+  streams in the sender, but they queue behind them in every router after it.
+* *The gate.* No new frame is encoded while the pacer holds more than ~120 ms of video,
+  while a queue is draining, or while no report has arrived (one frame every 2 s still
+  goes, so a far end that fell silent because it saw nothing sees something).
+* *The rung and the width.* The verified rate picks a step on a ladder of bitrate and
+  frame rate (screen: 3 Mb/s·20 fps down to 170 kb/s·6 fps). The next step up is
+  *tried* when the voice has been on time for a while — in all, not in one unbroken
+  stretch — kept if it stays on time for the whole of the trial, and tried less often
+  each time it does not. What is on trial is allowed to leave (the pace follows it), and
+  under the bottom of the ladder a step is 1.4× the rate itself: there is no rate from
+  which the next step cannot be taken. A trial is of the link carrying the rung, so the
+  rung is *sent*: while one runs, each frame is brought up to what the rung would send
+  with an H.264 filler-data NAL unit (type 12, discarded by every decoder) — otherwise a
+  screen that is not moving, which sends next to nothing at any rung, could never be
+  tried for more and would keep whatever size it opened at or was last cut to. (Each
+  frame is padded over the time it stands for — the rung's interval, or up to four of
+  them from a source that hands frames over more slowly, so a capture capped at 10 fps
+  carries a 20 fps rung all the same. A trial that ends with the rung still not sent
+  is not begun again for 4 s, doubling to 2 min.) What
+  passes a trial is the *least* the voice was late by over its second half: a queue is
+  in front of every frame and lifts that; a path's own jitter does not. A step that is
+  refused is left alone for 10 s, doubling to 40 each time the same step is refused
+  again — to 320 if the rungs under it were not in use (a still screen, tried on
+  padding alone: nothing on it is waiting for the step, and each refusal is a late
+  moment for the voice); a cut made with no measurement behind it is tried against
+  once, at once, and forgotten if the voice stays on time above it. Resolution follows reluctantly — a change costs a
+  keyframe — and a share opens at the smallest size and steps up as the link shows
+  what it carries (under a second on a link with room).
+* *Hold first; cut on evidence.* Late voice means a queue, but not whose, nor for how
+  long — and a path that merely *stopped* for a moment (a Wi-Fi scan, the far end's own
+  loop held up) looks the same when first seen. So the first answer is always the same
+  and costs nothing that lasts: nothing new is started. What follows tells them apart.
+  Back on time within a listening window (300 ms): a stall, and the rate is untouched.
+  Still late after one, with video of ours out there to account for it — or the link
+  *measured*, through the queue, to carry less than is being asked of it: the rate is
+  cut, once, to a little under what was measured (one step, if nothing was). Still late
+  once nothing of ours has been on the path for a while: the path is late by itself
+  (jitter, a route that just got longer) — any cut is undone and that much lateness is
+  tolerated from then on. Lateness that keeps *growing* with nothing of ours in the way
+  is a link that cannot carry the voice; video stays out of it.
+* *Abandoning.* If the link collapses under a frame already half sent, the rest of it
+  is dropped rather than finished at the new rate. The cells that did leave are
+  followed by a gap in the track's sequence, on which a receiver discards the frame it
+  was assembling; the next frame is a keyframe.
+* *Shedding.* While the verified rate is under ~180 kb/s the share's own audio track is
+  switched off (`track_off`), and comes back above ~420 kb/s: it costs as much as the
+  voice and is the first thing to go. It is also silent for the length of a listen —
+  it is the one other thing of ours on the path — and if the voice comes back only
+  then, and is late again as soon as the sound returns, it rests (8 s, doubling to
+  32): under a screen that hardly moves the sound, not the picture, is the weight.
+  (Only holds that began with the voice *arriving* late count toward that; a path that
+  merely stops for a moment now and then has room for the sound.)
+
+A peer that has reported once is never treated as one that cannot; if its reports stop,
+the sender holds rather than reverting to an unsteered full-rate stream. For that
+reason the user-facing switch ("Adaptive video", on by default) governs only how *this*
+end sends: off, its own video goes out unsteered, as from a client before any of this,
+and it goes on answering probes and reporting what it receives, so the peer's video is
+steered as before. Flipping it mid-call, either way, is safe.
+
+What the relay sees of this: a control cell at the start of each video track, and the
+receiver's report cadence while video flows — constant-size cells, on a call it could
+already see was carrying video. Everything measured is inside the seal.
+
+**Capture time, in-band.** Each encoded access unit is prefixed with an H.264 SEI
+(user-data-unregistered) carrying the capture time in milliseconds since the sender's
+media session began; the receiver holds decoded frames in a small de-jitter buffer
+(80 ms on a clean link, up to 250 ms on one that has shown it needs it, never more than
+48 MB of pictures) and shows them at the pace they were captured, skipping to the
+newest when several come due at once. Decoders ignore an SEI they do not recognise, so
+a client without this support decodes a stamped stream unchanged, and an unstamped
+stream is shown frame-by-frame on arrival as before.
+
+**Reliable groups, and their order.** On QUIC a reliable group is one unidirectional
+stream. A relay announcing `media >= 3` in `joined` forwards groups to every member in
+the order their sender sent them, and a client may then send each cell of a frame as a
+group of its own — the far end sees a large frame arrive piece by piece, and the
+sender's pacing is visible end to end. To a relay announcing `2` a frame is sent as one
+group (one stream, written into as its cells are released), because that relay may
+reorder groups. A receiver gives up on a group only after 2 s *without a byte*, not
+2 s in all: a slow downlink must still be able to receive a large frame. The relay
+holds at most 8 MiB toward any one member and drops what arrives for it beyond that.
 
 **Hardware encoding (desktop, optional, invisible on the wire).** A full-resolution
 software encode can cost more per frame than the frame interval it is aiming for, and
@@ -611,6 +757,9 @@ is transport armor only — media above it is end-to-end encrypted regardless.
   delays only its own frame and the H.264 reference chain never breaks.
 * *Bridging*: toward a WS member each cell becomes its own binary frame; toward a
   QUIC member the relay applies the same datagram/stream policy by first wire byte.
+  Reliable groups are forwarded to a QUIC member **in arrival order by a single writer**:
+  the client reads streams in the order they were opened, and a group that overtakes
+  its predecessor is, to the receiver, a sequence regression.
 * *Demotion*: a leg measuring **≥15 % packet loss for two consecutive 5 s windows**
   marks this network UDP-hostile and the next quarter-hour of calls skip QUIC entirely.
   Measured 2026-08-02: one client's connection lost 160 of every 340 packets it sent for

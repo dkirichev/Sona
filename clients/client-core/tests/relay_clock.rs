@@ -46,7 +46,7 @@ async fn relay_with_clock(signing_key: SigningKey, ahead: Arc<AtomicI64>) -> Str
 
 #[tokio::test]
 async fn a_device_measures_how_far_its_clock_is_from_the_relays() {
-    let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing_key = SigningKey::from_bytes(&rand::random());
     let pinned = STANDARD_NO_PAD.encode(signing_key.verifying_key().to_bytes());
     let ahead = Arc::new(AtomicI64::new(40));
     let base = relay_with_clock(signing_key.clone(), ahead.clone()).await;
@@ -76,7 +76,7 @@ async fn a_device_measures_how_far_its_clock_is_from_the_relays() {
     // A head that does not verify under the pinned log key is not a reading: a client
     // pinned to a different key learns nothing from this relay, and what was already
     // known is kept rather than replaced.
-    let stranger = SigningKey::generate(&mut rand::rngs::OsRng);
+    let stranger = SigningKey::from_bytes(&rand::random());
     let wrong_pin = STANDARD_NO_PAD.encode(stranger.verifying_key().to_bytes());
     let mispinned = Client::new(&base, "ws://127.0.0.1:1", &wrong_pin);
     assert!(mispinned.sync_relay_clock().await.is_err());

@@ -38,9 +38,14 @@ pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// stream, so without this the connect reported success the instant the request left.
 const JOIN_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long one reliable cell group may take to arrive in full. Generous next to the tens
-/// of kilobytes a video frame actually is — this is a stuck-stream bound, not pacing.
-const GROUP_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a reliable group may go without a single byte arriving before it is given
+/// up on. An *idle* bound, not a bound on the whole group: it used to be the latter —
+/// two seconds from first byte to last — and that quietly made a slow downlink unable
+/// to receive any frame larger than two seconds of itself. A keyframe of a full-size
+/// screen is over a megabit; on a 500 kbit/s downlink it was dropped every time, the
+/// decoder asked for another, and that one was dropped too. A group that is still
+/// arriving is not stuck.
+const GROUP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Trust exactly one certificate, identified by the SHA-256 of its DER encoding (the
 /// hash arrives over the already-authenticated HTTPS channel). Signatures are still
@@ -193,10 +198,56 @@ impl QuicCells {
         Ok(())
     }
 
+    /// Start a reliable group that is written a cell at a time. See [`QuicGroup`].
+    pub(crate) fn group(&self) -> QuicGroup {
+        QuicGroup {
+            conn: self.conn.clone(),
+            stream: None,
+        }
+    }
+
     /// Loss-tolerant send from a cloned handle — the same datagram write as
     /// [`QuicMedia::send_lossy`], reachable from wherever the voice cadence lives.
     pub(crate) fn send_lossy(&self, frame: Vec<u8>) -> Result<()> {
         send_datagram(&self.conn, frame)
+    }
+}
+
+/// One reliable group written a cell at a time, over however long the sender takes.
+///
+/// The same bytes on the wire as [`QuicCells::send_cells`] — one unidirectional stream,
+/// each cell length-prefixed — so a relay cannot tell the difference and an old one
+/// needs to know nothing. What differs is *when* they are written: a frame released at
+/// a pace (see `media::uplink`) trickles into its stream as the pacer lets each cell
+/// go, instead of landing in quinn's send buffer whole and being pushed at the link as
+/// fast as the congestion window allows.
+pub(crate) struct QuicGroup {
+    conn: quinn::Connection,
+    stream: Option<quinn::SendStream>,
+}
+
+impl QuicGroup {
+    pub(crate) async fn cell(&mut self, cell: Vec<u8>) -> Result<()> {
+        let stream = match self.stream.as_mut() {
+            Some(stream) => stream,
+            None => self.stream.insert(
+                self.conn
+                    .open_uni()
+                    .await
+                    .map_err(|e| ClientError::Ws(format!("quic: {e}")))?,
+            ),
+        };
+        stream
+            .write_all(&frame_cells(&[cell]))
+            .await
+            .map_err(|e| ClientError::Ws(format!("quic: {e}")))
+    }
+
+    /// End the group. Nothing was sent if no cell was written.
+    pub(crate) fn finish(mut self) {
+        if let Some(mut stream) = self.stream.take() {
+            let _ = stream.finish();
+        }
     }
 }
 
@@ -374,13 +425,23 @@ impl QuicMedia {
             let conn = conn.clone();
             tokio::spawn(async move {
                 while let Ok(mut s) = conn.accept_uni().await {
-                    let read = tokio::time::timeout(
-                        GROUP_READ_TIMEOUT,
-                        s.read_to_end(MAX_STREAM_GROUP_BYTES),
-                    );
-                    let Ok(Ok(group)) = read.await else {
-                        continue; // truncated, oversized or stalled — drop this frame only
+                    let mut group = Vec::new();
+                    let whole = loop {
+                        let chunk =
+                            tokio::time::timeout(GROUP_IDLE_TIMEOUT, s.read_chunk(64 * 1024, true));
+                        match chunk.await {
+                            Ok(Ok(Some(chunk)))
+                                if group.len() + chunk.bytes.len() <= MAX_STREAM_GROUP_BYTES =>
+                            {
+                                group.extend_from_slice(&chunk.bytes);
+                            }
+                            Ok(Ok(None)) => break true,
+                            _ => break false,
+                        }
                     };
+                    if !whole {
+                        continue; // truncated, oversized or stalled — drop this frame only
+                    }
                     let Some(cells) = parse_cells(&group) else {
                         continue; // malformed — drop the group, not the call
                     };

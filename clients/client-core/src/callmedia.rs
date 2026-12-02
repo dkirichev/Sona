@@ -198,6 +198,65 @@ impl CellSender {
     }
 }
 
+/// One video frame's cells on their way out, a cell at a time — see
+/// [`CellSender::group`].
+pub struct GroupWriter {
+    inner: GroupInner,
+}
+
+enum GroupInner {
+    /// Every cell is its own WebSocket message, as it always was.
+    Ws(WsSink),
+    /// Every cell is its own reliable group (a relay that keeps groups in order).
+    QuicSplit(crate::quicmedia::QuicCells),
+    /// All the cells are one reliable group, written as they are released.
+    QuicWhole(crate::quicmedia::QuicGroup),
+}
+
+impl GroupWriter {
+    /// Send the next cell of the frame. Returns once the transport has taken it, which
+    /// under back-pressure is how the caller finds out there is any.
+    pub async fn cell(&mut self, cell: Vec<u8>) -> Result<()> {
+        match &mut self.inner {
+            GroupInner::Ws(sink) => sink
+                .lock()
+                .await
+                .send(WsMessage::Binary(cell))
+                .await
+                .map_err(|e| ClientError::Ws(e.to_string())),
+            GroupInner::QuicSplit(q) => q.send_cells(vec![cell]).await,
+            GroupInner::QuicWhole(group) => group.cell(cell).await,
+        }
+    }
+
+    /// The frame is complete.
+    pub fn finish(self) {
+        if let GroupInner::QuicWhole(group) = self.inner {
+            group.finish();
+        }
+    }
+}
+
+impl CellSender {
+    /// Start sending one frame's cells one at a time, so that the caller can space
+    /// them (and send other things between them).
+    ///
+    /// `split`: the relay keeps reliable groups in the order they were sent
+    /// (`media >= 3` in its `joined`), so each cell may be a group of its own and the
+    /// far end sees the frame arrive piece by piece. Without that promise the frame
+    /// stays one group — on QUIC one stream, written into as the cells are released —
+    /// because a relay that may reorder groups would reorder the pieces of a frame.
+    pub fn group(&self, split: bool) -> GroupWriter {
+        GroupWriter {
+            inner: match &self.inner {
+                CellTransport::Ws(sink) => GroupInner::Ws(sink.clone()),
+                CellTransport::Quic(q) if split => GroupInner::QuicSplit(q.clone()),
+                CellTransport::Quic(q) => GroupInner::QuicWhole(q.group()),
+            },
+        }
+    }
+}
+
 /// Whether `SONA_CALL_TRANSPORT=ws` is set, pinning media to the WebSocket path.
 ///
 /// An escape hatch, and a way to answer a question no log can: whether a bad call is bad

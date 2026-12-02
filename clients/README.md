@@ -164,9 +164,56 @@ is playing — other audio makes the numbers meaningless.
 | `where_does_each_captured_frame_come_from` | is the capture a faithful, in-order copy of the playout? |
 | `measure_the_real_loopback_delay` | how long is the loopback, by clicks? |
 | `capture_actually_contains_our_playout` | is our audio in the capture at all, by tone? |
+| `microphone_canceller_against_the_real_audio_stack` | does the **microphone's** canceller find and remove the playout on this machine? |
 
 The last three need `SONA_AEC_BYPASS=1` as well — they measure what the canceller is
 *handed*, and without the bypass the echo has already been subtracted from it.
+
+**Silently, with no speakers and no microphone.** None of this needs real hardware or
+needs to be heard: a private PipeWire with a null sink runs the same production code
+against a properly clocked device that reaches nothing. `desktop/scripts/local-e2e/up.sh`
+builds one; run the test binary with that instance's `XDG_RUNTIME_DIR` (and a `HOME`
+holding a PulseAudio cookie, or the monitor source cannot be opened). For the microphone
+test, loop the sink back into the virtual microphone first:
+
+```sh
+pw-link sona-test-sink:monitor_FL sona-test-source:input_FL
+```
+
+Measured that way on 2026-12-01, and again on 2026-12-02 after the echo changes: the
+share canceller locks at 43 ms and removes 47.8 dB, and the microphone's goes from
+−37 dB to −77 dB with the canceller switched on. (`measure_the_real_loopback_delay` wants
+`SONA_AEC_BYPASS=1`: with the canceller on, the click it listens for is removed.)
+
+A share that lags, rather than echoes, is a different instrument: under `--debug` every
+5 s there is a `screen uplink:` line — the rate the link has been shown to carry, how
+late the far end says the voice is arriving, the rung and size being sent (`link allows
+N, this machine M`: which of the two is holding the size down), and how many frames
+were held back. The switch for it is **Adaptive video** in the call's settings (gear,
+top right; on by default): off, this end's video goes out as it did before any of this
+existed, and it keeps reporting so the other person's is still steered.
+`SONA_VIDEO_FEEDBACK=off` goes further and makes a client behave on the wire like an old
+one altogether — for tests; it is read once, at the start of a call. See the media v2
+section of [docs/PROTOCOL.md](../docs/PROTOCOL.md).
+
+The controller's own promises are checked against a link model, with the voice in the
+queue, on some nine thousand simulated five-minute calls (`cargo test --release -p
+client-core --lib media::uplink`, about five minutes; a debug build runs a
+cross-section). The tables those gates were set from are ignored tests in
+`media/uplink/tests/events.rs` (`survey_*`): run them on both sides of a change.
+
+Every kind of bad link, at full screen size, against the real engine:
+
+```sh
+cd clients
+cargo test --release -p client-core --test share_uplink -- --ignored --nocapture matrix
+MATRIX=quic-up250k MATRIX_VERBOSE=1 cargo test --release -p client-core \
+  --test share_uplink -- --ignored --nocapture matrix      # one row, with the engine's account
+```
+
+`MATRIX_PAGE=file` supplies a real screen to share (raw 8-bit luma, 1920 wide, at least
+4320 rows); `encoder_sizes` and `encoder_quality` in the same file say what the encoder
+makes of it at each rung.
 
 See [docs/CALL_AUDIO.md](../docs/CALL_AUDIO.md) for how the path fits together and the
 traps that have already cost releases.

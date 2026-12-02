@@ -130,10 +130,18 @@ function clearTiles() {
 // ignored until the peer says it is on again — an explicit `peer_track on` clears it
 // immediately, and the window is only a backstop for the case where that is late too.
 const OFF_GUARD_MS = 1500;
-// How long a visible tile may go without a frame before it is taken down anyway. Well
-// past any real gap: the sender paces screen video at 20 fps and camera at 30, so even a
-// heavily governed share is tens of frames inside this.
-const STALE_TILE_MS = 2500;
+// How long a visible tile may go without a frame before it is taken down anyway.
+//
+// Long, and on purpose just behind the backend's own last resort (PEER_TRACK_TIMEOUT in
+// client-core's media.rs, 40 s — which arrives here as a `peer_track off` and takes the
+// tile down the proper way). A track that is *on* can be silent for a good while with
+// nothing wrong: a sender steering by the voice holds its video while a queue drains,
+// rests for up to half a minute at a time on a link too small for it, and sends one
+// frame every two seconds while it cannot hear back. This used to be 2.5 s, from when
+// video came at a fixed rate whatever the link; at that, every one of those designed
+// pauses hid the picture, dropped the next second and a half of frames, and told the
+// rest of the UI the peer had stopped sharing while the backend still said they had not.
+const STALE_TILE_MS = 45000;
 const trackOffAt = { 1: 0, 2: 0 };
 const lastFrameAt = { 1: 0, 2: 0 };
 

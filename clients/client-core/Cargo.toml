@@ -40,6 +40,10 @@ opusic-sys = "0.7"
 # frame decodes as it arrives. Chosen over libvpx bindings, which need a system libvpx
 # and don't cross-compile cleanly to the Android NDK.
 openh264 = "0.9"
+# The same raw bindings `openh264` is built on (already in the tree, features unified
+# with it), named directly for the two option structs a live bitrate change needs — the
+# safe wrapper can only set a rate when an encoder is created. See media::video::Encoder.
+openh264-sys2 = { version = "0.9", default-features = false }
 # QUIC media path: datagrams for voice (no TCP head-of-line blocking), short reliable
 # streams for video frames. Certificate trust = exact-hash pin fetched from the relay's
 # HTTP API (see media::quic docs); ring only, matching the rest of the tree.

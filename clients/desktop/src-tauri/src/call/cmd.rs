@@ -666,6 +666,45 @@ pub fn call_set_noise_suppression(on: bool) {
     android_media::set_voice_noise_suppression(on);
 }
 
+/// Toggle the microphone's echo canceller (default on). Desktop only — see
+/// [`audio::echo`]; on Android the platform's canceller is part of the capture and this
+/// stores a preference nothing reads. Global, like noise suppression: it applies to the
+/// live call at once and to every later one.
+#[tauri::command]
+pub fn call_set_echo_cancellation(on: bool) {
+    audio::ECHO_CANCELLATION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// "Adaptive video" (default on): whether this end's outbound video is matched to what
+/// the link carries, by the far end's reports (see `client_core::media::uplink`). Off,
+/// video goes out as it did before any of that existed — a fixed top quality, whatever
+/// is between the two ends. Only the sending changes: this end goes on reporting what
+/// it receives, so the other person's video is steered as before. It is here as the
+/// way out if adapting ever misbehaves in the field: a switch, not a release.
+pub(crate) static ADAPTIVE_VIDEO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// What a call's "Adaptive video" switch should be set to: the user's choice.
+pub(crate) fn adaptive_video() -> bool {
+    ADAPTIVE_VIDEO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set "Adaptive video". Global, like noise suppression: it applies to the live call at
+/// once — the engine follows the switch mid-call — and to every later one.
+#[tauri::command]
+pub async fn call_set_adaptive_video(
+    state: tauri::State<'_, AppState>,
+    on: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    ADAPTIVE_VIDEO.store(on, Relaxed);
+    let s = state.inner.lock().await;
+    if let Some(call) = s.call.as_ref() {
+        call.toggles.video_adaptive.store(adaptive_video(), Relaxed);
+    }
+    Ok(())
+}
+
 /// Mute/unmute the microphone. Wire cadence is unchanged (encoded silence goes out),
 /// so mute state is invisible to the relay and the network.
 #[tauri::command]

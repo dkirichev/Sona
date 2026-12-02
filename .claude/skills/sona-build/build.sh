@@ -271,7 +271,7 @@ build_deb() {
   if [ -n "${SONA_UPDATE_BASE:-}" ] && [ -n "${SONA_APT_KEYRING:-}" ] && [ -f "${SONA_APT_KEYRING:-}" ]; then
     local enroll="$DESKTOP/src-tauri/target/apt-enroll"
     mkdir -p "$enroll"
-    printf 'deb [signed-by=/usr/share/keyrings/sona-archive.gpg] %s/apt stable main\n' \
+    printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/sona-archive.gpg] %s/apt stable main\n' \
       "${SONA_UPDATE_BASE%/}" > "$enroll/sona.list"
     cp "$SONA_APT_KEYRING" "$enroll/sona-archive.gpg"
     cat > "$lconf" <<EOF
