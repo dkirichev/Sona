@@ -18,11 +18,11 @@
 //!   by many OEM ROMs (observed as a completely dead call), ignores the
 //!   earpiece↔speaker communication routing, and never feeds the AEC its far-end
 //!   reference.
-//! * **Desktop** — cpal capture with RNNoise (`nnnoiseless`) noise suppression,
-//!   gated by [`NOISE_SUPPRESSION`] (UI toggle, default on). Echo is structurally
-//!   rarer (headsets, distance to speakers); the platform stacks
-//!   (PipeWire/PulseAudio, CoreAudio, WASAPI voice mode) carry the AEC when speakers
-//!   are used.
+//! * **Desktop** — cpal capture, then acoustic echo cancellation ([`echo`], WebRTC's
+//!   AEC3, gated by [`ECHO_CANCELLATION`]), then RNNoise (`nnnoiseless`) noise
+//!   suppression, gated by [`NOISE_SUPPRESSION`] (both UI toggles, default on). The
+//!   canceller is ours because nothing else provides one: a cpal input stream is a
+//!   plain capture on every desktop host, with no voice processing behind it.
 //!
 //! Timing, which is the whole of whether a call sounds like one. The microphone hands
 //! over exactly fifty frames a second and the sound card takes exactly fifty a second,
@@ -52,6 +52,11 @@ mod android;
 #[cfg(target_os = "android")]
 use android::audio_thread;
 mod devices;
+#[cfg(not(target_os = "android"))]
+pub mod echo;
+// The microphone canceller on real devices: `#[ignore]`d, opt-in, plays noise.
+#[cfg(all(test, target_os = "linux"))]
+mod echo_live_test;
 mod jitter;
 pub mod probe;
 mod resample;
@@ -62,6 +67,9 @@ use jitter::Jitter;
 
 #[cfg(not(target_os = "android"))]
 use devices::pinned_device;
+#[cfg(not(target_os = "android"))]
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use devices::playout_id;
 #[cfg(not(target_os = "android"))]
 pub use devices::{list_devices, pinned_devices, set_device, DeviceOption};
 pub(crate) use resample::Resampler;
@@ -110,6 +118,11 @@ const PLAYOUT_RING_FRAMES: usize = 24;
 /// `NoiseSuppressor` effect, toggled over the Kotlin bridge instead — see
 /// [`crate::android_media::set_voice_noise_suppression`].
 pub static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
+
+/// Echo-cancellation toggle (UI, default on). Desktop only: gates [`echo::MicEcho`] in
+/// the capture callback, effective immediately mid-call. Android's canceller is the
+/// platform's own and is not optional.
+pub static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(true);
 
 /// How loud to play the **peer's shared system audio**, in percent, and whether the
 /// listener has muted it outright.
@@ -482,6 +495,18 @@ fn audio_thread(
             if let Some(line) = client_core::call::take_transport_stats() {
                 crate::diag!("[call] {line}");
             }
+            // Whether the microphone's echo canceller has found an echo and what it is
+            // doing about it. Locally a working canceller and an idle one sound the same.
+            if let Some(line) = echo::report() {
+                crate::diag!("[call] {line}");
+            }
+            // And what our own video is doing on the way out — the rung the link was
+            // judged to carry, whether anything is queued, how many frames were held
+            // back. A share that "lags" is this machine's uplink, the far machine, or
+            // the display path, and this is the line that says which.
+            for line in client_core::media::take_video_stats() {
+                crate::diag!("[call] {line}");
+            }
             health_base = probe::snapshot();
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -593,6 +618,12 @@ fn build_duplex(
         let mut dn_in = Vec::<f32>::new();
         let mut dn_out = [0f32; DenoiseState::FRAME_SIZE];
         let mut pending = Vec::<i16>::new();
+        // Echo cancellation, ahead of noise suppression (the order every voice stack
+        // uses: the canceller wants the microphone as the room delivered it). Same
+        // 10 ms blocks as RNNoise, so it adds no framing of its own. See [`echo`].
+        let mut canceller = echo::MicEcho::new();
+        let reference = crate::aec::reference();
+        let mut ec_in = Vec::<f32>::new();
         device
             .build_input_stream(
                 cfg,
@@ -604,7 +635,14 @@ fn build_duplex(
                         mono.push(sum / in_ch as f32);
                     }
                     rs.process(&mono, in_rate, SAMPLE_RATE, &mut at48);
-                    dn_in.extend(at48.iter().map(|s| s.clamp(-1.0, 1.0) * 32767.0));
+                    ec_in.extend(at48.iter().map(|s| s.clamp(-1.0, 1.0)));
+                    while ec_in.len() >= echo::BLOCK {
+                        let mut block = [0f32; echo::BLOCK];
+                        block.copy_from_slice(&ec_in[..echo::BLOCK]);
+                        ec_in.drain(..echo::BLOCK);
+                        canceller.process(&mut block, reference);
+                        dn_in.extend(block.iter().map(|s| s.clamp(-1.0, 1.0) * 32767.0));
+                    }
                     while dn_in.len() >= DenoiseState::FRAME_SIZE {
                         if NOISE_SUPPRESSION.load(Ordering::Relaxed) {
                             denoise.process_frame(&mut dn_out, &dn_in[..DenoiseState::FRAME_SIZE]);
@@ -649,9 +687,10 @@ fn build_duplex(
         // Adaptive: see [`Jitter`].
         let mut jit = Jitter::new();
         // Echo reference (see `crate::aec`): this stream owns the published timeline
-        // until a newer playout stream claims it.
+        // until a newer one claims it, and wipes it when its callback is dropped.
         let reference = crate::aec::reference();
-        let token = reference.claim();
+        let claim = crate::aec::Claim::take();
+        let token = claim.token();
         // 48 kHz-domain samples the device has pulled but the mixer had nothing for.
         // Underruns and the pre-fill cushion are played as silence; the reference has
         // to contain those stretches or it drifts against the capture by their length.
@@ -660,6 +699,7 @@ fn build_duplex(
             .build_output_stream(
                 cfg,
                 move |data: &mut [T], _| {
+                    let _held = &claim;
                     let needed = data.len() / out_ch;
                     probe::PLAYOUT_CB.bump();
                     probe::PLAYOUT_DEMAND
@@ -808,6 +848,7 @@ fn build_duplex(
             .id()
             .map(|i| i.id().to_string())
             .unwrap_or_else(|_| "<unnamed>".into());
+        devices::note_playout(&name);
         crate::diag!(
             "[media] call playout device: {name} @ {} Hz, {} ch",
             out_cfg.sample_rate(),

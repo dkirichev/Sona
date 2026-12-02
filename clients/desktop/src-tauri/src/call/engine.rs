@@ -144,6 +144,11 @@ pub(crate) async fn spawn_call(
 
     let media_ui = &eng().media_ui;
     let toggles = client_core::media::MediaToggles::default();
+    // "Adaptive video", as the user last left it.
+    toggles.video_adaptive.store(
+        crate::call::cmd::adaptive_video(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // This peer's remembered volume, applied from the first decoded frame rather than
     // when the UI gets round to asking. Mute and the shared-audio level are per-call and
     // reset here; the saved levels are not touched.

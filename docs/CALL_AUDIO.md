@@ -1,7 +1,19 @@
-# Call audio, and the echo canceller
+# Call audio, and the echo cancellers
 
 How voice and screen-share audio move through the desktop client, and — mostly — the
 traps that have already cost releases. Written after one of them cost two days and six.
+
+There are **two** cancellers, for two different echoes, and they share nothing but the
+reference signal:
+
+| | Screen-share audio (`aec/`) | Microphone (`audio/echo.rs`) |
+|---|---|---|
+| What comes back | the call's playout, inside the captured system mix | the call's playout, through a loudspeaker, a room and a microphone |
+| The echo path | digital: one delay, one gain | acoustic: tens of ms of reflections, changes when someone moves |
+| Method | exact subtraction, nothing attenuated | WebRTC AEC3 (adaptive filter + double-talk detection + residual suppression) |
+| Fails as | pass-through — peer hears themselves in the share | pass-through — peer hears themselves when you talk on speakers |
+
+Most of this document is about the first. The second has its own section near the end.
 
 ## The path
 
@@ -28,6 +40,9 @@ traps that have already cost releases. Written after one of them cost two days a
                                         ▼               └─────────────────────────┘
                               shared audio, echo removed ──→ peer
 ```
+
+(The microphone side of that picture is `mic capture → AEC3 → RNNoise → cap ring`; the
+AEC3 stage reads the same `aec::Reference`. See "The microphone's canceller" below.)
 
 Sharing "system audio" means capturing what the machine is playing, and that mix contains
 the call's own playout — the peer's voice, at full level. Send it back untouched and the
@@ -172,8 +187,9 @@ Where each one is applied is not a free choice:
   the same everywhere cannot drift the way a rounded float would.
 
 Note the interaction with this file's subject: turning a share down does **not** reduce
-the echo the canceller has to remove. The reference is published pre-gain, from the same
-mixer output that is played, so the two stay consistent — see the invariant below.
+the echo the canceller has to remove. The reference is the mixer's output — every remote
+voice after its own listener gain, the peer's share audio after the share's — which is
+exactly what is played, so the two stay consistent; see the invariant below.
 
 ## Invariants
 
@@ -201,6 +217,140 @@ mixer output that is played, so the two stay consistent — see the invariant be
   and the analysis/synthesis pair is COLA-exact, so "doing nothing" is the input back
   `LATENCY` samples later. There is no bypass switch to click on — which is precisely why
   a total failure is silent, and why the diagnostic line exists.
+
+## When the echo is further away than anyone looked
+
+The two-second buffer above is fixed and guarded by a unit test. The *class* of fault is
+guarded separately, because the next instance will not be that enum: a sound card with a
+deep render buffer, a Bluetooth endpoint, a driver nobody here has measured.
+
+While the suppressor has no lock, `aec/wide.rs` looks **three seconds** back for the
+echo, every two seconds, on a 6 kHz copy of the same two signals. If it finds the same
+delay twice running and that delay is outside the suppressor's range, the reference
+reader is moved back by the excess (`RefReader::shift_back`) so the echo lands inside the
+range the suppressor does search — and the unchanged suppressor locks as it would on any
+other machine. The log says so:
+
+```text
+[media] share-audio echo: found 2012 ms away — outside the 512 ms the canceller searches.
+```
+
+It needs two agreeing looks because a correlation maximum always exists, noise included.
+It runs while unlocked — and also while *locked but removing nothing* with the far end
+audible, because a lock on the wrong delay looks exactly like that, and a canceller that
+is working has nothing to learn from it. It starts over whenever the reader is re-seated.
+And it is the reason the reference ring is five seconds deep rather than one.
+
+## Being sure and wrong
+
+The estimator divides each candidate delay's correlation by the energy of the reference
+window that delay read, so that a loud stretch cannot win on volume. That also handed
+the prize to any window that was nearly *silent*: whatever little it correlated with
+was divided by next to nothing. Speech is mostly such windows — gaps between words, a
+far end that is muted or gated, the zeros playout writes when its queue runs dry — and
+with a capture window that held little of the echo the estimator locked onto one with a
+peak **eight times** its rival, at the wrong delay. Nothing was removed, the log said
+`locked`, and because the wide scan only ran unlocked, the guard was off too.
+
+A reference window is now counted as having at least a hundredth of the loudest
+window's energy (`delay.rs`, `WINDOW_FLOOR`). Windows that all contain speech are
+unaffected; near-silence can no longer outbid them. The regression test is
+`an_answer_given_with_confidence_is_the_right_one`: being unsure is allowed, being sure
+and wrong is not. Every earlier test probed with stationary noise, which has no quiet
+windows to be fooled by — **test the canceller with speech that has silences in it.**
+
+## The floor under the canceller
+
+An unlocked canceller subtracts nothing: the capture passes straight through. That was
+the design and it had nothing under it — for the first second of every share, after
+every re-seat, for as long as a wide scan takes, and for good on any machine where the
+lock never comes, the far end's voice went back to them at full level. Every failure of
+the canceller was the fault it exists to prevent.
+
+`aec/duck.rs` stands behind it. While there is **no lock** and the far end has been
+audible recently enough for its echo to be in the capture (the search range once the
+reader is seated; three and a half seconds before that), the share's audio is sent
+**20 dB down**, ramped within a frame on the way down and over a fifth of a second on
+the way back. Normally that is the first second of a share and nobody notices. Where
+the lock never arrives, the share's sound drops whenever the other person speaks — a
+degraded share, logged as such:
+
+```text
+[media] share-audio echo: no lock while the far end was audible — the share's sound was
+sent 20 dB down for 840 ms rather than send their voice back to them
+```
+
+One case is exempt, because there the lock *rightly* never comes: on Windows the share
+captures the default output (WASAPI loopback), whichever device the call was told to
+play into. If those are two devices, the far end's voice is not in the capture at all —
+there is no echo to guard against, and a floor that waits for the canceller would turn
+the share down every time they speak, for the whole share. So when the call's playout
+device is not the one being captured, nothing is turned down, and the log says why
+(`the call is playing into a different device from the one the share captures`). On
+Linux the capture is the monitor of the very sink the playout is attached to, so the
+two are the same device by construction.
+
+What it does not cover: a lock that holds but removes only part of the echo, because
+something between the mixer and the capture changed the samples (a 44.1 kHz endpoint,
+an equaliser, virtual surround, loudness equalisation — measured at 3 to 26 dB of
+removal instead of 80). That is a quieter echo, not a full-level one.
+
+## The microphone's canceller
+
+Until this was added the desktop microphone had **no echo cancellation at all**. The
+audio module's docs said the platform stacks "carry the AEC when speakers are used";
+nothing this code opens does. A cpal input stream is a plain capture on WASAPI, ALSA and
+PipeWire alike. Anyone on loudspeakers, on open-backed headphones, or with a headset
+loud enough for its own microphone to hear, sent the far end's voice straight back to
+them — "I hear myself when I talk" — and from the offending end it is inaudible.
+
+`audio/echo.rs` runs WebRTC's AEC3 (through `sonora`, a pure-Rust port) in the capture
+callback, ahead of RNNoise, on the same 10 ms blocks. Measured through the module
+against a simulated room: 25+ dB removed across 40–350 ms of delay within a few seconds,
+with someone talking over the echo coming through within 3 dB of where they went in.
+Cost is about 0.07 ms per 10 ms block.
+
+Things worth knowing before touching it:
+
+- **It reads the same reference** the share canceller does, but not in lockstep. The
+  mixer publishes 20 ms at a time when the sound card asks; the microphone delivers on
+  its own period; they cannot be made to agree. So before each 10 ms of microphone,
+  everything published since the last one is handed over as render — which is how
+  WebRTC's own capture thread starts every call. No alignment is computed here.
+- **The delay is AEC3's to find, out to about 0.9 s.** As shipped it looks about 480 ms
+  back (five matched filters) and past that it does not degrade, it stops: 62 dB removed
+  at 470 ms, 1 dB at 500. `far_reaching()` gives it ten — working at 900 ms, not at
+  1000 — for 15 µs more per block. Most desktop paths are 60–150 ms; the ones that are
+  not are televisions, soundbars and Bluetooth speakers.
+- **A stalled capture skips, it does not replay.** More than 250 ms of unread reference
+  is dropped down to the newest 250 ms.
+- **It can be switched off** (call settings → Echo cancellation, persisted, default on)
+  for a headset that sounds wrong with it. Off is a true bypass.
+- **It reports.** Every 5 s under `--debug`:
+  `mic echo cancellation: on — echo path 85 ms after playout, removing 31.2 dB`. AEC3
+  always reports *a* delay — 0 when it has found none — so "0 ms, removing nothing" is
+  reported as what it is: `no echo path found: either none reaches the microphone (a
+  headset), or it arrives more than ~0.9 s after playout`.
+- **Lost capture costs about a second of echo each time.** A burst delivered late is
+  harmless; 20 ms of capture that never arrives leaves the canceller a block out of
+  step until it re-converges. Nothing here makes those rare yet (the callbacks run at
+  normal priority) — if "echo comes and goes under load" is ever reported, look there.
+- **Only what the mixer plays is cancelled.** Ringback, the notification ping, a voice
+  message played from the chat during a call, another application: none are in the
+  reference, and none are removed from the microphone.
+- **The ring is wiped when the call's playout stream ends** (`aec::Claim`): it holds
+  the last five seconds of what the far end said, decrypted, and is process-wide.
+- **Debug builds optimise it** (`[profile.dev.package.sonora*]`): unoptimised it costs
+  more than the block it is processing.
+- **Known gap: two call sessions at once.** The reference ring has one publisher, the
+  newest playout stream ("One publisher" below). A group call is one session and is
+  covered whole. A 1:1 call running alongside a group call, or a reconnect overlapping
+  the session it replaces, plays the older session through a stream that is not
+  publishing — so for as long as both are live, the older one's far end is not in the
+  reference and is not cancelled.
+
+Android is untouched: its capture is a `VOICE_COMMUNICATION` recorder with the
+platform's hardware canceller behind it.
 
 ## Measuring it yourself
 

@@ -65,7 +65,13 @@ pub(crate) fn room_tag(call_id: &str) -> String {
 pub const MAX_FRAME_BYTES: usize = 1 + 8 + 16 * 1024 + 16;
 /// Media protocol level advertised in the `joined` message. Clients enable video-size
 /// frames only when the relay says `media >= 2` (an old relay would close on them).
-pub const MEDIA_LEVEL: u8 = 2;
+///
+/// `3`: reliable groups reach every member in the order their sender sent them (see
+/// `quic::QuicMemberTx::send_cells_stream`). A client told so may send one frame as
+/// several small groups — which lets its peer see, and acknowledge, a large frame
+/// arriving piece by piece instead of all at once at the end. A relay that says `2`
+/// makes no such promise about order, and has to be sent each frame as one group.
+pub const MEDIA_LEVEL: u8 = 3;
 /// Sustained per-member byte-rate budget (token bucket): 1 MiB/s comfortably covers
 /// voice + camera + screen + screen audio (~0.5 MiB/s once cell padding is counted,
 /// with the screen encoder at its 3 Mb/s ceiling) while capping bulk abuse.
@@ -98,19 +104,58 @@ pub enum MemberTx {
     Quic(crate::quic::QuicMemberTx),
 }
 
+/// Most that may wait to be written toward one member, bytes.
+///
+/// Forwarding is a queue per member, and a queue with no bound is whatever its slowest
+/// reader makes it: a member that stops reading — a dead link, or a client written to do
+/// exactly that — had everything its peer sent held for it in this process's memory for
+/// as long as the room lived, at up to the peer's whole byte budget every second. Eight
+/// megabytes is a minute of the most a call legitimately sends and many seconds beyond
+/// any backlog a live receiver would still want; past it, what arrives for that member
+/// is dropped. (Its sender is told nothing: this is a room for two, and the member who
+/// cannot keep up finds out from the gaps.)
+pub const FORWARD_QUEUE_MAX: usize = 8 * 1024 * 1024;
+
 /// One anonymous room member, over either transport.
 #[derive(Clone)]
 pub struct Member {
     pub id: u64,
     pub tx: MemberTx,
+    /// Bytes queued toward this member and not yet written. Added to here, subtracted
+    /// by whichever task does the writing.
+    queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Member {
     pub fn new(tx: MemberTx) -> Member {
+        Member::with_queue(tx, Default::default())
+    }
+
+    /// As [`Member::new`], sharing the queue counter with the task that drains it.
+    pub fn with_queue(
+        tx: MemberTx,
+        queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Member {
         Member {
             id: NEXT_MEMBER_ID.fetch_add(1, Ordering::Relaxed),
             tx,
+            queued,
         }
+    }
+
+    /// The counter of bytes queued toward this member, for the task that writes them.
+    pub fn queue(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.queued.clone()
+    }
+
+    /// Account for `bytes` about to be queued; `false` if the member is too far behind
+    /// to be given any more (see [`FORWARD_QUEUE_MAX`]).
+    fn admit(&self, bytes: usize) -> bool {
+        if self.queued.load(Ordering::Relaxed) + bytes > FORWARD_QUEUE_MAX {
+            return false;
+        }
+        self.queued.fetch_add(bytes, Ordering::Relaxed);
+        true
     }
 
     fn closed(&self) -> bool {
@@ -137,13 +182,18 @@ impl Member {
     pub fn forward_frame(&self, frame: Vec<u8>) {
         match &self.tx {
             MemberTx::Ws(tx) => {
-                let _ = tx.send(Message::Binary(frame.into()));
+                if self.admit(frame.len()) {
+                    let _ = tx.send(Message::Binary(frame.into()));
+                }
             }
             MemberTx::Quic(q) => {
                 if lossy_ok(&frame) {
-                    q.send_datagram(frame);
+                    q.send_datagram(frame); // never queued here: sent or dropped
                 } else {
-                    q.send_cells_stream(crate::quic::frame_cells(&[frame]));
+                    let framed = crate::quic::frame_cells(&[frame]);
+                    if self.admit(framed.len()) {
+                        q.send_cells_stream(framed);
+                    }
                 }
             }
         }
@@ -155,11 +205,19 @@ impl Member {
     pub fn forward_cells(&self, cells: Vec<Vec<u8>>) {
         match &self.tx {
             MemberTx::Ws(tx) => {
-                for cell in cells {
-                    let _ = tx.send(Message::Binary(cell.into()));
+                // All of a group or none of it: half a frame is no use to anyone.
+                if self.admit(cells.iter().map(Vec::len).sum()) {
+                    for cell in cells {
+                        let _ = tx.send(Message::Binary(cell.into()));
+                    }
                 }
             }
-            MemberTx::Quic(q) => q.send_cells_stream(crate::quic::frame_cells(&cells)),
+            MemberTx::Quic(q) => {
+                let framed = crate::quic::frame_cells(&cells);
+                if self.admit(framed.len()) {
+                    q.send_cells_stream(framed);
+                }
+            }
         }
     }
 
@@ -429,9 +487,11 @@ pub async fn handle_call_socket(
     }
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = unbounded_channel::<Message>();
+    let member = Member::new(MemberTx::Ws(tx));
+    let queued = member.queue();
 
     // ── Join ──
-    let Some(my_id) = join_room(&state, &call_id, Member::new(MemberTx::Ws(tx)), &client) else {
+    let Some(my_id) = join_room(&state, &call_id, member, &client) else {
         if call_log_enabled() {
             eprintln!(
                 "[room] {} REFUSED after upgrade: join_room declined — the client believes it \
@@ -450,7 +510,15 @@ pub async fn handle_call_socket(
             tokio::select! {
                 frame = rx.recv() => match frame {
                     Some(frame) => {
-                        if sink.send(frame).await.is_err() {
+                        // Media is counted against the member's queue on the way in
+                        // (see `Member::admit`), and off it here on the way out.
+                        let media = match &frame {
+                            Message::Binary(b) => b.len(),
+                            _ => 0,
+                        };
+                        let sent = sink.send(frame).await;
+                        queued.fetch_sub(media.min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -495,6 +563,35 @@ pub async fn handle_call_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member that stops reading must not be able to make the relay hold everything
+    /// its peer sends, for as long as the room lives.
+    #[test]
+    fn a_member_that_stops_reading_is_given_only_so_much() {
+        let (tx, mut rx) = unbounded_channel::<Message>();
+        let member = Member::new(MemberTx::Ws(tx));
+        // Twice the bound, in full-size cells, at a member whose writer never runs.
+        let cell = vec![0x02u8; MAX_FRAME_BYTES];
+        for _ in 0..(2 * FORWARD_QUEUE_MAX / cell.len()) {
+            member.forward_frame(cell.clone());
+        }
+        let mut held = 0usize;
+        while let Ok(Message::Binary(b)) = rx.try_recv() {
+            held += b.len();
+        }
+        assert!(
+            held <= FORWARD_QUEUE_MAX,
+            "{held} bytes queued for a stalled member"
+        );
+        assert!(
+            held > FORWARD_QUEUE_MAX - 2 * cell.len(),
+            "refused far short of the bound"
+        );
+        // Once its writer has caught up, it is served again.
+        member.queue().store(0, Ordering::Relaxed);
+        member.forward_cells(vec![cell.clone(), cell]);
+        assert!(matches!(rx.try_recv(), Ok(Message::Binary(_))));
+    }
 
     #[test]
     fn call_id_validation() {

@@ -116,6 +116,13 @@ pub(super) fn audio_thread(
             if let Some(line) = client_core::call::take_transport_stats() {
                 crate::diag!("[call] {line}");
             }
+            // And what our own video is doing on the way out — the rung the link was
+            // judged to carry, whether anything is queued, how many frames were held
+            // back. A share that "lags" is this machine's uplink, the far machine, or
+            // the display path, and this is the line that says which.
+            for line in client_core::media::take_video_stats() {
+                crate::diag!("[call] {line}");
+            }
             health_base = probe::snapshot();
         }
         std::thread::sleep(std::time::Duration::from_millis(5));

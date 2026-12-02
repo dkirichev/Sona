@@ -3552,7 +3552,7 @@ mod tests {
 
     fn epoch_keypair() -> (SigningKey, String) {
         use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-        let sk = SigningKey::generate(&mut rand::rngs::OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         (
             sk.clone(),
             STANDARD_NO_PAD.encode(sk.verifying_key().as_bytes()),

@@ -53,6 +53,10 @@ tauri-plugin-single-instance = "2"
 nnnoiseless = { version = "0.5", default-features = false }
 # Share-picker previews: one small PNG per screen/window, inlined as a data URL.
 png = "0.17"
+# Acoustic echo cancellation for the microphone (audio::echo): a pure-Rust port of
+# WebRTC's audio processing, used for AEC3 alone. Desktop only — Android's capture is a
+# VOICE_COMMUNICATION recorder with the platform's own canceller behind it.
+sonora = "0.3"
 
 # Screen share, Windows/macOS: Windows Graphics Capture / CoreGraphics.
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
@@ -108,3 +112,18 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_Variant",
 ] }
+
+# The echo canceller is real-time DSP. Unoptimised it costs more than the 10 ms block it
+# is working on, so a debug build of the app would break up its own microphone — and the
+# canceller's tests, which push minutes of audio through it, would take a minute each.
+# Only these crates: everything else in a debug build stays debuggable.
+[profile.dev.package.sonora]
+opt-level = 3
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+[profile.dev.package.sonora-fft]
+opt-level = 3
+[profile.dev.package.sonora-simd]
+opt-level = 3
+[profile.dev.package.sonora-common-audio]
+opt-level = 3

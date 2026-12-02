@@ -690,6 +690,8 @@ pub fn run() {
             call::cmd::call_set_route,
             call::cmd::call_tone,
             call::cmd::call_set_noise_suppression,
+            call::cmd::call_set_echo_cancellation,
+            call::cmd::call_set_adaptive_video,
             call::cmd::call_media_devices,
             call::cmd::call_set_media_device,
             call::cmd::screen_sources,

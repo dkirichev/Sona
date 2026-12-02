@@ -274,6 +274,8 @@ function showCall(mode, username) {
     // Sync persisted prefs into the backend on connect (a fresh process starts with
     // backend defaults, which may not match; routing resets with each audio session).
     invoke('call_set_noise_suppression', { on: nsOn() }).catch(() => {});
+    invoke('call_set_echo_cancellation', { on: ecOn() }).catch(() => {});
+    invoke('call_set_adaptive_video', { on: adaptiveOn() }).catch(() => {});
     // Device pins are re-asserted the same way. Setting one it already holds is a
     // no-op in the backend, so this never rebuilds a healthy stream mid-call.
     applyAudioDevicePrefs();
@@ -474,6 +476,12 @@ $('#call-speaker').onclick = async () => {
 // Noise suppression (desktop: RNNoise; Android: the platform NoiseSuppressor) and
 // share-system-audio. Both persisted across calls and app restarts; on by default.
 const nsOn = () => localStorage.getItem('sona-ns') !== '0';
+// Echo cancellation (desktop microphone; Android's is the platform's and not optional).
+const ecOn = () => localStorage.getItem('sona-ec') !== '0';
+// Adaptive video: outbound camera and screen share follow what the link carries. On by
+// default; off is the old fixed-quality sender, kept as the way out if adapting ever
+// misbehaves on some network.
+const adaptiveOn = () => localStorage.getItem('sona-adaptive') !== '0';
 const shareAudioPref = () => localStorage.getItem('sona-sharesysaudio') !== '0';
 // One writer for the share-system-audio preference, because it is shown in two places
 // (the gear's switch and the share picker's checkbox) and changing either has to move
@@ -489,7 +497,10 @@ $('#call-gear').onclick = async () => {
   const pane = $('#call-settings');
   pane.hidden = !pane.hidden;
   $('#cset-ns').classList.toggle('on', nsOn());
+  $('#cset-ec').classList.toggle('on', ecOn());
+  $('#cset-ec').hidden = $('#cset-ec-hint').hidden = IS_ANDROID;
   $('#cset-shareaudio').classList.toggle('on', shareAudioPref());
+  $('#cset-adaptive').classList.toggle('on', adaptiveOn());
   if (!pane.hidden) {
     // Row only where the platform can capture system audio (e.g. not macOS).
     await refreshScreenAudioAvail();
@@ -528,6 +539,22 @@ $('#cset-ns').onclick = async () => {
     await invoke('call_set_noise_suppression', { on: next });
     localStorage.setItem('sona-ns', next ? '1' : '0');
     $('#cset-ns').classList.toggle('on', next);
+  } catch (e) { toast(say(e), 'err'); }
+};
+$('#cset-ec').onclick = async () => {
+  const next = !ecOn();
+  try {
+    await invoke('call_set_echo_cancellation', { on: next });
+    localStorage.setItem('sona-ec', next ? '1' : '0');
+    $('#cset-ec').classList.toggle('on', next);
+  } catch (e) { toast(say(e), 'err'); }
+};
+$('#cset-adaptive').onclick = async () => {
+  const next = !adaptiveOn();
+  try {
+    await invoke('call_set_adaptive_video', { on: next });
+    localStorage.setItem('sona-adaptive', next ? '1' : '0');
+    $('#cset-adaptive').classList.toggle('on', next);
   } catch (e) { toast(say(e), 'err'); }
 };
 $('#cset-shareaudio').onclick = async () => {

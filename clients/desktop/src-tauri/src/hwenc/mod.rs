@@ -182,6 +182,24 @@ pub(super) fn open_dims(content: video::Content) -> (u32, u32) {
     }
 }
 
+/// The bitrate and frame rate a backend opens a leg at: the top of the ladder, which is
+/// where a share starts. The engine moves it afterwards through
+/// [`video::H264Encode::set_rate`] as the uplink shows what it carries.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(super) fn open_rate(content: video::Content) -> (u32, u32) {
+    let (bitrate, fps) = match content {
+        video::Content::Camera => (video::CAMERA_BITRATE, video::CAMERA_MAX_FPS),
+        video::Content::Screen => (video::SCREEN_BITRATE, video::SCREEN_MAX_FPS),
+    };
+    (bitrate, whole_fps(fps))
+}
+
+/// A frame rate as the whole number hardware encoders are configured with.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+pub(super) fn whole_fps(fps: f32) -> u32 {
+    fps.round().max(1.0) as u32
+}
+
 /// Build a backend encoder for this platform, skipping the first `skip` candidates.
 ///
 /// `Permanent` for a `skip` past the end means "no more to try", which is what ends the

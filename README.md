@@ -78,8 +78,10 @@ requests (strangers knock first), edits, reactions, pins, replies, @mentions,
 forwarding, voice notes, media galleries, GIFs via a privacy proxy, global search.
 **Calls** — voice, video, and screen share (with system audio) over blind relay rooms
 (WebSocket + QUIC); a Signal-style call screen that collapses into a bubble; hardware
-H.264 encoding where the GPU has it and can prove it works; group calls as a mesh the
-relay can't tell from 1:1 calls. A **locked** Android phone still rings, answers and
+H.264 encoding where the GPU has it and can prove it works; video that follows what
+the link can carry — steered by how late the *voice* arrives, so a slow or hiccuping
+connection gets a smaller picture rather than a late one or broken speech; group calls
+as a mesh the relay can't tell from 1:1 calls. A **locked** Android phone still rings, answers and
 declines — through a call-control layer with its own scoped identity, so a device can
 screen a call without ever opening the vault.
 **Multi-device** — Signal-style linking with QR + hardware attestation, KT-published

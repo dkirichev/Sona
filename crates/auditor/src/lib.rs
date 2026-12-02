@@ -197,7 +197,6 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use kt_log::{consistency_to_b64, KtEntry, KtLog};
-    use rand::rngs::OsRng;
 
     /// Same no-pad base64 the rest of the codebase uses on the wire.
     fn b64e(bytes: &[u8]) -> String {
@@ -206,7 +205,7 @@ mod tests {
     }
 
     fn claim(name: &str) -> KtEntry {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&rand::random());
         let vk = b64e(sk.verifying_key().as_bytes());
         KtEntry::new_claim(name.into(), "id".into(), vk, 1, |p| {
             b64e(&sk.sign(p).to_bytes())

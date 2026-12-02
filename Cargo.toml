@@ -38,7 +38,7 @@ vodozemac = "0.11.2"
 # substrate for Key Transparency. We do NOT hand-roll consistency-proof verification.
 ct-merkle = { version = "0.3", features = ["serde"] }
 # Standard, vetted Ed25519 — signs Key Transparency tree heads (server) and entries.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 [profile.release]
 # Security-relevant: keep overflow checks on even in release. A silent wrap in
