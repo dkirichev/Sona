@@ -45,7 +45,11 @@ pub(super) fn audio_thread(
     // arrive off the network it never builds one at all, and sits a hair above empty
     // where every jitter event is a hardware underrun. Handing over the whole cushion at
     // once is what puts 60 ms into the track for it to ride out.
-    let mut jit = Jitter::new();
+    let mut mix = Mixdown::new();
+    // Device time for the shared-audio buffer, and the pacing of frames that carry
+    // shared audio only (see the loop below).
+    let mut last_pass = std::time::Instant::now();
+    let mut credit_ms: i64 = 0;
     // Watchdog: a healthy mic delivers a frame every 20 ms regardless of mute (mute is
     // engine-side). Going quiet means the record died (route change, HAL restart) or
     // never started (permission granted mid-prompt) — re-kick the bridge, whose
@@ -66,32 +70,49 @@ pub(super) fn audio_thread(
         // new one (deeper) instead of resuming a frame at a time into an empty track.
         if crate::android_media::take_playout_underrun() {
             probe::PLAYOUT_UNDERRUN.bump();
-            jit.underran();
+            mix.jit.underran();
         }
-        // A backlog that arrived in one clump after a stall is delay, not audio — the
-        // same trim the desktop mixer does, for the same reason.
-        let (vd, ad) = (play.len(), aux.len());
-        if jit.overrun(vd.max(ad)) > 0 {
-            let keep = jit.keep();
-            probe::PLAYOUT_TRIM.add(play.trim_to(keep) as u64);
-            probe::PLAYOUT_TRIM.add(aux.trim_to(keep) as u64);
-        }
-        probe::publish_jitter(jit.rearm(), jit.allow());
-        // One 20 ms step per queued frame: voice and/or peer screen audio, summed
-        // exactly like the desktop playout callback (stereo aux downmixed — the voice
-        // path is mono end-to-end). Everything is 48 kHz here; no resampling.
-        starving.store(!jit.armed(play.len().max(aux.len())), Ordering::Relaxed);
-        while jit.armed(play.len().max(aux.len())) {
-            let voice = play.pop();
-            let aux_frame = aux.pop();
-            if voice.is_none() && aux_frame.is_none() {
+        let elapsed_ms = last_pass.elapsed().as_millis() as u64;
+        last_pass += std::time::Duration::from_millis(elapsed_ms);
+        // A backlog of voice that arrived in one clump after a stall is delay, not
+        // audio — the same trim the desktop mixer does, for the same reason — and the
+        // shared-audio buffer is told how much device time has gone by. Everything is
+        // 48 kHz here; no resampling.
+        mix.begin(
+            &play,
+            &aux,
+            elapsed_ms * (SAMPLE_RATE as u64 / 1000),
+            0,
+            &starving,
+        );
+        // One 20 ms step per frame handed to the track: voice and/or peer screen audio,
+        // summed exactly like the desktop playout callback (stereo aux downmixed — the
+        // voice path is mono end-to-end).
+        //
+        // Voice sets the pace: every voice frame queued is handed over at once, as it
+        // always was, which is what puts a cushion into the track. Shared audio has a
+        // buffer of its own to keep, so it must *not* be drained the same way — it is
+        // stepped once per frame handed over, and when there is no voice to carry it,
+        // once per 20 ms of real time. That is the same rate either way; the credit
+        // below is what stops a pass from emptying the shared-audio buffer into the
+        // track, where its depth would become latency on the voice.
+        credit_ms = (credit_ms + elapsed_ms as i64).min(40);
+        loop {
+            let voice_due = mix.voice_armed() && play.len() > 0;
+            if !voice_due && credit_ms < 20 {
                 break; // caught up — the track plays out the cushion it is holding
             }
-            jit.released();
+            let Some(step) = mix.step(&play, &aux, &starving, false) else {
+                break;
+            };
+            credit_ms = (credit_ms - 20).max(-200);
+            let (voice, aux_frame) = (step.voice, step.aux);
+            // The listener's level for the shared audio, on that contribution only.
+            let share = client_core::call::gain_factor(share_audio_gain());
             for (i, out) in mixed.iter_mut().enumerate() {
                 let v = voice.map_or(0.0, |f| f[i] as f32);
                 let a = aux_frame.map_or(0.0, |f| (f[2 * i] as f32 + f[2 * i + 1] as f32) / 2.0);
-                *out = (v + a).clamp(-32768.0, 32767.0) as i16;
+                *out = (v + a * share).clamp(-32768.0, 32767.0) as i16;
             }
             crate::android_media::push_playout_frame(&mixed);
         }
@@ -110,6 +131,9 @@ pub(super) fn audio_thread(
             // round of testing.
             probe::mirror_engine();
             crate::diag!("[call] {}", probe::voice_report_since(&health_base));
+            if let Some(line) = probe::share_report_since(&health_base) {
+                crate::diag!("[call] {line}");
+            }
             // The transport's own account, when it keeps one. On QUIC this is what
             // separates "the wire dropped our audio" from "the transport never sent it" —
             // a datagram send that returned Ok has been queued, not transmitted.

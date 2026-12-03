@@ -63,6 +63,7 @@ function closeSharePick() {
   sharePick.sel = null;
   $('#sharepick').hidden = true;
   $('#sp-grid').innerHTML = ''; // drop the preview images; they are megabytes of data URLs
+  if (typeof syncShareApps === 'function') syncShareApps(); // its app list is off screen now
 }
 
 async function openSharePick() {

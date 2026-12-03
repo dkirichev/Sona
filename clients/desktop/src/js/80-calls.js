@@ -276,6 +276,7 @@ function showCall(mode, username) {
     invoke('call_set_noise_suppression', { on: nsOn() }).catch(() => {});
     invoke('call_set_echo_cancellation', { on: ecOn() }).catch(() => {});
     invoke('call_set_adaptive_video', { on: adaptiveOn() }).catch(() => {});
+    invoke('call_set_share_buffer', { ms: shareBufPref() }).catch(() => {});
     // Device pins are re-asserted the same way. Setting one it already holds is a
     // no-op in the backend, so this never rebuilds a healthy stream mid-call.
     applyAudioDevicePrefs();
@@ -353,6 +354,7 @@ function hideCall() {
   // after a hang-up would leave the app looking wedged.
   if (typeof resetCallMenus === 'function') resetCallMenus();
   closeSharePick(); // the call ended while the picker was up
+  if (typeof resetShareApps === 'function') resetShareApps();
   callUi.videoReady = false; callUi.cameraOn = false; callUi.screenOn = false;
   callUi.screenAudioOn = false; callUi.peerCam = false; callUi.peerScr = false;
   $('#call-mute').innerHTML = icon('mic');
@@ -482,6 +484,14 @@ const ecOn = () => localStorage.getItem('sona-ec') !== '0';
 // default; off is the old fixed-quality sender, kept as the way out if adapting ever
 // misbehaves on some network.
 const adaptiveOn = () => localStorage.getItem('sona-adaptive') !== '0';
+// How much of the *peer's* shared sound to hold back before playing it, in ms; 0 is
+// automatic. About this end's connection, so it outlives the call (unlike the share's
+// volume, which is about one share).
+const SHARE_BUF_CHOICES = [0, 150, 500, 1000];
+const shareBufPref = () => {
+  const ms = Number(localStorage.getItem('sona-sharebuf'));
+  return SHARE_BUF_CHOICES.includes(ms) ? ms : 0;
+};
 const shareAudioPref = () => localStorage.getItem('sona-sharesysaudio') !== '0';
 // One writer for the share-system-audio preference, because it is shown in two places
 // (the gear's switch and the share picker's checkbox) and changing either has to move
@@ -491,6 +501,8 @@ function setShareAudioPref(on) {
   $('#cset-shareaudio').classList.toggle('on', on);
   $('#sp-audio').classList.toggle('on', on);
   $('#sp-audio').setAttribute('aria-checked', on ? 'true' : 'false');
+  // The app list is what system audio being off looks like: show or hide it with this.
+  if (typeof syncShareApps === 'function') syncShareApps();
 }
 
 $('#call-gear').onclick = async () => {
@@ -501,6 +513,7 @@ $('#call-gear').onclick = async () => {
   $('#cset-ec').hidden = $('#cset-ec-hint').hidden = IS_ANDROID;
   $('#cset-shareaudio').classList.toggle('on', shareAudioPref());
   $('#cset-adaptive').classList.toggle('on', adaptiveOn());
+  $('#cset-sharebuf').value = String(shareBufPref());
   if (!pane.hidden) {
     // Row only where the platform can capture system audio (e.g. not macOS).
     await refreshScreenAudioAvail();
@@ -528,10 +541,14 @@ $('#call-gear').onclick = async () => {
       + (callUi.videoEncode === 'software' && callUi.videoEncodeWhy
         ? ` — ${callUi.videoEncodeWhy}` : '');
   }
+  if (typeof syncShareApps === 'function') syncShareApps();
 };
 // Tap outside the card closes the modal.
 $('#call-settings').onclick = (e) => {
-  if (e.target === $('#call-settings')) $('#call-settings').hidden = true;
+  if (e.target === $('#call-settings')) {
+    $('#call-settings').hidden = true;
+    if (typeof syncShareApps === 'function') syncShareApps();
+  }
 };
 $('#cset-ns').onclick = async () => {
   const next = !nsOn();
@@ -557,6 +574,18 @@ $('#cset-adaptive').onclick = async () => {
     $('#cset-adaptive').classList.toggle('on', next);
   } catch (e) { toast(say(e), 'err'); }
 };
+$('#cset-sharebuf').onchange = async (e) => {
+  const want = Number(e.target.value);
+  try {
+    // The backend answers with the depth it actually set (it snaps to what it offers).
+    const ms = await invoke('call_set_share_buffer', { ms: want });
+    localStorage.setItem('sona-sharebuf', String(ms));
+    e.target.value = String(ms);
+  } catch (err) {
+    e.target.value = String(shareBufPref());
+    toast(say(err), 'err');
+  }
+};
 $('#cset-shareaudio').onclick = async () => {
   const next = !shareAudioPref();
   setShareAudioPref(next);
@@ -567,6 +596,8 @@ $('#cset-shareaudio').onclick = async () => {
       callUi.screenAudioOn = next;
     } catch (e) { toast(say(e), 'err'); }
   }
+  // Off: from here the share carries the ticked apps instead, starting now.
+  if (!next && typeof pushShareApps === 'function') await pushShareApps();
 };
 
 $('#call-mute').onclick = async () => {
@@ -592,6 +623,7 @@ async function setScreenShare(on, source) {
   try {
     await invoke('call_set_screen', { on, source: source || null });
     callUi.screenOn = on;
+    if (typeof shareAppsUnsent === 'function') shareAppsUnsent();
     callUi.screenAudioOn = false; // backend clears audio with the share
     if (on) {
       $('#self-scr .self-note').hidden = false;
@@ -604,6 +636,9 @@ async function setScreenShare(on, source) {
           await invoke('call_set_screen_audio', { on: true });
           callUi.screenAudioOn = true;
         } catch (e) { toast(say(e), 'err'); }
+      } else if (typeof pushShareApps === 'function') {
+        // System audio off: the apps ticked in the picker, and only those.
+        await pushShareApps();
       }
     }
     setCallButtons();

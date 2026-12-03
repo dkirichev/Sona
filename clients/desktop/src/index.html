@@ -113,6 +113,27 @@
             <span class="cset-switch" aria-hidden="true"></span>
           </button>
           <p class="cset-hint" id="cset-shareaudio-hint">Include this device's sound when sharing your screen.</p>
+          <!-- System audio off: the share carries exactly the apps ticked here, and can
+               be changed while sharing. Painted by 87-shareapps.js, which paints the
+               same list into the share picker. -->
+          <div class="cset-apps" id="cset-apps" hidden>
+            <p class="sa-head">Share sound from</p>
+            <div class="sa-list" id="cset-applist" role="group" aria-label="Apps to share sound from"></div>
+            <p class="cset-hint sa-note" id="cset-apps-note"></p>
+          </div>
+          <!-- The listener's own setting, for the sound of someone else's share: how
+               much is held back before it plays. Not the voice — that keeps its own
+               short buffer whatever this says. -->
+          <label class="cset-field cset-sharebuf">
+            <span>Buffer for shared sound</span>
+            <select id="cset-sharebuf" aria-label="Buffer for shared sound">
+              <option value="0">Automatic</option>
+              <option value="150">Short — about 150 ms</option>
+              <option value="500">Long — about half a second</option>
+              <option value="1000">Longest — about a second</option>
+            </select>
+          </label>
+          <p class="cset-hint">When someone shares sound with you over a poor connection, a longer buffer smooths it out — and plays it that much later. Voices are never delayed.</p>
           <button class="cset-row" id="cset-adaptive" type="button">
             <span>Adaptive video</span>
             <span class="cset-switch" aria-hidden="true"></span>
@@ -230,6 +251,12 @@
                rather than a multi-select. -->
           <div class="sp-grid" id="sp-grid" role="radiogroup" aria-label="What to share"></div>
           <p class="sp-empty" id="sp-empty" hidden></p>
+        </div>
+        <!-- "Stream system audio" unticked: pick the apps to be heard instead. -->
+        <div class="sp-apps" id="sp-apps" hidden>
+          <p class="sa-head">Stream sound from</p>
+          <div class="sa-list" id="sp-applist" role="group" aria-label="Apps to stream sound from"></div>
+          <p class="sa-note" id="sp-apps-note"></p>
         </div>
         <div class="sp-foot">
           <button class="sp-check" id="sp-audio" type="button" role="checkbox" aria-checked="false">
@@ -968,6 +995,7 @@
     <script src="js/83-callmenus.js"></script>
     <script src="js/84-callunlock.js"></script>
     <script src="js/85-callhandled.js"></script>
+    <script src="js/87-shareapps.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

@@ -191,6 +191,35 @@ pub fn call_set_share_muted(muted: bool) {
     crate::audio::SHARE_AUDIO_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How deep the peer's shared audio is buffered before it is played, in milliseconds
+/// (`0` = automatic), and the depths on offer.
+///
+/// The listener's own setting, about their own connection: a deeper buffer rides out a
+/// worse link at the cost of the shared sound arriving that much later. It does not
+/// touch the peer's voice, which keeps its own short buffer whatever this is set to.
+/// Unlike the volume it is not per-call — a bad connection is still bad on the next
+/// call — so the UI persists it and re-applies it when a call connects.
+#[derive(Serialize)]
+pub struct ShareBuffer {
+    pub ms: u32,
+    pub choices: [u32; 4],
+}
+
+#[tauri::command]
+pub fn call_share_buffer() -> ShareBuffer {
+    ShareBuffer {
+        ms: crate::audio::SHARE_BUFFER_MS.load(std::sync::atomic::Ordering::Relaxed),
+        choices: crate::audio::SHARE_BUFFER_CHOICES,
+    }
+}
+
+/// Set the shared-audio buffer depth. Applies to a share already playing at once.
+/// Returns the depth actually set (a value not on offer is moved to the nearest).
+#[tauri::command]
+pub fn call_set_share_buffer(ms: u32) -> u32 {
+    crate::audio::set_share_buffer(ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

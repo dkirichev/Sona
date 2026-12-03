@@ -1,5 +1,11 @@
 //! System-audio ("what the machine is playing") capture for screen shares, and the
 //! echo suppression that keeps the call's own playout out of it.
+//!
+//! This file is the *endpoint* capture: the output device as a whole, which contains
+//! our own playout and therefore needs the canceller. The other way to get a share's
+//! audio — capturing applications one by one, where our playout is simply not among
+//! them — is [`super::appaudio`], and [`SystemAudioSource`] reads from whichever of the
+//! two the share is set to at that moment.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
@@ -140,6 +146,9 @@ pub struct SystemAudioSource {
     rx: Option<Receiver<[i16; SCREEN_AUDIO_SAMPLES]>>,
     last_poll: Arc<Mutex<Instant>>,
     running: Arc<AtomicBool>,
+    /// Per-application captures, for the routes that do not use the endpoint.
+    #[cfg(not(target_os = "android"))]
+    apps: super::appaudio::Reader,
 }
 
 impl SystemAudioSource {
@@ -148,12 +157,22 @@ impl SystemAudioSource {
             rx: None,
             last_poll: Arc::new(Mutex::new(Instant::now())),
             running: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_os = "android"))]
+            apps: super::appaudio::Reader::new(),
         }
     }
 }
 
 impl ScreenAudioSource for SystemAudioSource {
     fn read_frame(&mut self, buf: &mut [i16; SCREEN_AUDIO_SAMPLES]) -> bool {
+        // Chosen applications, or everything-but-us: neither contains our own playout,
+        // so neither goes anywhere near the canceller. Only the route being read is
+        // polled, which is what lets the other one's capture wind down on its own —
+        // switching mid-share stops the old capture a second and a half later.
+        #[cfg(not(target_os = "android"))]
+        if super::appaudio::route() == super::appaudio::Route::Mixed {
+            return self.apps.read(buf);
+        }
         if let Ok(mut t) = self.last_poll.lock() {
             *t = Instant::now();
         }

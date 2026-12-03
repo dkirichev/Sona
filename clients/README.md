@@ -134,6 +134,10 @@ The lines worth knowing:
 | `[media] share-audio echo: locked at N ms, removed X dB (corr …, peak …, reseat aN/bN)` | the echo canceller found the delay and is cancelling |
 | `[media] share-audio echo: NOT LOCKED …` | it did not, and the peer may hear themselves |
 | `[media] audio frames lost in the last 5 s: …` | a frame path is shedding audio |
+| `[media] share-audio: capturing <app> (…)` | sharing chosen apps: this one is now being sent |
+| `[media] share-audio: capturing everything except this app …` | Windows 11 system audio, taken without our own playout in it |
+| `[media] share-audio: … failed (…) — using the output device and the echo canceller instead` | that did not work on this machine; the old path took over |
+| `[call] shared audio 5 s: received N frames, C concealed (L% loss) \| ran dry …, trimmed …, evicted … \| buffered …` | the *peer's* shared audio as it arrived here: loss hidden, and whether its buffer ran dry |
 
 `removed X dB` is reduction of the *whole* captured mix, not ERLE. Most of that mix is the
 audio being shared, which is supposed to survive, so it reads far below the real

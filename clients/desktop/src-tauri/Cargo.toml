@@ -107,11 +107,26 @@ windows-sys = { version = "0.61", features = ["Win32_UI_Shell"] }
 # Hardware H.264 encode via Media Foundation (hwenc::mediafoundation). One code path for
 # NVIDIA/AMD/Intel — MFTEnumEx returns whichever encoder the driver registered. Same
 # major version webview2-com already pulls in, so no second copy of the bindings.
+#
+# The audio features are for sharing applications' sound by process loopback
+# (media_shell::appaudio::windows): capturing one process tree, or everything except
+# ours, straight from the audio engine — no hook, no injection, no extra crate.
 windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
     "Win32_System_Variant",
 ] }
+# `#[implement]` (the COM completion handler process loopback needs) expands to paths
+# rooted at `::windows_core`, so the crate has to be nameable from here. Same version
+# `windows` 0.61 is built on; nothing new is compiled.
+windows-core = "0.61"
 
 # The echo canceller is real-time DSP. Unoptimised it costs more than the 10 ms block it
 # is working on, so a debug build of the app would break up its own microphone — and the

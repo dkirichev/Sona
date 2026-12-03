@@ -884,6 +884,10 @@ textarea { line-height: 1.4; }
   top: calc(env(safe-area-inset-top, 0px) + 62px);
   right: calc(env(safe-area-inset-right, 0px) + 14px);
   width: min(320px, calc(100vw - 28px));
+  /* Taller than a small window now that it lists apps: scroll inside the card rather
+     than run off the bottom of the call, where the last rows could not be reached. */
+  max-height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 76px);
+  overflow-y: auto; overscroll-behavior: contain;
   padding: 14px 16px;
   background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--r);
   box-shadow: var(--shadow);
@@ -906,6 +910,33 @@ textarea { line-height: 1.4; }
 .cset-row.on .cset-switch { background: var(--brand-dim); }
 .cset-row.on .cset-switch::after { transform: translateX(18px); background: var(--brand-2); }
 .cset-hint { color: var(--faint); font-size: 12px; margin: 4px 0 0; }
+/* Apps whose sound a share carries ("sa-": painted into both the call settings and the
+   share picker by 87-shareapps.js). A checklist, not switches: several can be on. */
+.cset-apps { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.sa-head { margin: 0 0 4px; font-size: 12.5px; color: var(--muted); }
+.sa-list { display: flex; flex-direction: column; max-height: 168px; overflow-y: auto; }
+.sa-app {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 2px;
+  border: none; background: none; cursor: pointer; text-align: left;
+  color: var(--text); font-family: inherit; font-size: 13.5px;
+}
+.sa-app .sp-box { margin-top: 1px; }
+.sa-app.on .sp-box { background: var(--brand-2); border-color: var(--brand-2); }
+.sa-app.on .sp-box::after { transform: rotate(45deg) scale(1); }
+.sa-text { min-width: 0; display: flex; flex-direction: column; }
+.sa-name, .sa-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sa-detail { font-size: 11.5px; color: var(--faint); }
+/* Listed but not shareable: shown with the reason rather than left out, so an app that
+   is missing from the list never has to be explained. */
+.sa-app:disabled { cursor: not-allowed; }
+.sa-app:disabled .sa-name, .sa-app:disabled .sp-box { opacity: .45; }
+.sa-note { margin: 4px 0 0; font-size: 12px; color: var(--faint); }
+.sa-note:empty { display: none; }
+.sp-apps { padding: 10px 18px 4px; border-top: 1px solid var(--line); }
+.sp-apps .sa-list { max-height: 112px; }
+/* A lone dropdown among the switches: the same field the device pickers use, with the
+   room a row has above it. */
+.cset-sharebuf { margin: 10px 0 0; }
 /* Device dropdowns — the same pair appears in Settings as .devfield. */
 .cset-devices { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .cset-field { display: block; margin-bottom: 8px; }
@@ -1008,7 +1039,7 @@ textarea { line-height: 1.4; }
 @media (max-width: 640px) {
   .sp-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   .sp-body { padding: 12px 14px; }
-  .sp-head, .sp-tabs, .sp-foot { padding-left: 14px; padding-right: 14px; }
+  .sp-head, .sp-tabs, .sp-foot, .sp-apps { padding-left: 14px; padding-right: 14px; }
 }
 
 /* ── Video calls / screen share ─────────────────────────────────── */

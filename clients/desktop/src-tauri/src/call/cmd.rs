@@ -777,6 +777,9 @@ pub async fn call_set_screen(
         call.toggles
             .screen_audio_on
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        // And nothing stays ticked for the next share to start sending unasked.
+        #[cfg(not(target_os = "android"))]
+        media_shell::appaudio::stopped();
     }
     #[cfg(target_os = "android")]
     {
@@ -787,26 +790,6 @@ pub async fn call_set_screen(
         }
         android_media::set_screen_capture(on);
     }
-    Ok(())
-}
-
-/// Toggle system-audio alongside an active screen share. No-ops (returns an error the
-/// UI shows) when this platform has no loopback/monitor source.
-#[tauri::command]
-pub async fn call_set_screen_audio(
-    state: tauri::State<'_, AppState>,
-    on: bool,
-) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    if on && !media_shell::screen_audio_available() {
-        return Err("system audio capture is not available on this platform".into());
-    }
-    call.toggles
-        .screen_audio_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "android")]
-    android_media::set_screen_audio_capture(on);
     Ok(())
 }
 

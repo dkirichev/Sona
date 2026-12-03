@@ -153,6 +153,11 @@ pub(crate) async fn spawn_call(
     // when the UI gets round to asking. Mute and the shared-audio level are per-call and
     // reset here; the saved levels are not touched.
     crate::call::volume::reset_for_new_call();
+    // Which audio a share carries is chosen per call, and the choice drives this
+    // call's audio-track switch directly: the track is on exactly while there is
+    // something selected to send on it.
+    #[cfg(not(target_os = "android"))]
+    media_shell::appaudio::bind(toggles.screen_audio_on.clone());
     toggles
         .voice_gain
         .store(voice_gain, std::sync::atomic::Ordering::Relaxed);

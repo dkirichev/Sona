@@ -52,6 +52,7 @@ use crate::{ClientError, Result};
 
 pub(crate) mod pad;
 pub(crate) mod playout;
+pub mod sharerx;
 pub(crate) mod stamp;
 pub mod uplink;
 
@@ -1251,7 +1252,8 @@ where
     let mut sa_open = TrackOpen::derive(key_b64, caller, Track::ScreenAudio)?;
     let mut sa_enc = codec::Encoder::audio_stereo_cbr(SAMPLE_RATE, SCREEN_AUDIO_BITRATE)
         .map_err(ClientError::Crypto)?;
-    let mut sa_dec = codec::Decoder::stereo(SAMPLE_RATE).map_err(ClientError::Crypto)?;
+    // Decodes the peer's shared audio and conceals what the network lost on the way.
+    let mut sa_rx = sharerx::ShareAudioRx::new()?;
 
     let sink = Arc::new(std::sync::Mutex::new(sink));
 
@@ -2236,7 +2238,6 @@ where
     let mut capture = [0i16; SAMPLES_PER_FRAME];
     let mut playout = [0i16; SAMPLES_PER_FRAME];
     let mut sa_capture = [0i16; SCREEN_AUDIO_SAMPLES];
-    let mut sa_playout = [0i16; SCREEN_AUDIO_SAMPLES];
     let mut opus_buf = [0u8; crate::call::PADDED_PLAINTEXT];
     let mut peer_here = false;
     let mut connected_sent = false;
@@ -2705,11 +2706,18 @@ where
                             let _ = dec_tx.send(DecodeMsg::Cell(wire));
                         }
                         Some(WireClass::Cell(Track::ScreenAudio)) => {
+                            // The cell's own sequence, read before opening and
+                            // trusted only once it has: the AEAD binds it. A jump in it
+                            // is how many packets the network lost, and `sa_rx` stands
+                            // in for each of them before decoding this one.
+                            let seq = wire
+                                .get(1..9)
+                                .and_then(|b| b.try_into().ok())
+                                .map(u64::from_be_bytes)
+                                .unwrap_or(0);
                             if let Ok(Some(opus_bytes)) = sa_open.open_cell(&wire) {
-                                if sa_dec.decode(&opus_bytes, &mut sa_playout).is_ok() {
-                                    if let Ok(mut s) = sink.lock() {
-                                        s.screen_audio(&sa_playout);
-                                    }
+                                if let Ok(mut s) = sink.lock() {
+                                    sa_rx.accept(seq, &opus_bytes, |pcm| s.screen_audio(pcm));
                                 }
                             }
                         }

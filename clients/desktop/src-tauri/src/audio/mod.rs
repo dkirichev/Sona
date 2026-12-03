@@ -38,9 +38,11 @@
 //!   concealment into the gap instead of a hole.
 //!
 //! Screen-share audio from the peer arrives on a second ("aux") ring as 48 kHz
-//! stereo; the playout callback downmixes and sums it with the voice stream. That
-//! same mix is published to [`crate::aec`] as the reference used to keep our own
-//! playout out of the system audio we share.
+//! stereo; the playout callback downmixes and sums it with the voice stream. It has a
+//! jitter buffer of its own ([`aux`]) — deeper than voice's, adjustable by the
+//! listener, and unable to affect the voice queue in any way. That same mix is
+//! published to [`crate::aec`] as the reference used to keep our own playout out of
+//! the system audio we share.
 //!
 //! Devices: by default the platform's own defaults, which is what most people want and
 //! what mobile has no alternative to. Desktop users can pin a specific microphone and
@@ -57,12 +59,17 @@ pub mod echo;
 // The microphone canceller on real devices: `#[ignore]`d, opt-in, plays noise.
 #[cfg(all(test, target_os = "linux"))]
 mod echo_live_test;
+// The peer's shared audio: its own jitter buffer, and the mixdown that steps it beside
+// voice without letting either see the other.
+mod aux;
 mod jitter;
 pub mod probe;
 mod resample;
 #[cfg(target_os = "windows")]
 mod timer_period;
 
+use aux::Mixdown;
+pub use aux::{set_share_buffer, SHARE_BUFFER_CHOICES, SHARE_BUFFER_MS};
 use jitter::Jitter;
 
 #[cfg(not(target_os = "android"))]
@@ -357,9 +364,9 @@ pub(crate) use build_for_format;
 pub fn start() -> Result<(ShellAudio, AuxSink), String> {
     let cap = FrameRing::new(CAPTURE_RING_FRAMES, &probe::CAP_PUSH, &probe::CAP_DROP);
     let play = FrameRing::new(PLAYOUT_RING_FRAMES, &probe::PLAY_PUSH, &probe::PLAY_DROP);
-    // Same depth as voice: the mixer takes one of each per 20 ms step, so a shallower aux
-    // ring would evict shared audio while the voice it is summed with was still buffered.
-    let aux = FrameRing::new(PLAYOUT_RING_FRAMES, &probe::AUX_PUSH, &probe::AUX_DROP);
+    // Deeper than voice's: shared audio keeps its own depth (up to a second, by the
+    // listener's choice), and the ring has to hold that plus a burst landing on it.
+    let aux = FrameRing::new(aux::AUX_RING_FRAMES, &probe::AUX_PUSH, &probe::AUX_DROP);
     let stop = Arc::new(AtomicBool::new(false));
     // True until the playout side has built its first cushion, which it has not.
     let starving = Arc::new(AtomicBool::new(true));
@@ -489,6 +496,11 @@ fn audio_thread(
             // round of testing.
             probe::mirror_engine();
             crate::diag!("[call] {}", probe::voice_report_since(&health_base));
+            // And the peer's shared audio, when there is any: what arrived, what was
+            // concealed, whether its buffer ran dry.
+            if let Some(line) = probe::share_report_since(&health_base) {
+                crate::diag!("[call] {line}");
+            }
             // The transport's own account, when it keeps one. On QUIC this is what
             // separates "the wire dropped our audio" from "the transport never sent it" —
             // a datagram send that returned Ok has been queued, not transmitted.
@@ -683,9 +695,9 @@ fn build_duplex(
         let mut frame48 = Vec::<f32>::new();
         let mut updev = Vec::<f32>::new();
         let mut rs = Resampler::new();
-        // How deep to hold the queue, and whether it is deep enough to play from yet.
-        // Adaptive: see [`Jitter`].
-        let mut jit = Jitter::new();
+        // How deep to hold each queue, and whether it is deep enough to play from yet:
+        // voice by [`Jitter`], shared audio by its own buffer, stepped together.
+        let mut mix = Mixdown::new();
         // Echo reference (see `crate::aec`): this stream owns the published timeline
         // until a newer one claims it, and wipes it when its callback is dropped.
         let reference = crate::aec::reference();
@@ -701,62 +713,27 @@ fn build_duplex(
                 move |data: &mut [T], _| {
                     let _held = &claim;
                     let needed = data.len() / out_ch;
+                    let asked = needed as f64 * SAMPLE_RATE as f64 / out_rate as f64;
                     probe::PLAYOUT_CB.bump();
-                    probe::PLAYOUT_DEMAND
-                        .add((needed as f64 * SAMPLE_RATE as f64 / out_rate as f64) as u64);
-                    owed += needed as f64 * SAMPLE_RATE as f64 / out_rate as f64;
-                    // The card names its own period, and the cushion has to cover it or
-                    // it is drained on every callback. Recomputed each time rather than
-                    // once: cpal does not promise a constant buffer size, and this is
-                    // three integer ops.
-                    jit.cover_period(
-                        ((needed as u64 * SAMPLE_RATE as u64 / out_rate as u64)
-                            .div_ceil(SAMPLES_PER_FRAME as u64)) as usize,
-                    );
-                    // A burst that arrived all at once after a stall on the far side is
-                    // delay, not audio: shed the front of it rather than carry it for the
-                    // rest of the call. Both rings, because the mixer steps them together.
-                    let (vd, ad) = (play.len(), aux.len());
-                    if jit.overrun(vd.max(ad)) > 0 {
-                        let keep = jit.keep();
-                        if vd > keep {
-                            probe::PLAYOUT_TRIM.add(play.trim_to(keep) as u64);
-                        }
-                        if ad > keep {
-                            probe::PLAYOUT_TRIM.add(aux.trim_to(keep) as u64);
-                        }
-                    }
-                    probe::publish_jitter(jit.rearm(), jit.allow());
-                    let mut armed = jit.armed(vd.max(ad));
-                    // Publish before the mixing loop as well as after it: the engine may
-                    // read this between two callbacks, and a cushion that has just been
-                    // built is playable now, not next callback.
-                    starving.store(!armed, Ordering::Relaxed);
-                    while armed && queue.len() < needed {
+                    probe::PLAYOUT_DEMAND.add(asked as u64);
+                    owed += asked;
+                    // The card names its own period, and each cushion has to cover it
+                    // or it is drained on every callback. Recomputed each time rather
+                    // than once: cpal does not promise a constant buffer size, and
+                    // this is three integer ops.
+                    let period = ((needed as u64 * SAMPLE_RATE as u64 / out_rate as u64)
+                        .div_ceil(SAMPLES_PER_FRAME as u64))
+                        as usize;
+                    mix.begin(&play, &aux, asked as u64, period, &starving);
+                    while queue.len() < needed {
                         // One 20 ms step: voice and/or screen audio, summed at 48 kHz
                         // (stereo aux downmixed — the voice path is mono end-to-end).
-                        let voice = play.pop();
-                        let aux_frame = aux.pop();
-                        if voice.is_none() && aux_frame.is_none() {
-                            probe::PLAYOUT_UNDERRUN.bump();
-                            // Pad the rest of this callback with silence, re-cushion, and
-                            // hold a deeper queue next time — a link that ran dry once
-                            // will do it again at the same depth.
-                            jit.underran();
-                            armed = false;
-                            // The engine's concealer keys off this: while it is set, its
-                            // 20 ms tick synthesises audio into the ring instead of
-                            // leaving the cushion to be rebuilt out of silence.
-                            starving.store(true, Ordering::Relaxed);
+                        // Nothing from either queue: pad the rest of this callback
+                        // with silence.
+                        let Some(step) = mix.step(&play, &aux, &starving, true) else {
                             break;
-                        }
-                        jit.released();
-                        if voice.is_some() {
-                            probe::PLAY_POP.bump();
-                        }
-                        if aux_frame.is_some() {
-                            probe::AUX_POP.bump();
-                        }
+                        };
+                        let (voice, aux_frame) = (step.voice, step.aux);
                         frame48.clear();
                         // The listener's volume for the shared audio, applied to the aux
                         // contribution only — the peer's voice is a separate control and
