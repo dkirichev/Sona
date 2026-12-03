@@ -15,9 +15,11 @@
 //! * screen — X11 `GetImage` via pure-Rust `x11rb` on Linux, through the MIT-SHM
 //!   extension where the server offers it (Wayland needs a PipeWire portal — not
 //!   wired yet, see the README); `xcap` on Windows/macOS
-//! * screen audio — cpal: WASAPI loopback on Windows (input stream on the output
-//!   device), a PulseAudio/PipeWire "monitor" input on Linux when one is exposed;
-//!   absent otherwise and the toggle reports unavailable rather than failing the share
+//! * screen audio — the whole machine via cpal: WASAPI loopback on Windows (input stream
+//!   on the output device), a PulseAudio/PipeWire "monitor" input on Linux when one is
+//!   exposed; absent otherwise and the toggle reports unavailable rather than failing
+//!   the share. Or chosen applications only, captured one by one ([`appaudio`]):
+//!   PulseAudio/PipeWire per-stream taps on Linux, WASAPI process loopback on Windows
 //! * Android — capture comes from Kotlin bridges over JNI (see `android_media`); the
 //!   same sources read frames from the JNI slots instead of spawning threads.
 //!
@@ -37,9 +39,10 @@ use std::time::{Duration, Instant};
 
 use client_core::media::{video, MediaSink, Track, VideoSource, SCREEN_AUDIO_SAMPLES};
 
-// Which sink our playout uses, PulseAudio only (see the module docs).
-#[cfg(target_os = "linux")]
-mod appaudio;
+// Sharing chosen applications' audio rather than the whole machine's, and — on Linux —
+// asking the sound server which sink our own playout uses.
+#[cfg(not(target_os = "android"))]
+pub(crate) mod appaudio;
 mod camera;
 // A local harness for the screen-share echo canceller: real playout, real monitor
 // capture, real suppressor, on whatever machine runs the tests.
@@ -71,6 +74,19 @@ pub(crate) use pixels::{decim_for, packed_to_i420, rotate_i420};
 pub use screen::screen_sources;
 pub use screen::{set_screen_target, ScreenTarget};
 pub use sysaudio::{screen_audio_available, SystemAudioSource};
+
+/// The applications whose audio can be shared on their own. On Android there is no
+/// such thing — a share there is the whole device — and the type exists only so the
+/// command that returns it has one signature everywhere.
+#[cfg(not(target_os = "android"))]
+pub use appaudio::AppList as ShareApps;
+#[cfg(target_os = "android")]
+#[derive(serde::Serialize)]
+pub struct ShareApps {
+    pub supported: bool,
+    pub reason: Option<String>,
+    pub apps: Vec<()>,
+}
 
 /// How long after the last engine poll a capture thread keeps running. Polls arrive
 /// every ~10 ms while a track is on; 1.5 s of silence means the track is off (or the

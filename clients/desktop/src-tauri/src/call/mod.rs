@@ -15,6 +15,7 @@ pub mod identity;
 pub mod reconnect;
 pub mod route;
 pub mod self_signal;
+pub mod share_audio;
 pub mod signal;
 pub mod store;
 pub mod store_locked;

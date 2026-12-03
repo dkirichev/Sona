@@ -63,6 +63,14 @@ pub static PLAY_POP: Counter = Counter::new("play.pop");
 pub static AUX_PUSH: Counter = Counter::new("aux.push");
 pub static AUX_DROP: Counter = Counter::new("aux.drop");
 pub static AUX_POP: Counter = Counter::new("aux.pop");
+/// Times the shared-audio buffer ran dry on a stall (a share that simply stopped is
+/// not counted). Each one is a faded stretch of quiet the listener heard.
+pub static AUX_UNDERRUN: Counter = Counter::new("aux.underrun");
+/// Shared-audio frames decoded from packets that arrived, and frames the engine
+/// synthesised for packets that did not. Mirrored from the engine like the voice
+/// totals; the second over the sum of both is the loss this end saw.
+pub static AUX_DECODED: Counter = Counter::new("aux.decoded");
+pub static AUX_CONCEALED: Counter = Counter::new("aux.concealed");
 
 /// Mic frames the capture callback produced, and those the ring evicted before the
 /// engine read them.
@@ -97,6 +105,16 @@ pub static SYS_RAW_DROP: Counter = Counter::new("sys.raw_drop");
 pub static SYS_OUT: Counter = Counter::new("sys.out");
 pub static SYS_OUT_DROP: Counter = Counter::new("sys.out_drop");
 
+// ── Share capture, chosen applications: capture → feed → mix → engine ───────────────
+
+/// 20 ms frames removed from an application's feed because it had run ahead of the
+/// engine's clock (or nobody was reading it). Occasional is a clock; steady is a stall.
+pub static APP_SKIP: Counter = Counter::new("app.skip");
+/// Times an application's feed ran dry in the middle of the mix. An application that
+/// pauses does this once; one that does it continuously is being read faster than it
+/// is captured.
+pub static APP_DRY: Counter = Counter::new("app.dry");
+
 const ALL: &[&Counter] = &[
     &PLAY_PUSH,
     &PLAY_DROP,
@@ -104,6 +122,9 @@ const ALL: &[&Counter] = &[
     &AUX_PUSH,
     &AUX_DROP,
     &AUX_POP,
+    &AUX_UNDERRUN,
+    &AUX_DECODED,
+    &AUX_CONCEALED,
     &CAP_PUSH,
     &CAP_DROP,
     &PLAYOUT_CB,
@@ -120,6 +141,8 @@ const ALL: &[&Counter] = &[
     &SYS_RAW_DROP,
     &SYS_OUT,
     &SYS_OUT_DROP,
+    &APP_SKIP,
+    &APP_DRY,
 ];
 
 /// Every counter as of now, for [`report_since`] to subtract.
@@ -196,9 +219,73 @@ pub fn mirror_engine() {
         (&WIRE_SENT, &client_core::call::FRAMES_SENT),
         (&WIRE_DECODED, &client_core::call::FRAMES_DECODED),
         (&WIRE_RECOVERED, &client_core::call::FRAMES_RECOVERED),
+        (
+            &AUX_DECODED,
+            &client_core::media::sharerx::SHARE_AUDIO_DECODED,
+        ),
+        (
+            &AUX_CONCEALED,
+            &client_core::media::sharerx::SHARE_AUDIO_CONCEALED,
+        ),
     ] {
         counter.mirror(total.load(Relaxed));
     }
+}
+
+/// The shared-audio buffer as of the last playout pass: frames queued, its re-arm
+/// cushion and its allowance, ten bits each. A gauge, read directly.
+static SHARE_BUFFER: AtomicU64 = AtomicU64::new(0);
+
+/// Publish the shared-audio buffer's state for the report. Called from the audio
+/// callback.
+pub(crate) fn publish_share_buffer(depth: usize, rearm: usize, allow: usize) {
+    let ten = |v: usize| (v.min(1023)) as u64;
+    SHARE_BUFFER.store(
+        ten(depth) | ten(rearm) << 10 | ten(allow) << 20,
+        Ordering::Relaxed,
+    );
+}
+
+/// The peer's shared audio over one five-second window, or `None` when none arrived —
+/// a call with nobody sharing has nothing to say here.
+///
+/// How to read it:
+///
+/// * `received` — frames decoded from packets that arrived; ~250 per 5 s is the whole
+///   stream. `concealed` are frames synthesised for packets that never did: loss on
+///   the wire, hidden. A few percent is an ordinary bad link and should be inaudible.
+/// * `ran dry` — the buffer emptied on a stall. Each is a faded stretch of quiet. With
+///   "Automatic" this should stop after the first few; at a fixed depth it means the
+///   link stalls for longer than the depth chosen.
+/// * `trimmed` — frames removed to bring a backlog back to the allowance (shared with
+///   voice's count). `evicted` — the ring itself overflowed, which it should never do.
+/// * `buffered` — what is queued right now, against the depth playback waits for
+///   (`starts at`) and the depth it will keep (`keeps`).
+pub fn share_report_since(base: &[u64]) -> Option<String> {
+    let (decoded, concealed) = (since(base, &AUX_DECODED), since(base, &AUX_CONCEALED));
+    if decoded + concealed == 0 && since(base, &AUX_PUSH) == 0 {
+        return None;
+    }
+    let buf = SHARE_BUFFER.load(Ordering::Relaxed);
+    let ms = |shift: u32| ((buf >> shift) & 1023) * 20;
+    let choice = crate::audio::SHARE_BUFFER_MS.load(Ordering::Relaxed);
+    Some(format!(
+        "shared audio 5 s: received {decoded} frames, {concealed} concealed ({}% loss) | ran dry {}, trimmed {}, evicted {} | buffered {} ms (starts at {}, keeps {}; {})",
+        (concealed * 100)
+            .checked_div(decoded + concealed)
+            .unwrap_or(0),
+        since(base, &AUX_UNDERRUN),
+        since(base, &PLAYOUT_TRIM),
+        since(base, &AUX_DROP),
+        ms(0),
+        ms(10),
+        ms(20),
+        if choice == 0 {
+            "automatic".to_string()
+        } else {
+            format!("set to {choice} ms")
+        },
+    ))
 }
 
 /// A one-line health report for the **voice** path, or `None` while it is healthy.

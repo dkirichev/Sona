@@ -133,6 +133,103 @@ Four estimator rewrites went into that gap.
 | Widening `MAX_LAG` to 1 s | cost 1.9 dB, gained nothing — the delay was 2 s |
 | Draining the capture queue to 2 frames | threw away 4/5 of the shared audio (far end heard stutter) *and* raced the reference reader ahead, destroying the alignment it was meant to protect. Shipped as 0.1.29; fixed in 0.1.30 |
 
+## Sharing apps instead of the machine
+
+Everything above exists because the *whole output device* is captured, and our own
+playout is in it. The other way to get a share's audio is to never capture our own
+playout in the first place: take applications one by one, upstream of the mix, where this
+process is simply not one of them. `media_shell/appaudio/` does that, and nothing it
+captures goes anywhere near `aec/`.
+
+| "Share system audio" | Platform | What is captured | Canceller |
+|---|---|---|---|
+| on | Linux, Windows 10 | the output device (monitor / endpoint loopback) | `aec/`, as above |
+| on | Windows 11 | **everything except this process** (process loopback, exclude mode) | none needed |
+| off | Linux, Windows 10 2004+ / 11 | exactly the apps ticked in the list | none needed |
+
+The list is in the share picker and in the call settings, and can be changed mid-share.
+An app that exits is unticked. One that cannot be captured stays listed, greyed, with the
+reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old path.
+
+**Linux** is one PulseAudio-protocol record stream per application stream
+(`direct_on_input`) — the mechanism a volume applet draws its per-app meters from — so it
+reaches PipeWire (through `pipewire-pulse`) and real PulseAudio alike, with no new
+dependency. An *app* is a process: a browser with six tabs is one row, and a tab it opens
+a minute later is picked up when the server announces the stream.
+
+**Windows** is WASAPI process loopback (`ActivateAudioInterfaceAsync` on
+`VAD\Process_Loopback`): one process tree, or everything but one. No injection, no
+driver. Documented from build 20348; present and working from 19041, which is the floor
+OBS ships it on. A system capture that stays silent while other apps are audibly playing
+is abandoned for the endpoint loopback — a share with a canceller behind it is a working
+share, a silent one is not.
+
+### The microphone is one re-link away
+
+A capture is a stream like any other, and a session manager's job is to keep streams
+connected to *something*. Measured on PipeWire 1.0.5 / WirePlumber 0.4.17, with a 440 Hz
+app being shared and an 880 Hz tone on the microphone:
+
+- the shared app exits → its capture is re-linked to the **default source** within 20 ms
+  and carries on delivering. The microphone, sent to the far end as "that app's audio".
+- a capture created against a stream index that no longer exists gets the microphone
+  from its first sample.
+
+Both are closed by creating the stream **unmovable** (`no_move`, PulseAudio's
+`DONT_MOVE`): the first is then killed (`RecordStreamKilled`) and the second refused,
+each in a few milliseconds. That must not rest on one flag being honoured by every
+session manager there is, so a capture also checks what the server says it was attached
+to, checks the stream still exists, and treats any `RecordStreamMoved` as fatal —
+discarding what it has not yet handed on. `appaudio/live_test.rs` holds all of it on a
+real server.
+
+Do not "simplify" the flag away, and do not leave the fragment size to the server either:
+that is two seconds on PipeWire, the same default that put the echo outside the
+canceller's search range.
+
+## Shared audio on the way in
+
+The peer's shared audio has its own receive path, and it is not voice's.
+
+```
+datagram ─→ open ─→ ShareAudioRx ─────────→ aux ring ─→ AuxPlayout ─┐
+                     │ gap in the sequence?   (1.6 s)    own depth,  ├─→ mix ─→ SOUND CARD
+                     └ conceal each lost      one frame held back    │
+                       frame, then decode                voice ring ─→ Jitter ─┘
+```
+
+- **Lost packets are concealed in the engine**, in order, before the packet that did
+  arrive is decoded (`client-core/src/media/sharerx.rs`). Shared audio is music-grade
+  CELT, where Opus has no FEC to offer, so concealment is all there is — and without it a
+  lost packet is 20 ms missing *and* a decoder fed the wrong predecessor. At most five in
+  a row; a longer outage is the buffer's business.
+- **Late packets are absorbed by depth** (`audio/aux.rs`). Automatic by default: 100 ms
+  before it starts, an allowance that grows by half on each stall up to one second and
+  comes back down a frame per clean ten seconds. Or the listener's choice — about 150 ms,
+  half a second, a second — in the call settings, persisted, applied to a live share.
+- **Running dry is a fade, never a hole.** One frame is always held back, so the last
+  frame before a dry spell is known to be the last and is faded out; what resumes is faded
+  in. A backlog is removed by cross-fading over it, counted as `playout.trim`.
+- **A share that stops is not a stall.** Dry for more than three seconds means the peer
+  stopped sharing, and teaches the buffer nothing.
+
+**Voice cannot tell any of this exists.** The two queues are stepped on one clock and
+decide separately; before, one `Jitter` was armed by whichever ring was deeper and both
+were trimmed to the same depth. The test that states it:
+`voice_plays_exactly_the_same_with_a_share_buffered_beside_it`.
+
+Same codec, same concealment, same buffer, a simulated link with 5 % loss and stalls of up
+to 300 ms, one minute of a 440 Hz share (`audio/aux_tests.rs`):
+
+| | holes | sharpest corner |
+|---|---|---|
+| before | 165 | 10 495 |
+| after, 500 ms buffer | 0 | 571 |
+| a perfect link, for scale | 0 | 272 |
+
+A receive buffer was enough on that link. If it ever is not, the next lever is on the
+sending side (redundancy on the datagram path), and that has deliberately not been built.
+
 ## Listener-side volume
 
 Three controls, all local — none of it reaches the wire, so the other side never learns
