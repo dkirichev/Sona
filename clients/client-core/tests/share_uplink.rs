@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use client_core::call::{AudioIo, CallTicket, SAMPLES_PER_FRAME};
 use client_core::media::{
-    run_media_call, video, MediaEvent, MediaIo, MediaSink, MediaToggles, NoScreenAudio, NoVideo,
-    Track, VideoSource, SCREEN_AUDIO_SAMPLES,
+    run_media_call, video, CaptureAsk, EncoderFactory, MediaEvent, MediaIo, MediaSink,
+    MediaToggles, NoScreenAudio, NoVideo, Track, VideoSource, SCREEN_AUDIO_SAMPLES,
 };
 use client_core::Client;
 
@@ -123,7 +123,7 @@ type Deliver = Box<dyn FnOnce(Vec<u8>, Instant) + Send>;
 /// One direction of a link: a leaky bucket with no burst credit (an idle link does not
 /// bank capacity for later), then the path's latency.
 struct Pipe {
-    tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Deliver)>,
+    tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, Deliver, Instant)>,
     /// Bytes waiting for the bucket.
     queued: Arc<AtomicUsize>,
     schedule: Schedule,
@@ -142,7 +142,7 @@ fn xorshift(mut x: u32) -> u32 {
 
 impl Pipe {
     fn new(schedule: Schedule, spec: &LinkSpec, epoch: Instant) -> Arc<Pipe> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Deliver)>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Deliver, Instant)>();
         let pipe = Arc::new(Pipe {
             tx,
             queued: Arc::default(),
@@ -159,20 +159,37 @@ impl Pipe {
             let mut wander = (0u64, Instant::now());
             // Latency never lets a later chunk out before an earlier one.
             let mut last_release = Instant::now();
-            while let Some((bytes, deliver)) = rx.recv().await {
+            while let Some((bytes, deliver, arrived)) = rx.recv().await {
+                // The chunk goes into the bucket when it arrived, or when the bucket is
+                // next free if that is later, and is through it when its own bits have
+                // been sent — never at whenever this task happens to wake. (A sleep wakes
+                // on a whole millisecond. Counted from the wake, every chunk shorter than
+                // that lost the rest of one, and the link carried 54–60 % of a nominal 8
+                // Mbit/s, about 9 Mbit/s at most whatever it was set to: `link_capacity`.
+                // Handed on at the wake, chunks the task was late for left together, and
+                // a 6 Mbit/s link was shown to carry 7.8.)
+                let mut taken = arrived;
+                let mut through = None;
                 loop {
                     match rate_at(&p.schedule, p.epoch.elapsed()) {
                         None => break,
-                        Some(0) => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Some(0) => {
+                            // An outage: nothing is banked for after it.
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            taken = Instant::now();
+                            next_free = next_free.max(taken);
+                        }
                         Some(bps) => {
+                            let start = next_free.max(taken);
                             let now = Instant::now();
-                            if next_free > now {
-                                tokio::time::sleep(next_free - now).await;
+                            if start > now {
+                                tokio::time::sleep(start - now).await;
                                 continue; // the rate may have changed while this waited
                             }
                             let cost =
                                 Duration::from_secs_f64(bytes.len() as f64 * 8.0 / bps as f64);
-                            next_free = next_free.max(now) + cost;
+                            next_free = start + cost;
+                            through = Some(next_free);
                             break;
                         }
                     }
@@ -182,8 +199,8 @@ impl Pipe {
                     rng = xorshift(rng);
                     wander = (rng as u64 % (jitter_ms + 1), Instant::now());
                 }
-                let at =
-                    (Instant::now() + Duration::from_millis(delay_ms + wander.0)).max(last_release);
+                let through = through.unwrap_or_else(Instant::now);
+                let at = (through + Duration::from_millis(delay_ms + wander.0)).max(last_release);
                 last_release = at;
                 deliver(bytes, at);
             }
@@ -218,7 +235,7 @@ impl Pipe {
 
     fn push(&self, bytes: Vec<u8>, deliver: Deliver) {
         self.queued.fetch_add(bytes.len(), Ordering::Relaxed);
-        let _ = self.tx.send((bytes, deliver));
+        let _ = self.tx.send((bytes, deliver, Instant::now()));
     }
 }
 
@@ -378,6 +395,14 @@ enum Content {
     Desktop,
     /// The same page, not moving at all.
     Still,
+    /// A moving picture that codes small: the busy picture's waves without its grain, as a
+    /// test pattern or a slow pan is — the encoder sends well under a high rung.
+    Smooth,
+    /// A game's menu, or a paused video: soft shading, a few flat panels, large lettering,
+    /// and nothing moving. Its keyframe is a fraction of a page of text's (a real one,
+    /// from a game: 23 kB at 1920 wide against 139), which is what lets a modest link
+    /// carry it at full size.
+    Menu,
 }
 
 fn mix(mut x: u32) -> u32 {
@@ -412,6 +437,36 @@ fn text_page(w: usize, rows: usize) -> Vec<u8> {
     page
 }
 
+/// A still menu screen (see [`Content::Menu`]).
+fn menu(w: usize, h: usize) -> Vec<u8> {
+    let mut page = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            // Shading across the whole screen, as a game's backdrop has.
+            page[y * w + x] = (40 + (x * 3 + y * 5) * 120 / (3 * w + 5 * h)) as u8;
+        }
+    }
+    // Five buttons down the middle, each a flat panel with a word on it in letters
+    // three times the size of a page's.
+    let (bw, bh) = (w / 4, h / 14);
+    for b in 0..5 {
+        let (x0, y0) = (w * 3 / 8, h / 4 + b * h / 9);
+        for y in y0..y0 + bh {
+            for x in x0..x0 + bw {
+                let (ly, lx) = ((y - y0) / 3, (x - x0) / 3);
+                let (cell, cx) = (lx / 9, lx % 9);
+                let glyph = mix((b * 31 + cell) as u32) % 64;
+                let ink = (4..17).contains(&ly)
+                    && cx < 7
+                    && (2..bw / 27 - 2).contains(&cell)
+                    && mix(glyph * 977 + (cx * 16 + ly - 4) as u32) % 100 < 42;
+                page[y * w + x] = if ink { 230 } else { 70 };
+            }
+        }
+    }
+    page
+}
+
 /// A real page, if one was supplied: `MATRIX_PAGE` names a file of raw 8-bit luma, `w`
 /// pixels wide and at least `rows` tall (a rendered document, a screenshot). The
 /// synthetic page above is deliberately the hard case — every glyph is noise — and a
@@ -421,20 +476,30 @@ fn real_page(w: usize, rows: usize) -> Option<Vec<u8>> {
     (page.len() >= w * rows && page.len() % w == 0).then_some(page)
 }
 
-/// A screen at 20 fps, stamped with its own capture time, decimated to whatever width
-/// the engine asks for (as the real capture sources are).
+/// A screen, stamped with its own capture time, decimated to whatever width the engine
+/// asks for (as the real capture sources are). Painted a frame at a time by
+/// [`StampedScreen::paint_frame`]; [`Captured`] does that on a thread of its own at the
+/// rate the engine asks for, as a real capture does.
 struct StampedScreen {
     epoch: Instant,
-    last: Instant,
     n: u32,
     w: usize,
     h: usize,
     content: Content,
-    want_width: Arc<AtomicU32>,
+    /// What the engine asks of the capture (`CaptureAsk`).
+    ask: Arc<AtomicU32>,
     sine: Vec<i16>,
     rng: u32,
     page: Vec<u8>,
     scroll: usize,
+    /// Milliseconds of the page's life painted so far: what its scrolling and reading
+    /// are timed by, whatever rate it is painted at.
+    shown_ms: u64,
+    /// Hand over a frame only when something changed — and here nothing does, but the
+    /// size it is asked for — as a Windows monitor or an Android projection does.
+    changes_only: bool,
+    /// The size (longer side) of the last frame handed over.
+    sent_width: usize,
 }
 
 impl StampedScreen {
@@ -442,34 +507,91 @@ impl StampedScreen {
         epoch: Instant,
         (w, h): (usize, usize),
         content: Content,
-        want_width: Arc<AtomicU32>,
+        ask: Arc<AtomicU32>,
     ) -> StampedScreen {
         StampedScreen {
             epoch,
-            last: Instant::now() - Duration::from_secs(1),
             n: 0,
             w,
             h,
             content,
-            want_width,
+            ask,
             sine: (0..1024)
                 .map(|i| ((i as f32 / 1024.0 * std::f32::consts::TAU).sin() * 256.0) as i16)
                 .collect(),
             rng: 0x9e37_79b9,
             page: match content {
-                Content::Busy => Vec::new(),
+                Content::Busy | Content::Smooth => Vec::new(),
+                Content::Menu => menu(w, h),
                 _ => real_page(w, h * 4).unwrap_or_else(|| text_page(w, h * 4)),
             },
             scroll: 0,
+            shown_ms: 0,
+            changes_only: false,
+            sent_width: 0,
         }
     }
 
-    fn paint(&mut self) -> Vec<u8> {
+    /// The size asked for — the longer side, as the capture sources bound it — within the
+    /// source's own.
+    fn asked_size(&self) -> usize {
+        let long = self.w.max(self.h);
+        match CaptureAsk::unpack(self.ask.load(Ordering::Relaxed)).width as usize {
+            0 => long,
+            asked => asked.min(long) & !1,
+        }
+    }
+
+    /// The next frame, standing for `step_ms` of the screen's life — or nothing, from a
+    /// capture of changes asked for the size it last handed over.
+    fn paint_frame(&mut self, step_ms: u64) -> Option<video::Frame> {
+        let asked = self.asked_size();
+        if self.changes_only && asked == self.sent_width {
+            return None;
+        }
+        self.sent_width = asked;
+        self.n += 1;
+        self.shown_ms += step_ms;
+        let luma = self.paint(step_ms);
+        let (w, h) = (self.w, self.h);
+        // Decimate to the size the engine asked for, by averaging — what a capture
+        // source does, and what keeps a small picture from being all aliasing.
+        let (tw, th) = if h > w {
+            ((w * asked / h) & !1, asked)
+        } else {
+            (asked, (h * asked / w) & !1)
+        };
+        let mut i420 = vec![128u8; tw * th * 3 / 2];
+        if (tw, th) == (w, h) {
+            i420[..w * h].copy_from_slice(&luma);
+        } else {
+            for y in 0..th {
+                let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
+                for x in 0..tw {
+                    let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
+                    let mut sum = 0u32;
+                    for sy in y0..y1 {
+                        for sx in x0..x1 {
+                            sum += luma[sy * w + sx] as u32;
+                        }
+                    }
+                    i420[y * tw + x] = (sum / ((y1 - y0) * (x1 - x0)) as u32) as u8;
+                }
+            }
+        }
+        Some(video::Frame {
+            width: tw,
+            height: th,
+            i420,
+        })
+    }
+
+    fn paint(&mut self, step_ms: u64) -> Vec<u8> {
         let (w, h) = (self.w, self.h);
         let t = self.n as usize;
         let mut luma = vec![128u8; w * h];
         match self.content {
-            Content::Busy => {
+            Content::Busy | Content::Smooth => {
                 let sin = |phase: usize| self.sine[phase & 1023] as i32;
                 for y in 0..h {
                     let row = sin(y * 9 + t * 23);
@@ -482,7 +604,12 @@ impl StampedScreen {
                     }
                 }
                 // Fine grain over a third of the picture, new every frame.
-                for y in (h / 3..2 * h / 3).step_by(2) {
+                let grain_rows = if self.content == Content::Busy {
+                    h / 3..2 * h / 3
+                } else {
+                    0..0
+                };
+                for y in grain_rows.step_by(2) {
                     for x in (0..w).step_by(2) {
                         self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                         let grain = ((self.rng >> 27) as i32) - 16;
@@ -493,10 +620,12 @@ impl StampedScreen {
                     }
                 }
             }
+            Content::Menu => luma.copy_from_slice(&self.page),
             Content::Desktop | Content::Still => {
-                // Three seconds scrolling, three reading.
-                if self.content == Content::Desktop && (t / 60).is_multiple_of(2) {
-                    self.scroll = (self.scroll + 8) % (h * 3);
+                // Three seconds scrolling, three reading: eight lines of pixels every
+                // twentieth of a second, however often it is painted.
+                if self.content == Content::Desktop && (self.shown_ms / 3000).is_multiple_of(2) {
+                    self.scroll = (self.scroll + (8 * step_ms / 50) as usize) % (h * 3);
                 }
                 // A sidebar that never moves, and a document that does.
                 let split = w / 5;
@@ -524,42 +653,66 @@ impl StampedScreen {
     }
 }
 
-impl VideoSource for StampedScreen {
-    fn frame(&mut self) -> Option<video::Frame> {
-        if self.last.elapsed() < Duration::from_millis(50) {
-            return None;
-        }
-        self.last = Instant::now();
-        self.n += 1;
-        let luma = self.paint();
-        let (w, h) = (self.w, self.h);
-        // Decimate to the width the engine asked for, by averaging — what a capture
-        // source does, and what keeps a small picture from being all aliasing.
-        let tw = (self.want_width.load(Ordering::Relaxed) as usize).min(w) & !1;
-        let th = (h * tw / w) & !1;
-        let mut i420 = vec![128u8; tw * th * 3 / 2];
-        if tw == w {
-            i420[..w * h].copy_from_slice(&luma);
-        } else {
-            for y in 0..th {
-                let (y0, y1) = (y * h / th, ((y + 1) * h / th).max(y * h / th + 1));
-                for x in 0..tw {
-                    let (x0, x1) = (x * w / tw, ((x + 1) * w / tw).max(x * w / tw + 1));
-                    let mut sum = 0u32;
-                    for sy in y0..y1 {
-                        for sx in x0..x1 {
-                            sum += luma[sy * w + sx] as u32;
-                        }
+/// A [`StampedScreen`] painted on a thread of its own, at the rate the engine asks for
+/// (20 a second until it says), into a mailbox the engine takes the newest frame from —
+/// as the real captures do (`media_shell::SlotShared`).
+///
+/// It used to be painted on the engine's own task, inside its tick, before the encode:
+/// 6 ms a frame at 1920 wide and 19 at 1440 (the scaling here is a plain loop, not the
+/// shell's), and gated at fifty milliseconds from one handover to the next, which the
+/// engine's ten-millisecond look made sixty. The frame rates the gates measured were
+/// this source's as much as the engine's.
+struct Captured {
+    mailbox: Arc<Mutex<Option<video::Frame>>>,
+    /// The last frame painted, kept for comparing with what the far end shows.
+    painted: Arc<Mutex<Option<video::Frame>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Captured {
+    fn start(mut screen: StampedScreen) -> Captured {
+        let mailbox: Arc<Mutex<Option<video::Frame>>> = Arc::default();
+        let painted: Arc<Mutex<Option<video::Frame>>> = Arc::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (mailbox, painted, stop) = (mailbox.clone(), painted.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let began = Instant::now();
+                    let every = match CaptureAsk::unpack(screen.ask.load(Ordering::Relaxed)).fps {
+                        0 => Duration::from_millis(50),
+                        fps => Duration::from_secs_f64(1.0 / f64::from(fps)),
+                    };
+                    if let Some(frame) = screen.paint_frame(every.as_millis() as u64) {
+                        *painted.lock().unwrap() = Some(frame.clone());
+                        *mailbox.lock().unwrap() = Some(frame);
                     }
-                    i420[y * tw + x] = (sum / ((y1 - y0) * (x1 - x0)) as u32) as u8;
+                    std::thread::sleep(every.saturating_sub(began.elapsed()));
                 }
-            }
+            })
+        };
+        Captured {
+            mailbox,
+            painted,
+            stop,
+            thread: Some(thread),
         }
-        Some(video::Frame {
-            width: tw,
-            height: th,
-            i420,
-        })
+    }
+}
+
+impl VideoSource for Captured {
+    fn frame(&mut self) -> Option<video::Frame> {
+        self.mailbox.lock().unwrap().take()
+    }
+}
+
+impl Drop for Captured {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -584,12 +737,17 @@ fn read_stamp(frame: &video::Frame) -> u32 {
     ms
 }
 
-/// Records, for every screen frame shown, when it arrived and how old it was.
+/// Records, for every screen frame shown, when it arrived, how old it was, and how large
+/// (its longer side: its width, for a landscape screen).
 #[derive(Clone)]
 struct AgeSink {
     epoch: Instant,
     /// `(arrival ms since epoch, age ms)`.
     ages: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// `(arrival ms since epoch, longer side)`.
+    widths: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// The last frame shown.
+    last: Arc<Mutex<Option<video::Frame>>>,
 }
 
 impl MediaSink for AgeSink {
@@ -598,11 +756,16 @@ impl MediaSink for AgeSink {
             return;
         }
         let now = self.epoch.elapsed().as_millis() as u32;
+        self.widths
+            .lock()
+            .unwrap()
+            .push((now, frame.width.max(frame.height) as u32));
         let stamp = read_stamp(&frame);
         // A stamp from the future is a misread square, not a fast network.
         if stamp <= now {
             self.ages.lock().unwrap().push((now, now - stamp));
         }
+        *self.last.lock().unwrap() = Some(frame);
     }
     fn video_off(&mut self, _t: Track) {}
     fn screen_audio(&mut self, _p: &[i16; SCREEN_AUDIO_SAMPLES]) {}
@@ -702,6 +865,13 @@ struct Scenario {
     watcher_adaptive: Vec<(u64, bool)>,
     /// Print the engine's own account, second by second.
     verbose: bool,
+    /// The screen hands over a frame only when it changes (see `StampedScreen`).
+    changes_only: bool,
+    /// A camera too: a moving 640×480 picture, thirty frames a second.
+    camera: bool,
+    /// The screen's encoder restarts to change its rate, as the hardware ones do — and
+    /// so is run at the controller's bands, and opens again with a keyframe each time.
+    coarse: bool,
 }
 
 impl Scenario {
@@ -719,6 +889,9 @@ impl Scenario {
             sharer_adaptive: Vec::new(),
             watcher_adaptive: Vec::new(),
             verbose: true,
+            changes_only: false,
+            camera: false,
+            coarse: false,
         }
     }
 }
@@ -728,6 +901,37 @@ struct Outcome {
     ages: Vec<(u32, u32)>,
     /// `(when heard ms, how late ms)` for each voice click.
     clicks: Vec<(u32, u32)>,
+    /// `(arrival ms, longer side)` for every screen frame the far end showed.
+    widths: Vec<(u32, u32)>,
+    /// Every frame each encoder made, camera then screen: `(ms, bytes)`.
+    made: Frames,
+    /// The engine's own account, second by second: `(ms, line)`. (A process-wide record:
+    /// only of this call when the tests run one at a time.)
+    accounts: Vec<(u32, String)>,
+    /// How close the last frame the far end showed is to the last one painted, dB of
+    /// luma below the stamp; `None` if they are not the same size or nothing was shown.
+    last_psnr: Option<f64>,
+}
+
+/// Luma PSNR of `shown` against `painted`, below the stamp (which changes every frame by
+/// design); `None` unless they are the same size.
+fn psnr(painted: &video::Frame, shown: &video::Frame) -> Option<f64> {
+    let (w, h) = (painted.width, painted.height);
+    if (shown.width, shown.height) != (w, h) {
+        return None;
+    }
+    let top = w / STAMP_BITS + 2;
+    let mut se = 0f64;
+    for i in top * w..w * h {
+        let d = painted.i420[i] as f64 - shown.i420[i] as f64;
+        se += d * d;
+    }
+    let mse = se / ((h - top) * w) as f64;
+    Some(if mse <= 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    })
 }
 
 /// What the far end saw of the share between two moments of the run.
@@ -742,6 +946,17 @@ struct Window {
 }
 
 impl Outcome {
+    /// What the sharer's encoder for `slot` (0 camera, 1 screen) made between two moments:
+    /// frames a second and kbit a second.
+    fn made(&self, slot: usize, from_ms: u32, to_ms: u32) -> (f64, f64) {
+        let (frames, bytes) = self.made[slot]
+            .iter()
+            .filter(|(at, _)| (from_ms..to_ms).contains(at))
+            .fold((0usize, 0usize), |(n, b), (_, len)| (n + 1, b + len));
+        let secs = (to_ms - from_ms) as f64 / 1000.0;
+        (frames as f64 / secs, bytes as f64 * 8.0 / 1000.0 / secs)
+    }
+
     fn window(&self, from_ms: u32, to_ms: u32) -> Window {
         let inside: Vec<(u32, u32)> = self
             .ages
@@ -841,6 +1056,8 @@ async fn run(sc: &Scenario) -> Outcome {
     let sink = AgeSink {
         epoch,
         ages: Arc::default(),
+        widths: Arc::default(),
+        last: Arc::default(),
     };
     let listener = ClickListener {
         epoch,
@@ -862,7 +1079,22 @@ async fn run(sc: &Scenario) -> Outcome {
 
     let a_key = ticket.key_b64.clone();
     let a_tg = a_toggles.clone();
-    let screen = StampedScreen::new(epoch, sc.size, sc.content, a_toggles.screen_width.clone());
+    let mut screen = StampedScreen::new(epoch, sc.size, sc.content, a_toggles.screen_width.clone());
+    screen.changes_only = sc.changes_only;
+    let screen = Captured::start(screen);
+    let painted = screen.painted.clone();
+    let camera = Camera(sc.camera.then(|| {
+        let ask = Arc::new(AtomicU32::new(
+            CaptureAsk {
+                width: 640,
+                fps: 30,
+            }
+            .pack(),
+        ));
+        Captured::start(StampedScreen::new(epoch, (640, 480), Content::Busy, ask))
+    }));
+    let made = Made::default();
+    let encoders = made.factory(epoch, sc.coarse);
     let a_task = tokio::spawn(async move {
         run_media_call(
             a_media,
@@ -871,10 +1103,10 @@ async fn run(sc: &Scenario) -> Outcome {
             Arc::new(AtomicBool::new(true)),
             MediaIo {
                 audio: Clicker { epoch, clicked: 0 },
-                camera: NoVideo,
+                camera,
                 screen,
                 screen_audio: NoScreenAudio,
-                encoders: None,
+                encoders: Some(encoders),
                 sink: NullSink,
             },
             a_stop_rx,
@@ -908,6 +1140,7 @@ async fn run(sc: &Scenario) -> Outcome {
     });
 
     let end = epoch + Duration::from_secs(sc.secs);
+    let mut accounts = Vec::new();
     let share_at = epoch + Duration::from_millis(sc.share_at_ms);
     let mut sharing = false;
     let mut switches = [
@@ -929,13 +1162,16 @@ async fn run(sc: &Scenario) -> Outcome {
         if !sharing && Instant::now() >= share_at {
             sharing = true;
             a_toggles.screen_on.store(true, Ordering::Relaxed);
+            a_toggles.camera_on.store(sc.camera, Ordering::Relaxed);
         }
         // The engine's own account. Not asserted on — the assertions are about what the
         // far end saw — but it is what makes a failure readable.
         for line in client_core::media::take_video_stats() {
+            let at = epoch.elapsed().as_millis() as u32;
             if sc.verbose {
-                eprintln!("  [{:>5} ms] {line}", epoch.elapsed().as_millis());
+                eprintln!("  [{at:>5} ms] {line}");
             }
+            accounts.push((at, line));
         }
     }
     let _ = a_stop_tx.send(true);
@@ -945,7 +1181,94 @@ async fn run(sc: &Scenario) -> Outcome {
 
     let ages = sink.ages.lock().unwrap().clone();
     let clicks = listener.heard.lock().unwrap().clone();
-    Outcome { ages, clicks }
+    let widths = sink.widths.lock().unwrap().clone();
+    let last_psnr = match (
+        painted.lock().unwrap().as_ref(),
+        sink.last.lock().unwrap().as_ref(),
+    ) {
+        (Some(painted), Some(shown)) => psnr(painted, shown),
+        _ => None,
+    };
+    let made = made.0.lock().unwrap().clone();
+    Outcome {
+        ages,
+        clicks,
+        widths,
+        made,
+        accounts,
+        last_psnr,
+    }
+}
+
+/// An optional camera, as one type.
+struct Camera(Option<Captured>);
+
+impl VideoSource for Camera {
+    fn frame(&mut self) -> Option<video::Frame> {
+        self.0.as_mut().and_then(|c| c.frame())
+    }
+}
+
+/// Per track (camera, screen): when each frame was made, ms from the start, and its bytes.
+type Frames = [Vec<(u32, usize)>; 2];
+
+/// What the sharer's encoders made, frame by frame: the software encoder, counted.
+#[derive(Clone, Default)]
+struct Made(Arc<Mutex<Frames>>);
+
+impl Made {
+    fn factory(&self, epoch: Instant, coarse: bool) -> EncoderFactory {
+        let made = self.clone();
+        Arc::new(move |content| {
+            let inner = video::Encoder::realtime(content).ok()?;
+            let slot = usize::from(content == video::Content::Screen);
+            Some(Box::new(Counted {
+                inner,
+                content,
+                slot,
+                made: made.clone(),
+                epoch,
+                coarse: coarse && slot == 1,
+            }) as Box<dyn video::H264Encode>)
+        })
+    }
+}
+
+struct Counted {
+    inner: video::Encoder,
+    content: video::Content,
+    slot: usize,
+    made: Made,
+    epoch: Instant,
+    /// Restart to change rate (see [`Scenario::coarse`]).
+    coarse: bool,
+}
+
+impl video::H264Encode for Counted {
+    fn encode(&mut self, frame: &video::Frame) -> Result<Vec<u8>, String> {
+        let out = self.inner.encode(frame)?;
+        if !out.is_empty() {
+            let at = self.epoch.elapsed().as_millis() as u32;
+            self.made.0.lock().unwrap()[self.slot].push((at, out.len()));
+        }
+        Ok(out)
+    }
+    fn force_keyframe(&mut self) {
+        self.inner.force_keyframe();
+    }
+    fn set_rate(&mut self, bitrate: u32, fps: f32) {
+        if self.coarse {
+            // A new encoder at the new rate: its first frame is a keyframe of the whole
+            // picture, as a hardware one's reopen is.
+            if let Ok(fresh) = video::Encoder::realtime(self.content) {
+                self.inner = fresh;
+            }
+        }
+        self.inner.set_rate(bitrate, fps);
+    }
+    fn rate_change_restarts(&self) -> bool {
+        self.coarse
+    }
 }
 
 // ── The report, as tests ────────────────────────────────────────────────────────────
@@ -1040,6 +1363,298 @@ async fn gate_a_share_through_a_fast_uplink_is_not_held_back() {
         steady.p90
     );
 }
+
+/// The rungs at thirty frames a second (`uplink::SCREEN_LADDER`), on a link with room for
+/// them: once a share is past its opening (ten seconds, in which nothing above 3 Mb/s and
+/// twenty frames a second is tried), the far end is shown well over twenty frames a
+/// second of a full-size moving picture, close to real time, with the voice on time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_a_fast_uplink_gets_thirty_frames_a_second() {
+    let (w, h) = fast_size();
+    let out = run(&Scenario {
+        size: (w, h),
+        content: Content::Busy,
+        ..Scenario::new(Via::Quic, Some(LinkSpec::up(50_000_000)), 30)
+    })
+    .await;
+    let opening = out.window(4_000, 10_000);
+    let steady = out.window(18_000, 30_000);
+    let clicks = out.clicks_late(4_000, 30_000);
+    eprintln!(
+        "fast uplink, {w}x{h} moving: {:.1} fps in the opening, {:.1} fps from 18 s (age p90 \
+         {} ms, longest gap {} ms); voice clicks late by {clicks:?} ms",
+        opening.fps, steady.fps, steady.p90, steady.freeze
+    );
+    assert!(
+        steady.fps >= 26.0,
+        "{w}x{h}: {:.1} frames a second at the rungs at thirty",
+        steady.fps
+    );
+    assert!(steady.p90 <= 400, "{w}x{h}: p90 {} ms old", steady.p90);
+    assert!(
+        clicks.len() >= 20 && percentile(&clicks, 0.9) <= 150,
+        "voice late: {clicks:?}"
+    );
+}
+
+/// The picture size for [`gate_a_fast_uplink_gets_thirty_frames_a_second`]:
+/// `FAST_SIZE=WxH`, 1280x720 unless set. (At 1920x1080 this harness's moving picture
+/// costs the software encoder 25–30 ms a frame on a Ryzen 5 3600 with the far end decoding
+/// in the same process: over its budget for thirty a second, so the engine keeps it at the
+/// rungs of twenty, by design — `FAST_SIZE=1920x1080` shows that, and fails this gate.)
+fn fast_size() -> (usize, usize) {
+    std::env::var("FAST_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1280, 720))
+}
+
+/// **A share nobody steers sends what it always sent.** The encoder budgets each frame at
+/// its bitrate over its frame rate, so frames a second are bits a second, and nothing
+/// paces or gates a leg nobody reports on: a frame schedule that sends the rung's true
+/// rate (as a steered leg now does) would pour a quarter more into a link nobody is
+/// measuring. An unsteered leg keeps the schedule it always had (`media.rs`, `pump`).
+/// Held to what `main` (125c3c1, the last release) makes in this same scenario, measured
+/// on the machine the gates are run on: [`MAIN_UNSTEERED`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_an_unsteered_share_sends_what_it_always_did() {
+    let out = run(&Scenario {
+        size: (1280, 720),
+        content: Content::Busy,
+        camera: true,
+        watcher_feedback: false,
+        ..Scenario::new(Via::WebSocket, Some(LinkSpec::up(50_000_000)), 20)
+    })
+    .await;
+    let [camera, screen] = [0, 1].map(|slot| out.made(slot, 8_000, 20_000));
+    eprintln!(
+        "unsteered: screen {:.1} fps, {:.0} kbit/s; camera {:.1} fps, {:.0} kbit/s — main: \
+         {MAIN_UNSTEERED:?}",
+        screen.0, screen.1, camera.0, camera.1
+    );
+    for (name, (fps, kbps), (was_fps, was_kbps)) in [
+        ("screen", screen, MAIN_UNSTEERED[1]),
+        ("camera", camera, MAIN_UNSTEERED[0]),
+    ] {
+        assert!(
+            fps <= was_fps + 1.0 && kbps <= was_kbps * 1.05,
+            "{name}: {fps:.1} fps, {kbps:.0} kbit/s against {was_fps:.1} and {was_kbps:.0} on main"
+        );
+        assert!(
+            fps >= was_fps - 2.0 && kbps >= was_kbps * 0.8,
+            "{name}: {fps:.1} fps, {kbps:.0} kbit/s — less than main ({was_fps:.1}, {was_kbps:.0})"
+        );
+    }
+}
+
+/// What `main` (125c3c1) made in [`gate_an_unsteered_share_sends_what_it_always_did`]'s
+/// scenario, on a Ryzen 5 3600 (camera, screen): frames a second, kbit a second, over the
+/// same twelve seconds. Measured twice: camera 23.2 / 23.0 fps, 469 / 466 kbit/s; screen
+/// 14.8 / 14.8 fps, 2210 / 2210 kbit/s. (`15b77e7`, which gave unsteered legs the steered
+/// schedule: camera 29.8 fps, 594–596 kbit/s; screen 19.9–20.0 fps, 2966–2980 kbit/s.)
+const MAIN_UNSTEERED: [(f64, f64); 2] = [(23.2, 469.0), (14.8, 2210.0)];
+
+/// **A portrait screen is sized like a landscape one.** The capture bounds a screen's
+/// longer side, and the engine reckons a frame's size by it: a portrait 1080×1920 screen
+/// on a modest link starts at 540×960 and earns 1080×1920 as a landscape one earns
+/// 1920×1080 (`gate_a_still_screen_on_a_modest_link_is_shown_at_full_width`), and in
+/// motion on a link too small for it is made smaller (`gate_a_moving_picture_…`).
+/// Reckoned by its width, it read as a source that does not fill what is allowed, and
+/// never grew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_a_portrait_screen_is_sized_like_a_landscape_one() {
+    let still = run(&Scenario {
+        size: (1080, 1920),
+        content: Content::Menu,
+        ..Scenario::new(Via::Quic, Some(LinkSpec::up(600_000)), 45)
+    })
+    .await;
+    let first = still.widths.first().map(|(_, long)| *long);
+    let full_at = still
+        .widths
+        .iter()
+        .find(|(_, long)| *long >= 1920)
+        .map(|(at, _)| *at);
+    let end: Vec<u32> = still
+        .widths
+        .iter()
+        .filter(|(at, _)| *at >= 35_000)
+        .map(|(_, long)| *long)
+        .collect();
+    let moving = run(&Scenario {
+        size: (1080, 1920),
+        content: Content::Busy,
+        ..Scenario::new(Via::Quic, Some(LinkSpec::up(1_200_000)), 40)
+    })
+    .await;
+    let moving_end: Vec<u32> = moving
+        .widths
+        .iter()
+        .filter(|(at, _)| *at >= 30_000)
+        .map(|(_, long)| *long)
+        .collect();
+    eprintln!(
+        "portrait: still menu at 600 kbit/s first {first:?} long, full at {full_at:?} ms, the \
+         last ten seconds {:?}; moving at 1.2 Mbit/s, the last ten seconds {:?}",
+        end.iter().min().zip(end.iter().max()),
+        moving_end.iter().min().zip(moving_end.iter().max())
+    );
+    assert!(
+        first.is_some_and(|long| long < 1920),
+        "did not start small: {first:?}"
+    );
+    assert!(
+        full_at.is_some_and(|at| at <= 30_000),
+        "never grew to full size: first at {full_at:?} ms"
+    );
+    assert!(
+        !end.is_empty() && end.iter().all(|long| *long >= 1920),
+        "not kept at full size: {end:?}"
+    );
+    assert!(
+        !moving_end.is_empty() && moving_end.iter().all(|long| *long < 1920),
+        "moving, kept at full size: {moving_end:?}"
+    );
+}
+
+/// A screen that is not moving is drawn sharp at any bitrate — so on a modest link it is
+/// shown at the full width of its source, once the link has shown it can carry the
+/// keyframe, and not held at the width the rung alone would give it (1280 here). The
+/// voice is held to the bound the slow-uplink gate holds it to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_a_still_screen_on_a_modest_link_is_shown_at_full_width() {
+    let out = run(&Scenario {
+        size: (1920, 1080),
+        content: Content::Menu,
+        ..Scenario::new(Via::Quic, Some(LinkSpec::up(600_000)), 45)
+    })
+    .await;
+    let full_at = out
+        .widths
+        .iter()
+        .find(|(_, width)| *width >= 1920)
+        .map(|(at, _)| *at);
+    let end: Vec<u32> = out
+        .widths
+        .iter()
+        .filter(|(at, _)| *at >= 35_000)
+        .map(|(_, width)| *width)
+        .collect();
+    let clicks = out.clicks_late(4_000, 45_000);
+    eprintln!(
+        "still screen, 600 kbit/s: full width at {full_at:?} ms; widths over the last ten \
+         seconds {:?}; voice clicks late by {clicks:?} ms",
+        end.iter().min().zip(end.iter().max())
+    );
+    assert!(
+        full_at.is_some_and(|at| at <= 30_000),
+        "not at full width within 30 s: first at {full_at:?} ms"
+    );
+    assert!(
+        !end.is_empty() && end.iter().all(|width| *width >= 1920),
+        "not kept at full width: {end:?}"
+    );
+    assert!(
+        clicks.len() >= 30 && percentile(&clicks, 0.9) <= 700,
+        "voice queued behind the climb: clicks arrived {clicks:?} ms late"
+    );
+}
+
+/// Motion at full width needs about twice the top rung's bitrate to be anything but
+/// blocks. On a link whose rung would give it full width — and on a small one — a
+/// moving picture ends up smaller than its source, and stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_a_moving_picture_is_not_kept_at_full_width_on_a_link_too_small_for_it() {
+    for bps in [1_200_000u64, 3_000_000] {
+        let out = run(&Scenario {
+            size: (1920, 1080),
+            content: Content::Busy,
+            ..Scenario::new(Via::Quic, Some(LinkSpec::up(bps)), 40)
+        })
+        .await;
+        let end: Vec<u32> = out
+            .widths
+            .iter()
+            .filter(|(at, _)| *at >= 30_000)
+            .map(|(_, width)| *width)
+            .collect();
+        let steady = out.window(30_000, 40_000);
+        eprintln!(
+            "moving picture, {bps} bit/s: widths over the last ten seconds {:?}, {:.1} fps",
+            end.iter().min().zip(end.iter().max()),
+            steady.fps
+        );
+        assert!(
+            !end.is_empty() && end.iter().all(|width| *width < 1920),
+            "{bps}: kept at full width: {end:?}"
+        );
+        assert!(steady.fps >= 5.0, "{bps}: {:.1} fps", steady.fps);
+    }
+}
+
+/// A capture that hands over a frame only when the screen changes (a Windows monitor,
+/// Android) hands over nothing once it stops — and the frame it last sent, the moment a
+/// page appeared, was coded coarse. A capture that grabs at a steady rate gives the
+/// encoder the same picture again and it is refined to sharp; this one is sent again for
+/// the same — until the encoder's quantiser says it is sharp, and long enough for the
+/// size to be chosen by — and then left alone. On a link that affords it, the picture
+/// gets to full width this way, as a steady capture's would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_a_still_picture_from_a_capture_of_changes_is_sharpened_then_left_alone() {
+    let out = run(&Scenario {
+        size: (1920, 1080),
+        content: Content::Menu,
+        changes_only: true,
+        ..Scenario::new(Via::WebSocket, Some(LinkSpec::up(2_000_000)), 30)
+    })
+    .await;
+    let clicks = out.clicks_late(2_000, 30_000);
+    // Frames shown at each size: the capture hands over one per size it is asked for,
+    // and the engine sends it again until it is sharp.
+    let mut sizes: Vec<(u32, usize)> = Vec::new();
+    for (_, width) in &out.widths {
+        match sizes.last_mut() {
+            Some((w, n)) if w == width => *n += 1,
+            _ => sizes.push((*width, 1)),
+        }
+    }
+    let last = out.widths.last().map(|(at, _)| *at);
+    eprintln!(
+        "a capture of changes: frames shown per size {sizes:?}, the last at {last:?} ms; the \
+         last shown against the last painted {:?} dB; voice clicks late by {clicks:?} ms",
+        out.last_psnr
+    );
+    assert!(
+        sizes.last().is_some_and(|(width, _)| *width >= 1920),
+        "never at full width: {sizes:?}"
+    );
+    // Sharp: a page of text at full width, the floor quantiser reached or nearly.
+    assert!(
+        out.last_psnr.is_some_and(|db| db >= SHARP_DB),
+        "left coarse: {:?} dB against the picture",
+        out.last_psnr
+    );
+    // ... and then left alone: nothing for the last ten seconds.
+    assert!(
+        last.is_some_and(|at| at < 20_000),
+        "sent again without end: the last frame at {last:?} ms, {sizes:?}"
+    );
+    assert!(percentile(&clicks, 0.9) <= 150, "voice late: {clicks:?}");
+}
+
+/// What the far end shows of the still menu at full width against what was painted, luma
+/// below the stamp, once it has been sharpened: 49.3 dB measured (the floor quantiser);
+/// left as the opening keyframe and the frames that paid for it, about 37.
+const SHARP_DB: f64 = 45.0;
 
 /// A link of `bps` that stops for `len` ms every `every` ms, from ten seconds in.
 fn hiccups(bps: u64, len: u64, every: u64, until: u64) -> Schedule {
@@ -1493,6 +2108,140 @@ fn fmt_ms(ms: u32) -> String {
     }
 }
 
+/// How a share climbs to the rungs at thirty through a link that carries them, second by
+/// second from the engine's own account: when it is first at 4.5 and at 6 Mb/s, every
+/// change of rung (with `C` where a ceiling is believed and `H` for a hold), what it sent
+/// at the top, and the voice. `CLIMB_BPS` (8 and 6 Mbit/s unless set), `CLIMB_SECS` (180),
+/// `CLIMB_SIZE` (1280x720: at 1920x1080 the software encoder here cannot take thirty a
+/// second within its budget, and the rungs at thirty stay closed for that alone);
+/// `CLIMB_ONLY=busy-false` (content, restarting encoder) for one case, `CLIMB_VERBOSE`
+/// for the engine's account second by second.
+/// Run one at a time — the account is a process-wide record:
+/// `cargo test --release --test share_uplink -- --ignored --nocapture --test-threads=1 climb_to_thirty`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "an instrument: run in release with --ignored --nocapture --test-threads=1"]
+async fn climb_to_thirty() {
+    let env = |k: &str| std::env::var(k).ok();
+    let links: Vec<u64> = env("CLIMB_BPS")
+        .map(|v| v.split(',').filter_map(|b| b.parse().ok()).collect())
+        .unwrap_or_else(|| vec![8_000_000, 6_000_000]);
+    let secs = env("CLIMB_SECS")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(180);
+    let size = env("CLIMB_SIZE")
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1280, 720));
+    for bps in links {
+        for (content, name) in [
+            (Content::Busy, "busy"),
+            (Content::Smooth, "smooth"),
+            (Content::Desktop, "desktop"),
+        ] {
+            for coarse in [false, true] {
+                // (A page scrolling three seconds in six — what the encoder sends least of —
+                // only when asked for by name.)
+                let only = env("CLIMB_ONLY");
+                if only
+                    .as_ref()
+                    .is_some_and(|only| *only != format!("{name}-{coarse}"))
+                    || (only.is_none() && content == Content::Desktop)
+                {
+                    continue;
+                }
+                let out = run(&Scenario {
+                    size,
+                    content,
+                    coarse,
+                    verbose: env("CLIMB_VERBOSE").is_some(),
+                    ..Scenario::new(Via::Quic, Some(LinkSpec::up(bps)), secs)
+                })
+                .await;
+                let mut seen = Vec::new();
+                let (mut last, mut thirty, mut top) = (String::new(), None, None);
+                for (at, line) in out.accounts.iter().filter(|(_, l)| l.starts_with("screen")) {
+                    let rung = line
+                        .split("; rung ")
+                        .nth(1)
+                        .and_then(|r| r.split(" kbit/s").next())
+                        .map(|r| r.replace(" (", ":"))
+                        .unwrap_or_default();
+                    let mark = format!(
+                        "{rung}{}{}",
+                        if line.contains("(ceiling") { "C" } else { "" },
+                        if line.contains(", holding") { "H" } else { "" }
+                    );
+                    if rung.ends_with(":4500") {
+                        thirty.get_or_insert(*at);
+                    }
+                    if rung.ends_with(":6000") {
+                        thirty.get_or_insert(*at);
+                        top.get_or_insert(*at);
+                    }
+                    if mark != last {
+                        seen.push(format!("{:.0}s {mark}", *at as f64 / 1000.0));
+                        last = mark;
+                    }
+                }
+                let to = secs as u32 * 1000;
+                let clicks = out.clicks_late(4_000, to);
+                let (fps, kbps) = out.made(1, to.saturating_sub(30_000), to);
+                eprintln!(
+                    "{bps:>8} {name:>6} {}: at 4.5 or 6 Mb/s from {thirty:?} ms, at 6 from {top:?} \
+                     ms; last 30 s {fps:.1} fps {kbps:.0} kbit/s; clicks late p90 {} worst {} ms | {}",
+                    if coarse { "restarting" } else { "software  " },
+                    percentile(&clicks, 0.9),
+                    clicks.last().copied().unwrap_or(0),
+                    seen.join(" ")
+                );
+            }
+        }
+    }
+}
+
+/// What this file's own link really carries at a nominal rate: chunks of the sizes the
+/// forwarders hand it (a QUIC datagram, a TCP read of up to 1200 bytes) offered at a
+/// quarter more than the rate for three seconds, and how much came out in that time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "an instrument: run in release with --ignored --nocapture"]
+async fn link_capacity() {
+    for bps in [
+        800_000u64, 3_000_000, 6_000_000, 8_000_000, 20_000_000, 50_000_000,
+    ] {
+        for size in [1200usize, 1452] {
+            let epoch = Instant::now();
+            let spec = LinkSpec::up(bps);
+            let pipe = Pipe::new(spec.up.clone(), &spec, epoch);
+            let got = Arc::new(AtomicUsize::new(0));
+            let every = size as f64 * 8.0 / (bps as f64 * 1.25);
+            let start = Instant::now();
+            let mut n = 0u64;
+            while start.elapsed() < Duration::from_secs(3) {
+                while n as f64 * every <= start.elapsed().as_secs_f64() {
+                    let got = got.clone();
+                    pipe.push(
+                        vec![0; size],
+                        Box::new(move |b: Vec<u8>, _| {
+                            got.fetch_add(b.len(), Ordering::Relaxed);
+                        }),
+                    );
+                    n += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let carried = got.load(Ordering::Relaxed) as f64 * 8.0 / 3.0;
+            eprintln!(
+                "{:>5.1} Mbit/s nominal, {size}-byte chunks: carried {:.2} Mbit/s ({:.0} %)",
+                bps as f64 / 1e6,
+                carried / 1e6,
+                carried / bps as f64 * 100.0
+            );
+        }
+    }
+}
+
 /// What the software encoder actually produces for a page of text at each rung: the
 /// keyframe, and ordinary frames while the page scrolls and while it sits still. The
 /// ladder is only as good as the encoder's willingness to follow it, and this is the
@@ -1502,14 +2251,15 @@ fn fmt_ms(ms: u32) -> String {
 fn encoder_sizes() {
     let epoch = Instant::now();
     println!(
-        "{:>5} {:>5} {:>4} | {:>8} | {:>26} | {:>26} | {:>9}",
+        "{:>5} {:>5} {:>4} | {:>8} | {:>26} | {:>26} | {:>9} | {:>9}",
         "width",
         "kbps",
         "fps",
         "IDR kB",
         "scroll: kbit/s avg/max kB skip",
         "still: kbit/s avg/max kB skip",
-        "ms/frame"
+        "ms/frame",
+        "source ms"
     );
     for rung in client_core::media::uplink::SCREEN_LADDER {
         let want = Arc::new(AtomicU32::new(rung.width));
@@ -1526,10 +2276,13 @@ fn encoder_sizes() {
         let mut tally = [(0usize, 0u32, 0usize, 0u32, 0u32); 2];
         let mut spent = Duration::ZERO;
         let mut encoded = 0u32;
+        // What the test's own source costs to paint and scale a frame: in the engine
+        // tests it runs on the engine's thread, inside the tick, before the encode.
+        let mut painting = Duration::ZERO;
         for n in 0..360u32 {
-            // The source paces itself on a wall clock; step it by hand instead.
-            screen.last = Instant::now() - Duration::from_secs(1);
-            let frame = screen.frame().unwrap();
+            let painted = Instant::now();
+            let frame = screen.paint_frame(50).unwrap();
+            painting += painted.elapsed();
             if n % every != 0 {
                 continue;
             }
@@ -1563,14 +2316,15 @@ fn encoder_sizes() {
             )
         };
         println!(
-            "{:>5} {:>5} {:>4} | {:>8.1} | {:>26} | {:>26} | {:>9.1}",
+            "{:>5} {:>5} {:>4} | {:>8.1} | {:>26} | {:>26} | {:>9.1} | {:>9.1}",
             rung.width,
             rung.bitrate / 1000,
             rung.fps,
             idr as f64 / 1000.0,
             cell(tally[0]),
             cell(tally[1]),
-            spent.as_secs_f64() * 1000.0 / encoded as f64
+            spent.as_secs_f64() * 1000.0 / encoded as f64,
+            painting.as_secs_f64() * 1000.0 / 360.0
         );
     }
 }
@@ -1600,8 +2354,7 @@ fn encoder_quality() {
         let mut psnr = [0f64; 4];
         let mut scroll_frames = 0u32;
         for n in 0..112u32 {
-            screen.last = Instant::now() - Duration::from_secs(1);
-            let frame = screen.frame().unwrap();
+            let frame = screen.paint_frame(50).unwrap();
             if n % every == 0 {
                 let out = enc.encode(&frame).unwrap();
                 if !out.is_empty() {

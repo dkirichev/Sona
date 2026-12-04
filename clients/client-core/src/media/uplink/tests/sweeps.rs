@@ -114,11 +114,11 @@ fn the_promises_hold_on_every_link() {
                         }
                         if bps >= 5_000_000
                             && matches!(content, Content::Busy)
-                            && (w.path.rung_index(SCREEN) > 1 || fps < 15.0)
+                            && (old_rung(&w.path, SCREEN) > 1 || fps < 15.0)
                         {
                             broken.push(format!(
                                 "{tag}: an ample link at rung {} and {fps:.1} fps",
-                                w.path.rung_index(SCREEN)
+                                old_rung(&w.path, SCREEN)
                             ));
                         }
                         // Settled shares do not keep paying for keyframes.
@@ -199,10 +199,10 @@ fn the_promises_hold_after_every_kind_of_trouble() {
                     }
                     // (A path that jitters is offered less, off and on; not much less.)
                     let lowest = if trouble == "jitter" { 4 } else { 2 };
-                    if bps >= 5_000_000 && w.path.rung_index(SCREEN) > lowest {
+                    if bps >= 5_000_000 && old_rung(&w.path, SCREEN) > lowest {
                         broken.push(format!(
                             "{tag}: still at rung {} long after",
-                            w.path.rung_index(SCREEN)
+                            old_rung(&w.path, SCREEN)
                         ));
                     }
                 }

@@ -1054,8 +1054,19 @@ textarea { line-height: 1.4; }
   border-radius: 12px; background: #000;
   box-shadow: 0 6px 30px rgba(0, 0, 0, .5);
 }
-/* Screen share dominates; the camera becomes a side thumbnail when both run. */
-.call-video.both .cv-screen { flex: 1 1 auto; min-width: 0; }
+/* The share tile is as large as the stage lets a picture of its aspect be (outside
+   fullscreen at most SHARE_TILE_MAX_W wide), whatever the picture's resolution: fitTiles
+   (79-callvideo.js) computes the box. Without it a canvas
+   is laid out at its bitmap's size, and the tile changed size whenever the stream did.
+   object-fit only absorbs the rounding of that box to whole pixels. The camera keeps its
+   bitmap's size (capped by the stage), as it always had. */
+.call-video .cv-screen {
+  width: var(--fit-w, auto); height: var(--fit-h, auto);
+  object-fit: contain;
+}
+/* Screen share dominates; the camera becomes a side thumbnail when both run. The share's
+   box is fitted to the rest of the row, so it must not also grow into it. */
+.call-video.both .cv-screen { flex: none; min-width: 0; }
 .call-video.both .cv-camera { width: 22%; max-width: 260px; align-self: flex-end; }
 @media (max-width: 700px) {
   .call-video.both { flex-direction: column; }

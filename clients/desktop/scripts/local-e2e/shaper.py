@@ -56,7 +56,14 @@ class Link:
 
 
 class Pipe:
-    """One direction: a leaky bucket with no burst credit, then the path's latency."""
+    """One direction: a leaky bucket with no burst credit, then the path's latency.
+
+    A packet goes into the bucket when it arrived, or when the bucket is next free if that
+    is later, and is through it when its own bits have been sent — never at whenever the
+    loop happens to wake. (Its sleeps wake on whole milliseconds; counted from the wake,
+    every packet shorter than that lost the rest of one, and a nominal 8 Mbit/s carried
+    about 5 of 1200-byte QUIC packets. Handed on at the wake, packets the loop was late
+    for would leave together, faster than the link.)"""
 
     def __init__(self, link, direction):
         self.link, self.direction = link, direction
@@ -65,28 +72,34 @@ class Pipe:
 
     def push(self, data, deliver):
         self.link.queued[self.direction] += len(data)
-        self.queue.put_nowait((data, deliver))
+        self.queue.put_nowait((data, deliver, asyncio.get_event_loop().time()))
 
     async def run(self):
         loop = asyncio.get_event_loop()
         free_at = loop.time()
         while True:
-            data, deliver = await self.queue.get()
+            data, deliver, arrived = await self.queue.get()
+            through = None
             while True:
                 rate = self.link.rate[self.direction]
-                if rate < 0:  # outage
+                if rate < 0:  # outage: nothing is banked for after it
                     await asyncio.sleep(0.02)
+                    arrived = loop.time()
+                    free_at = max(free_at, arrived)
                     continue
                 now = loop.time()
-                if rate > 0 and free_at > now:
-                    await asyncio.sleep(free_at - now)
+                start = max(free_at, arrived)
+                if rate > 0 and start > now:
+                    await asyncio.sleep(start - now)
                     continue
                 if rate > 0:
-                    free_at = max(free_at, now) + len(data) * 8.0 / rate
+                    free_at = start + len(data) * 8.0 / rate
+                    through = free_at
                 break
             self.link.queued[self.direction] -= len(data)
-            if self.link.delay > 0:
-                loop.call_later(self.link.delay, deliver, data)
+            at = (through if through is not None else loop.time()) + self.link.delay
+            if at > loop.time():
+                loop.call_at(at, deliver, data)
             else:
                 deliver(data)
 
