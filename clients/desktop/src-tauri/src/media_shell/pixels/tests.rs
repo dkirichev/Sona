@@ -398,4 +398,15 @@ fn screen_conversion_cost() {
     time("peer 1920x1080 → 960, as before (shrink)", &|| {
         Some(shrink_i420(&peer, 1280))
     });
+    // The thumbnail sizes (`frames::small`), and the self-view as it was (480,
+    // nearest-neighbour, on the encode task) — what a preview wider than that costs is the
+    // 1280 case above, and is why it is done on the preview thread.
+    for w in [320, 480, 640] {
+        time(&format!("peer 1920x1080 → {w}, thumbnail"), &|| {
+            Some(scale_i420(peer.clone(), w))
+        });
+    }
+    time("self 1920x1080 → 480, preview as before", &|| {
+        Some(shrink_i420(&peer, 480))
+    });
 }

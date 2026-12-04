@@ -14,6 +14,11 @@
 //! [`BACKOFF_MAX`]), so a webview that cannot do it settles at the cap instead of
 //! bouncing off it.
 //!
+//! All of this is about a stream shown *large*. A tile with no more than 640 device pixels
+//! across is a thumbnail, and its frames take another road altogether (see
+//! `super::frames::small`): they never reach a governor, so nothing learnt from a small
+//! picture can raise or lower a large one.
+//!
 //! Nothing here touches the clock: every method takes `now`, which is what the tests
 //! drive. The real-time wrapper is [`super::frames`].
 
@@ -232,6 +237,18 @@ impl Governor {
             self.clean_since = None;
         }
         None
+    }
+
+    /// The page said how much room the tile has now, apart from any acknowledgement: it
+    /// moved, was resized, or the viewer switched which stream is the large one. The same
+    /// value an acknowledgement carries, so whichever came last is the one that counts.
+    pub(super) fn set_room(&mut self, room: (u32, u32)) {
+        self.room = Some(room);
+    }
+
+    /// The room the tile has, as the page last said; `None` if it never has.
+    pub(super) fn room(&self) -> Option<(u32, u32)> {
+        self.room
     }
 
     /// The acknowledgements stopped and the credit was written off (see `frames`): the

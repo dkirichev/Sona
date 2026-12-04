@@ -364,6 +364,32 @@ pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeVoicePlayoutUnd
     VOICE_PLAYOUT_UNDERRUN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A capture of ours stopped without the user turning it off — Kotlin's word for it
+/// (`nativeCaptureLost` in MediaBridge.kt): the screen-share consent declined, the
+/// projection stopped from the system's UI or never granted, the camera permission refused
+/// or the camera unopenable. `track`: 1 camera, 2 screen (`TRACK_CAMERA`/`TRACK_SCREEN`);
+/// `declined`: the user said no. The call's switch goes off as the button would turn it off,
+/// and the page is told (see `call::capture`). The work is handed to the engine: this runs
+/// on whatever Kotlin thread noticed, often the main one.
+#[no_mangle]
+pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeCaptureLost(
+    _env: JNIEnv,
+    _class: JClass,
+    track: jint,
+    declined: jboolean,
+) {
+    use crate::call::capture::{capture_lost, Lost};
+    let what = match track {
+        1 => Lost::Camera,
+        2 => Lost::Screen,
+        _ => return,
+    };
+    capture_lost(
+        what,
+        Some(if declined != 0 { "declined" } else { "failed" }),
+    );
+}
+
 // ── Rust → Kotlin control calls ─────────────────────────────────────────────────────
 
 /// Resolve `MediaBridge` through the activity's classloader (as in `bio.rs`:
@@ -426,6 +452,21 @@ fn call_with_activity(method: &str) -> Result<(), String> {
     })
 }
 
+/// The same with any Context — the live Activity when there is one, else the application
+/// context — for the calls that must work with no Activity alive.
+fn call_with_context(method: &str) -> Result<(), String> {
+    with_bridge(|env, class, ctx| {
+        env.call_static_method(
+            class,
+            method,
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(ctx)],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("{method}: {e}"))
+    })
+}
+
 fn call_no_args(method: &str) -> Result<(), String> {
     with_bridge(|env, class, _| {
         env.call_static_method(class, method, "()V", &[])
@@ -458,9 +499,16 @@ pub fn set_camera_capture(on: bool) {
     }
 }
 
-/// Start/stop screen share (OS consent dialog + foreground service on start).
+/// Start/stop screen share (OS consent dialog + foreground service on start). Stopping
+/// takes any Context: a call that ends with no Activity alive must still end its share.
+/// (It took the Activity slot's fallback — the application context — as an `Activity`,
+/// which only a release build's unchecked JNI let through.)
 pub fn set_screen_capture(on: bool) {
-    let r = call_with_activity(if on { "startScreen" } else { "stopScreen" });
+    let r = if on {
+        call_with_activity("startScreen")
+    } else {
+        call_with_context("stopScreen")
+    };
     if !on {
         if let Ok(mut s) = SCREEN_SLOT.lock() {
             *s = None;
@@ -486,7 +534,13 @@ pub fn set_screen_audio_capture(on: bool) {
 /// Start/stop the echo-cancelled voice-call mic (VOICE_COMMUNICATION AudioRecord +
 /// platform AEC/NS/AGC + MODE_IN_COMMUNICATION routing). Replaces cpal input in calls.
 pub fn set_voice_capture(on: bool) {
-    let r = call_with_activity(if on { "startVoiceMic" } else { "stopVoiceMic" });
+    // Starting may have to ask for the microphone, which takes an Activity; stopping
+    // must work with none alive (a call that ends while the app is in the background).
+    let r = if on {
+        call_with_activity("startVoiceMic")
+    } else {
+        call_with_context("stopVoiceMic")
+    };
     if !on {
         if let Ok(mut q) = VOICE_AUDIO.lock() {
             q.clear();

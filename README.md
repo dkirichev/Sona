@@ -77,8 +77,10 @@ Android** from one Rust codebase:
 requests (strangers knock first), edits, reactions, pins, replies, @mentions,
 forwarding, voice notes, media galleries, GIFs via a privacy proxy, global search.
 **Calls** — voice, video, and screen share (with system audio) over blind relay rooms
-(WebSocket + QUIC); a Signal-style call screen that collapses into a bubble; hardware
-H.264 encoding where the GPU has it and can prove it works; video that follows what
+(WebSocket + QUIC); in a 1:1 call both people can share their screens at once, and every
+stream is a tile you click to watch, with the rest as thumbnails; a Signal-style call
+screen that collapses into a bubble; hardware H.264 encoding where the GPU has it and
+can prove it works; video that follows what
 the link can carry — steered by how late the *voice* arrives, so a slow or hiccuping
 connection gets a smaller picture rather than a late one or broken speech; group calls
 as a mesh the relay can't tell from 1:1 calls. A **locked** Android phone still rings, answers and

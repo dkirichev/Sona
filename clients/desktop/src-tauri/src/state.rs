@@ -231,6 +231,16 @@ pub(crate) struct Session {
     /// drop), waiting for a v2 silent resume. Never persisted; cleared by resume,
     /// terminal, timeout, or lock.
     pub(crate) reconnect: Option<PendingReconnect>,
+    /// The same call one step on: its resume offer is agreed and the new room is being
+    /// joined. Neither `reconnect` nor `call` exists while that happens, and this is where
+    /// the call is meanwhile (see [`Resuming`]).
+    pub(crate) resuming: Option<Resuming>,
+    /// An answer this device won, joining the call's room: one step on from `claiming`,
+    /// before `call` exists. The same gap the resume had — a hang-up found nothing to end,
+    /// Telecom's End was ignored, the account looked free — closed the same way: the won
+    /// claim waits here, counts as the account's call, and the session is installed only
+    /// by taking it (`call::engine::Setup::Answer`). Whatever else takes it ended the call.
+    pub(crate) answering: Option<PendingClaim>,
     /// The live group call, if any. Mutually exclusive with `call` (one call at a time,
     /// either kind).
     pub(crate) group_call: Option<GroupCallCtl>,
@@ -318,8 +328,9 @@ pub(crate) struct CallCtl {
     /// Exact peer device mailbox authenticated by the offer; non-empty on a callee.
     pub(crate) peer_reply_to_mailbox: String,
     pub(crate) caller: bool,
-    /// Mic mute + camera/screen/screen-audio toggles, read live by the engine.
-    pub(crate) toggles: client_core::media::MediaToggles,
+    /// Mic mute + camera/screen/screen-audio toggles, read live by the engine — the
+    /// call's, not this media session's: a resumed session is handed the same ones.
+    pub(crate) media: crate::call::switches::CallMedia,
     pub(crate) connected: Arc<std::sync::atomic::AtomicBool>,
     /// Unix time the media leg first connected (0 = never) — drives the call-history
     /// chip's duration and the answered/unanswered outcome split.
@@ -359,6 +370,48 @@ pub(crate) struct PendingReconnect {
     /// When the dropped call originally connected — carried into the resumed session
     /// so the history chip's duration spans the whole call, not the last segment.
     pub(crate) connected_at: u64,
+    /// The user's switches — mute above all — carried into the resumed session, and with
+    /// them the call's capture: dropping this without resuming ends it.
+    pub(crate) media: crate::call::switches::CallMedia,
+}
+
+impl PendingReconnect {
+    /// The state a connected call's dropped media leg leaves behind, to resume it from.
+    pub(crate) fn of(call: &CallCtl) -> PendingReconnect {
+        use std::sync::atomic::Ordering::Relaxed;
+        PendingReconnect {
+            call_instance_id: call.call_instance_id.clone(),
+            offer_id: call.offer_id.clone(),
+            ring_handle: call.ring_handle.clone(),
+            old_call_id: call.call_id.clone(),
+            peer_username: call.peer_username.clone(),
+            peer_key: call.peer_key.clone(),
+            peer_device_key: call.peer_device_key.clone(),
+            peer_reply_to_mailbox: call.peer_reply_to_mailbox.clone(),
+            caller: call.caller,
+            peer_media2: call.peer_media2.load(Relaxed),
+            connected_at: call.connected_at.load(Relaxed),
+            media: call.media.clone(),
+        }
+    }
+}
+
+/// A dropped 1:1 call whose resume is joining its new room — up to `CALL_SETUP_GIVEUP` of
+/// network and device start-up with the session lock released.
+///
+/// It used to be nowhere for that time: the pending reconnect was already gone and the
+/// resumed call not yet installed. So a mute pressed then failed with "no active call",
+/// and the resumed session came up with the microphone live; and the account looked free,
+/// so a new call could start in the gap, ring in it, or be overwritten by the resume.
+/// Now the call is here: its switches are reachable (a button pressed now is what the
+/// resumed session runs with), it counts as the account's one call, and it is the token
+/// for the resume — the resumed session is installed only by taking it, and whatever else
+/// takes it (a hang-up, the peer's terminal, the vault locking) has ended the call.
+pub(crate) struct Resuming {
+    /// The dropped call, as it was waiting for its resume — switches included.
+    pub(crate) rc: PendingReconnect,
+    /// The room the resumed session is joining.
+    pub(crate) call_id: String,
 }
 
 /// How long a dropped 1:1 leg waits for the peer's terminal control before treating the
@@ -456,7 +509,8 @@ pub(crate) struct GroupCallCtl {
     pub(crate) deadline: GroupRingDeadline,
     /// Our own sending identity key — one side of every pair-ownership comparison.
     pub(crate) my_key: String,
-    pub(crate) muted: Arc<std::sync::atomic::AtomicBool>,
+    /// The microphone mute: the user's button, and another call holding the audio.
+    pub(crate) mute: crate::call::switches::Mute,
     /// Per-listener playout gain for each member, keyed by identity key. Shared with the
     /// group engine, which reads it while mixing. See `call::volume`.
     pub(crate) gains: client_core::groupcall::PeerGains,

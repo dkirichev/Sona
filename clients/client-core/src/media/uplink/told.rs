@@ -15,7 +15,7 @@ impl Path {
         }
     }
 
-    /// Stop steering, because the user said so (see
+    /// Stop steering, because the engine's toggle says so (see
     /// [`super::super::MediaToggles::video_adaptive`]): from here the video goes out the
     /// way it does to a peer that never reported — top rung, unpaced, ungated. What was
     /// learned about the link is kept, for if it is switched back on.

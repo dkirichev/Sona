@@ -199,8 +199,25 @@ linked devices are never gated. Use it when members may reach the relay but you 
 want to control who *joins* — every new account grows the permanent KT log. Consumed
 codes persist in the database; add fresh ones and restart to invite more people.
 
-**Auditing a private relay** still works — give the auditor the token:
-`SONA_ACCESS_TOKEN=<token>` in the `sona-auditor` unit's environment.
+**Auditing a private relay** still works, but the auditor has to be given the token: it
+is a separate service and never reads the relay's own configuration. Every auditor of a
+private relay — the co-located one included — needs
+
+* `SONA_ACCESS_TOKEN=<token>`, one of the relay's `RELAY_ACCESS_TOKENS`. Keep it in a
+  root-only file of its own (bare-metal: `/etc/sona/auditor.env`, mode 600, which
+  `deploy/bootstrap-vps.sh` creates empty and the unit reads). Do **not** point the
+  auditor at the relay's env file: that would hand it the KT signing key.
+* `SONA_RELAY_URL` set to the relay's **public** `https://` URL. In `PROD` the relay
+  refuses key-log reads that carry no `X-Real-IP` (`403 no trusted client address`),
+  and only the reverse proxy sets that header — an auditor pointed straight at the
+  relay's port can fetch the public key and nothing else.
+
+Update the auditor's token whenever you rotate the relay's. Then check it:
+`journalctl -u sona-auditor -n 5` shows `baseline pinned` once and `log unchanged: head
+matches` or `log grew … verified` every five minutes. An auditor that is failing says why
+(`HTTP 401 — … set SONA_ACCESS_TOKEN`, `HTTP 403 — … point SONA_RELAY_URL at the public
+URL`) and, under systemd, restarts every 30 seconds until it is fixed — a busy
+`sona-auditor` journal is a broken witness, not a noisy one.
 
 Two honest caveats:
 
@@ -243,7 +260,11 @@ install -m 755 target/release/sona-auditor /usr/local/bin/
 install -m 644 deploy/sona-auditor.service /etc/systemd/system/
 systemctl edit sona-auditor   # set SONA_RELAY_URL + (ideally) SONA_KT_PUBKEY
 systemctl enable --now sona-auditor
+journalctl -u sona-auditor -n 5   # "baseline pinned: size N" = it is witnessing
 ```
+
+`SONA_RELAY_URL` is the public `https://` URL clients use. If the relay is private, the
+auditor needs the access token as well — see "Auditing a private relay" above.
 
 Every ~5 minutes it verifies your log only ever grew. If your relay ever serves a
 rewritten, rolled-back, or forked log, the auditor writes an evidence file containing

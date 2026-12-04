@@ -67,7 +67,9 @@ fn screen_target() -> ScreenTarget {
 #[cfg(not(target_os = "android"))]
 fn share_lost(id: u32) {
     crate::diag!("[media] shared window {id} was closed — ending the share");
-    crate::state::eng().emit("call", serde_json::json!({ "kind": "share_lost" }));
+    // The share is turned off here as well as in the page: as the share button does it
+    // (its audio and chosen applications with it), and whether or not a page is there.
+    crate::call::capture::capture_lost(crate::call::capture::Lost::Screen, None);
 }
 
 /// One pickable share source, with a still preview for the picker.

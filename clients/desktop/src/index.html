@@ -134,47 +134,17 @@
             </select>
           </label>
           <p class="cset-hint">When someone shares sound with you over a poor connection, a longer buffer smooths it out — and plays it that much later. Voices are never delayed.</p>
-          <button class="cset-row" id="cset-adaptive" type="button">
-            <span>Adaptive video</span>
-            <span class="cset-switch" aria-hidden="true"></span>
-          </button>
-          <p class="cset-hint">Matches your camera and screen share to your connection, so a slow link gives a smaller picture instead of a late one. Leave on unless video misbehaves.</p>
           <p class="cset-hint" id="cset-hw" hidden></p>
         </div>
       </div>
-      <!-- Self-view: what *you* are sending (camera / screen), PiP over the stage. -->
-      <div class="call-self" id="call-self" hidden>
-        <div class="self-tile" id="self-cam" hidden>
-          <canvas id="cv-self-cam"></canvas>
-          <span class="self-note"><span class="spinner-sm"></span>starting camera…</span>
-        </div>
-        <div class="self-tile" id="self-scr" hidden>
-          <canvas id="cv-self-scr"></canvas>
-          <span class="self-note"><span class="spinner-sm"></span>starting share…</span>
-          <!-- Your own share: nothing to turn down (it is not played back to you), so
-               this menu is stop + fullscreen and nothing else. -->
-          <button class="cv-ctl selfscr-menu" id="selfscr-menu" data-icon="dots"
-                  aria-label="Your screen share options" aria-haspopup="menu"
-                  aria-expanded="false"></button>
-        </div>
-        <span class="self-tag">You</span>
-      </div>
       <div class="call-stage" id="call-stage">
-        <!-- Peer video: screen share dominates when present, camera rides along.
-             MOVED (not duplicated) into the minimised bubble when the call is
-             collapsed — the WebGL contexts painting it survive the reparent. -->
-        <div class="call-video" id="call-video" hidden>
-          <canvas class="cv-tile cv-screen" id="cv-screen" hidden></canvas>
-          <canvas class="cv-tile cv-camera" id="cv-camera" hidden></canvas>
-          <!-- Overlay controls for the stream you are WATCHING. Fade in on hover (and
-               stay put on touch); the same menu opens on right-click anywhere on the
-               picture, which is where people reach for it. -->
-          <div class="cv-ctls" id="cv-ctls" hidden>
-            <button class="cv-ctl" id="cv-menu" data-icon="dots" aria-label="Stream options"
-                    aria-haspopup="menu" aria-expanded="false"></button>
-            <button class="cv-ctl" id="cv-full" data-icon="full" aria-label="Fullscreen"></button>
-          </div>
-        </div>
+        <!-- Every live stream is a tile — the other person's screen and camera, and what
+             you send — built and placed by 86-callstage.js: one has the stage, the rest
+             ride in a strip. A layer over the avatar card, which stays underneath for when
+             the other person sends no video. MOVED (not duplicated) into the minimised
+             bubble when the call is collapsed — the WebGL contexts painting it survive
+             the reparent. -->
+        <div class="call-video" id="call-video" hidden></div>
         <div class="call-idle" id="call-idle">
           <div class="call-avwrap">
             <div class="avatar call-avatar" id="call-avatar">?</div>
@@ -995,7 +965,9 @@
     <script src="js/83-callmenus.js"></script>
     <script src="js/84-callunlock.js"></script>
     <script src="js/85-callhandled.js"></script>
+    <script src="js/86-callstage.js"></script>
     <script src="js/87-shareapps.js"></script>
+    <script src="js/88-calltiles.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

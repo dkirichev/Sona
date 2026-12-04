@@ -13,7 +13,29 @@ pub async fn call_set_screen_audio(
     on: bool,
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
+    // Under the session lock to the end: the same one a lost share takes to switch its
+    // sound off (`capture::lose_capture`).
+    switch_screen_audio(live_media(&s)?, on)
+}
+
+/// What the "share system audio" switch does to a call.
+///
+/// The machine's sound rides a screen share; on its own it is not a thing — the rule
+/// `call_set_share_apps` already kept, and the page's own order (share on, *then* its
+/// sound) obeys. Only the page enforced it here, and the page can be overtaken: a share
+/// lost between the two steps (the chosen window gone, the capture failing at once)
+/// switched the sound off first and this switched it back on after, sending the
+/// machine's sound with no share on screen and the share button showing off. Asked
+/// first, before anything that talks to a sound server.
+fn switch_screen_audio(media: &crate::call::switches::CallMedia, on: bool) -> Result<(), String> {
+    if on
+        && !media
+            .toggles
+            .screen_on
+            .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err("Start sharing your screen first".into());
+    }
     if on && !media_shell::screen_audio_available() {
         return Err("system audio capture is not available on this platform".into());
     }
@@ -22,12 +44,13 @@ pub async fn call_set_screen_audio(
     // application ticked keeps the track up and changes what is on it.
     #[cfg(not(target_os = "android"))]
     {
-        let _ = call;
+        let _ = media;
         media_shell::appaudio::set_system(on);
     }
     #[cfg(target_os = "android")]
     {
-        call.toggles
+        media
+            .toggles
             .screen_audio_on
             .store(on, std::sync::atomic::Ordering::Relaxed);
         android_media::set_screen_audio_capture(on);
@@ -67,10 +90,9 @@ pub async fn call_set_share_apps(
 ) -> Result<media_shell::ShareApps, String> {
     {
         let s = state.inner.lock().await;
-        let call = s.call.as_ref().ok_or("no active call")?;
         // An app's sound rides a screen share; on its own it is not a thing, and a
         // tick must not be able to start sending audio with no share on screen.
-        if !call
+        if !live_media(&s)?
             .toggles
             .screen_on
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -88,4 +110,25 @@ pub async fn call_set_share_apps(
         .spawn_blocking(move || media_shell::appaudio::set_apps(ids))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// The page starts a share and then switches its sound on; the share is lost in
+    /// between. The sound must not come on after it.
+    #[test]
+    fn sound_switched_on_after_the_share_was_lost_is_refused() {
+        let media = crate::call::switches::CallMedia::new();
+        crate::call::capture::switch_screen(&media, true);
+        // Lost: what `lose_capture` does to the switches.
+        crate::call::capture::switch_screen(&media, false);
+        assert!(switch_screen_audio(&media, true).is_err());
+        assert!(
+            !media.toggles.screen_audio_on.load(Relaxed) && !media.toggles.screen_on.load(Relaxed),
+            "nothing is sent"
+        );
+    }
 }

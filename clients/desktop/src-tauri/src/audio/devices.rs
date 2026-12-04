@@ -169,6 +169,24 @@ pub(super) fn pinned_device(input: bool) -> Option<cpal::Device> {
     None
 }
 
+/// The stream configuration for `device_host`'s device, opened during the attempt on
+/// `attempt` (see `open_streams`).
+///
+/// A pinned device is looked up across every host and opened inside whichever host the
+/// call happens to be trying — ALSA first. Framed by *that* host, a pinned PulseAudio
+/// device was left to choose its own buffer: two seconds of prefill on the playout and
+/// two-second lumps on the microphone, for anyone who picked their device in the call
+/// settings on a machine whose devices are listed by the PulseAudio host. The device's
+/// own host is the one whose rules apply. Unknown (an id that cannot be read) is the
+/// attempt's, which is what an unpinned device belongs to anyway.
+pub(super) fn device_config(
+    cfg: cpal::StreamConfig,
+    device_host: Option<cpal::HostId>,
+    attempt: cpal::HostId,
+) -> cpal::StreamConfig {
+    super::host_config(cfg, device_host.unwrap_or(attempt))
+}
+
 /// The id of the device the call's playout was last opened on.
 ///
 /// For the screen share's echo floor (`aec::duck`), which has to know whether the far

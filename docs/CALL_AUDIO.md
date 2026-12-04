@@ -143,7 +143,8 @@ captures goes anywhere near `aec/`.
 
 | "Share system audio" | Platform | What is captured | Canceller |
 |---|---|---|---|
-| on | Linux, Windows 10 | the output device (monitor / endpoint loopback) | `aec/`, as above |
+| on | Linux | the monitor of the call's sink — **except while the far end's share audio is playing here**: then every other application stream on the call's sink, one by one | `aec/` for the monitor; none needed app by app |
+| on | Windows 10 | the output device (endpoint loopback) | `aec/`, as above |
 | on | Windows 11 | **everything except this process** (process loopback, exclude mode) | none needed |
 | off | Linux, Windows 10 2004+ / 11 | exactly the apps ticked in the list | none needed |
 
@@ -156,6 +157,41 @@ reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old
 reaches PipeWire (through `pipewire-pulse`) and real PulseAudio alike, with no new
 dependency. An *app* is a process: a browser with six tabs is one row, and a tab it opens
 a minute later is picked up when the server announces the stream.
+
+**Linux, both ends sharing.** While the far end's shared audio has been *played* here
+within the last ten seconds (stamped by the playout mixer as it plays each frame of
+theirs), "share system audio" is every application stream on the sink the call plays
+into, captured exactly as a ticked app is, ours left out. One-way shares are unchanged.
+Why: see "Both ends sharing" below — against loud music the canceller removes single
+digits of dB. The switch costs one ~100 ms hole when their share starts; switching back,
+ten seconds after it stops, restarts the monitor and its canceller (the usual second or
+so at −20 dB if they are talking).
+
+Leaving ourselves out has to be *positive*: a stream this very process plays must be on
+the server, or nothing is captured at all. Two traps measured on PipeWire 1.0.5:
+
+- **The server's process id is not always ours to trust.** A client that sends no
+  `application.process.id` — cpal's PulseAudio host, which the call uses wherever ALSA's
+  `default` does not reach the sound server — is given *pipewire-pulse's own* pid and
+  binary (`pipewire`). Our playout was listed as `cpal-pulseaudio-<our pid>` and offered
+  as an app to share. Any one sign now counts (`ours()`; `pulse::cpal_pid`).
+- **Our playout is briefly absent on ordinary events.** Picking another output in Sona
+  drops the playout before reopening it; a dropped call leg removes it for good while the
+  old capture lingers. Absence is waited out, never latched: while it lasts nothing new is
+  captured (captures already running, of other apps checked while ours was there, go
+  on), and only if the call *keeps playing* — its reference advancing — with its stream
+  unfindable for three seconds does the share fall back to the monitor and the canceller.
+  That fallback is looked at again every two seconds and ends the moment the playout is
+  found; a capture nobody is reading any more (unread for 200 ms) reports nothing; and
+  every media session — a new call *and* a resumed one — starts with a clean slate
+  (`appaudio/routing.rs`). A platform that refuses outright (every application's capture
+  refused; Windows' exclude loopback refused or deaf) falls back for the rest of that
+  session only.
+
+A tap must also land on the monitor *of the sink its application plays into*, not merely
+on some monitor: a server that ignored `direct_on_input` and attached it to the default
+source, where that is a monitor, would hand over the whole sink — our playout in it, and
+no canceller on this route.
 
 **Windows** is WASAPI process loopback (`ActivateAudioInterfaceAsync` on
 `VAD\Process_Loopback`): one process tree, or everything but one. No injection, no
@@ -186,6 +222,45 @@ real server.
 Do not "simplify" the flag away, and do not leave the fragment size to the server either:
 that is two seconds on PipeWire, the same default that put the echo outside the
 canceller's search range.
+
+## Both ends sharing
+
+Until both people could share, a machine capturing its whole output was only ever
+playing the far end's *voice*. Now it can be playing their shared music or game,
+continuously. That audio is in the canceller's reference (the reference is the whole
+playout mix), so a loop cannot run away; how well it is *removed* is another matter.
+
+Measured on a private PipeWire with production code end to end
+(`media_shell/twoway_test.rs`): my programme loop-built music at −16 dBFS, theirs the
+same at the default 50 % (−28 dBFS in my mix), their voice a real recording at −22 dBFS
+while talking; 75 s a scene, replayed frame by frame:
+
+| Scene | locked | on the right delay | −20 dB floor after the first second | removed | their sound back, vs my programme (worst second) |
+|---|---|---|---|---|---|
+| they talk | 100 % | 89 % | never | 8.1 dB | −17.9 dB (−13.2) |
+| they talk and share music | 100 % | 91 % | never | 6.2 dB | −14.0 dB (−4.8) |
+| they only share music | 100 % | **45 %** | never | **2.8 dB** | −15.1 dB (−7.7) |
+
+The floor is not what goes wrong: a lock, right or wrong, is kept, so after the first
+second it never engages. The canceller is. The echo path is perfect — one delay, gain
+0.9996, −39.6 dB left over a delay-and-gain fit — and with my programme taken out of the
+same recording the canceller removes 38.6 dB; with white noise of the same level in its
+place, 19.3. Against loud *music* it removes single digits, and with music on both sides
+and nobody talking it spends half the time on a delay the echo is not at. That was
+already true of the far end's voice in a one-way share; two-way made it continuous.
+Hence the Linux row above. Live, app by app, their sound is gone: −55 dB in the first
+runs and −82 dB in the final ones, each the floor of its own measurement — there is
+nothing of theirs in the capture to find. Windows 10, and a Windows 11 exclude capture that failed, still
+use the endpoint loopback and the canceller.
+
+**A capture that outlived the call.** If the call's playout stopped before the share
+capture did — hanging up while sharing — every captured frame waited 60 ms for reference
+that never came, frames kept arriving every 20 ms, and the capture loop never got back
+to asking whether anyone still wanted it: one more live capture of the output device for
+the life of the process after every such call (seen as doubled `sys.captured` and a
+steady `sys.out_drop` in later calls). The wait now applies only while the reference is
+advancing, and a pass handles at most a second of frames before the checks run again.
+On both platforms: a Windows loopback keeps delivering while anything else plays.
 
 ## Shared audio on the way in
 

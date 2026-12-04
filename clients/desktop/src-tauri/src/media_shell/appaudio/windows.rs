@@ -117,6 +117,11 @@ pub(super) fn exclude_self() -> bool {
     os_build() >= BUILD_EXCLUDE_SELF
 }
 
+/// Only Linux ever waits on finding its own playout (see `routing`); nothing to look at.
+pub(super) fn playout_visible() -> Option<bool> {
+    None
+}
+
 /// COM for the current thread, released when dropped.
 struct Com(bool);
 

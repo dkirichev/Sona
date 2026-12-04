@@ -1,0 +1,308 @@
+use super::tests::a_call;
+use super::*;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// A muted user whose call drops off the network comes back muted.
+///
+/// Every media session used to be built with new switches, all off, and the page does not
+/// send its buttons again after "reconnecting…": the resumed session sent the live
+/// microphone of a user whose screen still said muted. Walked through the seams both resume
+/// paths use — the in-call button, the media pump's `PendingReconnect::of`, a cellular call
+/// taking and giving back the audio while it reconnects, `begin_resume` (whose toggles are
+/// what `spawn_call` runs the session with) and `finish_resume` (what it installs). A
+/// resume path that handed `spawn_call` no toggles would not get a silent unmute either: a
+/// new call's switches are refused installation while a resume holds the slot.
+#[tokio::test]
+async fn a_muted_call_is_resumed_muted() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    inner.lock().await.call = Some(a_call(&ring, "old-room"));
+    {
+        let s = inner.lock().await;
+        let media = live_media(&s).expect("a call");
+        media.mute.set_user(true); // `call_set_muted`
+        media.toggles.screen_on.store(true, Relaxed); // `call_set_screen`
+    }
+    // The media leg drops.
+    {
+        let mut s = inner.lock().await;
+        let call = s.call.take().expect("a call");
+        s.reconnect = Some(PendingReconnect::of(&call));
+    }
+    // A cellular call takes the audio and gives it back while this one reconnects.
+    set_muted(&inner, &ring, true).await;
+    set_muted(&inner, &ring, false).await;
+    // A button pressed during "reconnecting…" lands too.
+    {
+        let s = inner.lock().await;
+        let media = live_media(&s).expect("still the call's");
+        media.toggles.camera_on.store(true, Relaxed);
+    }
+    // The resume: the toggles the new session is started with, before it runs.
+    let session = {
+        let mut s = inner.lock().await;
+        let rc = s.reconnect.take().expect("reconnecting");
+        begin_resume(&mut s, rc, "new-room")
+    };
+    assert!(
+        session.muted.load(Relaxed),
+        "resumed with a live microphone"
+    );
+    assert!(session.screen_on.load(Relaxed), "the share was dropped");
+    assert!(session.camera_on.load(Relaxed));
+    let installed = finish_resume(&mut *inner.lock().await, "new-room")
+        .map(|r| r.rc.media.with_toggles(session))
+        .unwrap();
+    assert!(installed.mute.user());
+}
+
+/// A cellular call taking the audio while the resume joins holds the session that comes up
+/// (it used to be lost: a live microphone during the cellular call), and giving it back
+/// releases it (it used to be lost the other way: stuck muted).
+#[tokio::test]
+async fn a_hold_while_the_resume_joins_reaches_the_resumed_session() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    let session = {
+        let mut s = inner.lock().await;
+        let call = a_call(&ring, "old-room");
+        let rc = PendingReconnect::of(&call);
+        drop(call);
+        begin_resume(&mut s, rc, "new-room")
+    };
+    set_muted(&inner, &ring, true).await;
+    assert!(session.muted.load(Relaxed), "held, and the microphone live");
+    set_muted(&inner, &ring, false).await;
+    assert!(!session.muted.load(Relaxed), "stuck muted after the hold");
+}
+
+/// A cellular call ending gives the audio back; it does not unmute a user who muted
+/// themselves — in a 1:1 call or a group call, both through Telecom's own event.
+#[tokio::test]
+async fn the_end_of_a_hold_does_not_unmute_the_user() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    let call = a_call(&ring, "room");
+    call.media.mute.set_user(true);
+    let engine = call.media.toggles.muted.clone();
+    inner.lock().await.call = Some(call);
+    set_muted(&inner, &ring, true).await;
+    set_muted(&inner, &ring, false).await;
+    assert!(engine.load(Relaxed), "unmuted by the hold ending");
+    // Not muted by the user: the hold alone silences, and its end restores.
+    inner
+        .lock()
+        .await
+        .call
+        .as_ref()
+        .unwrap()
+        .media
+        .mute
+        .set_user(false);
+    set_muted(&inner, &ring, true).await;
+    assert!(engine.load(Relaxed));
+    set_muted(&inner, &ring, false).await;
+    assert!(!engine.load(Relaxed));
+    // A group call, the same way: the flag its engine reads.
+    inner.lock().await.call = None;
+    let group_ring = client_core::callstate::random_call_id();
+    let engine = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    inner.lock().await.group_call = Some(a_group_call(&group_ring, engine.clone()));
+    set_muted(&inner, &group_ring, true).await;
+    assert!(
+        engine.load(Relaxed),
+        "a hold did not silence the group call"
+    );
+    set_muted(&inner, &group_ring, false).await;
+    assert!(!engine.load(Relaxed));
+    // `group_call_set_muted`'s own step, then a hold that comes and goes.
+    inner
+        .lock()
+        .await
+        .group_call
+        .as_ref()
+        .unwrap()
+        .mute
+        .set_user(true);
+    set_muted(&inner, &group_ring, true).await;
+    set_muted(&inner, &group_ring, false).await;
+    assert!(
+        engine.load(Relaxed),
+        "the group call was unmuted by the hold ending"
+    );
+}
+
+/// **R1.** Ending the call from the system's own UI — a headset button, a watch, the car —
+/// while it reconnects ends it. It used to be ignored: the ring forgotten by the platform,
+/// and the resume landing seconds later sending the camera and microphone again with
+/// nothing on the device tracking the call.
+#[tokio::test]
+async fn a_telecom_hang_up_while_reconnecting_ends_the_call() {
+    for joining in [false, true] {
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        eng().start_system_call(&ring, "bob", false, false);
+        let call = a_call(&ring, "old-room");
+        call.media.toggles.camera_on.store(true, Relaxed);
+        let switches = call.media.toggles.clone();
+        {
+            let mut s = inner.lock().await;
+            let rc = PendingReconnect::of(&call);
+            if joining {
+                let _ = begin_resume(&mut s, rc, "new-room");
+            } else {
+                s.reconnect = Some(rc);
+            }
+        }
+        drop(call);
+        disconnected(&inner, &ring).await;
+        let s = inner.lock().await;
+        assert!(
+            s.reconnect.is_none() && s.resuming.is_none(),
+            "joining: {joining}"
+        );
+        assert!(!eng().system_calls().contains(&ring), "joining: {joining}");
+        // The call's capture went with it.
+        assert!(!switches.camera_on.load(Relaxed) && switches.muted.load(Relaxed));
+    }
+}
+
+/// **R3.** Hanging up while the resume joins its new room wins: the call ends now (system
+/// call, switches, capture), and the session coming up finds it gone and is never
+/// installed. It used to do nothing at all — neither state existed to end — and the
+/// resumed session came up and sent.
+#[tokio::test]
+async fn a_hang_up_while_the_resume_joins_wins() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    eng().start_system_call(&ring, "bob", false, false);
+    let session = {
+        let mut s = inner.lock().await;
+        s.client = Some(Arc::new(Client::new(
+            "http://127.0.0.1:1",
+            "ws://127.0.0.1:1",
+            "",
+        )));
+        let call = a_call(&ring, "old-room");
+        call.media.toggles.screen_on.store(true, Relaxed);
+        let rc = PendingReconnect::of(&call);
+        drop(call);
+        begin_resume(&mut s, rc, "new-room")
+    };
+    let _ = call_hangup_inner(&inner).await; // the in-call button
+    assert!(inner.lock().await.resuming.is_none());
+    assert!(!eng().system_calls().contains(&ring));
+    assert!(!session.screen_on.load(Relaxed) && session.muted.load(Relaxed));
+    assert!(finish_resume(&mut *inner.lock().await, "new-room").is_none());
+}
+
+/// **R3/I3.** No other call can start, or ring, while a dropped call joins its resume: the
+/// account is busy throughout, so the resumed session can never come up over another call
+/// (or another call's guard be the one its end stops).
+#[tokio::test]
+async fn no_call_starts_while_a_resume_joins() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    {
+        let mut s = inner.lock().await;
+        let call = a_call("ring", "old-room");
+        let rc = PendingReconnect::of(&call);
+        drop(call);
+        let _ = begin_resume(&mut s, rc, "new-room");
+        assert!(
+            !call_slot_free(&s),
+            "an incoming ring would not be busy-declined"
+        );
+    }
+    assert!(
+        CallSlot::reserve(&inner).await.is_err(),
+        "a new call started"
+    );
+    // The window runs out with the join unfinished: the call ends, and the slot is free.
+    assert!(give_up_reconnect(&mut *inner.lock().await, "old-room", 0));
+    assert!(finish_resume(&mut *inner.lock().await, "new-room").is_none());
+    assert!(CallSlot::reserve(&inner).await.is_ok());
+}
+
+/// A group call, as Telecom's events see it.
+fn a_group_call(ring_handle: &str, engine: Arc<std::sync::atomic::AtomicBool>) -> GroupCallCtl {
+    GroupCallCtl {
+        call_instance: client_core::callstate::random_call_id(),
+        ring_id: client_core::callstate::random_call_id(),
+        ring_handle: ring_handle.to_string(),
+        group_id: "g".into(),
+        group_name: "G".into(),
+        coordinator: GroupCoordinator {
+            username: "bob".into(),
+            identity_key: "bob-key".into(),
+            device_id: "bob-device".into(),
+            reply_to_mailbox: "b".repeat(64),
+        },
+        deadline: GroupRingDeadline {
+            created_at: 0,
+            ring_expires_at: 0,
+            expires_at: 0,
+        },
+        my_key: "me".into(),
+        mute: crate::call::switches::Mute::new(engine),
+        gains: Default::default(),
+        legs_added: Default::default(),
+        my_tickets: Default::default(),
+        used_call_ids: Default::default(),
+        departed: Default::default(),
+        reoffer_attempts: Default::default(),
+        answer_arbiters: Default::default(),
+        connected: Default::default(),
+        connected_at: Default::default(),
+        leg_tx: tokio::sync::mpsc::unbounded_channel().0,
+        stop: tokio::sync::watch::channel(false).0,
+    }
+}
+
+/// **F1.** An answer this device won, joining the call's room, is the account's call: a
+/// new call cannot start or ring over it, and a hang-up — the in-call button or the system's
+/// End — ends it there and then. Before, the claim was already gone and the call not yet
+/// installed: the hang-up found nothing, and the call came up regardless.
+#[tokio::test]
+async fn an_answer_joining_its_room_can_be_hung_up_and_holds_the_slot() {
+    for telecom in [false, true] {
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        eng().start_system_call(&ring, "bob", false, true);
+        inner.lock().await.answering = Some(a_won_claim(&ring));
+        assert!(!call_slot_free(&*inner.lock().await));
+        assert!(
+            CallSlot::reserve(&inner).await.is_err(),
+            "a new call started"
+        );
+        if telecom {
+            disconnected(&inner, &ring).await;
+        } else {
+            let _ = call_hangup_inner(&inner).await; // no client here: nothing to send
+        }
+        let s = inner.lock().await;
+        assert!(s.answering.is_none(), "telecom: {telecom}");
+        assert!(!eng().system_calls().contains(&ring), "telecom: {telecom}");
+        assert!(call_slot_free(&s));
+    }
+}
+
+/// A won claim, as the winner path leaves it while the room is joined.
+fn a_won_claim(ring_handle: &str) -> PendingClaim {
+    PendingClaim {
+        offer: PendingOffer {
+            call_instance_id: client_core::callstate::random_call_id(),
+            offer_id: client_core::callstate::random_call_id(),
+            ring_handle: ring_handle.to_string(),
+            call_id: "room".into(),
+            key_b64: String::new(),
+            username: "bob".into(),
+            peer_key: "bob-key".into(),
+            caller_device_id: "0".into(),
+            caller_reply_to_mailbox: "b".repeat(64),
+            expires_at: now_secs() + 60,
+            caps: Vec::new(),
+        },
+        claim_nonce: client_core::callstate::random_call_id(),
+        answering_device_id: "0".into(),
+    }
+}

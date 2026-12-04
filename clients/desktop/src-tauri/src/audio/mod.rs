@@ -69,7 +69,11 @@ mod resample;
 mod timer_period;
 
 use aux::Mixdown;
-pub use aux::{set_share_buffer, SHARE_BUFFER_CHOICES, SHARE_BUFFER_MS};
+#[allow(unused_imports)] // the share's routing is desktop-only
+pub use aux::{
+    forget_share_played, set_share_buffer, share_played_within, SHARE_BUFFER_CHOICES,
+    SHARE_BUFFER_MS,
+};
 use jitter::Jitter;
 
 #[cfg(not(target_os = "android"))]
@@ -833,14 +837,18 @@ fn build_duplex(
         );
     }
 
-    let framed = |cfg: &cpal::SupportedStreamConfig| host_config((*cfg).into(), host.id());
+    // Each device framed by the host it belongs to: a pinned one is not necessarily
+    // this attempt's (see `devices::device_config`).
+    let framed = |d: &cpal::Device, cfg: &cpal::SupportedStreamConfig| {
+        devices::device_config((*cfg).into(), d.id().ok().map(|i| i.host()), host.id())
+    };
 
     let in_stream = build_for_format!(
         in_cfg.sample_format(),
         build_capture,
         (
             &input,
-            framed(&in_cfg),
+            framed(&input, &in_cfg),
             in_cfg.channels() as usize,
             in_cfg.sample_rate(),
             cap.clone(),
@@ -851,7 +859,7 @@ fn build_duplex(
         build_playout,
         (
             &output,
-            framed(&out_cfg),
+            framed(&output, &out_cfg),
             out_cfg.channels() as usize,
             out_cfg.sample_rate(),
             play.clone(),

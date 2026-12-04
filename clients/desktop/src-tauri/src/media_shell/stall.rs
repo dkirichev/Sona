@@ -35,6 +35,9 @@ const COOLDOWN_MAX: Duration = Duration::from_secs(320);
 #[derive(Debug)]
 pub(super) struct StallWatch {
     write_offs: u32,
+    /// Write-offs since the page last acknowledged anything — not reset by asking it to
+    /// rebind, which is what [`StallWatch::deaf`] needs.
+    quiet: u32,
     asked_at: Option<Instant>,
     cooldown: Duration,
     /// A request went out and no acknowledgement has come back since.
@@ -45,6 +48,7 @@ impl StallWatch {
     pub(super) const fn new() -> StallWatch {
         StallWatch {
             write_offs: 0,
+            quiet: 0,
             asked_at: None,
             cooldown: COOLDOWN_MIN,
             unanswered: false,
@@ -54,6 +58,7 @@ impl StallWatch {
     /// The page acknowledged a frame: it is taking them.
     pub(super) fn acked(&mut self) {
         self.write_offs = 0;
+        self.quiet = 0;
         if self.unanswered {
             self.unanswered = false;
             self.cooldown = COOLDOWN_MIN;
@@ -63,12 +68,25 @@ impl StallWatch {
     /// The page bound a (new) channel: nothing outstanding counts any more.
     pub(super) fn rebound(&mut self) {
         self.write_offs = 0;
+        self.quiet = 0;
+    }
+
+    /// The page has taken nothing at all for [`WRITE_OFFS`] write-offs in a row: what is
+    /// sent to it now piles up wherever it is going (Tauri parks every large payload in an
+    /// unbounded map until the page fetches it), so only a trickle should go — enough to
+    /// notice it taking frames again. Reasons it happens: a wedged channel, which a rebind
+    /// cures; and a page that is not there to take anything, which nothing does — on
+    /// Android the Activity can be gone (swiped away, re-created) while the call carries on
+    /// in its service, for as long as the call lasts.
+    pub(super) fn deaf(&self) -> bool {
+        self.quiet >= WRITE_OFFS
     }
 
     /// Frames in flight were written off for want of acknowledgements. `true` = ask the
     /// page to rebind its channel now.
     pub(super) fn written_off(&mut self, now: Instant) -> bool {
         self.write_offs += 1;
+        self.quiet = self.quiet.saturating_add(1);
         if self.write_offs < WRITE_OFFS {
             return false;
         }

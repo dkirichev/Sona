@@ -16,6 +16,18 @@ use client_core::media::{ScreenAudioSource, SCREEN_AUDIO_SAMPLES};
 
 use super::CAPTURE_LINGER;
 
+// Both ends of a call sharing their sound at once, measured on a private sound server:
+// `#[ignore]`d, opt-in, and it refuses to run anywhere else.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "twoway_replay.rs"]
+mod twoway_replay;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "twoway_scene.rs"]
+mod twoway_scene;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "twoway_test.rs"]
+mod twoway_test;
+
 /// Where system-audio capture comes from on this platform, if anywhere.
 ///
 /// * Windows: WASAPI loopback — an *input* stream opened on the default *output*
@@ -152,7 +164,12 @@ pub struct SystemAudioSource {
 }
 
 impl SystemAudioSource {
+    /// One per media session — a new call or a resumed one — and so where a session's
+    /// memory of why system audio is not taken app by app starts afresh (see
+    /// `appaudio::routing`).
     pub fn new() -> SystemAudioSource {
+        #[cfg(not(target_os = "android"))]
+        super::appaudio::session_started();
         SystemAudioSource {
             rx: None,
             last_poll: Arc::new(Mutex::new(Instant::now())),
@@ -407,6 +424,9 @@ fn system_audio_thread(
     // was never played, or a capture with holes in it, fails in exactly the way a bad
     // estimator does, and telling those apart used to need a rebuild.
     let mut loss_base = crate::audio::probe::snapshot();
+    // Where the reference write head was last seen, and when it last moved: the wait
+    // below is for a playout that is about to publish, not for one that has stopped.
+    let (mut head, mut head_moved) = (reference.wpos(), Instant::now());
     while last_poll
         .lock()
         .map(|t| t.elapsed() < CAPTURE_LINGER)
@@ -521,15 +541,44 @@ fn system_audio_thread(
         // The pipeline delay it was worried about is real and harmless: it shows up as a
         // constant lag, which is exactly what the estimator exists to find, and it finds
         // it with a clearly dominant peak.
+        //
+        // Not all in one pass, though: the checks at the top of the loop — above all
+        // whether anyone is still asking for frames — only run between passes, and a
+        // pass that never ends never stops capturing. It did exactly that whenever the
+        // call's playout stopped before the share did (hanging up while sharing): every
+        // frame waited out the bound below for reference that was never coming, frames
+        // kept arriving three times as fast, and the thread held the monitor open for
+        // the life of the process, measured on a private PipeWire as one more live
+        // capture after every such call. A second of audio per pass leaves the frames
+        // where they are and the checks a chance to run.
+        //
+        // Both platforms, on purpose, though only Linux was measured. On Windows this is
+        // the endpoint loopback (Windows 10, or a failed process loopback), fed by the
+        // same mixer through the same reference: a loopback keeps delivering for as
+        // long as anything else on the machine plays, so hanging up mid-share with a
+        // video still running is the same stuck pass. Nothing here is platform audio:
+        // a pass bound changes no frame, and a quarter second is twenty-five WASAPI
+        // periods of 10 ms — no playout that is running goes that long without writing.
+        let mut pass = 0;
         while let Ok(mut frame) = raw_rx.try_recv() {
             // Wait for the reference this frame needs rather than declaring the alignment
             // lost. A burst of captured frames overtakes the playout for a few
             // milliseconds by arriving early, not by drifting, and treating that as a
             // re-seat threw away the per-bin echo path every time — which is why the lock
-            // never held long enough to cancel anything. Bounded, so a playout that has
-            // genuinely stopped cannot wedge the capture.
+            // never held long enough to cancel anything. Bounded, and only while the
+            // playout is publishing at all: a quarter second without a sample from it is
+            // far longer than any device period, and waiting on a playout that has
+            // stopped turns every captured frame into a 60 ms delay — a backlog the size
+            // of the whole queue, which then never drains, since a reader standing at the
+            // write head can only go as fast as the playout writes.
+            let now_at = reference.wpos();
+            if now_at != head {
+                (head, head_moved) = (now_at, Instant::now());
+            }
+            let publishing = head_moved.elapsed() < Duration::from_millis(250);
             let waited = Instant::now();
-            while !reader.ready(reference, SAMPLES_PER_FRAME)
+            while publishing
+                && !reader.ready(reference, SAMPLES_PER_FRAME)
                 && waited.elapsed() < Duration::from_millis(60)
             {
                 std::thread::sleep(Duration::from_millis(1));
@@ -562,6 +611,10 @@ fn system_audio_thread(
                 crate::audio::probe::SYS_OUT_DROP.bump();
             } else {
                 crate::audio::probe::SYS_OUT.bump();
+            }
+            pass += 1;
+            if pass >= 50 {
+                break;
             }
         }
         // No lock for a while: is the echo simply further away than the suppressor

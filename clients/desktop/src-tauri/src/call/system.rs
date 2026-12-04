@@ -150,10 +150,17 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
             s.group_incoming
                 .as_ref()
                 .is_some_and(|o| o.ring_handle == ring),
-            s.call.as_ref().is_some_and(|c| c.ring_handle == ring),
+            // A call reconnecting is still the call the system shows; ending it there ends
+            // it here (the hang-up path owns both of those states too).
+            s.call.as_ref().is_some_and(|c| c.ring_handle == ring)
+                || s.reconnect.as_ref().is_some_and(|r| r.ring_handle == ring)
+                || s.resuming
+                    .as_ref()
+                    .is_some_and(|r| r.rc.ring_handle == ring),
             s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring),
             s.claiming
                 .as_ref()
+                .or(s.answering.as_ref())
                 .is_some_and(|p| p.offer.ring_handle == ring),
             s.group_claiming
                 .as_ref()
@@ -177,13 +184,25 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
 /// A held call keeps its session but sends silence: the mic is muted while another call
 /// owns the audio, and unmuted when Telecom hands it back. Deliberately not a teardown —
 /// a cellular call ending must leave the Sona call where it was.
+///
+/// "Unmuted" meaning: no longer held. The user's own mute is a separate reason to be
+/// silent and outlasts the hold — this used to write the one flag both shared, so a muted
+/// user came back from a cellular call with a live microphone. A 1:1 call that is
+/// reconnecting holds the same switches the resumed session will run with, and is held
+/// the same way.
 async fn set_muted(inner: &Arc<Mutex<Session>>, ring: &str, muted: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
     let s = inner.lock().await;
     if let Some(call) = s.call.as_ref().filter(|c| c.ring_handle == ring) {
-        call.toggles.muted.store(muted, Relaxed);
+        call.media.mute.set_held(muted);
+    } else if let Some(rc) = s
+        .reconnect
+        .as_ref()
+        .or(s.resuming.as_ref().map(|r| &r.rc))
+        .filter(|r| r.ring_handle == ring)
+    {
+        rc.media.mute.set_held(muted);
     } else if let Some(group) = s.group_call.as_ref().filter(|c| c.ring_handle == ring) {
-        group.muted.store(muted, Relaxed);
+        group.mute.set_held(muted);
     }
 }
 
@@ -207,7 +226,7 @@ fn route_changed(route: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use client_core::callstate::CallTerminalReason as R;
 
@@ -343,6 +362,7 @@ mod tests {
                 caller: true,
                 peer_media2: true,
                 connected_at: now_secs() - 30,
+                media: crate::call::switches::CallMedia::inert(),
             });
         }
         assert!(give_up_reconnect(
@@ -380,7 +400,7 @@ mod tests {
     }
 
     /// A live 1:1 call, as the give-up paths see it.
-    fn a_call(ring_handle: &str, call_id: &str) -> CallCtl {
+    pub(crate) fn a_call(ring_handle: &str, call_id: &str) -> CallCtl {
         use std::sync::atomic::{AtomicBool, AtomicU64};
         CallCtl {
             call_instance_id: client_core::callstate::random_call_id(),
@@ -392,7 +412,7 @@ mod tests {
             peer_device_key: "bob-device".into(),
             peer_reply_to_mailbox: "b".repeat(64),
             caller: true,
-            toggles: client_core::media::MediaToggles::default(),
+            media: crate::call::switches::CallMedia::inert(),
             connected: Arc::new(AtomicBool::new(false)),
             connected_at: Arc::new(AtomicU64::new(0)),
             peer_media2: Arc::new(AtomicBool::new(true)),
@@ -726,3 +746,9 @@ mod tests {
         assert_eq!(disconnect_cause(R::AnsweredHere), telecom::cause::LOCAL);
     }
 }
+
+// What a call's switches do across a hold, a drop and a resume, through the paths that
+// carry them (Telecom's events here, the resume's own steps in `reconnect`).
+#[cfg(test)]
+#[path = "system_switches_tests.rs"]
+mod switches_tests;

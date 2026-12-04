@@ -189,6 +189,7 @@ fn capsule_terminal_allowed(
             .map(|pending| (&pending.offer.call_instance_id, &pending.offer.username)),
         s.reconnect
             .as_ref()
+            .or(s.resuming.as_ref().map(|r| &r.rc))
             .map(|rc| (&rc.call_instance_id, &rc.peer_username)),
     ]
     .into_iter()
@@ -251,6 +252,7 @@ pub(crate) fn apply_capsule(s: &mut Session, capsule: &CallCapsule) {
             let live = [
                 s.incoming.as_ref().map(|o| &o.call_instance_id),
                 s.claiming.as_ref().map(|c| &c.offer.call_instance_id),
+                s.answering.as_ref().map(|c| &c.offer.call_instance_id),
                 s.call.as_ref().map(|c| &c.call_instance_id),
             ]
             .into_iter()

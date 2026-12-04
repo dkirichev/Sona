@@ -944,21 +944,25 @@ pub struct MediaToggles {
     /// opposite an "old" one, and a way to rule the whole mechanism out from the
     /// command line. It is read for the whole of a call as it stood at the start: a
     /// peer that has been reported to and then is not, mid-call, cannot tell that from
-    /// a link that has gone, and holds its video waiting. What a user switches is
-    /// [`MediaToggles::video_adaptive`], which is safe to flip at any moment.
+    /// a link that has gone, and holds its video waiting. What is safe to flip at any
+    /// moment is [`MediaToggles::video_adaptive`].
     pub video_feedback: Arc<AtomicBool>,
     /// "Adaptive video": steer *this end's* outbound video by what the far end reports.
     /// On by default.
     ///
     /// Off, this end sends video as it did before any of this existed — a fixed top
-    /// quality, unpaced, whatever is between the two ends — which is the way out if
-    /// adapting ever misbehaves on some network: a switch in the call settings, not a
-    /// release. It may be flipped in the middle of a call, either way: off, the video
-    /// stops being steered at once; on, the peer is asked again whether it reports.
-    /// Only the sending changes. This end goes on reporting what it receives and
-    /// answering when asked, so the *peer's* video is steered as before — one person
+    /// quality, unpaced, whatever is between the two ends. An engine-internal toggle:
+    /// the shipped shell leaves it on and offers the user no switch for it (the tests
+    /// drive it directly). It may be flipped in the middle of a call, either way: off,
+    /// the video stops being steered at once; on, the peer is asked again whether it
+    /// reports. Only the sending changes. This end goes on reporting what it receives
+    /// and answering when asked, so the *peer's* video is steered as before — one end
     /// turning this off must not be the other's picture freezing.
     pub video_adaptive: Arc<AtomicBool>,
+    /// Where this session's account of its outbound video goes: the process-wide record
+    /// [`take_video_stats`] reads, unless it is given one of its own. Read once, as the
+    /// session starts.
+    pub video_stats: VideoStats,
 }
 
 /// `SONA_VIDEO_FEEDBACK=off` (or `0`): see [`MediaToggles::video_feedback`].
@@ -982,6 +986,7 @@ impl Default for MediaToggles {
             voice_gain: Arc::new(AtomicU32::new(crate::call::GAIN_UNITY)),
             video_feedback: Arc::new(AtomicBool::new(video_feedback_enabled())),
             video_adaptive: Arc::new(AtomicBool::new(true)),
+            video_stats: VideoStats::default(),
         }
     }
 }
@@ -1197,35 +1202,85 @@ const PROBE_ANSWER_EVERY: std::time::Duration = std::time::Duration::from_millis
 /// — but a peer from before reports existed gets what it always got.
 const BLIND_KEYFRAME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// The latest one-line account of each outbound video track, for the shell's periodic
-/// call diagnostics. Indexed by [`peer_slot`]; overwritten about once a second while a
-/// track is on.
+/// One record of the outbound video's account, for the shell's periodic call
+/// diagnostics.
 ///
 /// A share that "is laggy" has exactly three possible owners — this machine's uplink,
-/// the far machine's downlink or decoder, or the display path — and without this line
-/// the first is indistinguishable from the other two. With it: the rung says what the
+/// the far machine's downlink or decoder, or the display path — and without these lines
+/// the first is indistinguishable from the other two. With them: the rung says what the
 /// link was judged to carry, `voice late` says whether anything is queued in front of
 /// speech, and `held` says how often a frame was not sent because of it.
-static VIDEO_STATS: std::sync::Mutex<[Option<String>; 2]> = std::sync::Mutex::new([None, None]);
+struct Accounts {
+    /// Things said once rather than every second (how a share's size is being chosen).
+    notes: Vec<String>,
+    /// The latest one-line account of each outbound video track, by [`peer_slot`];
+    /// overwritten about once a second while the track is on.
+    latest: [Option<String>; 2],
+}
 
-/// Things about the outbound video said once rather than every second (how a share's
-/// size is being chosen), waiting to be taken with [`take_video_stats`].
-static VIDEO_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The process-wide record: where every session's account goes unless it was given one
+/// of its own, and what [`take_video_stats`] reads. The shell runs one call at a time.
+static VIDEO_STATS: std::sync::Mutex<Accounts> = std::sync::Mutex::new(Accounts {
+    notes: Vec::new(),
+    latest: [None, None],
+});
 
-/// Take the pending outbound-video reports: any one-off notes, then the camera's and
-/// the screen's latest account, if any.
+/// Where a session keeps the account of its outbound video ([`MediaToggles::video_stats`]).
+///
+/// By default the process-wide record, which is what the shell reads. Two sessions in one
+/// process — the tests' two ends of a call, both sharing — would write each other's lines
+/// into it with nothing to say whose they were, so each can be given a record of its own
+/// ([`VideoStats::own`]) and read it with [`VideoStats::take`].
+#[derive(Clone, Default)]
+pub struct VideoStats(Option<Arc<std::sync::Mutex<Accounts>>>);
+
+impl VideoStats {
+    /// A record of this session's own, apart from every other session's.
+    pub fn own() -> VideoStats {
+        VideoStats(Some(Arc::new(std::sync::Mutex::new(Accounts {
+            notes: Vec::new(),
+            latest: [None, None],
+        }))))
+    }
+
+    /// Take what is pending: any one-off notes, then the camera's and the screen's latest
+    /// account, if any.
+    pub fn take(&self) -> Vec<String> {
+        self.with(|record| {
+            let mut out = std::mem::take(&mut record.notes);
+            out.extend(record.latest.iter_mut().filter_map(Option::take));
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    /// Say something once (see [`Accounts::notes`]); a few at most wait to be taken.
+    fn note(&self, note: String) {
+        self.with(|record| {
+            if record.notes.len() < 16 {
+                record.notes.push(note);
+            }
+        });
+    }
+
+    /// A track's latest account, replacing the one before if it was not taken.
+    fn latest(&self, slot: usize, line: String) {
+        self.with(|record| record.latest[slot] = Some(line));
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Accounts) -> T) -> Option<T> {
+        let record = match &self.0 {
+            Some(own) => own.lock(),
+            None => VIDEO_STATS.lock(),
+        };
+        record.ok().map(|mut record| f(&mut record))
+    }
+}
+
+/// Take the pending outbound-video reports from the process-wide record: any one-off
+/// notes, then the camera's and the screen's latest account, if any.
 pub fn take_video_stats() -> Vec<String> {
-    let mut out = VIDEO_NOTES
-        .lock()
-        .map(|mut notes| std::mem::take(&mut *notes))
-        .unwrap_or_default();
-    out.extend(
-        VIDEO_STATS
-            .lock()
-            .map(|mut s| s.iter_mut().filter_map(Option::take).collect::<Vec<_>>())
-            .unwrap_or_default(),
-    );
-    out
+    VideoStats::default().take()
 }
 
 /// Cells from the socket to the decode task.
@@ -1535,6 +1590,8 @@ where
                 refining: bool,
                 /// How this share's size is being chosen, as last announced.
                 announced: Option<bool>,
+                /// Where this session's account is kept.
+                stats: VideoStats,
             }
 
             /// How long the governor leaves a resolution alone after giving it back.
@@ -2049,11 +2106,7 @@ where
                          writes — sized by the link's rung"
                             .to_string()
                     };
-                    if let Ok(mut notes) = VIDEO_NOTES.lock() {
-                        if notes.len() < 16 {
-                            notes.push(note);
-                        }
-                    }
+                    self.stats.note(note);
                 }
 
                 /// The width the capture should produce: the narrowest of what the CPU
@@ -2199,6 +2252,7 @@ where
                 refined: 0,
                 refining: false,
                 announced: None,
+                stats: toggles.video_stats.clone(),
             };
             let mut scr = Leg {
                 source: screen,
@@ -2236,10 +2290,12 @@ where
                 refined: 0,
                 refining: false,
                 announced: None,
+                stats: toggles.video_stats.clone(),
             };
             // One picture of the path for the whole call: the tracks share the link,
             // so they share what is known about it.
             let mut path = uplink::Path::new();
+            let stats = toggles.video_stats.clone();
             let (feedback_on, adaptive_on) = (
                 toggles.video_feedback.clone(),
                 toggles.video_adaptive.clone(),
@@ -2331,11 +2387,9 @@ where
                         scr.was_on
                             .then(|| scr.account(&path, &pacing, since.as_secs_f32())),
                     ];
-                    if let Ok(mut stats) = VIDEO_STATS.lock() {
-                        for (slot, line) in lines.into_iter().enumerate() {
-                            if line.is_some() {
-                                stats[slot] = line;
-                            }
+                    for (slot, line) in lines.into_iter().enumerate() {
+                        if let Some(line) = line {
+                            stats.latest(slot, line);
                         }
                     }
                 }

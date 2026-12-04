@@ -157,11 +157,11 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "call_id": c.call_id,
                 "outgoing": c.caller,
                 "connected": c.connected.load(Relaxed),
-                "muted": c.toggles.muted.load(Relaxed),
+                "muted": c.media.mute.user(),
                 "video_ready": c.video_ready.load(Relaxed),
-                "camera_on": c.toggles.camera_on.load(Relaxed),
-                "screen_on": c.toggles.screen_on.load(Relaxed),
-                "screen_audio_on": c.toggles.screen_audio_on.load(Relaxed),
+                "camera_on": c.media.toggles.camera_on.load(Relaxed),
+                "screen_on": c.media.toggles.screen_on.load(Relaxed),
+                "screen_audio_on": c.media.toggles.screen_audio_on.load(Relaxed),
                 "peer_camera": c.peer_camera.load(Relaxed),
                 "peer_screen": c.peer_screen.load(Relaxed),
                 "screen_audio_available": media_shell::screen_audio_available(),
@@ -174,20 +174,34 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
             .incoming
             .as_ref()
             .map(|o| serde_json::json!({ "username": o.username, "call_id": o.call_id })),
+        // Joining an answered call's room is still "connecting" to the page.
         claiming: s
             .claiming
             .as_ref()
+            .or(s.answering.as_ref())
             .map(|pending| serde_json::json!({ "username": pending.offer.username })),
+        // What the call is still sending, as well as who it is with: a page loaded while it
+        // reconnects (a reload, an Activity re-created) has to show the switches the resumed
+        // session will run with, not its defaults.
         reconnecting: s
             .reconnect
             .as_ref()
-            .map(|r| serde_json::json!({ "username": r.peer_username })),
+            .or(s.resuming.as_ref().map(|r| &r.rc))
+            .map(|r| {
+                serde_json::json!({
+                    "username": r.peer_username,
+                    "muted": r.media.mute.user(),
+                    "camera_on": r.media.toggles.camera_on.load(Relaxed),
+                    "screen_on": r.media.toggles.screen_on.load(Relaxed),
+                    "screen_audio_on": r.media.toggles.screen_audio_on.load(Relaxed),
+                })
+            }),
         group_active: s.group_call.as_ref().map(|g| {
             let peers: Vec<String> = g.connected.lock().unwrap().values().cloned().collect();
             serde_json::json!({
                 "group_id": g.group_id,
                 "name": g.group_name,
-                "muted": g.muted.load(Relaxed),
+                "muted": g.mute.user(),
                 "peers": peers,
             })
         }),
@@ -395,6 +409,7 @@ async fn call_start_inner(inner: &Arc<Mutex<Session>>, username: &str) -> Result
         true,
         false, // callee caps unknown until the answer arrives
         ring_fanout,
+        Setup::Start,
     )
     .await;
     if let Err(error) = &started {
@@ -478,9 +493,11 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
     let mut s = inner.lock().await;
     let Some(call) = s.call.take() else {
         // Hanging up while "connecting…": we answered and are waiting to hear whether we
-        // won. The user gets out of it here — before this, nothing cleared `claiming`
-        // and the call slot stayed reserved until the vault locked.
-        if let Some(pending) = s.claiming.take() {
+        // won — or won, and are joining the room. The user gets out of it here, with the
+        // same terminal either way — before this, nothing cleared `claiming` and the call
+        // slot stayed reserved until the vault locked; and a hang-up while joining found
+        // nothing at all, and the call came up regardless.
+        if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
             eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
             let _ = send_call_terminal_to_device(
@@ -501,9 +518,14 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
             log_call_event(&mut s, &pending.offer.peer_key, "📞 Call ended");
             return s.persist();
         }
-        // Hanging up while "reconnecting…": tell the peer the OLD call is over so
-        // their resume gives up immediately too.
-        if let Some(rc) = s.reconnect.take() {
+        // Hanging up while "reconnecting…" — waiting for the resume or already joining it
+        // (the resumed session then finds the call gone and stands down): tell the peer the
+        // OLD call is over so their resume gives up immediately too.
+        if let Some(rc) = s
+            .reconnect
+            .take()
+            .or_else(|| s.resuming.take().map(|r| r.rc))
+        {
             eng().end_system_call(&rc.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
             if rc.caller {
@@ -675,34 +697,27 @@ pub fn call_set_echo_cancellation(on: bool) {
     audio::ECHO_CANCELLATION.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// "Adaptive video" (default on): whether this end's outbound video is matched to what
-/// the link carries, by the far end's reports (see `client_core::media::uplink`). Off,
-/// video goes out as it did before any of that existed — a fixed top quality, whatever
-/// is between the two ends. Only the sending changes: this end goes on reporting what
-/// it receives, so the other person's video is steered as before. It is here as the
-/// way out if adapting ever misbehaves in the field: a switch, not a release.
-pub(crate) static ADAPTIVE_VIDEO: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-/// What a call's "Adaptive video" switch should be set to: the user's choice.
-pub(crate) fn adaptive_video() -> bool {
-    ADAPTIVE_VIDEO.load(std::sync::atomic::Ordering::Relaxed)
+/// The switches of the 1:1 call in progress — including one whose media leg dropped and
+/// is being resumed, at every step of that (waiting for the resume, joining it): a button
+/// pressed during "reconnecting…" is what the resumed session runs with, rather than an
+/// error and a button that did nothing.
+pub(crate) fn live_media(s: &Session) -> Result<&crate::call::switches::CallMedia, String> {
+    live_call(s)
+        .map(|(_, media)| media)
+        .ok_or_else(|| "no active call".into())
 }
 
-/// Set "Adaptive video". Global, like noise suppression: it applies to the live call at
-/// once — the engine follows the switch mid-call — and to every later one.
-#[tauri::command]
-pub async fn call_set_adaptive_video(
-    state: tauri::State<'_, AppState>,
-    on: bool,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering::Relaxed;
-    ADAPTIVE_VIDEO.store(on, Relaxed);
-    let s = state.inner.lock().await;
-    if let Some(call) = s.call.as_ref() {
-        call.toggles.video_adaptive.store(adaptive_video(), Relaxed);
-    }
-    Ok(())
+/// The same, with the username of the person the call is with.
+pub(crate) fn live_call(s: &Session) -> Option<(&str, &crate::call::switches::CallMedia)> {
+    s.call
+        .as_ref()
+        .map(|c| (c.peer_username.as_str(), &c.media))
+        .or_else(|| {
+            s.reconnect
+                .as_ref()
+                .or(s.resuming.as_ref().map(|r| &r.rc))
+                .map(|r| (r.peer_username.as_str(), &r.media))
+        })
 }
 
 /// Mute/unmute the microphone. Wire cadence is unchanged (encoded silence goes out),
@@ -710,86 +725,7 @@ pub async fn call_set_adaptive_video(
 #[tauri::command]
 pub async fn call_set_muted(state: tauri::State<'_, AppState>, muted: bool) -> Result<(), String> {
     let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    call.toggles
-        .muted
-        .store(muted, std::sync::atomic::Ordering::Relaxed);
-    Ok(())
-}
-
-/// Start/stop the camera track. Capture starts only after this is set (the engine
-/// polls the source only while on, and the capture thread releases the device — and
-/// the camera LED — shortly after it's turned off). Unlike mute, a track toggle is
-/// visible to the relay as a bandwidth change; see the media module's threat notes.
-#[tauri::command]
-pub async fn call_set_camera(state: tauri::State<'_, AppState>, on: bool) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    call.toggles
-        .camera_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "android")]
-    android_media::set_camera_capture(on);
-    Ok(())
-}
-
-/// Start/stop the screen-share track.
-///
-/// `source` names what to share — `{"kind": "screen"|"window", "id": <platform id>}`
-/// from [`screen_sources`]. Absent (and always on Android, where the MediaProjection
-/// covers the whole device) means the primary monitor. Set *before* the toggle so the
-/// capture thread's first frame is already of the right thing: starting on the primary
-/// monitor and switching a frame later would flash whatever is on it to the peer.
-#[tauri::command]
-pub async fn call_set_screen(
-    state: tauri::State<'_, AppState>,
-    on: bool,
-    source: Option<ScreenSourcePick>,
-) -> Result<(), String> {
-    let s = state.inner.lock().await;
-    let call = s.call.as_ref().ok_or("no active call")?;
-    // One screen at a time. Two shares at once is not a feature with an audience: the
-    // stage has one slot for the peer's screen, both uplinks pay a video-class bitrate,
-    // and neither person can tell whose screen the other is looking at. Cameras are
-    // different — several make sense at once and always have.
-    //
-    // Enforced here and not only in the UI because the UI can only disable a button it
-    // has already been told to disable: the peer's TrackOn arrives over the network, so
-    // two people pressing share within the same round trip both see an enabled button.
-    // This check is the one that actually holds.
-    if on && call.peer_screen.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err("Only one person can share a screen at a time".into());
-    }
-    if on {
-        media_shell::set_screen_target(match source {
-            Some(p) if p.kind == "screen" => media_shell::ScreenTarget::Screen(p.id),
-            Some(p) if p.kind == "window" => media_shell::ScreenTarget::Window(p.id),
-            _ => media_shell::ScreenTarget::Primary,
-        });
-    }
-    call.toggles
-        .screen_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
-    // The UI applies its share-system-audio preference via `call_set_screen_audio`
-    // right after enabling the share; here only the stop side is owned — sharing
-    // system audio without a screen share is not a thing.
-    if !on {
-        call.toggles
-            .screen_audio_on
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        // And nothing stays ticked for the next share to start sending unasked.
-        #[cfg(not(target_os = "android"))]
-        media_shell::appaudio::stopped();
-    }
-    #[cfg(target_os = "android")]
-    {
-        // Reset the bridge's audio intent with the projection so a stale "wanted"
-        // can't attach AudioPlaybackCapture to the next share uninvited.
-        if !on {
-            android_media::set_screen_audio_capture(false);
-        }
-        android_media::set_screen_capture(on);
-    }
+    live_media(&s)?.mute.set_user(muted);
     Ok(())
 }
 
@@ -818,7 +754,51 @@ pub async fn call_media_channel(
 /// decides whether a wider frame would show anything more (see `media_shell::display`).
 /// Optional, so a page that does not send them still works — the room is then taken as
 /// large and only the webview's own pace limits the width.
+///
+/// `thumb`: the page shows this stream as a thumbnail (in the strip, parked off screen, or
+/// in the corner bubble) — the same word as `call_tile_room`'s, and the newest of the two
+/// counts. Absent or false, the stream is large, whatever its room.
+///
+/// The page acknowledges its own previews (101, 102) the same way, which is what lets them
+/// be sent one at a time; a page that never does gets them as it always did.
 #[tauri::command]
-pub fn call_frame_ack(track: u8, tile_w: Option<u32>, tile_h: Option<u32>) {
-    media_shell::frames::acked(track, tile_w.zip(tile_h));
+pub fn call_frame_ack(track: u8, tile_w: Option<f64>, tile_h: Option<f64>, thumb: Option<bool>) {
+    let room = tile_w.map(device_px).zip(tile_h.map(device_px));
+    media_shell::frames::acked(track, room, thumb);
+}
+
+/// A size from the page, in device pixels. Taken as a number and rounded here: an integer
+/// parameter refuses the whole call over a fractional one (CSS pixels times the device
+/// pixel ratio often is), and on this path a refused acknowledgement is a frame the page
+/// never paid for — enough of them and video stops.
+fn device_px(v: f64) -> u32 {
+    v.round().clamp(0.0, u32::MAX as f64) as u32
+}
+
+/// How much room a stream's tile has on screen right now, in device pixels — sent by the
+/// page whenever that changes for any reason (the viewer picks another stream to watch,
+/// a tile comes or goes, the window is resized, the stage goes fullscreen or down to the
+/// corner bubble), rather than only with the next acknowledgement.
+///
+/// `track` is the media channel's id: 1 the peer's camera, 2 the peer's screen, 101 and
+/// 102 the user's own. Anything else is ignored: the page is not trusted to name a track
+/// that does not exist.
+///
+/// `thumb`: the page shows the stream as a thumbnail — a tile in the strip, a stream with
+/// no tile on screen (parked), the one in the corner bubble. A peer stream it says that of
+/// is sent small and at most ten frames a second; one it does not — absent counts as not —
+/// goes exactly as it always has, however small its tile (the share being watched in a
+/// narrow window). The user's own previews are sized by their room and take no notice of
+/// it (see `media_shell::frames`).
+#[tauri::command]
+pub fn call_tile_room(
+    track: u8,
+    tile_w: f64,
+    tile_h: f64,
+    thumb: Option<bool>,
+) -> Result<(), String> {
+    if matches!(track, 1 | 2 | 101 | 102) {
+        media_shell::frames::room(track, (device_px(tile_w), device_px(tile_h)), thumb);
+    }
+    Ok(())
 }

@@ -312,6 +312,13 @@ impl EchoSuppressor {
         self.lag.is_some()
     }
 
+    /// The delay it is aligned to right now, for a harness that watches it frame by
+    /// frame — [`EchoSuppressor::report`] would reset the windows production reads.
+    #[cfg(test)]
+    pub(crate) fn lag_now(&self) -> Option<f64> {
+        self.lag
+    }
+
     /// Drop the delay lock (the reference timeline moved, so nothing learned about it
     /// still applies). The per-bin echo path goes with it: it was measured against an
     /// alignment that no longer holds.

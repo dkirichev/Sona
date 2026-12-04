@@ -86,9 +86,12 @@ fn effective(gain: u32, username: &str) -> u32 {
 /// only worked in one of them.
 async fn push_to_engine(state: &State<'_, AppState>, username: &str, effective: u32) {
     let s = state.inner.lock().await;
-    if let Some(c) = s.call.as_ref() {
-        if c.peer_username == username {
-            c.toggles
+    // The 1:1 call, reconnecting included: a resumed session keeps the gain its toggles
+    // already hold, so a change made while it drops and comes back is still a change.
+    if let Some((peer, media)) = crate::live_call(&s) {
+        if peer == username {
+            media
+                .toggles
                 .voice_gain
                 .store(effective, std::sync::atomic::Ordering::Relaxed);
         }

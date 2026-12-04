@@ -288,6 +288,8 @@ fn prop_u32_of(props: &protocol::Props, key: protocol::Prop) -> Option<u32> {
 #[derive(Clone, Debug)]
 pub(crate) struct Stream {
     pub index: u32,
+    /// The sink it plays into.
+    pub sink: u32,
     /// The process playing it, as the server was told. `None` when nobody said.
     pub pid: Option<u32>,
     /// `application.name` — "Firefox", "Spotify".
@@ -344,6 +346,7 @@ impl Survey {
                 };
                 Stream {
                     index: i.index,
+                    sink: i.sink_index,
                     pid: or_owner(protocol::Prop::ApplicationProcessId).parse().ok(),
                     app: or_owner(protocol::Prop::ApplicationName),
                     binary: or_owner(protocol::Prop::ApplicationProcessBinary),
@@ -360,6 +363,19 @@ impl Survey {
             .collect();
         Some(Snapshot { streams, clients })
     }
+}
+
+/// The process behind a stream that cpal's PulseAudio host plays, which the server
+/// itself cannot name.
+///
+/// That host speaks the protocol through a pure-Rust client which never says what
+/// process it is, and `pipewire-pulse` fills the gap with *its own* process id and
+/// binary ("pipewire") — measured on PipeWire 1.0.5. The application name is all that
+/// is left, and cpal makes it `cpal-pulseaudio-<pid>`. The call plays through that host
+/// wherever ALSA's `default` does not reach the sound server, and a stream of ours that
+/// is taken for someone else's is the far end's voice offered back to them as an app.
+pub(crate) fn cpal_pid(app: &str) -> Option<u32> {
+    app.strip_prefix("cpal-pulseaudio-")?.parse().ok()
 }
 
 /// Is a sound server reachable at all?
@@ -394,6 +410,9 @@ pub fn our_monitor_source() -> Option<String> {
         .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()));
     let mine = |i: &protocol::SinkInputInfo| {
         if prop_u32_of(&i.props, protocol::Prop::ApplicationProcessId) == Some(me) {
+            return true;
+        }
+        if cpal_pid(&prop_str_of(&i.props, protocol::Prop::ApplicationName)) == Some(me) {
             return true;
         }
         let binary = prop_str_of(&i.props, protocol::Prop::ApplicationProcessBinary);
@@ -515,10 +534,36 @@ impl Tap {
         }
         // And the stream it was asked for must still be there. Stream indices are never
         // reused, so one that exists now existed when the capture was made.
-        if c.roundtrip::<protocol::SinkInputInfo>(protocol::Command::GetSinkInputInfo(index))
-            .is_none()
-        {
+        let Some(input) =
+            c.roundtrip::<protocol::SinkInputInfo>(protocol::Command::GetSinkInputInfo(index))
+        else {
             return Err("the application stopped playing before it could be captured".into());
+        };
+        // Not just *a* monitor: the monitor of the sink that application plays into. A
+        // server that ignored `direct_on_input` would attach the capture to the default
+        // source, and where that is a monitor — some people set it so — this would be
+        // the whole sink, our own playout and the far end's voice in it, with no
+        // canceller behind this route. An application that moved sinks in the moment
+        // between the two questions is refused once and captured on the next pass.
+        let monitor = c
+            .roundtrip::<protocol::SinkInfo>(protocol::Command::GetSinkInfo(
+                protocol::GetSinkInfo {
+                    index: Some(input.sink_index),
+                    name: None,
+                },
+            ))
+            .and_then(|i| i.monitor_source_name)
+            .map(|n| n.to_string_lossy().into_owned());
+        if monitor.as_deref() != Some(source.as_str()) {
+            let _ = protocol::write_command_message(
+                &mut c.w,
+                u32::MAX,
+                &protocol::Command::DeleteRecordStream(reply.channel),
+                c.version,
+            );
+            return Err(format!(
+                "the sound server attached the capture to {source:?}, not to the monitor of the application's sink ({monitor:?})"
+            ));
         }
         // The check above reads past everything else on the connection; if the server
         // killed or moved the capture in that moment, this is where it is noticed.

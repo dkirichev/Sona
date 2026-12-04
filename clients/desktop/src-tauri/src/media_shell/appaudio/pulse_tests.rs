@@ -65,3 +65,11 @@ fn subscribing_to_stream_events_does_not_wait_out_the_timeout() {
         "a reachable server refused the subscription"
     );
 }
+
+#[test]
+fn cpal_names_the_process_behind_its_pulse_streams() {
+    assert_eq!(cpal_pid("cpal-pulseaudio-4242"), Some(4242));
+    assert_eq!(cpal_pid("cpal-pulseaudio-"), None);
+    assert_eq!(cpal_pid("Firefox"), None);
+    assert_eq!(cpal_pid("PipeWire ALSA [cpal-pulseaudio-1]"), None);
+}
