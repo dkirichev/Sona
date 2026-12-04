@@ -277,7 +277,12 @@ pub(crate) fn call_slot_free(s: &Session) -> bool {
     s.call.is_none()
         && s.incoming.is_none()
         && s.claiming.is_none()
+        // An answer that won, joining its room: the account's call already.
+        && s.answering.is_none()
         && s.reconnect.is_none()
+        // A dropped call joining its resume is still the account's call: a new one starting
+        // (or ringing) in that gap would meet the resumed session coming up over it.
+        && s.resuming.is_none()
         && s.group_call.is_none()
         && s.group_incoming.is_none()
         && s.group_claiming.is_none()

@@ -459,7 +459,7 @@ pub(crate) async fn spawn_group_call(
         coordinator,
         deadline,
         my_key,
-        muted,
+        mute: crate::call::switches::Mute::new(muted),
         gains: gains.clone(),
         legs_added: std::collections::HashSet::new(),
         my_tickets,
@@ -622,6 +622,7 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
     if s.call.is_some()
         || s.group_call.is_some()
         || s.claiming.is_some()
+        || s.answering.is_some()
         || s.group_claiming.is_some()
         || s.call_setup
     {

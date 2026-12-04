@@ -11,10 +11,14 @@
 //!
 //! * **Chosen applications** — system audio off, and a tick-list of whatever is playing.
 //!   Ticking one starts sending it at once; it can be changed mid-share.
-//! * **Everything except us** — where the platform can express that (Windows), the
-//!   system-audio path itself is captured this way and the canceller is not needed.
-//!   Where it cannot, or when it fails, system audio is the endpoint capture plus the
-//!   canceller exactly as before ([`Route::Endpoint`]).
+//! * **Everything except us** — where the platform can express that (Windows 11), the
+//!   system-audio path itself is captured this way and the canceller is not needed. On
+//!   Linux it is built from per-stream captures and used only while the far end's own
+//!   shared audio is playing here ([`peer_share_playing`]), which is where the
+//!   canceller is weakest. Otherwise, or when it fails, system audio is the endpoint
+//!   capture plus the canceller exactly as before ([`Route::Endpoint`]) — for the rest
+//!   of the session when the platform refused, and only until it is safe again when
+//!   our own playout merely could not be found ([`routing`]).
 //!
 //! The platform half is [`backend`]: PulseAudio/PipeWire per-stream taps on Linux,
 //! WASAPI process loopback on Windows. Everything they capture meets in a
@@ -33,10 +37,12 @@ mod backend;
 mod backend;
 #[cfg(target_os = "linux")]
 pub(crate) mod pulse;
+mod routing;
+pub(crate) use routing::session_started;
 // A real sound server, real players, and the question that matters: is anything but the
 // chosen application in the share?
 #[cfg(all(test, target_os = "linux"))]
-mod live_test;
+pub(crate) mod live_test;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,8 +80,11 @@ pub(crate) struct Outcome {
     pub gone: Vec<String>,
     /// Selected applications that could not be captured, and why.
     pub failed: Vec<(String, String)>,
-    /// "Everything except us" could not be captured, and why.
+    /// "Everything except us" cannot be captured this session, and why.
     pub everything_else_failed: Option<String>,
+    /// "Everything except us" is not safe for now — our own playout cannot be found to
+    /// leave out, or the server stopped answering — and why. Looked at again.
+    pub everything_else_unavailable: Option<String>,
 }
 
 /// One row of the list the UI shows.
@@ -125,10 +134,6 @@ struct Share {
 
 static SHARE: Mutex<Option<Share>> = Mutex::new(None);
 
-/// Capturing everything-but-us did not work this call; system audio is the endpoint
-/// capture until the next one.
-static STRUCTURAL_BROKEN: AtomicBool = AtomicBool::new(false);
-
 fn share<T>(f: impl FnOnce(&mut Share) -> T) -> T {
     let mut g = match SHARE.lock() {
         Ok(g) => g,
@@ -146,9 +151,23 @@ impl Share {
     }
 }
 
+/// Is the far end's shared audio playing on this machine — now, or a few seconds ago?
+///
+/// Stamped by the playout mixer as it plays each frame of theirs (see
+/// [`crate::audio::share_played_within`]). The hold keeps a share that goes quiet for a
+/// moment from flipping the capture back and forth: each flip is a short gap in what is
+/// sent.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn peer_share_playing() -> bool {
+    crate::audio::share_played_within(Duration::from_secs(10))
+}
+
 /// A call has started: forget the last one's choices and take its audio-track switch.
+///
+/// Why app by app is not in use is the *session's*, and every session — this call's
+/// first, and each resumed one — clears it as it starts ([`session_started`]).
 pub(crate) fn bind(flag: Arc<AtomicBool>) {
-    STRUCTURAL_BROKEN.store(false, Ordering::Relaxed);
+    crate::audio::forget_share_played();
     share(|s| {
         *s = Share {
             flag: Some(flag),
@@ -283,7 +302,7 @@ fn structural_system() -> bool {
     let forced = *FORCED_ENDPOINT.get_or_init(|| {
         std::env::var("SONA_SHARE_AUDIO").is_ok_and(|v| v.eq_ignore_ascii_case("endpoint"))
     });
-    !forced && backend::exclude_self() && !STRUCTURAL_BROKEN.load(Ordering::Relaxed)
+    !forced && backend::exclude_self() && routing::usable()
 }
 
 /// Where share audio comes from right now.
@@ -312,12 +331,26 @@ fn want() -> Want {
     })
 }
 
-fn settle(out: Outcome) {
-    if let Some(why) = out.everything_else_failed {
-        if !STRUCTURAL_BROKEN.swap(true, Ordering::Relaxed) {
+/// Take in what a pass found. `generation`: the session whose capture made the pass —
+/// one that has ended changes nothing for the one that replaced it.
+fn settle(generation: u64, out: Outcome) {
+    if generation != routing::generation() {
+        return;
+    }
+    match routing::report(
+        generation,
+        out.everything_else_failed,
+        out.everything_else_unavailable,
+    ) {
+        routing::Change::Nothing => {}
+        routing::Change::Broken(why) => crate::diag!(
+            "[media] share-audio: capturing everything except this app failed ({why}) — using the output device and the echo canceller for the rest of this session"
+        ),
+        routing::Change::Waiting(why) => {
             crate::diag!(
-                "[media] share-audio: capturing everything except this app failed ({why}) — using the output device and the echo canceller instead"
+                "[media] share-audio: {why} — using the output device and the echo canceller until it is back"
             );
+            look_again(generation);
         }
     }
     if out.gone.is_empty() && out.failed.is_empty() {
@@ -337,6 +370,36 @@ fn settle(out: Outcome) {
         }
         s.apply();
     });
+}
+
+/// While app by app waits on our own playout: look for it every couple of seconds, and
+/// go back to app by app the moment it is there. Off the engine's thread — asking the
+/// sound server can take its time — and on its own, because the per-application capture
+/// is not being read while the output device stands in.
+fn look_again(generation: u64) {
+    let spawned = std::thread::Builder::new()
+        .name("sona-appaudio-look".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if routing::generation() != generation
+                || !routing::waiting(generation)
+                || !share(|s| s.system)
+            {
+                routing::stopped_looking(generation);
+                return;
+            }
+            if backend::playout_visible() == Some(true) {
+                if routing::found_again(generation) {
+                    crate::diag!(
+                        "[media] share-audio: the call's own playout is back — capturing everything except this app again"
+                    );
+                }
+                return;
+            }
+        });
+    if spawned.is_err() {
+        routing::stopped_looking(generation);
+    }
 }
 
 // ── The capture side's clock ────────────────────────────────────────────────────────
@@ -376,7 +439,14 @@ pub(crate) struct Reader {
     mixer: Arc<Mixer>,
     last_poll: Arc<Mutex<Instant>>,
     running: Arc<AtomicBool>,
+    /// The session this reader belongs to.
+    generation: u64,
 }
+
+/// A capture side that nobody has read from for this long is not deciding anything for
+/// anyone: the engine reads every 20 ms. What it sees then — above all its own call's
+/// playout gone, as it is when the call leg drops — is the end of a session, not news.
+const UNREAD: Duration = Duration::from_millis(200);
 
 impl Reader {
     pub(crate) fn new() -> Reader {
@@ -384,6 +454,7 @@ impl Reader {
             mixer: Arc::new(Mixer::default()),
             last_poll: Arc::new(Mutex::new(Instant::now())),
             running: Arc::new(AtomicBool::new(false)),
+            generation: routing::generation(),
         }
     }
 
@@ -393,21 +464,30 @@ impl Reader {
             *t = Instant::now();
         }
         if !self.running.swap(true, Ordering::Relaxed) {
-            let (mixer, last_poll, running) = (
+            let (mixer, last_poll, running, generation) = (
                 self.mixer.clone(),
                 self.last_poll.clone(),
                 self.running.clone(),
+                self.generation,
             );
             let spawned = std::thread::Builder::new()
                 .name("sona-appaudio".into())
                 .spawn(move || {
                     let mut captures = backend::Captures::new(mixer.clone());
-                    while last_poll
-                        .lock()
-                        .map(|t| t.elapsed() < super::CAPTURE_LINGER)
-                        .unwrap_or(false)
-                    {
-                        settle(captures.reconcile(&want()));
+                    let unread = || {
+                        last_poll
+                            .lock()
+                            .map(|t| t.elapsed())
+                            .unwrap_or(super::CAPTURE_LINGER)
+                    };
+                    // A newer session has its own; this one winds down at once.
+                    while unread() < super::CAPTURE_LINGER && routing::generation() == generation {
+                        let want = want();
+                        // Unread, it only ever lets go: stopping must not wait, but
+                        // nothing it would start or conclude is for anyone.
+                        if unread() < UNREAD || (want.apps.is_empty() && !want.everything_else) {
+                            settle(generation, captures.reconcile(&want));
+                        }
                         wait(LOOK_EVERY);
                     }
                     drop(captures);
@@ -454,15 +534,22 @@ mod tests {
 
         // One exits, one cannot be captured: both leave the selection, and with
         // nothing left the track goes off rather than sending silence forever.
-        settle(Outcome {
-            gone: vec!["a".into()],
-            ..Outcome::default()
-        });
+        let now = routing::generation();
+        settle(
+            now,
+            Outcome {
+                gone: vec!["a".into()],
+                ..Outcome::default()
+            },
+        );
         assert!(flag.load(Ordering::Relaxed));
-        settle(Outcome {
-            failed: vec![("b".into(), "refused".into())],
-            ..Outcome::default()
-        });
+        settle(
+            now,
+            Outcome {
+                failed: vec![("b".into(), "refused".into())],
+                ..Outcome::default()
+            },
+        );
         assert!(!flag.load(Ordering::Relaxed));
         let rows = merge(vec![Candidate {
             id: "b".into(),

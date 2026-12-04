@@ -448,10 +448,14 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(offer) = s.incoming.take() {
         eng().cancel_ring(&offer.ring_handle, "");
     }
-    if let Some(pending) = s.claiming.take() {
+    if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
-    if let Some(rc) = s.reconnect.take() {
+    if let Some(rc) = s
+        .reconnect
+        .take()
+        .or_else(|| s.resuming.take().map(|r| r.rc))
+    {
         eng().end_system_call(&rc.ring_handle, telecom::cause::LOCAL);
     }
     // The capsule layer's view goes with it: pending rings belong to calls that just

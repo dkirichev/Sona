@@ -36,12 +36,16 @@ use std::time::{Duration, Instant};
 use client_core::call::{AudioIo, CallTicket, SAMPLES_PER_FRAME};
 use client_core::media::{
     run_media_call, video, CaptureAsk, EncoderFactory, MediaEvent, MediaIo, MediaSink,
-    MediaToggles, NoScreenAudio, NoVideo, Track, VideoSource, SCREEN_AUDIO_SAMPLES,
+    MediaToggles, NoScreenAudio, Track, VideoSource, VideoStats, SCREEN_AUDIO_SAMPLES,
 };
 use client_core::Client;
 
 mod common;
 use common::spawn_relay;
+
+// Both ends sharing at once, through the same harness.
+#[path = "share_uplink/both_ways.rs"]
+mod both_ways;
 
 // ── A link with a rate, a length and a queue ────────────────────────────────────────
 
@@ -131,6 +135,8 @@ struct Pipe {
     queue_ms: Option<u64>,
     loss: f64,
     dice: Mutex<u32>,
+    /// Bytes through the bucket in each second of the run.
+    carried: Mutex<Vec<u64>>,
 }
 
 fn xorshift(mut x: u32) -> u32 {
@@ -151,6 +157,7 @@ impl Pipe {
             queue_ms: spec.queue_ms,
             loss: spec.loss,
             dice: Mutex::new(0x2545_f491),
+            carried: Mutex::default(),
         });
         let (p, delay_ms, jitter_ms) = (pipe.clone(), spec.delay_ms, spec.jitter_ms);
         tokio::spawn(async move {
@@ -195,6 +202,17 @@ impl Pipe {
                     }
                 }
                 p.queued.fetch_sub(bytes.len(), Ordering::Relaxed);
+                {
+                    let second = through
+                        .unwrap_or_else(Instant::now)
+                        .saturating_duration_since(p.epoch)
+                        .as_secs() as usize;
+                    let mut carried = p.carried.lock().unwrap();
+                    if carried.len() <= second {
+                        carried.resize(second + 1, 0);
+                    }
+                    carried[second] += bytes.len() as u64;
+                }
                 if jitter_ms > 0 && wander.1.elapsed() >= Duration::from_millis(100) {
                     rng = xorshift(rng);
                     wander = (rng as u64 % (jitter_ms + 1), Instant::now());
@@ -231,6 +249,18 @@ impl Pipe {
         let mut dice = self.dice.lock().unwrap();
         *dice = xorshift(*dice);
         (*dice as f64 / u32::MAX as f64) < self.loss
+    }
+
+    /// Bits a second carried between two moments of the run (whole seconds).
+    fn rate(&self, from_ms: u32, to_ms: u32) -> f64 {
+        let (from, to) = (from_ms as usize / 1000, to_ms as usize / 1000);
+        let carried = self.carried.lock().unwrap();
+        let bytes: u64 = carried
+            .iter()
+            .skip(from)
+            .take(to.saturating_sub(from))
+            .sum();
+        bytes as f64 * 8.0 / (to.saturating_sub(from).max(1)) as f64
     }
 
     fn push(&self, bytes: Vec<u8>, deliver: Deliver) {
@@ -771,13 +801,6 @@ impl MediaSink for AgeSink {
     fn screen_audio(&mut self, _p: &[i16; SCREEN_AUDIO_SAMPLES]) {}
 }
 
-struct NullSink;
-impl MediaSink for NullSink {
-    fn video(&mut self, _t: Track, _f: video::Frame) {}
-    fn video_off(&mut self, _t: Track) {}
-    fn screen_audio(&mut self, _p: &[i16; SCREEN_AUDIO_SAMPLES]) {}
-}
-
 /// A microphone that clicks once a second, and a speaker that notes when it hears one.
 ///
 /// On WebSocket, voice shares the socket with the video: if the video is allowed to
@@ -872,7 +895,19 @@ struct Scenario {
     /// The screen's encoder restarts to change its rate, as the hardware ones do — and
     /// so is run at the controller's bands, and opens again with a keyframe each time.
     coarse: bool,
+    /// The watcher shares a screen of its own as well, from this moment of the call (ms):
+    /// the same size and content as the sharer's, sent through its own link. `None`, the
+    /// usual case: it only watches. (And a sharer whose `share_at_ms` is [`NEVER`] only
+    /// watches the watcher's.)
+    watcher_shares_at_ms: Option<u64>,
+    /// Each end runs on a runtime of its own with four workers, as the app's engine does —
+    /// and as two machines would. On one runtime, two ends that both encode and both decode
+    /// queue their codec work behind each other's, which no call between two machines does.
+    machines: bool,
 }
+
+/// A share that never starts.
+const NEVER: u64 = u64::MAX / 2;
 
 impl Scenario {
     fn new(sharer_via: Via, sharer_link: Option<LinkSpec>, secs: u64) -> Scenario {
@@ -892,10 +927,13 @@ impl Scenario {
             changes_only: false,
             camera: false,
             coarse: false,
+            watcher_shares_at_ms: None,
+            machines: false,
         }
     }
 }
 
+/// What became of one end's share, and of its voice, as the other end saw and heard them.
 struct Outcome {
     /// `(arrival ms, age ms)` for every screen frame the far end showed.
     ages: Vec<(u32, u32)>,
@@ -903,11 +941,17 @@ struct Outcome {
     clicks: Vec<(u32, u32)>,
     /// `(arrival ms, longer side)` for every screen frame the far end showed.
     widths: Vec<(u32, u32)>,
-    /// Every frame each encoder made, camera then screen: `(ms, bytes)`.
+    /// Every frame each encoder made, camera then screen: `(ms, bytes, ms it took)`.
     made: Frames,
-    /// The engine's own account, second by second: `(ms, line)`. (A process-wide record:
-    /// only of this call when the tests run one at a time.)
+    /// Keyframes each encoder was asked for (camera, screen): a far end that lost its
+    /// place, a frame written off, or a track nobody reports on coming due.
+    forced: [u32; 2],
+    /// The engine's own account, second by second: `(ms, line)` — this session's alone.
     accounts: Vec<(u32, String)>,
+    /// This end's own link, if it has a shaped one.
+    link: Option<Arc<Link>>,
+    /// When this end's voice tick ran, µs from the start (see [`tick_lateness`]).
+    ticks: Vec<u64>,
     /// How close the last frame the far end showed is to the last one painted, dB of
     /// luma below the stamp; `None` if they are not the same size or nothing was shown.
     last_psnr: Option<f64>,
@@ -951,8 +995,8 @@ impl Outcome {
     fn made(&self, slot: usize, from_ms: u32, to_ms: u32) -> (f64, f64) {
         let (frames, bytes) = self.made[slot]
             .iter()
-            .filter(|(at, _)| (from_ms..to_ms).contains(at))
-            .fold((0usize, 0usize), |(n, b), (_, len)| (n + 1, b + len));
+            .filter(|(at, ..)| (from_ms..to_ms).contains(at))
+            .fold((0usize, 0usize), |(n, b), (_, len, _)| (n + 1, b + len));
         let secs = (to_ms - from_ms) as f64 / 1000.0;
         (frames as f64 / secs, bytes as f64 * 8.0 / 1000.0 / secs)
     }
@@ -996,6 +1040,60 @@ impl Outcome {
     }
 }
 
+/// How late an end's voice tick ran between two moments, ms: its median, 99th percentile
+/// and worst, the share of ticks more than 5 ms late, and how many times the cadence was
+/// given up and started again.
+///
+/// The tick keeps absolute deadlines a period apart (`call::VoicePacer`), so the k-th tick
+/// of a stretch is due at `t0 + 20 ms × k`, `t0` taken from the least late of them — until
+/// the loop is away for longer than the pacer catches up on (eight periods), when it starts
+/// again from where it is: a gap that long begins a new stretch, and is counted. What this
+/// measures is the engine's runtime: a task not polled when its timer is due.
+fn tick_lateness(ticks: &[u64], from_ms: u32, to_ms: u32) -> Option<(f64, f64, f64, f64, u32)> {
+    let inside: Vec<i64> = ticks
+        .iter()
+        .map(|at| *at as i64)
+        .filter(|at| (from_ms as i64 * 1000..to_ms as i64 * 1000).contains(at))
+        .collect();
+    let mut late = Vec::new();
+    let mut restarts = 0;
+    let mut stretch: Vec<i64> = Vec::new();
+    let settle = |stretch: &mut Vec<i64>, late: &mut Vec<f64>| {
+        let t0 = stretch
+            .iter()
+            .enumerate()
+            .map(|(k, at)| at - 20_000 * k as i64)
+            .min();
+        if let Some(t0) = t0 {
+            late.extend(
+                stretch
+                    .iter()
+                    .enumerate()
+                    .map(|(k, at)| (at - 20_000 * k as i64 - t0) as f64 / 1000.0),
+            );
+        }
+        stretch.clear();
+    };
+    for at in inside {
+        if stretch.last().is_some_and(|last| at - last > 180_000) {
+            // The cadence was started again; the tick that ended the gap was late by it.
+            restarts += 1;
+            let gap = (at - stretch.last().copied().unwrap_or(at) - 20_000) as f64 / 1000.0;
+            settle(&mut stretch, &mut late);
+            late.push(gap);
+        }
+        stretch.push(at);
+    }
+    settle(&mut stretch, &mut late);
+    if late.is_empty() {
+        return None;
+    }
+    late.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    let at = |p: f64| late[((late.len() - 1) as f64 * p) as usize];
+    let over = late.iter().filter(|l| **l > 5.0).count() as f64 / late.len() as f64;
+    Some((at(0.5), at(0.99), at(1.0), over, restarts))
+}
+
 fn percentile(sorted: &[u32], p: f64) -> u32 {
     if sorted.is_empty() {
         return u32::MAX;
@@ -1003,7 +1101,29 @@ fn percentile(sorted: &[u32], p: f64) -> u32 {
     sorted[((sorted.len() - 1) as f64 * p) as usize]
 }
 
+/// One end's share as the far end saw it: what the sharer sent, in a call where the
+/// watcher only watches. See [`run_ends`].
 async fn run(sc: &Scenario) -> Outcome {
+    let [sharer, _] = run_ends(sc).await;
+    sharer
+}
+
+/// Spawn on an end's own runtime, if it has one (see [`Scenario::machines`]).
+fn spawn_on<F>(rt: Option<&tokio::runtime::Runtime>, task: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match rt {
+        Some(rt) => rt.spawn(task),
+        None => tokio::spawn(task),
+    }
+}
+
+/// The call, and what became of each end's share and voice: `[sharer's, watcher's]`, each
+/// as the other end saw and heard it. An end that never shares has no screen and makes
+/// nothing, and its outcome is the voice alone.
+async fn run_ends(sc: &Scenario) -> [Outcome; 2] {
     let (base, ws, state) = spawn_relay().await;
     let pinned = Client::fetch_kt_pubkey(&base, None).await.unwrap();
     let relay_addr: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
@@ -1011,14 +1131,31 @@ async fn run(sc: &Scenario) -> Outcome {
     let epoch = Instant::now();
     let real_quic = state.quic.lock().unwrap().clone().expect("quic endpoint");
     let relay_udp = std::net::SocketAddr::from(([127, 0, 0, 1], real_quic.port));
+    let machines: [Option<tokio::runtime::Runtime>; 2] = [(); 2].map(|_| {
+        sc.machines.then(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("an end's runtime")
+        })
+    });
 
-    // Each side reaches the relay through its own link, or directly.
+    // Each side reaches the relay through its own link, or directly — and joins the call
+    // from its own runtime, if it has one, so that its transport runs there too.
     let mut media = Vec::new();
-    for (via, spec) in [
+    let mut links = Vec::new();
+    for (end, (via, spec)) in [
         (sc.sharer_via, &sc.sharer_link),
         (sc.watcher_via, &sc.watcher_link),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rt = machines[end].as_ref();
+        let call_id = ticket.call_id.clone();
         let link = spec.as_ref().map(|spec| Link::new(spec, epoch));
+        links.push(link.clone());
         media.push(match via {
             Via::WebSocket => {
                 let ws_url = match link {
@@ -1028,7 +1165,12 @@ async fn run(sc: &Scenario) -> Outcome {
                     None => ws.clone(),
                 };
                 let client = Client::new(&base, ws_url, &pinned);
-                client.join_call_ws(&ticket.call_id).await.unwrap()
+                spawn_on(
+                    rt,
+                    async move { client.join_call_ws(&call_id).await.unwrap() },
+                )
+                .await
+                .unwrap()
             }
             Via::Quic => {
                 // The client learns the QUIC port from the relay's discovery document,
@@ -1044,108 +1186,103 @@ async fn run(sc: &Scenario) -> Outcome {
                     ..real_quic.clone()
                 });
                 let client = Client::new(&base, &ws, &pinned);
-                let joined = client.join_call(&ticket.call_id).await.unwrap();
+                let joined = spawn_on(rt, async move { client.join_call(&call_id).await.unwrap() })
+                    .await
+                    .unwrap();
                 assert_eq!(joined.transport(), "quic", "the QUIC leg was not used");
                 joined
             }
         });
     }
-    let b_media = media.pop().unwrap();
-    let a_media = media.pop().unwrap();
 
-    let sink = AgeSink {
+    // When each end starts sharing, if it does within the call.
+    let share_at = [Some(sc.share_at_ms), sc.watcher_shares_at_ms]
+        .map(|at| at.filter(|at| *at < sc.secs * 1000));
+    let both = share_at.iter().all(Option::is_some);
+    let sinks = [(); 2].map(|_| AgeSink {
         epoch,
         ages: Arc::default(),
         widths: Arc::default(),
         last: Arc::default(),
-    };
-    let listener = ClickListener {
+    });
+    let listeners = [(); 2].map(|_| ClickListener {
         epoch,
         heard: Arc::default(),
         loud: Arc::default(),
-    };
-
-    let (a_stop_tx, a_stop_rx) = tokio::sync::watch::channel(false);
-    let (b_stop_tx, b_stop_rx) = tokio::sync::watch::channel(false);
-    let (a_ev_tx, _a_ev) = tokio::sync::mpsc::unbounded_channel::<MediaEvent>();
-    let (b_ev_tx, _b_ev) = tokio::sync::mpsc::unbounded_channel::<MediaEvent>();
-
-    let a_toggles = MediaToggles::default();
-    let b_toggles = MediaToggles::default();
-    b_toggles
+    });
+    let made = [(); 2].map(|_| Made::default());
+    let ticks: [Arc<Mutex<Vec<u64>>>; 2] = Default::default();
+    let toggles = [(); 2].map(|_| MediaToggles {
+        video_stats: VideoStats::own(),
+        ..MediaToggles::default()
+    });
+    toggles[1]
         .video_feedback
         .store(sc.watcher_feedback, Ordering::Relaxed);
-    let b_switches = b_toggles.clone();
-
-    let a_key = ticket.key_b64.clone();
-    let a_tg = a_toggles.clone();
-    let mut screen = StampedScreen::new(epoch, sc.size, sc.content, a_toggles.screen_width.clone());
-    screen.changes_only = sc.changes_only;
-    let screen = Captured::start(screen);
-    let painted = screen.painted.clone();
-    let camera = Camera(sc.camera.then(|| {
-        let ask = Arc::new(AtomicU32::new(
-            CaptureAsk {
-                width: 640,
-                fps: 30,
-            }
-            .pack(),
-        ));
-        Captured::start(StampedScreen::new(epoch, (640, 480), Content::Busy, ask))
-    }));
-    let made = Made::default();
-    let encoders = made.factory(epoch, sc.coarse);
-    let a_task = tokio::spawn(async move {
-        run_media_call(
-            a_media,
-            &a_key,
-            true,
-            Arc::new(AtomicBool::new(true)),
-            MediaIo {
-                audio: Clicker { epoch, clicked: 0 },
-                camera,
-                screen,
-                screen_audio: NoScreenAudio,
-                encoders: Some(encoders),
-                sink: NullSink,
+    let mut painted = Vec::new();
+    let mut stops = Vec::new();
+    let mut tasks = Vec::new();
+    for (end, media) in media.into_iter().enumerate() {
+        let screen = Source(share_at[end].map(|_| {
+            let mut screen = StampedScreen::new(
+                epoch,
+                sc.size,
+                sc.content,
+                toggles[end].screen_width.clone(),
+            );
+            screen.changes_only = sc.changes_only;
+            Captured::start(screen)
+        }));
+        painted.push(screen.0.as_ref().map(|s| s.painted.clone()));
+        let camera = Source((end == 0 && sc.camera).then(|| {
+            let ask = Arc::new(AtomicU32::new(
+                CaptureAsk {
+                    width: 640,
+                    fps: 30,
+                }
+                .pack(),
+            ));
+            Captured::start(StampedScreen::new(epoch, (640, 480), Content::Busy, ask))
+        }));
+        let io = MediaIo {
+            audio: Voice {
+                clicker: Clicker { epoch, clicked: 0 },
+                listener: listeners[end].clone(),
+                ticks: ticks[end].clone(),
             },
-            a_stop_rx,
-            a_tg,
-            a_ev_tx,
-        )
-        .await
-    });
-    let b_key = ticket.key_b64.clone();
-    let b_sink = sink.clone();
-    let b_audio = listener.clone();
-    let b_task = tokio::spawn(async move {
-        run_media_call(
-            b_media,
-            &b_key,
-            false,
-            Arc::new(AtomicBool::new(true)),
-            MediaIo {
-                audio: b_audio,
-                camera: NoVideo,
-                screen: NoVideo,
-                screen_audio: NoScreenAudio,
-                encoders: None,
-                sink: b_sink,
-            },
-            b_stop_rx,
-            b_toggles,
-            b_ev_tx,
-        )
-        .await
-    });
+            camera,
+            screen,
+            screen_audio: NoScreenAudio,
+            encoders: Some(made[end].factory(epoch, sc.coarse)),
+            sink: sinks[end].clone(),
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel::<MediaEvent>();
+        let (key, tg) = (ticket.key_b64.clone(), toggles[end].clone());
+        tasks.push(spawn_on(machines[end].as_ref(), async move {
+            // (The events are not read, but are kept open for as long as the call.)
+            let _events = ev_rx;
+            run_media_call(
+                media,
+                &key,
+                end == 0,
+                Arc::new(AtomicBool::new(true)),
+                io,
+                stop_rx,
+                tg,
+                ev_tx,
+            )
+            .await
+        }));
+        stops.push(stop_tx);
+    }
 
     let end = epoch + Duration::from_secs(sc.secs);
-    let mut accounts = Vec::new();
-    let share_at = epoch + Duration::from_millis(sc.share_at_ms);
-    let mut sharing = false;
+    let mut accounts = [Vec::new(), Vec::new()];
+    let mut sharing = [false; 2];
     let mut switches = [
-        (sc.sharer_adaptive.clone(), &a_toggles),
-        (sc.watcher_adaptive.clone(), &b_switches),
+        (sc.sharer_adaptive.clone(), &toggles[0]),
+        (sc.watcher_adaptive.clone(), &toggles[1]),
     ];
     while Instant::now() < end {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1159,62 +1296,106 @@ async fn run(sc: &Scenario) -> Outcome {
                 toggles.video_adaptive.store(on, Ordering::Relaxed);
             }
         }
-        if !sharing && Instant::now() >= share_at {
-            sharing = true;
-            a_toggles.screen_on.store(true, Ordering::Relaxed);
-            a_toggles.camera_on.store(sc.camera, Ordering::Relaxed);
-        }
-        // The engine's own account. Not asserted on — the assertions are about what the
-        // far end saw — but it is what makes a failure readable.
-        for line in client_core::media::take_video_stats() {
-            let at = epoch.elapsed().as_millis() as u32;
-            if sc.verbose {
-                eprintln!("  [{at:>5} ms] {line}");
+        for (e, at) in share_at.iter().enumerate() {
+            if !sharing[e] && at.is_some_and(|at| epoch.elapsed() >= Duration::from_millis(at)) {
+                sharing[e] = true;
+                toggles[e].screen_on.store(true, Ordering::Relaxed);
+                toggles[e]
+                    .camera_on
+                    .store(e == 0 && sc.camera, Ordering::Relaxed);
             }
-            accounts.push((at, line));
+        }
+        // Each engine's own account. Not asserted on — the assertions are about what the
+        // far end saw — but it is what makes a failure readable.
+        for (e, record) in accounts.iter_mut().enumerate() {
+            for line in toggles[e].video_stats.take() {
+                let at = epoch.elapsed().as_millis() as u32;
+                if sc.verbose {
+                    let who = if both { ["A ", "B "][e] } else { "" };
+                    eprintln!("  [{at:>5} ms] {who}{line}");
+                }
+                record.push((at, line));
+            }
         }
     }
-    let _ = a_stop_tx.send(true);
-    let _ = b_stop_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), a_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), b_task).await;
-
-    let ages = sink.ages.lock().unwrap().clone();
-    let clicks = listener.heard.lock().unwrap().clone();
-    let widths = sink.widths.lock().unwrap().clone();
-    let last_psnr = match (
-        painted.lock().unwrap().as_ref(),
-        sink.last.lock().unwrap().as_ref(),
-    ) {
-        (Some(painted), Some(shown)) => psnr(painted, shown),
-        _ => None,
-    };
-    let made = made.0.lock().unwrap().clone();
-    Outcome {
-        ages,
-        clicks,
-        widths,
-        made,
-        accounts,
-        last_psnr,
+    for stop in &stops {
+        let _ = stop.send(true);
     }
+    for task in tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+    // A session's tasks are aborted as it ends, not waited for, and one that was in the
+    // middle of a frame (`media::codec_work`, on a thread its worker handed off to) goes on
+    // to its next timer before it notices. On a runtime being shut down under it that is a
+    // panic — nothing the app does (its engine's runtime lives as long as it does), but
+    // not to be printed here: give it a frame's worth to finish.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for rt in machines.into_iter().flatten() {
+        rt.shutdown_background();
+    }
+
+    let [a, b] = [0, 1].map(|e| {
+        let far = 1 - e;
+        let last_psnr = match (
+            painted[e].as_ref().and_then(|p| p.lock().unwrap().clone()),
+            sinks[far].last.lock().unwrap().as_ref(),
+        ) {
+            (Some(painted), Some(shown)) => psnr(&painted, shown),
+            _ => None,
+        };
+        let (made, forced) = made[e].taken();
+        Outcome {
+            ages: sinks[far].ages.lock().unwrap().clone(),
+            clicks: listeners[far].heard.lock().unwrap().clone(),
+            widths: sinks[far].widths.lock().unwrap().clone(),
+            made,
+            forced,
+            accounts: std::mem::take(&mut accounts[e]),
+            link: links[e].clone(),
+            ticks: std::mem::take(&mut *ticks[e].lock().unwrap()),
+            last_psnr,
+        }
+    });
+    [a, b]
 }
 
-/// An optional camera, as one type.
-struct Camera(Option<Captured>);
+/// An optional source (a camera, or the screen of an end that shares one), as one type.
+struct Source(Option<Captured>);
 
-impl VideoSource for Camera {
+impl VideoSource for Source {
     fn frame(&mut self) -> Option<video::Frame> {
         self.0.as_mut().and_then(|c| c.frame())
     }
 }
 
-/// Per track (camera, screen): when each frame was made, ms from the start, and its bytes.
-type Frames = [Vec<(u32, usize)>; 2];
+/// Each end's microphone and speaker: a click once a second ([`Clicker`]), and an ear for
+/// the other end's ([`ClickListener`]).
+struct Voice {
+    clicker: Clicker,
+    listener: ClickListener,
+    /// When the engine asked for each frame, µs from the start: when its voice tick ran.
+    ticks: Arc<Mutex<Vec<u64>>>,
+}
 
-/// What the sharer's encoders made, frame by frame: the software encoder, counted.
+impl AudioIo for Voice {
+    fn read_frame(&mut self, buf: &mut [i16; SAMPLES_PER_FRAME]) -> bool {
+        let at = self.clicker.epoch.elapsed().as_micros() as u64;
+        self.ticks.lock().unwrap().push(at);
+        self.clicker.read_frame(buf)
+    }
+    fn write_frame(&mut self, frame: &[i16; SAMPLES_PER_FRAME]) {
+        self.listener.write_frame(frame)
+    }
+}
+
+/// Per track (camera, screen): when each frame was made, ms from the start, its bytes, and
+/// how long the encoder took over it, ms.
+type Frames = [Vec<(u32, usize, f32)>; 2];
+
+/// What an end's encoders made, frame by frame, and the keyframes they were asked for: the
+/// software encoder, counted.
 #[derive(Clone, Default)]
-struct Made(Arc<Mutex<Frames>>);
+struct Made(Arc<Mutex<(Frames, [u32; 2])>>);
 
 impl Made {
     fn factory(&self, epoch: Instant, coarse: bool) -> EncoderFactory {
@@ -1232,6 +1413,10 @@ impl Made {
             }) as Box<dyn video::H264Encode>)
         })
     }
+
+    fn taken(&self) -> (Frames, [u32; 2]) {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
 }
 
 struct Counted {
@@ -1246,14 +1431,17 @@ struct Counted {
 
 impl video::H264Encode for Counted {
     fn encode(&mut self, frame: &video::Frame) -> Result<Vec<u8>, String> {
+        let began = Instant::now();
         let out = self.inner.encode(frame)?;
         if !out.is_empty() {
+            let took = began.elapsed().as_secs_f32() * 1000.0;
             let at = self.epoch.elapsed().as_millis() as u32;
-            self.made.0.lock().unwrap()[self.slot].push((at, out.len()));
+            self.made.0.lock().unwrap().0[self.slot].push((at, out.len(), took));
         }
         Ok(out)
     }
     fn force_keyframe(&mut self) {
+        self.made.0.lock().unwrap().1[self.slot] += 1;
         self.inner.force_keyframe();
     }
     fn set_rate(&mut self, bitrate: u32, fps: f32) {
@@ -2116,7 +2304,7 @@ fn fmt_ms(ms: u32) -> String {
 /// second within its budget, and the rungs at thirty stay closed for that alone);
 /// `CLIMB_ONLY=busy-false` (content, restarting encoder) for one case, `CLIMB_VERBOSE`
 /// for the engine's account second by second.
-/// Run one at a time — the account is a process-wide record:
+/// Run one at a time — it is timing the machine as much as the link:
 /// `cargo test --release --test share_uplink -- --ignored --nocapture --test-threads=1 climb_to_thirty`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "an instrument: run in release with --ignored --nocapture --test-threads=1"]

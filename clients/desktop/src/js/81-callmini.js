@@ -4,9 +4,9 @@
 // 80-calls.js — it drives that file's `callUi` state and is driven by its showCall/
 // hideCall (and by the Android back button, via routeBack in 00-core.js).
 //
-// The peer-video element is MOVED between the stage and the bubble rather than
-// duplicated — the WebGL contexts that paint it belong to those canvases and survive a
-// reparent, while a second set of canvases would never receive a frame.
+// The stage element is MOVED between the call screen and the bubble rather than
+// duplicated — the WebGL contexts that paint its tiles belong to those canvases and
+// survive a reparent, while a second set of canvases would never receive a frame.
 // ═══════════════════════════════════════════════════════════════════════════════
 function setCollapsed(on) {
   if (!callUi.mode) on = false;
@@ -16,18 +16,18 @@ function setCollapsed(on) {
   if (video.parentElement !== home) home.insertBefore(video, home.firstChild);
   $('#callui').hidden = on;
   $('#callmini').hidden = !on;
-  updateVideoStage(); // avatar vs. video, in whichever container now holds it
+  // Which stream the bubble shows (one of theirs, never ours) and every tile's room, in
+  // whichever container now holds the stage.
+  updateVideoStage();
   if (on) {
     $('#call-settings').hidden = true; // the gear modal belongs to the full screen
     placeMini(false);
-  } else {
-    placePip(false); // self-view PiP re-anchors to the restored stage
   }
   paintCallState();
 }
 
-// Same transform-from-top-left mechanism as the self-view PiP, and the same
-// snap-to-corner on release; the corner persists across calls.
+// Positioned by a transform from the top-left, so dragging and the snap to the nearest
+// corner on release are one mechanism; the corner persists across calls.
 const callMini = { corner: localStorage.getItem('sona-callmini-corner') || 'br', drag: null, moved: false };
 function placeMini(animate) {
   const el = $('#callmini');

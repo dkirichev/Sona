@@ -92,6 +92,16 @@ pub fn global() -> &'static Engine {
             // voice tick simply did not get scheduled — the same "everything went choppy"
             // symptom as the wire-level stall, arriving by a different route. Idle
             // workers cost a parked thread each, which is nothing next to that.
+            //
+            // Not more for both ends sharing at once, and that was measured rather than
+            // assumed: a model of a two-way share on this runtime (20 ms of synchronous
+            // encode and 13 ms of decode-and-show per frame at 30 fps, a send task, the
+            // 20 ms voice tick, three short I/O-driver-like tasks) ran the voice tick
+            // ~16 ms late in a third of its ticks with four, six or eight workers alike.
+            // The tick is queued on a worker behind codec work it was woken alongside,
+            // and idle workers elsewhere do not change that. The same work done under
+            // `tokio::task::block_in_place` brought it to the timer's floor (p99 1.9 ms)
+            // on four. With hardware encoding (≈8 + 6 ms) four and six were the same.
             .worker_threads(4)
             .enable_all()
             .thread_name("sona-engine")

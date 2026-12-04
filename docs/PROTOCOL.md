@@ -371,6 +371,29 @@ silently; every other recipient ignores it (a reconnect never rings and is never
 declined, so it leaks nothing). Both sides give the resume 15 s, then end the call
 visibly.
 
+A resume brings back the call as the user left it, not only its sound: the resumed media
+session starts with the user's own switches — mute, camera, screen share, share audio
+and the chosen share source — as they were at the drop, or as they were pressed while it
+reconnected. A user who had muted comes back muted; one who was sharing comes back
+sharing, with nobody pressing anything. That is why a resume is authenticated more
+narrowly than a ring. It is acted on only when all of these hold:
+
+* it arrived inside the ratchet, from a sender whose device route checks out against
+  the KT-verified roster, like any offer;
+* this device holds a dropped call whose room is the one `resume_of` names, under the
+  same `call_instance_id`;
+* the sender is the exact device that was in that call — not merely a device of the
+  same account (only the in-call device ever sends one; the pair's owner is decided
+  between the two device keys);
+* the call registry accepts it as a resume: the call is still live, the offer has not
+  expired, and its `offer_id` is not one already superseded.
+
+Every resume carries a freshly minted room and key. From the drop until the resumed
+session is up, the call is still the device's one call: a hang-up (the button, or the
+system's — a headset, a watch, a car), a hold by another call, or the vault locking at
+any moment applies to it, and a resume that was hung up while it joined is never
+brought up.
+
 Media: each side opens `GET /v1/call/{call_id}` (WebSocket, **no authentication** — the
 random id is the capability, so the relay cannot link the room to identities). The room
 holds at most two members; the relay forwards opaque binary frames between them, stores
@@ -547,6 +570,17 @@ The cell size *below* that cap is the sender's choice and the receiver reassembl
 whatever arrives. Control and screen-audio cells are constant-size (128 B / 256 B
 plaintext).
 
+**Both ends may share at once.** In a 1:1 call the caller and the callee may each send a
+Screen track (and its screen audio) at the same time. That needed no change on the wire:
+the key and the sequence are per track *and per direction*, so the caller's Screen track
+and the callee's are two unrelated streams that happen to share a track number and a
+room, each with its own key, its own sequence, and (in the client) its own encoder and
+decoder. The one-share-at-a-time rule clients through v0.1.66 enforced was a client
+rule, never a wire one, and it is gone. Each end steers only its own uplink, from the
+reports the other end sends about what it receives (below); with both sharing, those
+reports travel the reverse direction beside the other share, and take their bytes out
+of that link like anything else on it. Group calls are still voice-only.
+
 **Codecs.** Video is H.264 (OpenH264, built from source) in realtime mode, zero frame
 lag, no B-frames, ordinary bitrate rate control for the screen as for the camera — every
 frame is sent, coarser while things move and refined back to sharp when they stop. (The
@@ -588,7 +622,8 @@ The voice is the measuring instrument. It is a numbered frame every 20 ms throug
 same bottleneck as the video, so how late it arrives *is* the queue — and is also the
 harm to be prevented. (How long a video frame takes to be acknowledged cannot serve: a
 keyframe through a slow link takes seconds with nothing queued at all.) From the
-reports the sender keeps one picture of the path per call, shared by both video tracks:
+reports the sender keeps one picture of the path per call, shared by both of its own
+video tracks (camera and screen):
 
 * *A verified rate*: the highest rate at which a large enough stretch of video has been
   seen to arrive while the voice stayed on time. Raised only on that evidence.
@@ -661,15 +696,25 @@ reports the sender keeps one picture of the path per call, shared by both video 
   merely stops for a moment now and then has room for the sound.)
 
 A peer that has reported once is never treated as one that cannot; if its reports stop,
-the sender holds rather than reverting to an unsteered full-rate stream. For that
-reason the user-facing switch ("Adaptive video", on by default) governs only how *this*
-end sends: off, its own video goes out unsteered, as from a client before any of this,
-and it goes on answering probes and reporting what it receives, so the peer's video is
-steered as before. Flipping it mid-call, either way, is safe.
+the sender holds rather than reverting to an unsteered full-rate stream. Outbound video
+always adapts: there is no user switch for it. The engine keeps an internal toggle
+that governs only how *this* end sends (off, its own video goes out unsteered, as from
+a client before any of this, while it goes on answering probes and reporting what it
+receives); the shipped clients leave it on.
 
 What the relay sees of this: a control cell at the start of each video track, and the
 receiver's report cadence while video flows — constant-size cells, on a call it could
 already see was carrying video. Everything measured is inside the seal.
+
+What the relay sees of a call's tracks, and of two shares at once: a cell's track byte
+comes before the seal (it is authenticated as part of the AAD, not encrypted), so the
+relay can tell a Screen track from a Camera track, and screen audio from voice, in each
+direction, and can see each one start and stop. With both people sharing it sees
+video-class bandwidth and report cadence in both directions, and that both directions
+are Screen tracks: that both are sharing, and when each started and stopped — never
+what. Two cameras at once already showed it that shape; what is new is only that both
+directions can say "screen". Hiding it would take the cover traffic the threat model
+already declines ([THREAT_MODEL.md](THREAT_MODEL.md), "Video calls & screen share").
 
 **Capture time, in-band.** Each encoded access unit is prefixed with an H.264 SEI
 (user-data-unregistered) carrying the capture time in milliseconds since the sender's

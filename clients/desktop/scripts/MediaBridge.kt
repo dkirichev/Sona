@@ -86,6 +86,13 @@ object MediaBridge {
   // here: the writer below blocks, so from Rust a starving track and a healthy one look
   // exactly alike.
   @JvmStatic external fun nativeVoicePlayoutUnderrun()
+  // A capture of ours stopped without the user turning it off: the screen-share consent
+  // declined, the projection stopped from the system's own UI or never granted, the camera
+  // permission refused, the camera unopenable. Rust turns the call's switch off, as the
+  // button would, and tells the page — which otherwise kept the button lit and the tile
+  // on "starting…". `track`: TRACK_CAMERA or TRACK_SCREEN; `declined`: the user said no
+  // (rather than it failing). Rust: `android_media.rs`, `..._nativeCaptureLost`.
+  @JvmStatic external fun nativeCaptureLost(track: Int, declined: Boolean)
 
   /** Call-audio route changed (device plugged/unplugged, auto-switch): JSON of
    *  audioRoutesJson, pushed so the in-call UI adapts live. */
@@ -139,8 +146,8 @@ object MediaBridge {
       if (activity.checkSelfPermission(android.Manifest.permission.CAMERA)
         != PackageManager.PERMISSION_GRANTED
       ) {
-        // First use: ask. The user re-taps the camera button after granting (the
-        // Rust side keeps the toggle state; frames simply start flowing then).
+        // First use: ask. A grant starts the camera from `onPermissionResult` (the Rust
+        // side keeps the toggle on meanwhile); a refusal turns the toggle off.
         activity.requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQ_CAMERA_PERM)
         return@ui
       }
@@ -160,7 +167,13 @@ object MediaBridge {
    * the user waits forever. Bounded ladder; success resets it.
    */
   private fun retryCamera(activity: Activity) {
-    if (!camWanted || camRetries >= CAM_RETRIES) return
+    if (!camWanted) return
+    if (camRetries >= CAM_RETRIES) {
+      // Out of retries: the camera is not coming. Said, so the switch goes off.
+      camWanted = false
+      nativeCaptureLost(TRACK_CAMERA, false)
+      return
+    }
     camRetries++
     Handler(Looper.getMainLooper()).postDelayed({
       if (camWanted && camDevice == null) {
@@ -190,7 +203,12 @@ object MediaBridge {
     val id = mgr.cameraIdList.firstOrNull { cid ->
       mgr.getCameraCharacteristics(cid)
         .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-    } ?: mgr.cameraIdList.firstOrNull() ?: return
+    } ?: mgr.cameraIdList.firstOrNull() ?: run {
+      // No camera on this device at all.
+      camWanted = false
+      nativeCaptureLost(TRACK_CAMERA, false)
+      return
+    }
 
     // Camera sensors are landscape-mounted: compute the clockwise rotation that makes
     // the frame upright for the current display orientation (Camera2's JPEG-orientation
@@ -308,7 +326,12 @@ object MediaBridge {
   }
 
   @JvmStatic
-  fun stopScreen(activity: Activity) {
+  // A Context, not an Activity: a call can end — the peer hangs up, the network gives up —
+  // with no Activity alive (the app in the background, the task swiped away), and the
+  // projection and its foreground service must stop then too. Stopping a service is
+  // anything's job that is a Context; only *starting* a share needs the Activity (the
+  // consent dialog).
+  fun stopScreen(ctx: Context) {
     screenWanted = false
     audioWanted = false
     ui {
@@ -317,7 +340,7 @@ object MediaBridge {
       screenReader?.close(); screenReader = null
       projection?.stop(); projection = null
       screenThread?.quitSafely(); screenThread = null
-      activity.stopService(Intent(activity, MediaProjectionService::class.java))
+      ctx.stopService(Intent(ctx, MediaProjectionService::class.java))
     }
   }
 
@@ -325,7 +348,14 @@ object MediaBridge {
   @JvmStatic
   fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
     if (requestCode != REQ_SCREEN) return
-    if (resultCode != Activity.RESULT_OK || data == null || !screenWanted) return
+    if (!screenWanted) return
+    if (resultCode != Activity.RESULT_OK || data == null) {
+      // The consent dialog was declined (or dismissed): no share is coming. Said, so the
+      // switch goes off rather than staying lit with nothing behind it.
+      screenWanted = false
+      nativeCaptureLost(TRACK_SCREEN, true)
+      return
+    }
     // Android 10+: the projection may only be created from a foreground service of
     // type mediaProjection — start it and continue there.
     MediaProjectionService.consent = Pair(resultCode, data)
@@ -338,10 +368,23 @@ object MediaBridge {
   internal fun beginProjection(service: Service, resultCode: Int, data: Intent) {
     if (!screenWanted) return
     val mpm = service.getSystemService(MediaProjectionManager::class.java) ?: return
-    val mp = mpm.getMediaProjection(resultCode, data) ?: return
+    val mp = mpm.getMediaProjection(resultCode, data) ?: run {
+      // Consent given and still no projection: the share is not coming. (Rust's stop
+      // takes the foreground service down with it.)
+      screenWanted = false
+      nativeCaptureLost(TRACK_SCREEN, false)
+      return
+    }
     projection = mp
     mp.registerCallback(object : MediaProjection.Callback() {
-      override fun onStop() { screenWanted = false; audioWanted = false }
+      override fun onStop() {
+        // Stopped by the system or from its own UI ("stop sharing"), not by us:
+        // `stopScreen` clears `screenWanted` before it stops the projection, and
+        // `projection` after — so our own stop never reports itself.
+        val bySystem = screenWanted && projection === mp
+        screenWanted = false; audioWanted = false
+        if (bySystem) nativeCaptureLost(TRACK_SCREEN, false)
+      }
     }, null)
 
     val dm: DisplayMetrics = service.resources.displayMetrics
@@ -488,6 +531,18 @@ object MediaBridge {
   /** MainActivity forwards onRequestPermissionsResult here (injected by harden-android.sh). */
   @JvmStatic
   fun onPermissionResult(activity: Activity, requestCode: Int) {
+    if (requestCode == REQ_CAMERA_PERM) {
+      if (!camWanted) return
+      if (activity.checkSelfPermission(android.Manifest.permission.CAMERA)
+        == PackageManager.PERMISSION_GRANTED
+      ) {
+        startCamera(activity) // granted mid-call: the camera starts now
+      } else {
+        camWanted = false
+        nativeCaptureLost(TRACK_CAMERA, true)
+      }
+      return
+    }
     if (requestCode != REQ_MIC_PERM) return
     if (voiceWanted &&
       activity.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -621,16 +676,18 @@ object MediaBridge {
   }
 
   @JvmStatic
-  fun stopVoiceMic(activity: Activity) {
+  // Any Context, not an Activity: a call can end with no Activity alive (the engine runs
+  // on in its service), and everything here is the application's to do anyway.
+  fun stopVoiceMic(ctx: Context) {
     voiceWanted = false
     micPromptShown = false
     voiceCtx = null
     // The hold and the proximity lock both end with the call. Stopping the service releases
     // the lock too (`onDestroy`), so a crash between here and there cannot leave the screen
     // blanked.
-    CallAudioService.stop(activity.applicationContext)
+    CallAudioService.stop(ctx.applicationContext)
     ui {
-      val am = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
       releaseVoiceMic()
       endRouteSession()
       // Leave in-call routing/mode with the call.

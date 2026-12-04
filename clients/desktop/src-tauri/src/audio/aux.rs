@@ -37,7 +37,7 @@
 //! callback: no allocation, no clock reads (time is counted in samples handed in by the
 //! caller), no locks beyond the ring's own.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use client_core::call::{SAMPLES_PER_FRAME, SAMPLE_RATE};
 use client_core::media::SCREEN_AUDIO_SAMPLES;
@@ -63,6 +63,31 @@ pub fn set_share_buffer(ms: u32) -> u32 {
         .unwrap_or(0);
     SHARE_BUFFER_MS.store(ms, Ordering::Relaxed);
     ms
+}
+
+/// Where the playout's sample count stood (plus one; zero is "never") when it last
+/// played a frame of the far end's shared audio. See [`share_played_within`].
+static SHARE_PLAYED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Has the far end's shared audio been *played* here within the last `window`?
+///
+/// Stamped when a frame is played, not when somebody asks: asked only while our own
+/// share runs, a count that merely moved since the last look says nothing about when.
+/// A share of theirs that ended minutes before ours began read as "playing now" for the
+/// length of the hold. Measured in the playout's own samples, so it needs no clock in
+/// the audio callback, and a playout that has stopped stops the count with it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn share_played_within(window: std::time::Duration) -> bool {
+    let at = SHARE_PLAYED_AT.load(Ordering::Relaxed);
+    at != 0
+        && probe::PLAYOUT_DEMAND.get().saturating_sub(at - 1)
+            < window.as_millis() as u64 * SAMPLE_RATE as u64 / 1000
+}
+
+/// A new call: nothing of the last one's share was played in this one.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub fn forget_share_played() {
+    SHARE_PLAYED_AT.store(0, Ordering::Relaxed);
 }
 
 /// Frames the aux ring can hold (1.6 s): the deepest setting, its slack, and room for
@@ -428,6 +453,9 @@ impl Mixdown {
         }
         if shared.is_some() {
             probe::AUX_POP.bump();
+            // When, on the playout's own clock: the device's demand so far, which the
+            // callback has already counted for this pull. No clock read here.
+            SHARE_PLAYED_AT.store(probe::PLAYOUT_DEMAND.get() + 1, Ordering::Relaxed);
         }
         (voice.is_some() || shared.is_some()).then_some(Mixed { voice, aux: shared })
     }

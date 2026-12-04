@@ -14,6 +14,11 @@ pub(super) fn exclude_self() -> bool {
     false
 }
 
+/// Only Linux ever waits on finding its own playout (see `routing`); nothing to look at.
+pub(super) fn playout_visible() -> Option<bool> {
+    None
+}
+
 pub(super) fn candidates() -> Result<Vec<Candidate>, String> {
     Ok(Vec::new())
 }

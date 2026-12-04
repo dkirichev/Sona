@@ -528,6 +528,12 @@ tests; wired into the Tauri desktop shell, which compiles):**
     key (`PROTOCOL.md` § Locked call delivery); the caller sends a minimal capsule beside
     every offer and every terminal fan. It is what lets a locked or process-killed phone
     ring, and — the half that matters most here — *stop* ringing when a sibling answers.
+  * **A resume is bound to the device, not the account.** A dropped 1:1 call is resumed
+    silently, and the resumed call turns the user's camera, screen share and microphone
+    back on as they were. The resume offer is fanned like any offer, but it is acted on
+    only by the device that was in the call, and only when it comes from the exact peer
+    device that was in it — not from a sibling of that device (`PROTOCOL.md` § Voice
+    calls, "Silent resume after a drop").
 
 **Hardening pass (post-ship bug sweep):**
 * **Multi-session ratchet** (`crypto-core::ratchet`): each peer identity key now holds up

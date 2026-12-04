@@ -477,6 +477,12 @@ function routeBack() {
   if (!$('#modal').hidden) { closeModal(); return true; }
   if (!$('#msheet').hidden) { closeMsgSheet(); return true; }
   if (!$('#ctxmenu').hidden) { hideCtx(); return true; }
+  // An open stream or voice menu goes first — left open, it would still offer "Exit
+  // fullscreen" after Back had left it, or float over the chats once Back folds the call.
+  if (typeof volState !== 'undefined' && volState.open) { closeVolMenu(); return true; }
+  // A stream expanded to fullscreen steps back to the call before the call steps back to
+  // the app — the same thing Escape does on a desktop.
+  if (typeof volState !== 'undefined' && volState.fullscreen) { setFullscreen(null); return true; }
   // Back on a live call screen minimises it into the bubble (the call keeps running)
   // rather than navigating the app underneath it. An incoming ring has no bubble to
   // fall back to, so it keeps the screen until it is answered or declined.

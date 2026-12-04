@@ -137,6 +137,6 @@ pub async fn group_call_set_muted(
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
     let gc = s.group_call.as_ref().ok_or("no active group call")?;
-    gc.muted.store(muted, std::sync::atomic::Ordering::Relaxed);
+    gc.mute.set_user(muted);
     Ok(())
 }

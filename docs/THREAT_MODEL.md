@@ -224,6 +224,14 @@ call signal, and a relay that lies about the time can do no more than that: make
 late, or keep a dead offer alive long enough to ring for a call nobody is on. It cannot
 forge, replay or redirect one.
 
+*Resume after a drop.* A 1:1 call whose connection drops is resumed silently, and the
+resumed call starts with the user's own switches — muted if they were, camera and
+screen share back on if they were — with nobody pressing anything. So a resume is
+accepted only inside the ratchet, only by a device holding that dropped call, naming its
+room and call, and only from the exact device that was in it: another device of the
+same account, or an older resume replayed by the relay, is ignored. Every resume uses a
+fresh room and key (see PROTOCOL.md, "Silent resume after a drop").
+
 ### Video calls & screen share
 *Can:* an observer/relay try to learn who shares what with whom; a hostile relay try to
 inject/replay media; the share itself leak the app's own screen.
@@ -236,7 +244,11 @@ relay allows it — a downgrade only ever yields a voice call, never a weaker vi
 On Android the app's own window is FLAG_SECURE, so a screen share shows Sona itself as
 black: sharing your screen cannot leak your chats. The share picker names the exact
 screen or window it is about to send before anything is captured, so a share is never
-wider than what was chosen. Where a GPU encoder is used it sits **before** sealing — it
+wider than what was chosen. Capture ends with the call, whichever way the call ends (a
+hang-up by either side, a resume given up, the vault locking); through v0.1.66 the
+Android camera and MediaProjection were stopped only by the user's own button, and a
+call that ended any other way left them running. Where a GPU encoder is used it sits
+**before** sealing — it
 receives pixels and returns an H.264 access unit, which the media layer then seals with
 the per-call, per-track key — so no key, no plaintext frame and no ciphertext is ever
 handed to a driver. The pixels themselves are already the GPU's: that is where the
@@ -249,7 +261,10 @@ over the trusted HTTPS channel, and media stays end-to-end encrypted above the
 transport either way. Video is bursty. Cells are padded to coarse (1 KiB)
 buckets and encoders are bitrate-capped with periodic-IDR-only keyframes, but the relay
 can still distinguish "voice call" from "call with video-class bandwidth" and can see
-track on/off transitions as bandwidth changes. Hiding that would cost constant
+track on/off transitions as bandwidth changes. A cell's track byte is authenticated but
+not encrypted, so it can also tell a screen share from a camera, per direction — and,
+since both people in a 1:1 call may now share at once, that both are sharing, and when
+each started and stopped. Hiding that would cost constant
 multi-hundred-kb/s cover traffic for every voice call; we choose to state the leak
 instead. Voice frames remain perfectly uniform even during video.
 

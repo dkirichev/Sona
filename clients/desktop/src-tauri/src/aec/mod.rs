@@ -53,6 +53,8 @@ mod wide;
 
 pub use duck::Duck;
 pub use suppress::EchoSuppressor;
+#[cfg(test)]
+pub(crate) use suppress::LATENCY;
 pub use suppress::MAX_LAG_SAMPLES;
 pub use wide::WideScan;
 

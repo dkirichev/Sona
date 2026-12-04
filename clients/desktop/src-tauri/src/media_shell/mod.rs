@@ -56,6 +56,8 @@ mod echo_loopback_test;
 #[cfg(all(test, target_os = "linux"))]
 mod echo_timebase_test;
 mod pixels;
+// The user's own previews, when they are wide enough to be worth scaling properly.
+mod preview;
 mod screen;
 // When the page has stopped taking frames altogether: ask it for a fresh channel.
 mod stall;
@@ -102,9 +104,9 @@ const CAPTURE_LINGER: Duration = Duration::from_millis(1500);
 /// what they're sending. Track ids on the wire are offset past the real [`Track`]
 /// ids (camera → 101, screen → 102) so the UI can tell self from peer.
 const SELF_TRACK_BASE: u8 = 100;
-/// Preview cadence (10 fps) and width cap — it's a thumbnail, not the encode path.
+/// Preview cadence: 10 fps — it's for the user to see what they are sending, not the
+/// encode path. (How wide it goes is the page's room for it: see `frames::small`.)
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
-const PREVIEW_MAX_W: usize = 480;
 
 /// Width cap for the peer's frames on their way to the webview. Not an encode setting —
 /// the wire still carries whatever the sender chose — only a bound on what the display
@@ -185,26 +187,39 @@ impl SlotSource {
         }
     }
 
-    /// Mirror a captured frame to the webview as the self-view thumbnail.
+    /// Mirror a captured frame to the webview as the self-view.
+    ///
+    /// This runs on the engine's encode task, between a frame being captured and it being
+    /// encoded, so it has to cost next to nothing there. Up to [`frames::PREVIEW_W`] it is
+    /// the old whole-factor shrink, a tenth of a millisecond for a 1080p frame. Wider, it
+    /// is scaled properly, and that is not cheap — 2.8 ms for 1920×1080 to 1280 on a
+    /// Ryzen 5 3600, more on a laptop — so it is done on the preview thread instead (see
+    /// [`preview`]), which is handed a copy.
     fn send_preview(&mut self, f: &video::Frame) {
         if self.last_preview.elapsed() < PREVIEW_INTERVAL {
             return;
         }
-        self.last_preview = Instant::now();
-        if let Ok(ch) = self.ui.lock() {
-            if let Some(ch) = ch.as_ref() {
-                let track = SELF_TRACK_BASE
-                    + match self.kind {
-                        CaptureKind::Camera => Track::Camera as u8,
-                        CaptureKind::Screen => Track::Screen as u8,
-                    };
-                let small = shrink_i420(f, PREVIEW_MAX_W);
-                let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
-                    track,
-                    Some(&small),
-                )));
-            }
+        let track = SELF_TRACK_BASE
+            + match self.kind {
+                CaptureKind::Camera => Track::Camera as u8,
+                CaptureKind::Screen => Track::Screen as u8,
+            };
+        // One preview the page has not acknowledged at a time — once it has shown it
+        // acknowledges them at all. One that cannot go is skipped, not queued: the next is
+        // a tenth of a second behind it.
+        if !frames::preview_reserve(track) {
+            return;
         }
+        self.last_preview = Instant::now();
+        let width = frames::preview_width(track, (f.width, f.height));
+        if width > frames::PREVIEW_W && preview::scale(&self.ui, track, f, width) {
+            return;
+        }
+        preview::deliver(
+            &self.ui,
+            track,
+            &shrink_i420(f, width.min(frames::PREVIEW_W)),
+        );
     }
 }
 
@@ -227,6 +242,16 @@ impl VideoSource for SlotSource {
                     };
                     if let Err(e) = r {
                         crate::diag!("[media] capture ended: {e}");
+                        // Its switch goes off, as the button would turn it off, and the
+                        // page is told — rather than the engine respawning this failed
+                        // thread at every poll while the button stays lit.
+                        crate::call::capture::capture_lost(
+                            match kind {
+                                CaptureKind::Camera => crate::call::capture::Lost::Camera,
+                                CaptureKind::Screen => crate::call::capture::Lost::Screen,
+                            },
+                            Some("failed"),
+                        );
                     }
                     shared.running.store(false, Ordering::Relaxed);
                 })
@@ -264,199 +289,21 @@ fn ui_frame(track: u8, frame: Option<&video::Frame>) -> Vec<u8> {
     msg
 }
 
-/// Flow control for peer frames on their way to the webview.
-///
-/// The webview acknowledges each frame once it has painted it ([`crate::call::cmd`]'s
-/// `call_frame_ack`), which is the only signal available that it has actually consumed
-/// one — Tauri's channel is fire-and-forget and its pending-payload map is unbounded.
-///
-/// The same acknowledgements drive each peer track's [`display::Governor`]: how quickly
-/// they come back, whether frames are being refused, and the room the page says the tile
-/// has decide how wide the next frame is sent.
-pub mod frames {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+/// Flow control for every frame on its way to the webview, and the size each goes at.
+pub mod frames;
 
-    use super::display::{Change, Governor, BASE_W};
-    use super::stall::StallWatch;
-
-    /// Frames allowed in flight *per track*. Two: one being painted, one already on its
-    /// way, which keeps the pipe busy without letting a backlog form. At 1080p this caps
-    /// what the delivery path can be holding at ~6 MB per track.
-    ///
-    /// Per track, not per call, because camera and screen can both be live and a shared
-    /// budget would make each starve the other — two tracks against two credits is one
-    /// each, and a frame that loses the race is simply dropped.
-    const MAX_IN_FLIGHT: u32 = 2;
-    /// After this long an unacknowledged frame is written off. Acks can genuinely go
-    /// missing — a webview reload drops whatever it had in hand — and without this the
-    /// counter would never come back down and video would stop for the rest of the call.
-    const ACK_TIMEOUT: Duration = Duration::from_secs(1);
-
-    /// Indexed by [`super::Track`] id; only camera (1) and screen (2) are ever used.
-    const TRACKS: usize = 4;
-    static IN_FLIGHT: [AtomicU32; TRACKS] = [
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-        AtomicU32::new(0),
-    ];
-    /// Millis since the epoch of the oldest unacknowledged send, per track.
-    static SINCE: [AtomicU64; TRACKS] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
-    /// One display governor per peer track: camera (1) and screen (2). Nothing else is
-    /// governed — the self-view (101/102) never comes through here.
-    static GOVERNORS: Mutex<[Governor; 2]> = Mutex::new([Governor::new(), Governor::new()]);
-    /// Whether the page has stopped taking frames altogether (see [`super::stall`]). One
-    /// for the channel, not per track: a gap in the channel holds back both.
-    static STALL: Mutex<StallWatch> = Mutex::new(StallWatch::new());
-
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-
-    fn slot(track: u8) -> usize {
-        (track as usize).min(TRACKS - 1)
-    }
-
-    fn governed(track: u8) -> Option<usize> {
-        match track {
-            1 => Some(0),
-            2 => Some(1),
-            _ => None,
+/// One of the peer's video tracks has stopped: its display state is forgotten and the page
+/// is sent the zero-sized frame that takes its tile down. Also used when the media session
+/// carrying it has gone (see `call::engine`), which says nothing on its own.
+pub fn peer_track_off(ui: &UiChannel, track: Track) {
+    frames::off(track as u8);
+    if let Ok(ch) = ui.lock() {
+        if let Some(ch) = ch.as_ref() {
+            let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
+                track as u8,
+                None,
+            )));
         }
-    }
-
-    /// Run `f` on `track`'s governor (if it has one) and log what it changed.
-    fn govern<T>(track: u8, f: impl FnOnce(&mut Governor) -> (T, Option<Change>)) -> Option<T> {
-        let i = governed(track)?;
-        let mut govs = GOVERNORS.lock().ok()?;
-        let (out, change) = f(&mut govs[i]);
-        drop(govs);
-        if let Some(change) = change {
-            log(track, change);
-        }
-        Some(out)
-    }
-
-    fn log(track: u8, change: Change) {
-        let what = if track == 1 { "camera" } else { "screen" };
-        match change {
-            Change::Raised(w) => crate::diag!(
-                "[video] peer {what}: shown at {w} px wide (the page has been keeping up, \
-                 and its tile has the room)"
-            ),
-            Change::Lowered { from, retry_in } => crate::diag!(
-                "[video] peer {what}: back to {BASE_W} px from {from} (the page fell behind \
-                 at the larger size); not tried again for {} s",
-                retry_in.as_secs()
-            ),
-        }
-    }
-
-    /// A frame of `w`×`h` arrived for `track` — before it is known whether it goes.
-    pub(super) fn offered(track: u8, w: usize, h: usize) {
-        govern(track, |g| (g.offered(Instant::now(), w, h), None));
-    }
-
-    /// Claim a slot for one frame of `track`, or refuse. `false` = drop the frame.
-    pub fn reserve(track: u8) -> bool {
-        let i = slot(track);
-        if IN_FLIGHT[i].load(Ordering::Relaxed) >= MAX_IN_FLIGHT {
-            let waited = now_ms().saturating_sub(SINCE[i].load(Ordering::Relaxed));
-            if waited < ACK_TIMEOUT.as_millis() as u64 {
-                // The webview is one thing: a frame it is too busy to take, on either
-                // track, counts against both tracks' larger sizes.
-                for t in [1, 2] {
-                    govern(t, |g| ((), g.refused(Instant::now())));
-                }
-                return false;
-            }
-            // Stuck: the acks are not coming. Forget them and start again rather than
-            // leave the tile frozen.
-            IN_FLIGHT[i].store(0, Ordering::Relaxed);
-            govern(track, |g| ((), g.lost(Instant::now())));
-            // And if they have stopped coming altogether, the channel itself may be what
-            // is stuck: the page gets a fresh one.
-            let stalled = STALL
-                .lock()
-                .map(|mut w| w.written_off(Instant::now()))
-                .unwrap_or(false);
-            if stalled {
-                ask_rebind();
-            }
-        }
-        if IN_FLIGHT[i].fetch_add(1, Ordering::Relaxed) == 0 {
-            SINCE[i].store(now_ms(), Ordering::Relaxed);
-        }
-        true
-    }
-
-    /// How wide to send the frame of `track` just reserved for (`native` wide as it came).
-    pub(super) fn width(track: u8, native: usize) -> usize {
-        govern(track, |g| g.width(Instant::now())).unwrap_or(native.min(BASE_W))
-    }
-
-    /// The reserved frame is being handed over at `width`.
-    pub(super) fn sent(track: u8, width: usize) {
-        govern(track, |g| (g.sent(Instant::now(), width), None));
-    }
-
-    /// A send that never happened: give the slot back.
-    pub fn release(track: u8) {
-        let i = slot(track);
-        let _ = IN_FLIGHT[i].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            Some(n.saturating_sub(1))
-        });
-        SINCE[i].store(now_ms(), Ordering::Relaxed);
-    }
-
-    /// The webview painted a frame of `track` (or discarded it) and is ready for another.
-    /// `room` is the room the tile has, in device pixels, if the page said.
-    pub fn acked(track: u8, room: Option<(u32, u32)>) {
-        release(track);
-        if let Ok(mut w) = STALL.lock() {
-            w.acked();
-        }
-        govern(track, |g| ((), g.acked(Instant::now(), room)));
-    }
-
-    /// The track stopped: whatever its governor learnt is about a picture that is gone.
-    pub(super) fn off(track: u8) {
-        govern(track, |g| (g.reset(), None));
-    }
-
-    /// Forget everything outstanding — the webview just (re)bound its channel, so nothing
-    /// sent before this point is ever going to be acknowledged.
-    pub fn reset() {
-        for i in 0..TRACKS {
-            IN_FLIGHT[i].store(0, Ordering::Relaxed);
-            SINCE[i].store(now_ms(), Ordering::Relaxed);
-        }
-        if let Ok(mut govs) = GOVERNORS.lock() {
-            govs.iter_mut().for_each(Governor::reset);
-        }
-        if let Ok(mut w) = STALL.lock() {
-            w.rebound();
-        }
-    }
-
-    /// Tell the page to bind a fresh media channel — the same thing it does after a
-    /// reload, which lands in `call_media_channel` and [`reset`].
-    fn ask_rebind() {
-        crate::diag!(
-            "[video] the page has stopped taking frames while they keep coming: asking it \
-             to rebind its media channel"
-        );
-        crate::state::eng().emit("call", serde_json::json!({ "kind": "media_rebind" }));
     }
 }
 
@@ -468,6 +315,30 @@ pub struct ShellSink {
     pub ui: UiChannel,
     /// Into the playout mixer in `audio.rs` (summed with the peer's voice).
     pub aux: crate::audio::AuxSink,
+}
+
+impl ShellSink {
+    /// A frame of a stream shown as a thumbnail, at `width`: through the same credit as any
+    /// other (a page that has stopped taking frames must not be buried in small ones
+    /// either), scaled with the same filter — a 1920 share to 320 by decimation is mostly
+    /// aliasing — and recorded as a thumbnail's, so nothing about it reaches a governor.
+    fn thumbnail(&mut self, track: u8, frame: video::Frame, width: usize) {
+        if !frames::reserve_thumb(track) {
+            return;
+        }
+        let frame = scale_i420(frame, width);
+        if let Ok(ch) = self.ui.lock() {
+            if let Some(ch) = ch.as_ref() {
+                frames::sent_thumb(track, frame.width);
+                let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
+                    track,
+                    Some(&frame),
+                )));
+                return;
+            }
+        }
+        frames::release(track);
+    }
 }
 
 impl MediaSink for ShellSink {
@@ -486,6 +357,14 @@ impl MediaSink for ShellSink {
         // the one video path with no limit of any kind on them.
         let track = track as u8;
         frames::offered(track, frame.width, frame.height);
+        // A stream in a small tile — beside the one being watched, or with the stage down
+        // in the corner bubble — goes small and slow, and never past the governor below
+        // (see `frames::small`). Everything after this is a stream shown large.
+        match frames::route(track) {
+            frames::Route::Governed => {}
+            frames::Route::Thumb(width) => return self.thumbnail(track, frame, width),
+            frames::Route::Skip => return,
+        }
         if !frames::reserve(track) {
             return; // webview is behind — drop this frame, keep the newest
         }
@@ -526,15 +405,7 @@ impl MediaSink for ShellSink {
         frames::release(track); // no channel bound; reservation unspent
     }
     fn video_off(&mut self, track: Track) {
-        frames::off(track as u8);
-        if let Ok(ch) = self.ui.lock() {
-            if let Some(ch) = ch.as_ref() {
-                let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
-                    track as u8,
-                    None,
-                )));
-            }
-        }
+        peer_track_off(&self.ui, track);
     }
     fn screen_audio(&mut self, pcm: &[i16; SCREEN_AUDIO_SAMPLES]) {
         self.aux.push(*pcm); // mixer full → the oldest frame goes, not this one
@@ -565,8 +436,9 @@ mod tests {
     #[test]
     fn only_the_peer_tracks_are_governed() {
         // The self-view (101/102) and anything unknown have no governor: the cap, as
-        // before. (The self-view does not come through `frames` at all; this is the
-        // guarantee that it could not be raised if it did.)
+        // before. (The self-view comes through `frames` only for its own one-at-a-time
+        // credit, never `width`; this is the guarantee that it could not be raised if it
+        // did.)
         assert_eq!(frames::width(101, 480), 480);
         assert_eq!(frames::width(102, 1920), PEER_MAX_W);
         assert_eq!(frames::width(7, 1920), PEER_MAX_W);

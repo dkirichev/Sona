@@ -17,6 +17,8 @@ pub(super) const SEEDS: [u32; 3] = [0x2545_f491, 0x9e37_79b9, 0x1234_5678];
 pub(super) enum Packet {
     /// The share's own sound: as much again as the voice, while it is not shed.
     Sound,
+    /// Reports on the far end's own share, and acknowledgements of it (see `wayback`).
+    Back,
     Voice {
         seq: u64,
         /// When it left the sender, ms: what it is *really* late against. The far end
@@ -175,6 +177,8 @@ pub(super) struct World {
     qp_rng: u32,
     /// Every change of the screen's width while it is shared: `(ms, width)`.
     pub(super) widths: Vec<(u64, u32)>,
+    /// The far end shares too, and the reports come back behind its share (`wayback`).
+    pub(super) way_back: Option<super::wayback::WayBack>,
 }
 
 impl World {
@@ -253,6 +257,7 @@ impl World {
             still_frames: 0,
             qp_rng: 0x9e37_79b9,
             widths: Vec::new(),
+            way_back: None,
         }
     }
 
@@ -432,6 +437,12 @@ impl World {
         }
         self.link();
         self.far_end();
+        if let Some(way) = self.way_back.as_mut() {
+            let delay = Self::at(&self.delay, self.ms);
+            for bytes in way.step(self.ms, delay, &mut self.back) {
+                self.wire.push_back((Packet::Back, bytes));
+            }
+        }
         let cut_off = self.both_ways && Self::at(&self.capacity, self.ms) == 0;
         while !cut_off
             && !Self::within(&self.tx_stalls, self.ms)
@@ -611,7 +622,7 @@ impl World {
         while self.flying.front().is_some_and(|(at, _)| *at <= self.ms) {
             let (_, packet) = self.flying.pop_front().expect("checked");
             match packet {
-                Packet::Sound => {}
+                Packet::Sound | Packet::Back => {}
                 Packet::Voice { seq, sent } => {
                     let offset = self.ms as i64 - seq as i64 * 20;
                     let best = *self.voice_best.get_or_insert(offset);
@@ -746,18 +757,19 @@ impl World {
 
     pub(super) fn send_report(&mut self, slot: usize, seq: Option<u64>, held_ms: u32) {
         let lands = self.ms + Self::at(&self.delay, self.ms);
-        self.back.push_back((
-            lands,
-            Report {
-                slot,
-                seq,
-                held_ms,
-                voice: self.voice_count,
-                lo: self.voice_lo,
-                gap_ms: (self.ms - self.voice_heard_at) as u32,
-                decode_queue: 0,
-            },
-        ));
+        let report = Report {
+            slot,
+            seq,
+            held_ms,
+            voice: self.voice_count,
+            lo: self.voice_lo,
+            gap_ms: (self.ms - self.voice_heard_at) as u32,
+            decode_queue: 0,
+        };
+        match self.way_back.as_mut() {
+            Some(way) => way.report(report),
+            None => self.back.push_back((lands, report)),
+        }
     }
 
     pub(super) fn run(&mut self, until_ms: u64) {

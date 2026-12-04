@@ -130,6 +130,12 @@ Everything else stays default-deny. The relay's HTTP port `5002` is loopback-onl
 * **Independent auditing.** The co-located auditor is a smoke check only. For real
   split-view detection, run `sona-auditor` on a *different* machine with `SONA_KT_PUBKEY`
   set to the pinned key from step 3. See `docs/DEPLOYMENT.md` → "Being auditable".
+* **A private relay's auditor needs the token too.** With `ACCESS_MODE=token` or `stealth`,
+  put the same token in `/etc/sona/auditor.env` (`SONA_ACCESS_TOKEN=…`, mode 600) and
+  `systemctl restart sona-auditor` — and again whenever the token is rotated. Without it
+  the relay answers 401 and the auditor restarts every 30 s, witnessing nothing. Check
+  with `journalctl -u sona-auditor -n 5`: a healthy one logs `log unchanged: head matches`
+  or `log grew … verified` every five minutes.
 * **QUIC is best-effort.** If `4443/udp` is blocked anywhere on the path, calls silently
   fall back to WebSocket through Caddy — still E2EE, just higher latency on lossy links.
 * **Restores are incidents, not routine.** Restoring the SQLite DB rolls the KT log back;

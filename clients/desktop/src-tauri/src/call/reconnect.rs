@@ -118,17 +118,22 @@ pub(crate) fn start_call_reconnect(
             // A resume is a fresh ring's worth of network: post it and join the new room
             // with the session lock released.
             drop(s);
-            if !client
-                .post_envelopes_concurrent(&offers)
-                .await
-                .iter()
-                .any(Result::is_ok)
-            {
+            // Bounded: the shared HTTP client has no timeout of its own, and on a dead
+            // network this post never returns. Nothing of the call is held here (its
+            // switches stay in the session until the resume takes them), but a task waiting
+            // forever on a resume the window has long since ended is still a leak.
+            let posted = tokio::time::timeout(
+                std::time::Duration::from_secs(RECONNECT_WINDOW_SECS),
+                client.post_envelopes_concurrent(&offers),
+            )
+            .await
+            .is_ok_and(|results| results.iter().any(Result::is_ok));
+            if !posted {
                 // Relay unreachable — no point holding "reconnecting" for the full window.
                 give_up_reconnect(&mut *inner.lock().await, &old, telecom::cause::ERROR);
                 return;
             }
-            {
+            let toggles = {
                 let mut s = inner.lock().await;
                 if s.reconnect.as_ref().is_none_or(|r| r.old_call_id != old) {
                     return; // the peer's terminal landed while the offer was in flight
@@ -140,13 +145,11 @@ pub(crate) fn start_call_reconnect(
                     expires_at,
                     now_secs(),
                 );
-                s.reconnect = None; // resume in flight; the fresh session takes over
-            }
-            // From here the resumed session owns the handle and nothing else holds it: the
-            // reconnect state is gone, and `spawn_call` installs `s.call` only on success. So
-            // its `Err` is itself the proof that this device gave up, and the handle it was
-            // handed is the one to end.
-            let giving_up = ring_handle.clone();
+                // Resume in flight: the call moves on to joining the fresh room, where the
+                // resumed session will take it over.
+                let rc = s.reconnect.take().expect("checked above");
+                begin_resume(&mut s, rc, &ticket.call_id)
+            };
             if spawn_call(
                 &inner,
                 &client,
@@ -161,18 +164,15 @@ pub(crate) fn start_call_reconnect(
                 true,
                 peer_media2,
                 1,
+                Setup::Resume(toggles),
             )
             .await
             .is_err()
             {
                 let mut s = inner.lock().await;
-                eng().end_system_call(&giving_up, telecom::cause::ERROR);
-                log_call_event(
-                    &mut s,
-                    &peer_key,
-                    &call_end_label("Call", true, prev_connected_at),
-                );
-                eng().emit("call", serde_json::json!({ "kind": "ended" }));
+                if let Some(rc) = give_up_resume(&mut s, &ticket.call_id, telecom::cause::ERROR) {
+                    tell_peer_resume_failed(&client, &mut s, &rc);
+                }
                 return;
             }
             // Carry the ORIGINAL connect time into the resumed session — the history
@@ -221,8 +221,19 @@ pub(crate) fn start_call_reconnect(
 /// ending one captured before the resume would disconnect a live call. Everything is in one
 /// function so a give-up path added later cannot do half of it.
 pub(crate) fn give_up_reconnect(s: &mut Session, old_call_id: &str, cause: i32) -> bool {
-    let Some(rc) = s.reconnect.take_if(|r| r.old_call_id == old_call_id) else {
-        return false; // the peer's terminal already landed, or a resume took over
+    // Waiting for the resume, or still joining it when the window runs out: the window is
+    // for the whole of getting the call back, and a join that has not finished by then is
+    // not going to be the call (the session coming up finds it gone and stands down).
+    let Some(rc) = s
+        .reconnect
+        .take_if(|r| r.old_call_id == old_call_id)
+        .or_else(|| {
+            s.resuming
+                .take_if(|r| r.rc.old_call_id == old_call_id)
+                .map(|r| r.rc)
+        })
+    else {
+        return false; // the peer's terminal already landed, or the resume is installed
     };
     eng().end_system_call(&rc.ring_handle, cause);
     log_call_event(
@@ -232,6 +243,88 @@ pub(crate) fn give_up_reconnect(s: &mut Session, old_call_id: &str, cause: i32) 
     );
     eng().emit("call", serde_json::json!({ "kind": "ended" }));
     true
+}
+
+/// Move a dropped call from waiting for its resume to joining it, in one step under the
+/// session lock — there is no moment in which it is neither, so a button pressed between
+/// the drop and the resumed session always lands, and the account stays busy throughout.
+/// Returns the toggles the resumed session is to run with.
+pub(crate) fn begin_resume(
+    s: &mut Session,
+    rc: PendingReconnect,
+    call_id: &str,
+) -> client_core::media::MediaToggles {
+    let toggles = rc.media.resumed_toggles();
+    s.resuming = Some(Resuming {
+        rc,
+        call_id: call_id.to_string(),
+    });
+    toggles
+}
+
+/// The resumed session in room `call_id` is up: the call, for it to install — its
+/// switches (to go with the session's toggles) and the exact peer device. `None` if the
+/// resume was ended while it joined — whatever took it (a hang-up, the peer's terminal, the
+/// window running out, the vault locking) ended the call, and the session must not be
+/// installed.
+pub(crate) fn finish_resume(s: &mut Session, call_id: &str) -> Option<Resuming> {
+    s.resuming.take_if(|r| r.call_id == call_id)
+}
+
+/// The resumed session in room `call_id` did not come up (the join or the audio devices
+/// gave out). **A-17**: whoever takes the resume owes the ending — the system call (the
+/// same handle the connected call had), the chip, the page — and taking it is the proof
+/// that nothing else already did. So is the call's capture: its switches go with it.
+///
+/// Returns the call it ended, for the caller to tell the peer (see [`tell_peer_resume_failed`]).
+pub(crate) fn give_up_resume(
+    s: &mut Session,
+    call_id: &str,
+    cause: i32,
+) -> Option<PendingReconnect> {
+    // `None`: a hang-up, a terminal, the window or a lock got there first, and ended it.
+    let r = s.resuming.take_if(|r| r.call_id == call_id)?;
+    eng().end_system_call(&r.rc.ring_handle, cause);
+    log_call_event(
+        s,
+        &r.rc.peer_key,
+        &call_end_label("Call", r.rc.caller, r.rc.connected_at),
+    );
+    eng().emit("call", serde_json::json!({ "kind": "ended" }));
+    Some(r.rc)
+}
+
+/// This device gave up on resuming the call: say so to the peer, whose own resume is
+/// otherwise left joining a room nobody else will enter until its window runs out. The
+/// same routing as a hang-up while reconnecting (`call_hangup_inner`).
+pub(crate) fn tell_peer_resume_failed(
+    client: &Arc<Client>,
+    s: &mut Session,
+    rc: &PendingReconnect,
+) {
+    let reason = client_core::callstate::CallTerminalReason::TransportError;
+    if rc.caller {
+        send_call_terminal_everywhere(
+            client,
+            s,
+            &rc.peer_username,
+            &rc.peer_key,
+            &rc.call_instance_id,
+            &rc.offer_id,
+            reason,
+        );
+    } else {
+        let _ = send_call_terminal_to_device(
+            client,
+            s,
+            &rc.peer_device_key,
+            &rc.peer_reply_to_mailbox,
+            &rc.call_instance_id,
+            &rc.offer_id,
+            reason,
+        );
+    }
+    let _ = s.persist();
 }
 
 /// End a resumed session that never actually reconnected within the window (the
@@ -266,4 +359,80 @@ pub(crate) fn give_up_resumed_call(s: &mut Session, new_call_id: &str) -> bool {
     );
     eng().emit("call", serde_json::json!({ "kind": "ended" }));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::call::system::tests::a_call;
+
+    /// Mute pressed while the resume is joining its new room — after the drop, before the
+    /// resumed session is installed — mutes the session that is coming up, from that
+    /// moment. That gap used to belong to no state at all: the press failed with "no
+    /// active call", and the session came up with a live microphone.
+    #[tokio::test]
+    async fn a_mute_pressed_while_the_resume_joins_mutes_the_resumed_session() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        inner.lock().await.call = Some(a_call(&ring, "old-room"));
+        // The media leg drops, unmuted; the resume offer is agreed and the new room is
+        // being joined (the session lock is released for that, as `spawn_call` does).
+        let running = {
+            let mut s = inner.lock().await;
+            let call = s.call.take().expect("a call");
+            s.reconnect = Some(PendingReconnect::of(&call));
+            let rc = s.reconnect.take().expect("reconnecting");
+            begin_resume(&mut s, rc, "new-room")
+        };
+        assert!(!running.muted.load(Relaxed));
+        {
+            let s = inner.lock().await;
+            // Still the account's one call: nothing new can start or ring in the gap.
+            assert!(!call_slot_free(&s));
+            // `call_set_muted`, mid-join.
+            live_media(&s)
+                .expect("the call, joining its resume")
+                .mute
+                .set_user(true);
+        }
+        // The session already running reads it at once …
+        assert!(
+            running.muted.load(Relaxed),
+            "the resumed session sends the microphone"
+        );
+        // … and installs the call muted.
+        let installed = finish_resume(&mut *inner.lock().await, "new-room")
+            .map(|r| r.rc.media.with_toggles(running))
+            .unwrap();
+        assert!(installed.mute.user() && installed.toggles.muted.load(Relaxed));
+        assert!(inner.lock().await.resuming.is_none());
+    }
+
+    /// A call hung up while its resume joins: the session coming up finds it gone and is
+    /// not installed, and the call's switches go with the hang-up (all off, silent).
+    #[tokio::test]
+    async fn a_resume_hung_up_while_it_joins_is_not_installed() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        let call = a_call(&ring, "old-room");
+        call.media.toggles.camera_on.store(true, Relaxed);
+        inner.lock().await.call = Some(call);
+        let running = {
+            let mut s = inner.lock().await;
+            let call = s.call.take().expect("a call");
+            let rc = PendingReconnect::of(&call);
+            drop(call);
+            begin_resume(&mut s, rc, "new-room")
+        };
+        // The hang-up path's own step: the resume is taken (and with it the call).
+        let taken = inner.lock().await.resuming.take().expect("joining");
+        drop(taken);
+        assert!(!running.camera_on.load(Relaxed) && running.muted.load(Relaxed));
+        assert!(finish_resume(&mut *inner.lock().await, "new-room").is_none());
+        // And a failed join that finds it already ended does not end it twice.
+        assert!(give_up_resume(&mut *inner.lock().await, "new-room", 0).is_none());
+        assert!(call_slot_free(&*inner.lock().await));
+    }
 }

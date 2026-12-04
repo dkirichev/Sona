@@ -193,12 +193,34 @@ A share that lags, rather than echoes, is a different instrument: under `--debug
 5 s there is a `screen uplink:` line — the rate the link has been shown to carry, how
 late the far end says the voice is arriving, the rung and size being sent (`link allows
 N, this machine M`: which of the two is holding the size down), and how many frames
-were held back. The switch for it is **Adaptive video** in the call's settings (gear,
-top right; on by default): off, this end's video goes out as it did before any of this
-existed, and it keeps reporting so the other person's is still steered.
-`SONA_VIDEO_FEEDBACK=off` goes further and makes a client behave on the wire like an old
+were held back. Outbound video always adapts this way; there is no user switch for it.
+`SONA_VIDEO_FEEDBACK=off` makes a client behave on the wire like an old
 one altogether — for tests; it is read once, at the start of a call. See the media v2
 section of [docs/PROTOCOL.md](../docs/PROTOCOL.md).
+
+A share that arrives fine but shows badly is the display path, on the watching side.
+Both people in a 1:1 call may share at once, so the call stage is a set of stream tiles
+(`js/86-callstage.js`, input in `88-calltiles.js`): the other person's screen and
+camera and your own, keyed by who sends them and what they are. One tile has the stage;
+the rest are thumbnails in a strip (over the stage's edge on a phone and in fullscreen),
+and a click puts one on the stage. Decoded frames reach the webview over one Tauri
+channel, and the page acknowledges each after painting it (`call_frame_ack`), at most
+two in flight per stream. The page also tells the shell each tile's room in device
+pixels and whether it shows the stream as a thumbnail (`call_tile_room`, `thumb`). A
+stream it calls a thumbnail is sent at 320, 480 or 640 wide and at most ten frames a
+second; the one on the stage gets every frame, at a width the governor raises from 1280
+while the page keeps up (never on Android). Only the page's word makes a thumbnail: a
+share watched in a narrow window is not one, however small its tile. Your own previews
+are sized by their tile (160–1280 wide, at most 480 on Android), ten a second. Under
+`--debug`:
+
+| Line | Says |
+|---|---|
+| `[video] peer screen: in a small tile — sent at N px wide, ten frames a second` | the page made that stream a thumbnail |
+| `[video] peer screen: shown large again — every frame, at the governed width` | and put it back on the stage |
+| `[video] peer …: shown at N px wide …` / `… back to 1280 px from N …` | the governor raised or lowered the stream on the stage |
+| `[video] the page has taken no frame for two write-offs running: …` | the page is gone or its channel is stuck: one small frame a second per stream until it takes one |
+| `[video] the page has stopped taking frames while they keep coming: asking it to rebind …` | the shell asked the page for a fresh channel (`media_rebind`) |
 
 The controller's own promises are checked against a link model, with the voice in the
 queue, on some nine thousand simulated five-minute calls (`cargo test --release -p
