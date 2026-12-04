@@ -35,11 +35,13 @@ pub(super) enum Packet {
 /// What is on the screen: how much of a rung's bitrate the content asks for.
 #[derive(Clone, Copy)]
 pub(super) enum Content {
-    /// Constant motion: every frame is the rung's full allowance, give or take.
+    /// Constant motion: every frame is the rung's full allowance, give or take. (How
+    /// hard that motion is to code — what quantiser it needs — is [`World::motion_qp`].)
     Busy,
     /// Nothing moving: frames of a few hundred bytes.
     Still,
-    /// Three seconds of one, three of the other.
+    /// [`World::burst_ms`] of motion, then [`World::still_ms`] (as long, unless set) of
+    /// nothing; three seconds each unless set.
     Bursts,
 }
 
@@ -137,6 +139,12 @@ pub(super) struct World {
     pub(super) source_fps: Option<f64>,
     pub(super) still_fps: Option<f64>,
     pub(super) source_next: [u64; 2],
+    /// When each track's source next hands over a new frame, as the controller is told of
+    /// it ([`Path::fresh`]): at the rate it is asked for ([`Path::cadence`]), or at
+    /// [`World::source_fps`] / [`World::still_fps`] if those are less. (Only that: when a
+    /// frame is *encoded* is the pump's business below, as it always was.)
+    pub(super) capture_next: [u64; 2],
+    was_moving: bool,
     /// Since when each track's next frame has been the source's to produce (and not
     /// the controller's to allow): what its padding is reckoned over, as the engine's.
     pub(super) pad_from: [u64; 2],
@@ -147,6 +155,26 @@ pub(super) struct World {
     pub(super) filler: u64,
     pub(super) sheds: u32,
     was: (bool, bool),
+    // ── the screen encoder's quantiser (see `quant`) ──
+    /// The bitstream can be read: each screen frame's quantiser is reported. Off, it is
+    /// reported as unreadable, the way a backend the reader does not follow would be.
+    pub(super) qp: bool,
+    /// The quantiser moving content needs at 3 Mb/s, 20 frames a second, 1920 wide: how
+    /// busy the motion is. 32 is a scrolling page or a window being dragged about; 42 is
+    /// fast full-screen motion, a game (measured: 41.9).
+    pub(super) motion_qp: f64,
+    /// A keyframe's size against a page of text (1.0). A game's menu is about a sixth of
+    /// that (measured: 23 kB at 1920 wide against 139).
+    pub(super) key_scale: f64,
+    /// How long each half of [`Content::Bursts`] lasts, ms: the moving one, and the
+    /// still one if it is not as long.
+    pub(super) burst_ms: u64,
+    pub(super) still_ms: Option<u64>,
+    /// Frames of a still picture since its encoder started, which is what refines it.
+    still_frames: u32,
+    qp_rng: u32,
+    /// Every change of the screen's width while it is shared: `(ms, width)`.
+    pub(super) widths: Vec<(u64, u32)>,
 }
 
 impl World {
@@ -209,12 +237,22 @@ impl World {
             source_fps: None,
             still_fps: None,
             source_next: [0, 0],
+            capture_next: [0, 0],
+            was_moving: false,
             pad_from: [0, 0],
             holds: 0,
             trial_ms: 0,
             filler: 0,
             sheds: 0,
             was: (false, false),
+            qp: true,
+            motion_qp: 32.0,
+            key_scale: 1.0,
+            burst_ms: 3_000,
+            still_ms: None,
+            still_frames: 0,
+            qp_rng: 0x9e37_79b9,
+            widths: Vec::new(),
         }
     }
 
@@ -264,17 +302,13 @@ impl World {
         let width = if slot == SCREEN { self.path.width() } else { 0 };
         let rebuilt = slot == SCREEN && self.built_at != Some(width);
         let per_frame = rung.bitrate as f64 / rung.fps as f64 / 8.0;
-        let moving = match self.content {
-            Content::Busy => true,
-            Content::Still => false,
-            Content::Bursts => (self.ms / 3000).is_multiple_of(2),
-        };
+        let moving = self.moving();
         let key = rebuilt | std::mem::take(&mut self.force_key[slot]) | self.path.take_resync(slot);
         let bytes = if rebuilt {
             // A freshly built encoder opens at a fixed quantiser: the size of the
             // picture decides, not the bitrate. A page of text, measured.
             self.built_at = Some(width);
-            (46_000.0 * (width.max(640) as f64 / 960.0).powf(1.6)) as usize
+            (46_000.0 * self.key_scale * (width.max(640) as f64 / 960.0).powf(1.6)) as usize
         } else if key {
             // A keyframe asked of a running encoder is rate-controlled.
             (per_frame * 4.0) as usize
@@ -312,6 +346,19 @@ impl World {
             (rebuilt && slot == SCREEN).then_some(width),
             now,
         );
+        if slot == SCREEN {
+            let qp = self.quantiser(rung, width, moving, rebuilt);
+            self.path.coded(
+                Coded {
+                    width,
+                    qp: self.qp.then_some(qp),
+                    key,
+                    opening: rebuilt,
+                    refine: false,
+                },
+                now,
+            );
+        }
         for i in 0..cells {
             self.queue.push_back((
                 Packet::Cell {
@@ -326,6 +373,52 @@ impl World {
             ));
             self.backlog += CELL;
         }
+    }
+
+    /// Is anything on the screen moving, now?
+    pub(super) fn moving(&self) -> bool {
+        match self.content {
+            Content::Busy => true,
+            Content::Still => false,
+            Content::Bursts => {
+                self.ms % (self.burst_ms + self.still_ms.unwrap_or(self.burst_ms)) < self.burst_ms
+            }
+        }
+    }
+
+    /// The most frames a second the source hands over now: [`World::source_fps`], and of a
+    /// picture that is not moving, [`World::still_fps`] (a capture of changes).
+    fn source_cap(&self) -> Option<f64> {
+        match (self.moving(), self.still_fps) {
+            (false, Some(still)) => Some(self.source_fps.map_or(still, |fps| fps.min(still))),
+            _ => self.source_fps,
+        }
+    }
+
+    /// The screen encoder's quantiser for a frame, as measured on real footage: six more
+    /// per halving of the bits a frame is given, five more per doubling of its pixels,
+    /// from [`World::motion_qp`] at 3 Mb/s, 20 fps, 1920 wide — and a picture that is not
+    /// moving refined down to the floor within a few frames, whatever its size. Within
+    /// the encoder's range, 18 to 48, give or take one from frame to frame.
+    fn quantiser(&mut self, rung: Rung, width: u32, moving: bool, rebuilt: bool) -> u8 {
+        if rebuilt || moving {
+            self.still_frames = 0;
+        }
+        let qp = if moving {
+            let bits = rung.bitrate as f64 / rung.fps as f64;
+            self.motion_qp - 6.0 * (bits / 150_000.0).log2()
+                + 10.0 * (width.max(320) as f64 / 1920.0).log2()
+        } else {
+            self.still_frames += 1;
+            34.0 - 4.0 * self.still_frames as f64
+        };
+        // A stream of its own, so that the link's random draws are the same as they were
+        // before the model had a quantiser.
+        self.qp_rng ^= self.qp_rng << 13;
+        self.qp_rng ^= self.qp_rng >> 17;
+        self.qp_rng ^= self.qp_rng << 5;
+        let noise = self.qp_rng as f64 / u32::MAX as f64 * 2.0 - 1.0;
+        (qp + noise).round().clamp(18.0, 48.0) as u8
     }
 
     fn within(windows: &[(u64, u64)], ms: u64) -> bool {
@@ -358,6 +451,11 @@ impl World {
         self.sheds += u32::from(shed && !self.was.1);
         self.was = (holding, shed);
         self.trial_ms += u64::from(self.path.offer.is_some());
+        // (While a share is on: before, nobody is steering it, and the width is moot.)
+        let width = self.path.width();
+        if self.on[SCREEN] && self.widths.last().is_none_or(|(_, w)| *w != width) {
+            self.widths.push((self.ms, width));
+        }
         self.narrate(now);
         self.ms += 1;
     }
@@ -390,6 +488,23 @@ impl World {
                 self.wire.push_back((Packet::Sound, VOICE_BYTES));
             }
         }
+        // ── the capture, handing over new frames at the rate it is asked for ──
+        for slot in [CAMERA, SCREEN] {
+            if !self.on[slot] || self.ms < self.capture_next[slot] {
+                continue;
+            }
+            let fps = (self.path.cadence(slot) as f64).min(self.source_cap().unwrap_or(f64::MAX));
+            self.path.fresh(slot, now);
+            self.capture_next[slot] = self.ms + (1000.0 / fps) as u64;
+        }
+        // A capture of changes hands over the first change at once, however long the
+        // picture had been still.
+        let moving = self.moving();
+        if self.still_fps.is_some() && moving && !self.was_moving {
+            self.capture_next = [self.ms; 2];
+            self.source_next = [self.ms; 2];
+        }
+        self.was_moving = moving;
         // ── the encode pump ──
         if self.ms.is_multiple_of(10) {
             self.path.tick(self.backlog, 0.0, now);
@@ -398,12 +513,7 @@ impl World {
                     continue;
                 }
                 // Has the source a fresh frame at all?
-                let cap = match (self.content, self.still_fps) {
-                    (Content::Still, Some(still)) => {
-                        Some(self.source_fps.map_or(still, |fps| fps.min(still)))
-                    }
-                    _ => self.source_fps,
-                };
+                let cap = self.source_cap();
                 if cap.is_some() && self.ms < self.source_next[slot] {
                     continue;
                 }

@@ -81,9 +81,10 @@ class YuvCanvas {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w; this.canvas.height = h;
       gl.viewport(0, 0, w, h);
-      // The tile's on-screen box just changed shape, and the overlay controls sit on
-      // its corner — see positionStreamControls.
-      if (typeof positionStreamControls === 'function') positionStreamControls();
+      // The picture's aspect may have changed with its size: refit the tile (its box
+      // depends on the aspect, not on the size), and with it the overlay controls that
+      // sit on its corner — see fitTiles and positionStreamControls.
+      fitTiles();
     }
     const ysz = w * h, csz = ysz >> 2, cw = w >> 1, ch = h >> 1;
     const planes = [[w, h, bytes.subarray(0, ysz)], [cw, ch, bytes.subarray(ysz, ysz + csz)],
@@ -112,6 +113,89 @@ function tileFor(track) {
   const el = { 1: $('#cv-camera'), 2: $('#cv-screen'), 101: $('#cv-self-cam'), 102: $('#cv-self-scr') }[track];
   if (!yuvTiles[track]) yuvTiles[track] = new YuvCanvas(el);
   return { el, painter: yuvTiles[track] };
+}
+
+// ── Tile geometry ───────────────────────────────────────────────────────────────────
+// The share tile's box on screen depends on the stage and the picture's aspect ratio,
+// never on its resolution. Left to itself a canvas is laid out at its bitmap's size
+// (capped by max-width/max-height), so a 960-wide share was a small tile on a large stage
+// and every change of the stream's width — the sender changes it with the content, the
+// backend with what the page keeps up with — made the tile jump. Instead the share is the
+// largest box of its picture's aspect that fits the room it has (what fullscreen does
+// with object-fit, but with the box hugging the picture, so the rounded corners, the
+// shadow and the overlay controls stay on the picture rather than on the letterbox). The
+// size is handed to CSS as --fit-w/--fit-h (see `.call-video .cv-screen`); fullscreen
+// keeps its own CSS sizing. The camera keeps the sizing it always had — its bitmap's
+// size, capped by the stage; a thumbnail beside a share — because a camera does not
+// change resolution with its content, and a 640×480 camera blown up to fill a large
+// stage is not what anyone asked for.
+let tileGap = 0; // the stage's flex gap, read when the layout is (re)fitted
+
+// Outside fullscreen the share tile is no wider than this many CSS pixels — the size a
+// share always had on screen while frames were capped at 1280 (a canvas is shown at its
+// bitmap's size), now whatever the stream's width. Why a cap at all: how much the page
+// pays to show a picture follows how large the picture is on screen, not how many pixels
+// it carries, and the one page we could measure (local rig, WebKitGTK compositing in
+// software) painted 20 of 20 frames at 1280@20 into a 1280×720 tile but 12 of 20 into a
+// stage-sized 2160×1215 one. The normal call layout does not take on a cost that was
+// never paid before on an assumption; fullscreen, which always filled the screen, still
+// does. Remove the cap once a stage-sized tile is measured on a GPU-composited page (the
+// installed app on real hardware) losing no frames against a 1280×720 one.
+const SHARE_TILE_MAX_W = 1280;
+
+// The room a peer tile has, in CSS pixels: [w, h]. The stage is that room — fullscreen it
+// is the screen, in the call layout it is the stage, collapsed it is the corner bubble —
+// less the camera thumbnail when the camera rides beside a share, and for the share
+// outside fullscreen at most SHARE_TILE_MAX_W wide.
+function tileBox(track) {
+  const stage = $('#call-video');
+  const full = stage.classList.contains('full');
+  let w = stage.clientWidth, h = stage.clientHeight;
+  if (stage.classList.contains('both') && !full) {
+    const cam = $('#cv-camera');
+    if (track === 1) return [cam.clientWidth, cam.clientHeight]; // the thumbnail itself
+    // The share has the rest of the row — or of the column, on a narrow window.
+    if (window.matchMedia('(max-width: 700px)').matches) h = Math.max(0, h - cam.offsetHeight - tileGap);
+    else w = Math.max(0, w - cam.offsetWidth - tileGap);
+  }
+  if (track === 2 && !full) w = Math.min(w, SHARE_TILE_MAX_W);
+  return [w, h];
+}
+
+// The same room in device pixels: what the backend sizes the frames it sends us by (see
+// call_frame_ack). Sent with every acknowledgement, so it follows the layout live.
+function tileRoom(track) {
+  const [w, h] = tileBox(track);
+  const dpr = window.devicePixelRatio || 1;
+  return [Math.round(w * dpr), Math.round(h * dpr)];
+}
+
+// Size the share tile from its room and its picture's aspect. Cheap and idempotent:
+// called whenever the layout or the picture's aspect may have changed.
+function fitTiles() {
+  const stage = $('#call-video');
+  tileGap = parseFloat(getComputedStyle(stage).columnGap) || 0;
+  const el = $('#cv-screen');
+  const bw = el.width, bh = el.height;
+  let w = '', h = ''; // no picture yet (or a cleared one, 1×1): CSS alone
+  if (!el.hidden && bw >= 16 && bh >= 16) {
+    const [rw, rh] = tileBox(2);
+    const fw = Math.min(rw, (rh * bw) / bh);
+    w = `${Math.floor(fw)}px`;
+    h = `${Math.floor((fw * bh) / bw)}px`;
+  }
+  if (el.style.getPropertyValue('--fit-w') !== w) el.style.setProperty('--fit-w', w);
+  if (el.style.getPropertyValue('--fit-h') !== h) el.style.setProperty('--fit-h', h);
+  if (typeof positionStreamControls === 'function') positionStreamControls();
+}
+
+// The stage's size changes with the window, fullscreen and the corner bubble; the camera
+// tile's with its picture (and beside a share it takes room from it). Neither depends on
+// the share fitted beside them, so this cannot feed back on itself.
+if (typeof ResizeObserver === 'function') {
+  const ro = new ResizeObserver(() => fitTiles());
+  ro.observe($('#call-video'));
+  ro.observe($('#cv-camera'));
 }
 
 // Wipe every tile. Hiding one is not enough: a hidden canvas keeps the last frame it
@@ -186,11 +270,15 @@ function trackCameOn(track) {
 
 // Show the video stage when any peer tile is live; drop back to the avatar card
 // when both are off.
+let stageTiles = '';
 function updateVideoStage() {
   const cam = !$('#cv-camera').hidden, scr = !$('#cv-screen').hidden;
   $('#call-video').hidden = !(cam || scr);
   $('#callui').classList.toggle('has-video', cam || scr);
   $('#call-video').classList.toggle('both', cam && scr);
+  // A tile appearing or going changes the room the others have (see fitTiles). This runs
+  // with every frame; the refit only when the set of tiles actually changed.
+  if (stageTiles !== `${cam}${scr}`) { stageTiles = `${cam}${scr}`; fitTiles(); }
   // The bubble shows the peer's video when there is one, the avatar otherwise.
   $('#cm-avatar').hidden = cam || scr;
   // Overlay controls (three dots / fullscreen) follow the picture they belong to.

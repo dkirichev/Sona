@@ -41,7 +41,7 @@ fn cost(bps: u64, from: u64, to: u64, tune: impl FnOnce(&mut World)) -> Cost {
         holds: w.holds - before.3,
         held: (w.held_ms - before.4) as f64 / span,
         late: w.seconds_late(from, to, 100),
-        rung: w.path.rung_index(SCREEN),
+        rung: old_rung(&w.path, SCREEN),
     }
 }
 
@@ -292,7 +292,7 @@ fn top_after(bps: u64, kind: &str, at: u64, len: u64) -> Option<u64> {
     w.share(SCREEN);
     while w.ms < 32_000 {
         w.run(w.ms + 50);
-        if w.path.rung_index(SCREEN) == 0 && w.ms > 2_000 + at + len {
+        if old_rung(&w.path, SCREEN) == 0 && w.ms > 2_000 + at + len {
             return Some(w.ms - 2_000);
         }
     }

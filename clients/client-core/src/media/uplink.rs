@@ -49,7 +49,9 @@
 //!    at a time, kept if the voice stays on time, and tried less often each time it
 //!    does not (see `climb`). Resolution follows more reluctantly, because changing it
 //!    costs a keyframe and a keyframe is the single most expensive thing a constrained
-//!    link can be asked to carry.
+//!    link can be asked to carry — and it follows the *picture* as much as the link:
+//!    what the screen encoder's quantiser shows it needs (see `quant`, and
+//!    [`Path::coded`]), within what the link can afford a keyframe of.
 //!
 //! When the voice does arrive late, nothing new is started — and that is all, at first
 //! (see `judge`). Late voice says there is a queue; it does not say whose, or whether
@@ -211,6 +213,23 @@ const WIDTH_UP_AFTER: Duration = Duration::from_secs(5);
 const WIDTH_UP_OPENING: Duration = Duration::from_secs(2);
 /// The link must have asked for a smaller picture for this long before it gets one.
 const WIDTH_DOWN_AFTER: Duration = Duration::from_secs(3);
+/// A larger picture is worth its keyframe when the screen encoder's quantiser, carried
+/// over to that size, comes out at or under this: sharp enough to be worth the pixels.
+/// (Measured on game footage through the screen encoder: a still menu sits at the floor,
+/// 18, at every size; fast motion at 3 Mb/s at 32 / 35 / 37 / 42 at 960 / 1280 / 1440 /
+/// 1920 wide — where the 1920 picture is the *worse* one, by a dB.)
+const QP_ROOMY: f64 = 36.0;
+/// ... and a picture whose quantiser sits at or over this, frame after frame, is a
+/// picture of blocks: the encoder is drowning in pixels it has no bits for.
+const QP_DROWNING: f64 = 42.0;
+/// How long it must sit there — in frames actually sent, not in time on the clock — before
+/// the picture is made smaller.
+const DROWNING_FOR: Duration = Duration::from_millis(2500);
+/// The quantiser's rise per doubling of the pixels at the same bitrate (same footage:
+/// about five, from 960 to 1920 wide). The gap between [`QP_ROOMY`] and [`QP_DROWNING`]
+/// is a little over one such doubling, which is what keeps a size just left for drowning
+/// from looking roomy the moment it is left, and the reverse.
+const QP_PER_DOUBLING: f64 = 5.0;
 /// A rung must have fitted for this long before it is taken (down is immediate).
 const RUNG_UP_AFTER: Duration = Duration::from_millis(1500);
 /// Acknowledged short of what was sent, with nothing waiting and reports arriving, for
@@ -245,6 +264,26 @@ pub struct Report {
     pub gap_ms: u32,
     /// Bytes of video waiting for the far end's decoder.
     pub decode_queue: u32,
+}
+
+/// A screen frame the encoder made and the caller sent, as [`Path::coded`] is told of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coded {
+    /// Size it was encoded at: its longer side, which is what the capture is asked to
+    /// bound (its width, for a landscape screen).
+    pub width: u32,
+    /// The quantiser of its first slice, read from the bitstream (`super::qp`); `None`
+    /// if it could not be.
+    pub qp: Option<u8>,
+    /// A keyframe: coded to its own rules, and no evidence about the size.
+    pub key: bool,
+    /// The first frame through an encoder that has just started — new, or restarted for
+    /// a new size or rate. Its next few frames are still settling.
+    pub opening: bool,
+    /// The last frame sent again, unchanged, to sharpen a picture that has stopped moving
+    /// (a capture that only hands over frames when something changes). Evidence that the
+    /// picture is still; none that the size is too large for it.
+    pub refine: bool,
 }
 
 /// A hold on sending while it is found out what late voice means, and what is learned
@@ -355,6 +394,8 @@ pub(super) struct Pending {
 
 struct TrackState {
     ladder: &'static [Rung],
+    /// Where on it a track nobody steers sits (see [`SCREEN_UNSTEERED`]).
+    blind: usize,
     on: bool,
     rung: usize,
     /// Since when a better rung than the current one has fitted.
@@ -378,6 +419,7 @@ impl TrackState {
     fn new(ladder: &'static [Rung]) -> TrackState {
         TrackState {
             ladder,
+            blind: ladder::unsteered(ladder),
             on: false,
             rung: ladder.len() - 1,
             fits_since: None,
@@ -422,6 +464,9 @@ pub struct Path {
     /// measured ceiling passing its trial must not make the step above it look untried.
     refused: Option<(f64, Instant)>,
     refused_ttl: Duration,
+    /// ... and that step was past the most a share ever had (see `climb::try_more`): it
+    /// is not to be reached by the rate rising by itself either (see `judge::raise`).
+    refused_extra: bool,
     /// Voice: `(when reported, least arrival offset)` for the baseline, the baseline
     /// itself, and the latest lateness against it with when it was reported.
     lows: VecDeque<(Instant, i32)>,
@@ -511,6 +556,8 @@ pub struct Path {
     /// sent. (On a screen that is not moving it is not, and the rate "in force" is a
     /// figure from some earlier time that nothing has put to the link since.)
     offer_proven: bool,
+    /// ... and it is of a step past the most a share ever had (see `climb::try_more`).
+    offer_extra: bool,
     /// Holds this trial has been left standing through. See `judge`.
     stood: u8,
     /// No new trial before this, and how long that is made next time: the last one
@@ -549,6 +596,13 @@ pub struct Path {
     wider_since: Option<Instant>,
     /// The last screen keyframe seen: `(width, bytes)`.
     key_seen: Option<(u32, u32)>,
+    /// What the screen encoder's quantiser says about the size. See `quant`.
+    quant: quant::Quant,
+    why: Why,
+    /// When the picture was last made smaller for its encoder drowning.
+    drowned_at: Option<Instant>,
+    /// How fast the screen's source hands over frames. See `source`.
+    source: source::Source,
     audio_shed: bool,
     /// The share's own sound is given up until then, whatever the rate: the voice was
     /// late with none of our *video* on the path to account for it — and the share's
@@ -580,6 +634,7 @@ impl Path {
             met_ceiling: false,
             refused: None,
             refused_ttl: LIMIT_TTL,
+            refused_extra: false,
             lows: VecDeque::new(),
             base: None,
             late: None,
@@ -616,6 +671,7 @@ impl Path {
             crossed: false,
             offer: None,
             offer_proven: false,
+            offer_extra: false,
             stood: 0,
             unused_until: None,
             unused_wait: UNUSED_WAIT,
@@ -638,6 +694,10 @@ impl Path {
             narrower_since: None,
             wider_since: None,
             key_seen: None,
+            quant: quant::Quant::new(),
+            why: Why::Link,
+            drowned_at: None,
+            source: source::Source::new(None),
             audio_shed: false,
             audio_rest_until: None,
             audio_rest: REST,
@@ -728,46 +788,6 @@ impl Path {
         self.chain = None;
     }
 
-    /// The quality step for a track right now. Always the top one for a call nobody is
-    /// reporting on: a rung is a judgement about the link, and without reports there is
-    /// no judgement to make.
-    pub fn rung(&self, slot: usize) -> Rung {
-        let track = &self.tracks[slot];
-        track.ladder[self.rung_index(slot)]
-    }
-
-    /// The rung to run an encoder at that cannot follow every one — one that restarts
-    /// to change its rate, which is too much to pay at each step of a ladder climbed by
-    /// trying. The ladder in threes, and the middle of whichever three the current rung
-    /// is among: never more than half again above the rung (the pacer takes up that
-    /// difference: what the link will not take is not encoded), and never so far below
-    /// it that a rung on trial looks unused.
-    pub fn band(&self, slot: usize) -> Rung {
-        let track = &self.tracks[slot];
-        let index = self.rung_index(slot);
-        if !self.steered {
-            return track.ladder[index];
-        }
-        track.ladder[(index / 3 * 3 + 1).min(track.ladder.len() - 1)]
-    }
-
-    pub fn rung_index(&self, slot: usize) -> usize {
-        if self.steered {
-            self.tracks[slot].rung
-        } else {
-            0
-        }
-    }
-
-    /// The capture width the link allows the screen; 0 = whatever the source has.
-    pub fn width(&self) -> u32 {
-        if self.steered {
-            self.width
-        } else {
-            SCREEN_LADDER[0].width
-        }
-    }
-
     /// Should the share's own sound be given up for now? It costs as much as the voice
     /// does, constantly, and on a link this small it is the first thing to go.
     ///
@@ -843,12 +863,16 @@ mod climb;
 mod judge;
 mod ladder;
 mod pacer;
+mod quant;
 mod report;
+mod rungs;
+mod source;
 mod told;
 
-use ladder::{best_rung, typical_key_bytes};
-pub use ladder::{Rung, CAMERA_LADDER, SCREEN_LADDER};
+use ladder::{best_rung, typical_key_bytes, SIZES};
+pub use ladder::{Rung, CAMERA_LADDER, SCREEN_LADDER, SCREEN_UNSTEERED};
 pub use pacer::Pacer;
+pub use rungs::Why;
 
 #[cfg(test)]
 mod tests;

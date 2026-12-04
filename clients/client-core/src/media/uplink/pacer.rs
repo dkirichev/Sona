@@ -35,7 +35,11 @@ impl Pacer {
         let release = (self.busy_until + cost)
             .checked_sub(credit)
             .map_or(now, |at| at.max(now));
-        self.busy_until = self.busy_until.max(release) + cost;
+        // ... and the bucket then holds this too: everything booked so far leaves at the
+        // pace from whichever is later, the last of it or now. (Not from `release`: for a
+        // cell larger than the burst that is already most of this cell's own time, and
+        // counting it again let such cells leave at about half the pace.)
+        self.busy_until = self.busy_until.max(now) + cost;
         release
     }
 }

@@ -813,7 +813,12 @@ pub async fn call_media_channel(
 /// acknowledgement there is no way to know the webview is falling behind — and at 3.1 MB
 /// per 1080p frame, twenty times a second, "falling behind" stops being slow and starts
 /// being a dead process.
+///
+/// `tile_w`/`tile_h` are the room the frame's tile has on screen, in device pixels: what
+/// decides whether a wider frame would show anything more (see `media_shell::display`).
+/// Optional, so a page that does not send them still works — the room is then taken as
+/// large and only the webview's own pace limits the width.
 #[tauri::command]
-pub fn call_frame_ack(track: u8) {
-    media_shell::frames::release(track);
+pub fn call_frame_ack(track: u8, tile_w: Option<u32>, tile_h: Option<u32>) {
+    media_shell::frames::acked(track, tile_w.zip(tile_h));
 }

@@ -8,6 +8,15 @@ use super::*;
 mod world;
 use world::*;
 
+/// Where a track is on the ladder every gate in here was written against — the screen's
+/// nine rungs, 0 the 3 Mb/s, 20 fps one — whatever has been added above it: anything at
+/// or above [`SCREEN_UNSTEERED`] is 0. The bounds were set on that ladder, and are held
+/// to it unmoved; the rungs at thirty frames a second have gates of their own (`faster`).
+pub(super) fn old_rung(path: &Path, slot: usize) -> usize {
+    path.rung_index(slot)
+        .saturating_sub(path.tracks[slot].blind)
+}
+
 #[test]
 fn a_fast_link_reaches_full_quality_in_moments_and_costs_the_voice_nothing() {
     let w = shared(20_000_000, 20, |_| {});
@@ -18,7 +27,7 @@ fn a_fast_link_reaches_full_quality_in_moments_and_costs_the_voice_nothing() {
         w.first_shown()
     );
     assert_eq!(
-        w.path.rung_index(SCREEN),
+        old_rung(&w.path, SCREEN),
         0,
         "verified {}",
         w.path.verified()
@@ -111,8 +120,14 @@ fn frames_acknowledged_whole_are_steered_as_well_as_cells() {
 
 #[test]
 fn a_link_that_collapses_is_followed_down_and_back_up() {
+    // From the 3 Mb/s rung, as this was written: a source of twenty frames a second, which
+    // the rungs at thirty are never open to. What is in flight when a link collapses is
+    // what was being sent, and a share at the top of the ladder sends twice that: the
+    // same collapse from there is `faster::a_collapse_under_the_rungs_at_thirty_costs_
+    // what_they_send`, held to a bound of its own.
     let w = shared(20_000_000, 90, |w| {
         w.capacity = vec![(0, 20_000_000), (20_000, 500_000), (50_000, 20_000_000)];
+        w.source_fps = Some(20.0);
     });
     // The collapse itself: what was already on the wire has to drain.
     let (_, _, worst) = w.voice(20_000, 24_000);
@@ -131,7 +146,7 @@ fn a_link_that_collapses_is_followed_down_and_back_up() {
         w.capacity = vec![(0, 20_000_000), (20_000, 500_000), (50_000, 20_000_000)];
     });
     assert_eq!(
-        back.path.rung_index(SCREEN),
+        old_rung(&back.path, SCREEN),
         0,
         "verified {}",
         back.path.verified()
@@ -176,7 +191,7 @@ fn reports_stopping_holds_the_video_and_never_ends_steering() {
     assert!(sent <= 12, "{sent} frames sent blind");
     // ... and back to full quality once it was.
     assert_eq!(
-        w.path.rung_index(SCREEN),
+        old_rung(&w.path, SCREEN),
         0,
         "verified {}",
         w.path.verified()
@@ -189,7 +204,7 @@ fn reports_stopping_holds_the_video_and_never_ends_steering() {
 fn a_long_path_is_not_mistaken_for_a_slow_one() {
     let w = shared(20_000_000, 30, |w| w.delay = vec![(0, 300)]);
     assert_eq!(
-        w.path.rung_index(SCREEN),
+        old_rung(&w.path, SCREEN),
         0,
         "verified {}",
         w.path.verified()
@@ -212,9 +227,9 @@ fn a_path_that_gets_longer_mid_call_is_learned_not_fought() {
     let (fps, _) = w.video(26_000, 60_000);
     assert!(fps > 14.0, "{fps:.1} fps after the route changed");
     assert!(
-        w.path.rung_index(SCREEN) <= 1,
+        old_rung(&w.path, SCREEN) <= 1,
         "rung {}",
-        w.path.rung_index(SCREEN)
+        old_rung(&w.path, SCREEN)
     );
 }
 
@@ -278,7 +293,7 @@ fn camera_and_screen_share_one_link_instead_of_fighting_over_it() {
 fn a_peer_that_never_reports_gets_exactly_what_it_always_got() {
     let w = shared(800_000, 20, |w| w.reports = false);
     assert!(!w.path.steered());
-    assert_eq!(w.path.rung_index(SCREEN), 0);
+    assert_eq!(w.path.rung(SCREEN), SCREEN_UNSTEERED);
     assert_eq!(w.path.pace(w.now()), 0);
     assert!(w.path.may_send(SCREEN, 1 << 20, w.now()));
 }
@@ -349,17 +364,47 @@ fn the_pacer_spaces_bytes_and_banks_only_a_burst() {
     assert_eq!(pacer.book(1 << 20, 0, later), later);
 }
 
+/// Cells larger than the pacer's burst — every cell the engine sends on a link faster
+/// than about 1.2 Mbit/s, sized to a fiftieth of a second of the pace — leave at the pace,
+/// not at about half of it. (They left at half: each booking advanced the bucket by its
+/// own cost twice, less the burst, whenever a cell was larger than the burst. The model's
+/// cells are 1100 bytes, under it, so no sweep ever saw it; the engine's are up to 16 KiB,
+/// and a 6 Mb/s rung paced at 8.3 Mbit/s left at 4.7 — 23 frames a second of 30, and the
+/// rest held back at the gate for a backlog that was the pacer's own.)
+#[test]
+fn the_pacer_releases_large_cells_at_its_pace() {
+    let t0 = Instant::now();
+    for (pace, cell) in [
+        (8_280_000u32, 16_384usize),
+        (4_140_000, 10_240),
+        (1_600_000, 4_096),
+    ] {
+        let mut pacer = Pacer::new(t0);
+        let mut last = t0;
+        for _ in 0..100 {
+            // Released as soon as allowed, as the send task does.
+            last = pacer.book(cell, pace, last);
+        }
+        let took = last.duration_since(t0).as_secs_f64();
+        let ideal = 99.0 * cell as f64 * 8.0 / pace as f64;
+        assert!(
+            took <= ideal * 1.01 && took >= ideal * 0.95,
+            "{cell}-byte cells at {pace} bit/s: 100 released over {took:.3} s, {ideal:.3} s at the pace"
+        );
+    }
+}
+
 #[test]
 fn steering_can_be_switched_off_and_on_again_within_a_call() {
     let mut w = shared(800_000, 30, |_| {});
     let learned = w.path.verified();
-    assert!(w.path.steered() && w.path.rung_index(SCREEN) > 0);
+    assert!(w.path.steered() && old_rung(&w.path, SCREEN) > 0);
     // Off: the video goes out the way it does to a peer that never reported.
     w.path.unsteer();
     let now = w.now();
     assert!(!w.path.steered());
     assert_eq!(w.path.pace(now), 0);
-    assert_eq!(w.path.rung_index(SCREEN), 0);
+    assert_eq!(w.path.rung(SCREEN), SCREEN_UNSTEERED);
     assert!(!w.path.holding());
     assert!(w.path.may_send(SCREEN, 1 << 20, now));
     // On: steered again as soon as the far end is heard from, from what was learned.
@@ -459,9 +504,9 @@ fn a_link_that_hiccups_now_and_then_is_not_talked_down_to_nothing() {
         w.capacity = cap;
     });
     assert!(
-        w.path.rung_index(SCREEN) <= 2,
+        old_rung(&w.path, SCREEN) <= 2,
         "rung {} verified {}",
-        w.path.rung_index(SCREEN),
+        old_rung(&w.path, SCREEN),
         w.path.verified()
     );
 }
@@ -472,13 +517,16 @@ fn a_short_dip_does_not_pin_the_share_low_for_good() {
         w.capacity = vec![(0, 20_000_000), (20_000, 100_000), (23_000, 20_000_000)];
     });
     assert_eq!(
-        w.path.rung_index(SCREEN),
+        old_rung(&w.path, SCREEN),
         0,
         "verified {}",
         w.path.verified()
     );
 }
 
+mod compare;
 mod costs;
 mod events;
+mod faster;
+mod sizing;
 mod sweeps;

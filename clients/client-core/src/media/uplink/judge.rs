@@ -100,6 +100,23 @@ impl Path {
         if let Some(limit) = self.limit(now) {
             to = to.min(limit * UNDER_LIMIT);
         }
+        // A step past the most a share ever had that a trial of it was refused is taken by
+        // a trial and in no other way, for as long as that refusal stands: until a trial of
+        // the step passes (`try_more`), or a refusal of something else takes its place.
+        // What the traffic shows can read a link just short of the step as carrying it — on
+        // a true 6 Mbit/s link, 7.2 to 7.6 Mbit/s with the voice on time — and the ceiling
+        // the refusal left is believed for forty seconds at most: each time it lapsed, the
+        // next sample put the share on the rung it had just been refused, the voice was late
+        // a couple of seconds later, and the trim for that left nothing behind it. Seven
+        // times in five minutes, around a back-off that only ever applied to trials. (Not
+        // only while the refusal's wait lasts: let go when it is up, the first sample to
+        // read high takes the rung before the trial that is then begun can say whether it
+        // should.) The rate a step is offered at is what fits it and 2 % over (`try_more`),
+        // so this keeps the rate 3 % short of fitting it — where the refusal's own ceiling
+        // holds it for as long as that is believed.
+        if let Some((refused, _)) = self.refused.filter(|_| self.refused_extra) {
+            to = to.min(refused * UNDER_LIMIT);
+        }
         if to > self.verified {
             self.verified = to;
             self.fit(now);
@@ -140,7 +157,9 @@ impl Path {
         // and for much longer still if nothing was using the rungs under it: that was
         // a question asked on the picture's behalf by padding, and the picture is not
         // waiting for the answer.
-        let most = if self.offer_proven {
+        // (And for as long if the step was past the most a share ever had: see
+        // `try_more`.)
+        let most = if self.offer_proven && !self.offer_extra {
             LIMIT_TTL_MAX
         } else {
             IDLE_TTL_MAX
@@ -149,9 +168,13 @@ impl Path {
             Some((before, _)) if offered > before * 0.9 && offered < before * 1.1 => {
                 (self.refused_ttl * 2).min(most)
             }
+            // A step past the most a share ever had starts where any other step ends up:
+            // the share has everything it had before it, and the link has just said no.
+            _ if self.offer_extra => LIMIT_TTL_MAX,
             _ => LIMIT_TTL,
         };
         self.refused = Some((offered, now));
+        self.refused_extra = self.offer_extra;
         self.retest = false;
         self.trial_wait = (self.trial_wait * 2).min(TRIAL_WAIT_MAX);
         self.streak = 0;

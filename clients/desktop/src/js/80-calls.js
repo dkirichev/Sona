@@ -84,7 +84,11 @@ function onMediaFrame(msg) {
   // Peer frames: the backend is holding a slot for this one and sends no more until it
   // hears back, so every path out of here from this point acknowledges — including the
   // ones that discard the frame. A missed ack costs a stall until it times out.
-  const ack = () => { invoke('call_frame_ack', { track }).catch(() => {}); };
+  // With the room the tile has now, which is what the backend sizes the next frame by.
+  const ack = () => {
+    const [tileW, tileH] = tileRoom(track);
+    invoke('call_frame_ack', { track, tileW, tileH }).catch(() => {});
+  };
   // The track-off marker (w = h = 0) is NOT acknowledged: the backend sends it without
   // reserving, precisely because it must never be dropped, so acking it would release a
   // credit that a real frame is still holding and let the backlog through anyway.
@@ -116,14 +120,20 @@ function onMediaFrame(msg) {
   ack();
 }
 
-// (Re)bind the frame channel — called when a call starts and after webview reloads.
+// (Re)bind the frame channel — called when a call starts, after webview reloads, and when
+// the backend finds the channel stuck (`media_rebind`).
 async function bindMediaChannel() {
   try {
     const { Channel } = window.__TAURI__.core;
     const ch = new Channel();
     ch.onmessage = onMediaFrame;
     await invoke('call_media_channel', { channel: ch });
+    const old = callUi.channel;
     callUi.channel = ch; // keep alive
+    // Let the old channel go. A channel delivers in order and holds anything that arrives
+    // ahead of a gap; one stuck behind a lost frame would otherwise keep every frame sent
+    // into it, megabytes each, for as long as the page lives.
+    if (old && old !== ch && typeof old.cleanupCallback === 'function') old.cleanupCallback();
   } catch (e) { console.error('media channel bind failed:', e); }
 }
 
@@ -705,6 +715,9 @@ function onCallEvent(ev) {
       if (!callUi.mode) showCall('connecting', p.username);
       paintCallState('<span class="spinner-sm"></span> reconnecting…');
       break;
+    // The backend sees frames going in and nothing coming back: the channel is stuck (a
+    // frame lost in delivery holds every later one back). A fresh channel clears it.
+    case 'media_rebind': if (callUi.mode) bindMediaChannel(); break;
     case 'video_ready': callUi.videoReady = !!p.ready; refreshScreenAudioAvail(); break;
     case 'peer_track': {
       if (p.track === 'camera') callUi.peerCam = !!p.on;

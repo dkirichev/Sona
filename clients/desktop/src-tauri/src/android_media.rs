@@ -238,8 +238,12 @@ pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeVideoFrame(
         _ => 0,
     };
     let frame = if rgba != 0 {
-        let d = crate::media_shell::decim_for(w, 1280);
-        crate::media_shell::packed_to_i420(&bytes, w, h, 4, (0, 1, 2), d)
+        // The Kotlin side sizes the virtual display to at most 1280 *wide*, which in
+        // portrait is no bound at all (a 1080×2400 phone is captured whole). The cap here
+        // is on the longer side, as every screen's is (`media_shell::scaled_size`): a
+        // landscape capture passes as it is, a portrait one comes out at 1280 tall —
+        // 576×1280 from 1080×2400 — the pixels of the 720p-class share it was meant to be.
+        crate::media_shell::screen_to_i420(&bytes, w, h, crate::media_shell::Order::Rgbx, 1280)
     } else {
         let f = video::Frame {
             width: w,

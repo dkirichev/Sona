@@ -39,7 +39,7 @@ fn rung_over(w: &mut World, from: u64, to: u64) -> f64 {
     let mut at = from;
     while at <= to {
         w.run(at);
-        sum += w.path.rung_index(SCREEN) as f64;
+        sum += old_rung(&w.path, SCREEN) as f64;
         n += 1.0;
         at += 1_000;
     }
@@ -289,7 +289,7 @@ fn the_senders_own_loop_standing_still_is_not_held_against_the_link() {
 /// How long the way back may take, from where the trouble ends to the rung it began at.
 /// Most of it is not climbing: a link that has just refused more is not asked again at
 /// once, and how long it is left alone doubles each time it refuses.
-const BACK_WITHIN: u64 = 90;
+pub(super) const BACK_WITHIN: u64 = 90;
 
 /// **There is always a way back.** A dip to almost nothing — under what the lowest
 /// rungs need, under what the voice alone needs — for seconds or for half a minute,
@@ -329,7 +329,7 @@ fn a_dip_however_deep_leaves_a_way_back() {
                             let mut before = usize::MAX;
                             for at in (40_000..60_000).step_by(1_000) {
                                 w.run(at);
-                                before = before.min(w.path.rung_index(slot));
+                                before = before.min(old_rung(&w.path, slot));
                             }
                             let tag = format!(
                                 "{} ({screen}) on {bps} bps, {delay} ms, whole {whole}, seed {seed:x}, \
@@ -342,7 +342,7 @@ fn a_dip_however_deep_leaves_a_way_back() {
                                 broken.push(format!(
                                     "{tag}: still at rung {} (verified {:.0}) {BACK_WITHIN} s \
                                      later, from rung {before}",
-                                    w.path.rung_index(slot),
+                                    old_rung(&w.path, slot),
                                     w.path.verified()
                                 ));
                             }
@@ -390,7 +390,7 @@ fn a_share_begun_on_a_poor_link_follows_it_up_when_it_improves() {
                         let mut settled = usize::MAX;
                         for at in (40_000..60_000).step_by(1_000) {
                             calm.run(at);
-                            settled = settled.min(calm.path.rung_index(slot));
+                            settled = settled.min(old_rung(&calm.path, slot));
                         }
                         let until = 40_000 + BACK_WITHIN * 1000;
                         if back_within(&mut w, slot, settled + 1, 40_000, until).is_none() {
@@ -399,7 +399,7 @@ fn a_share_begun_on_a_poor_link_follows_it_up_when_it_improves() {
                                  {} (verified {:.0}) {BACK_WITHIN} s after the link became \
                                  {bps} bps, where a share begun there has rung {settled}",
                                 if slot == SCREEN { "screen" } else { "camera" },
-                                w.path.rung_index(slot),
+                                old_rung(&w.path, slot),
                                 w.path.verified()
                             ));
                         }
@@ -487,7 +487,7 @@ fn back_within(w: &mut World, slot: usize, rung: usize, from: u64, until: u64) -
     let mut at = from;
     while at <= until {
         w.run(at);
-        good = if w.path.rung_index(slot) <= rung {
+        good = if old_rung(&w.path, slot) <= rung {
             good + 1
         } else {
             0
@@ -536,7 +536,7 @@ fn survey_dips() {
                             let mut before = usize::MAX;
                             for at in (40_000..60_000).step_by(1_000) {
                                 w.run(at);
-                                before = before.min(w.path.rung_index(slot));
+                                before = before.min(old_rung(&w.path, slot));
                             }
                             let before = before + 1;
                             match back_within(&mut w, slot, before, end, end + 180_000) {
@@ -628,7 +628,7 @@ fn survey_slow_starts() {
                         let mut settled = usize::MAX;
                         for at in (40_000..60_000).step_by(1_000) {
                             calm.run(at);
-                            settled = settled.min(calm.path.rung_index(slot));
+                            settled = settled.min(old_rung(&calm.path, slot));
                         }
                         match back_within(&mut w, slot, settled + 1, 40_000, 220_000) {
                             Some(took) => worst = worst.max(took),

@@ -52,6 +52,7 @@ use crate::{ClientError, Result};
 
 pub(crate) mod pad;
 pub(crate) mod playout;
+pub mod qp;
 pub mod sharerx;
 pub(crate) mod stamp;
 pub mod uplink;
@@ -590,8 +591,12 @@ pub mod video {
     /// stutters. Motion reads as "laggy" long before resolution reads as "soft", so
     /// the rate and the frame rate both go up; the capture side caps resolution
     /// instead (`media_shell::SCREEN_MAX_W`).
-    pub const SCREEN_BITRATE: u32 = 3_000_000;
-    pub const SCREEN_MAX_FPS: f32 = 20.0;
+    ///
+    /// What a screen encoder opens at, and all an unsteered share is ever given: the
+    /// ladder's [`super::uplink::SCREEN_UNSTEERED`], by name — the rungs above it are only
+    /// ever climbed to.
+    pub const SCREEN_BITRATE: u32 = super::uplink::SCREEN_UNSTEERED.bitrate;
+    pub const SCREEN_MAX_FPS: f32 = super::uplink::SCREEN_UNSTEERED.fps;
 
     /// One H.264 encoder, whatever is actually doing the work.
     ///
@@ -919,8 +924,11 @@ pub struct MediaToggles {
     pub camera_on: Arc<AtomicBool>,
     pub screen_on: Arc<AtomicBool>,
     pub screen_audio_on: Arc<AtomicBool>,
-    /// Width the screen capture should decimate to, written by the encode governor and
-    /// read by the platform capture source. See [`SCREEN_WIDTHS`].
+    /// What the screen capture is asked for, written by the encode task and read by the
+    /// platform capture source: the width to scale to (see [`SCREEN_WIDTHS`]) and how
+    /// many frames a second to hand over, packed into one word ([`CaptureAsk`]) so that
+    /// one store hands over both. A capture that reads only the width finds it in the low
+    /// bits; a frame rate of 0 is the capture's own default.
     pub screen_width: Arc<AtomicU32>,
     /// How loud to play *this peer's voice*, in percent ([`crate::call::GAIN_UNITY`] =
     /// as sent, 0 = muted for us only). The listener's own setting: it never reaches the
@@ -982,6 +990,33 @@ impl Default for MediaToggles {
 /// lever with the most effect per step: encode cost is roughly linear in pixels, so
 /// 1920 → 1280 is well over half the work.
 pub const SCREEN_WIDTHS: [u32; 4] = [1920, 1440, 1280, 960];
+
+/// What the encode task asks of the screen capture ([`MediaToggles::screen_width`]).
+///
+/// The capture used to grab at a fixed twenty frames a second whatever the share was
+/// being sent at — four times what the bottom rung sends, and too few for the rungs at
+/// thirty. It is now told the rate as it is told the width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureAsk {
+    /// Width to scale to; 0 = the source's own.
+    pub width: u32,
+    /// Frames a second to hand over; 0 = the capture's own default.
+    pub fps: u32,
+}
+
+impl CaptureAsk {
+    /// One word: the width in the low sixteen bits, the frame rate in the next eight.
+    pub fn pack(self) -> u32 {
+        self.width.min(0xFFFF) | (self.fps.min(0xFF) << 16)
+    }
+
+    pub fn unpack(word: u32) -> CaptureAsk {
+        CaptureAsk {
+            width: word & 0xFFFF,
+            fps: (word >> 16) & 0xFF,
+        }
+    }
+}
 
 /// Share of one core's wall time the screen encoder may spend. Above this the machine
 /// has nothing left for the 20 ms voice tick, and the call — which is the part that
@@ -1173,12 +1208,24 @@ const BLIND_KEYFRAME_EVERY: std::time::Duration = std::time::Duration::from_secs
 /// speech, and `held` says how often a frame was not sent because of it.
 static VIDEO_STATS: std::sync::Mutex<[Option<String>; 2]> = std::sync::Mutex::new([None, None]);
 
-/// Take the pending outbound-video reports (camera, then screen), if any.
+/// Things about the outbound video said once rather than every second (how a share's
+/// size is being chosen), waiting to be taken with [`take_video_stats`].
+static VIDEO_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Take the pending outbound-video reports: any one-off notes, then the camera's and
+/// the screen's latest account, if any.
 pub fn take_video_stats() -> Vec<String> {
-    VIDEO_STATS
+    let mut out = VIDEO_NOTES
         .lock()
-        .map(|mut s| s.iter_mut().filter_map(Option::take).collect())
-        .unwrap_or_default()
+        .map(|mut notes| std::mem::take(&mut *notes))
+        .unwrap_or_default();
+    out.extend(
+        VIDEO_STATS
+            .lock()
+            .map(|mut s| s.iter_mut().filter_map(Option::take).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
+    out
 }
 
 /// Cells from the socket to the decode task.
@@ -1447,6 +1494,9 @@ where
                 on_since: Option<std::time::Instant>,
                 /// Smoothed encode cost, seconds per frame.
                 cost: f32,
+                /// Whether that cost leaves room for the screen's rungs at thirty frames a
+                /// second (see [`Leg::govern`]).
+                keeps_up: bool,
                 /// Earliest the next frame may be encoded — the governor's throttle.
                 next_at: Option<std::time::Instant>,
                 /// Index into [`SCREEN_WIDTHS`] the CPU governor has settled on; when
@@ -1467,8 +1517,24 @@ where
                 pad_from: Option<std::time::Instant>,
                 epoch: std::time::Instant,
                 last_key: Option<std::time::Instant>,
-                /// Since the last report: frames sent, bytes sent, frames held back.
-                tally: (u32, u64, u32),
+                /// Since the last report: frames sent, bytes sent, frames held back, and new
+                /// frames the source handed over.
+                tally: (u32, u64, u32, u32),
+                /// The screen's quantiser, read from what its encoder writes (one reader
+                /// per encoder: the parameter sets are that encoder's), and what the last
+                /// frame sent was coded at. `None` for the camera, which is not sized.
+                quantiser: Option<qp::SliceQp>,
+                last_qp: Option<u8>,
+                /// The last screen frame sent, kept to be sent again while the picture
+                /// is not moving (see [`Leg::refine_due`]); when the source last handed
+                /// over a new one; how many times since then it has been sent again; and
+                /// whether the frame waiting to be encoded is one of those.
+                last_sent: Option<video::Frame>,
+                fresh_at: Option<std::time::Instant>,
+                refined: u32,
+                refining: bool,
+                /// How this share's size is being chosen, as last announced.
+                announced: Option<bool>,
             }
 
             /// How long the governor leaves a resolution alone after giving it back.
@@ -1476,6 +1542,40 @@ where
             /// How long the rung must stay in another band before an encoder that
             /// restarts to change rate is restarted for it. See [`Leg::rate`].
             const BAND_SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
+            /// A still picture is sent again (see [`Leg::refine_due`]) once the source has
+            /// handed over nothing new for this long, or three frame intervals if longer —
+            /// longer than a capture capped under the rung's frame rate leaves between
+            /// two frames (Android's, at about ten a second);
+            const REFINE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
+            /// ... until the last one sent was coded at this or finer ...
+            const REFINE_QP: u8 = 24;
+            /// ... or it has been sent again for this long, at the rung's frame rate: an
+            /// encoder whose quantiser never comes down is not given the same picture for
+            /// ever. Generous on purpose. A still game menu at 1920 wide takes about 60 kB in
+            /// all to reach the floor quantiser (measured), and the bottom rung gives a
+            /// frame 3.5 kB of it: seventeen frames, three seconds at six a second. This is
+            /// four — twenty-four frames there, eighty at twenty a second — and a capture
+            /// that grabs at a steady rate (X11) hands the encoder the same picture at the
+            /// rung's rate for as long as it stays still, so this is never more than that
+            /// has always carried.
+            const REFINE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+            /// The encode task looks for work every 10 ms. A frame due within half of that
+            /// is taken at this look rather than the next: waited for, every frame would
+            /// lose a look's worth of its interval, and a 20 fps rung sends 16.7.
+            const EARLY: std::time::Duration = std::time::Duration::from_millis(5);
+            /// The capture is asked for the rung's frame rate, but never fewer than this a
+            /// second: grabbed at the bottom rung's six, a frame would be up to a sixth of
+            /// a second old before it was even encoded — on the link that is already the
+            /// slowest. Four grabs a second more is next to nothing.
+            const CAPTURE_LEAST: f32 = 10.0;
+
+            /// A frame's size as the capture is asked for it and the screen's sizing reckons
+            /// it: its longer side. (Its width, for a landscape screen; for a portrait one,
+            /// read as width, 540 asked 960 looks like a source that does not fill what is
+            /// allowed, and is never grown.)
+            fn long_side(frame: &video::Frame) -> u32 {
+                frame.width.max(frame.height) as u32
+            }
 
             fn pump<V: VideoSource>(
                 leg: &mut Leg<V>,
@@ -1506,10 +1606,25 @@ where
                     leg.next_at = None;
                     leg.pad_from = None;
                     leg.cost = 0.0;
+                    leg.keeps_up = true;
+                    leg.last_qp = None;
+                    leg.last_sent = None;
+                    leg.fresh_at = None;
+                    leg.refined = 0;
+                    leg.refining = false;
+                    leg.announced = None;
                     return;
                 }
                 if let Some(frame) = leg.source.frame() {
                     leg.latest = Some(frame);
+                    leg.fresh_at = Some(now);
+                    leg.refined = 0;
+                    leg.refining = false;
+                    leg.tally.3 += 1;
+                    path.fresh(leg.slot, now);
+                } else if leg.refine_due(path, now) {
+                    leg.latest = leg.last_sent.take();
+                    leg.refining = true;
                 }
                 leg.follow(path);
 
@@ -1536,17 +1651,45 @@ where
                     }
                     return;
                 }
-                if leg.next_at.is_some_and(|t| now < t) {
+                // A steered leg keeps the rung's frame rate: a frame is taken at the look
+                // it falls due in (`EARLY`), and the next is due an interval after this
+                // one was *due* — not after whenever it happened to be looked at and
+                // encoded, or the rate would be the rung's less the encode and a look's
+                // worth of rounding, every frame (measured: 16.7 a second at a 20 fps
+                // rung, 14 with a 1080p software encode). A frame later than an interval
+                // is not caught up on: the next is an interval from now.
+                //
+                // A leg nobody steers keeps the schedule it always had — the next frame an
+                // interval after this one was *encoded*, waited for to the look — and so
+                // sends what it always sent. The encoder budgets each frame at the
+                // bitrate over the frame rate, so frames a second are bits a second, and
+                // nothing paces or gates an unsteered leg: the 16.7 frames a second of
+                // that schedule are 2.4 Mb/s at the 3 Mb/s rung, the true 20 would be
+                // 3.0, poured into a link nobody is measuring.
+                let steered = path.steered();
+                let early = if steered {
+                    EARLY
+                } else {
+                    std::time::Duration::ZERO
+                };
+                if leg.next_at.is_some_and(|t| now + early < t) {
                     return; // the frame rate, or the governor, is holding this leg back
                 }
+                let due = steered.then(|| {
+                    leg.next_at
+                        .filter(|t| now.saturating_duration_since(*t) < leg.interval)
+                        .unwrap_or(now)
+                });
                 // A frame captured before the capture was told its new, smaller size is
                 // not the frame to send: it would be encoded at the old size — a
                 // keyframe several times the one that was budgeted for. The capture
                 // follows within a frame or two; if it has not in half a second it is a
-                // source that does not resize, and gets sent as it is.
+                // source that does not resize, and gets sent as it is. (The size asked
+                // for bounds a screen's *longer* side — `media_shell::scaled_size` — so a
+                // portrait one is measured the same way.)
                 if leg.latest.as_ref().is_some_and(|frame| {
                     leg.width.is_some()
-                        && frame.width as u32 > leg.capture_width(path)
+                        && long_side(frame) > leg.capture_width(path)
                         && leg.resized.is_some_and(|at| {
                             now.duration_since(at) < std::time::Duration::from_millis(500)
                         })
@@ -1561,6 +1704,9 @@ where
                 if fresh {
                     leg.enc = (leg.make)(leg.content);
                     leg.applied = None;
+                    if leg.width.is_some() {
+                        leg.quantiser = Some(qp::SliceQp::new());
+                    }
                 }
                 let coarse = leg.enc.as_ref().is_some_and(|e| e.rate_change_restarts());
                 let rate = leg.rate(path, coarse, now);
@@ -1596,7 +1742,9 @@ where
                         return;
                     }
                 };
-                leg.govern(started.elapsed(), starting, path);
+                // (Unsteered: from now, after the encode, as it always was.)
+                let due = due.unwrap_or_else(std::time::Instant::now);
+                leg.govern(started.elapsed(), starting, path, due);
                 let mut stamped = stamp::attach(captured, &encoded);
                 // A rung on trial has to be *sent* to be tried, and a screen that is not
                 // moving sends next to nothing at any rung: see `pad`. Each frame is
@@ -1665,9 +1813,26 @@ where
                     leg.slot,
                     (first, last),
                     bytes as u32,
-                    (opening && key).then_some(frame.width as u32),
+                    (opening && key).then_some(long_side(&frame)),
                     std::time::Instant::now(),
                 );
+                if let Some(reader) = leg.quantiser.as_mut() {
+                    let qp = reader.read(&encoded);
+                    path.coded(
+                        uplink::Coded {
+                            width: long_side(&frame),
+                            qp,
+                            key,
+                            opening: starting,
+                            refine: leg.refining,
+                        },
+                        std::time::Instant::now(),
+                    );
+                    leg.last_qp = qp;
+                    leg.refined += u32::from(std::mem::take(&mut leg.refining));
+                    leg.last_sent = Some(frame);
+                    leg.announce(path);
+                }
             }
 
             impl<V: VideoSource> Leg<V> {
@@ -1708,13 +1873,14 @@ where
                     &mut self,
                     took: std::time::Duration,
                     starting: bool,
-                    path: &uplink::Path,
+                    path: &mut uplink::Path,
+                    due: std::time::Instant,
                 ) {
                     let nominal = self.interval.as_secs_f32();
                     let now = std::time::Instant::now();
                     if starting {
                         let paced = (self.cost / ENCODE_BUDGET).max(nominal);
-                        self.next_at = Some(now + std::time::Duration::from_secs_f32(paced));
+                        self.next_at = Some(due + std::time::Duration::from_secs_f32(paced));
                         return;
                     }
                     let took = took.as_secs_f32().min(self.cost * 2.0 + 0.004);
@@ -1726,7 +1892,17 @@ where
                         0.95 * self.cost + 0.05 * took
                     };
                     let paced = (self.cost / ENCODE_BUDGET).max(nominal);
-                    self.next_at = Some(now + std::time::Duration::from_secs_f32(paced));
+                    self.next_at = Some(due + std::time::Duration::from_secs_f32(paced));
+                    // The rungs at thirty frames a second are only for an encoder that can
+                    // take that many within its budget at this size — thirty a second to be
+                    // offered them, twenty to keep them: the gap is what keeps a machine
+                    // near the line from being offered them and losing them by turns (seen
+                    // at 24/20, 1440 wide, a second each way). One that cannot stays at the
+                    // rungs it always had, so that a rung at thirty — more bits a frame,
+                    // and more frames — is never what costs it a size.
+                    self.keeps_up =
+                        self.cost <= ENCODE_BUDGET / if self.keeps_up { 20.0 } else { 30.0 };
+                    path.encoder_keeps_up(self.slot, self.keeps_up);
 
                     if self.width.is_none() {
                         return; // camera: VGA-ish, never the problem — pacing is enough
@@ -1735,8 +1911,16 @@ where
                     let rested = self
                         .level_moved
                         .is_none_or(|(at, _)| now.duration_since(at) >= self.level_rest);
+                    // What the size is judged against: the rung's interval — but never one
+                    // shorter than twenty frames a second's. A rung at thirty is for motion,
+                    // and on a machine that cannot encode thirty of this size the frame rate
+                    // is what gives: it is paced down to twenty (above) before any size is
+                    // given up, and the size is given up — or taken back — exactly where a
+                    // twenty-frame rung would have it. The complaint was resolution; the
+                    // rungs at thirty cannot make a picture smaller than it was.
+                    let sizing = nominal.max(1.0 / video::SCREEN_MAX_FPS);
                     // Pacing is already at half rate and still over budget: fewer pixels.
-                    if paced > nominal * 1.8 && self.level + 1 < SCREEN_WIDTHS.len() {
+                    if paced > sizing * 1.8 && self.level + 1 < SCREEN_WIDTHS.len() {
                         // Straight back down from a size just given back: this machine
                         // cannot hold it for now. Be slower to offer it again.
                         self.level_rest = match self.level_moved {
@@ -1749,8 +1933,7 @@ where
                         };
                         self.level += 1;
                         self.level_moved = Some((now, false));
-                    } else if paced < nominal * 1.05 && self.level > 0 && self.cost > 0.0 && rested
-                    {
+                    } else if paced < sizing * 1.05 && self.level > 0 && self.cost > 0.0 && rested {
                         self.level -= 1;
                         self.level_moved = Some((now, true));
                     } else {
@@ -1804,6 +1987,75 @@ where
                     wanted
                 }
 
+                /// Should the last frame be sent again?
+                ///
+                /// A capture that hands over a frame only when something on the screen
+                /// changed (a Windows monitor; Android) hands over nothing once it stops
+                /// changing — and the last frame sent may have been coded coarse, the
+                /// moment of a window opening or a page turning, when the encoder had a
+                /// whole new picture to fit into one frame's bits. A capture that grabs
+                /// at a steady rate (X11) gives the encoder the same picture again and
+                /// again, and it refines it to sharp within a second; this one never
+                /// would, and the far end would look at the blur until the next change.
+                /// So the same picture is given to the encoder again, at the rung's frame
+                /// rate, through the same gate and pacer as any frame — never while the
+                /// link is held — until the encoder's quantiser says it is sharp
+                /// ([`REFINE_QP`]), and not once anything new comes in. And while the
+                /// size is waiting on the quantiser (`uplink::Why::Measuring`): a picture
+                /// that went sharp in three frames has not said enough for the size to be
+                /// chosen by (`uplink::quant` believes a size after eight), and without
+                /// those frames a still picture on this kind of capture could never earn a
+                /// larger one. Never for longer than [`REFINE_FOR`]. (Only on a steered
+                /// share whose quantiser can be read: one to a peer that does not report
+                /// goes out as it always did.)
+                fn refine_due(&self, path: &uplink::Path, now: std::time::Instant) -> bool {
+                    // Coarse by the last frame, or by the smoothed quantiser the size is
+                    // chosen by: an encoder that has just paid off a large keyframe codes a
+                    // few frames at 40 and more before one comes out sharp, and a picture
+                    // left there would be judged by those for good — no larger size is
+                    // ever earned by a smoothed 32 (measured, a page appearing on a 2
+                    // Mbit/s link).
+                    let coarse = self.last_qp.is_some_and(|qp| qp > REFINE_QP)
+                        || path.qp().is_some_and(|qp| qp > f64::from(REFINE_QP));
+                    let measuring =
+                        self.last_qp.is_some() && path.width_why() == uplink::Why::Measuring;
+                    let most = REFINE_FOR.as_secs_f32() * path.rung(self.slot).fps;
+                    self.quantiser.is_some()
+                        && path.steered()
+                        && self.latest.is_none()
+                        && self.last_sent.is_some()
+                        && self.enc.is_some()
+                        && (self.refined as f32) < most
+                        && (coarse || measuring)
+                        && self.fresh_at.is_some_and(|at| {
+                            now.duration_since(at) >= REFINE_AFTER.max(self.interval * 3)
+                        })
+                }
+
+                /// Say, once a share, how its size is being chosen: by the encoder's
+                /// quantiser, or — if what this encoder writes cannot be read — by the
+                /// link's rung, as before there was a quantiser to read.
+                fn announce(&mut self, path: &uplink::Path) {
+                    let Some(by_qp) = path.sized_by_qp() else {
+                        return;
+                    };
+                    if self.announced.replace(by_qp) == Some(by_qp) {
+                        return;
+                    }
+                    let note = if by_qp {
+                        "screen share: sized by the encoder's quantiser".to_string()
+                    } else {
+                        "screen share: the encoder's quantiser cannot be read from what it \
+                         writes — sized by the link's rung"
+                            .to_string()
+                    };
+                    if let Ok(mut notes) = VIDEO_NOTES.lock() {
+                        if notes.len() < 16 {
+                            notes.push(note);
+                        }
+                    }
+                }
+
                 /// The width the capture should produce: the narrowest of what the CPU
                 /// governor, the link, and the far end's frame-size limit each allow.
                 fn capture_width(&self, path: &uplink::Path) -> u32 {
@@ -1816,18 +2068,24 @@ where
                 }
 
                 /// Take the controller's current rung as this leg's frame rate, and its
-                /// width as the capture's. The bitrate is applied where the encoder is
-                /// in hand.
+                /// width — and the frame rate it wants handed over (`uplink::Path::cadence`)
+                /// — as the capture's. The bitrate is applied where the encoder is in hand.
                 fn follow(&mut self, path: &uplink::Path) {
                     self.interval =
                         std::time::Duration::from_secs_f32(1.0 / path.rung(self.slot).fps);
-                    if let Some(width) = self.width.as_ref() {
+                    if let Some(ask) = self.width.as_ref() {
                         // No encoder reset here: a frame of the new size reaching the
                         // encoder is what restarts it, and until one does there is
                         // nothing to restart *for* — dropping the encoder now would
                         // spend a keyframe on the old size and another on the new.
                         let wanted = self.capture_width(path);
-                        if width.swap(wanted, Ordering::Relaxed) != wanted {
+                        let word = CaptureAsk {
+                            width: wanted,
+                            fps: path.cadence(self.slot).max(CAPTURE_LEAST).round() as u32,
+                        }
+                        .pack();
+                        let was = CaptureAsk::unpack(ask.swap(word, Ordering::Relaxed));
+                        if was.width != wanted {
                             self.resized = Some(std::time::Instant::now());
                         }
                     }
@@ -1836,17 +2094,34 @@ where
                 /// This leg's one-line account since the last one.
                 fn account(&mut self, path: &uplink::Path, pacing: &Pacing, secs: f32) -> String {
                     let now = std::time::Instant::now();
-                    let (frames, bytes, held) = std::mem::take(&mut self.tally);
+                    let (frames, bytes, held, handed) = std::mem::take(&mut self.tally);
                     let rung = path.rung(self.slot);
-                    // Both limits, so a small picture says whose doing it is.
+                    // Every limit, so a small picture says whose doing it is — and the
+                    // encoder's quantiser, which is what decides it when it can be read.
                     let size = match self.width {
                         None => "source size".to_string(),
-                        Some(_) => format!(
-                            "{}px (link allows {}, this machine {})",
-                            self.capture_width(path),
-                            path.width(),
-                            SCREEN_WIDTHS[(self.level + self.shrink).min(SCREEN_WIDTHS.len() - 1)],
-                        ),
+                        Some(_) => {
+                            let machine = SCREEN_WIDTHS
+                                [(self.level + self.shrink).min(SCREEN_WIDTHS.len() - 1)];
+                            let why = if machine < path.width() {
+                                "this machine"
+                            } else {
+                                path.width_why().as_str()
+                            };
+                            format!(
+                                "{}px for {why} (allowed {}, this machine {}; encoder QP {}, {})",
+                                self.capture_width(path),
+                                path.width(),
+                                machine,
+                                path.qp()
+                                    .map_or("unread".to_string(), |qp| format!("{qp:.0}")),
+                                match path.sized_by_qp() {
+                                    Some(true) => "sized by QP",
+                                    Some(false) => "QP unreadable, sized by rung",
+                                    None => "no frame yet",
+                                },
+                            )
+                        }
                     };
                     let steering = if !path.steered() {
                         "unsteered (adaptive video is off, or the peer does not report on video)"
@@ -1869,8 +2144,9 @@ where
                     };
                     format!(
                         "{} uplink: {steering}; rung {} ({} kbit/s, {size}, {:.0} fps); last \
-                         {secs:.1} s: {frames} frames / {} kbit sent, {held} held back, {} kB \
-                         waiting to leave, transport busy {} %",
+                         {secs:.1} s: {handed} new from the source (asked for {:.0}/s), {frames} \
+                         frames / {} kbit sent, {held} held back, {} kB waiting to leave, \
+                         transport busy {} %",
                         match self.content {
                             video::Content::Camera => "camera",
                             video::Content::Screen => "screen",
@@ -1878,6 +2154,7 @@ where
                         path.rung_index(self.slot),
                         rung.bitrate / 1000,
                         rung.fps,
+                        path.cadence(self.slot).max(CAPTURE_LEAST),
                         bytes * 8 / 1000,
                         pacing.backlog.load(Ordering::Relaxed) / 1000,
                         pacing.blocked.load(Ordering::Relaxed) / 10,
@@ -1902,6 +2179,7 @@ where
                 was_on: false,
                 on_since: None,
                 cost: 0.0,
+                keeps_up: true,
                 next_at: None,
                 level: 0,
                 level_moved: None,
@@ -1913,7 +2191,14 @@ where
                 pad_from: None,
                 epoch: session_epoch,
                 last_key: None,
-                tally: (0, 0, 0),
+                tally: (0, 0, 0, 0),
+                quantiser: None,
+                last_qp: None,
+                last_sent: None,
+                fresh_at: None,
+                refined: 0,
+                refining: false,
+                announced: None,
             };
             let mut scr = Leg {
                 source: screen,
@@ -1931,6 +2216,7 @@ where
                 was_on: false,
                 on_since: None,
                 cost: 0.0,
+                keeps_up: true,
                 next_at: None,
                 level: 0,
                 level_moved: None,
@@ -1942,7 +2228,14 @@ where
                 pad_from: None,
                 epoch: session_epoch,
                 last_key: None,
-                tally: (0, 0, 0),
+                tally: (0, 0, 0, 0),
+                quantiser: None,
+                last_qp: None,
+                last_sent: None,
+                fresh_at: None,
+                refined: 0,
+                refining: false,
+                announced: None,
             };
             // One picture of the path for the whole call: the tracks share the link,
             // so they share what is known about it.

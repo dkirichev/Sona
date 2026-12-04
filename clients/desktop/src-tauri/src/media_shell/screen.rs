@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::pixels::{decim_for, packed_to_i420};
+#[cfg(not(target_os = "android"))]
+use super::pixels::{decim_for, screen_to_i420, Order};
 use super::SlotShared;
 
 #[cfg(target_os = "linux")]
@@ -240,29 +241,50 @@ pub fn screen_sources() -> Result<Vec<ScreenSourceView>, String> {
 
 // ── Screen capture: pulling frames ──────────────────────────────────────────────────
 
-/// Screen share frame interval (20 fps). Motion — which is what people actually share,
-/// games included — reads as "laggy" long before it reads as "low resolution", and the
-/// encoder is threaded, so the frames are affordable. Matches
-/// [`video::SCREEN_MAX_FPS`]; the rate controller drops what it cannot afford.
+/// Screen share frame interval (20 fps) when the engine has not said what it wants, and
+/// the pace of the idle and retry paths. Matches [`video::SCREEN_MAX_FPS`].
 #[cfg(not(target_os = "android"))]
 const SCREEN_FPS_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Widest frame handed to the encoder when nothing is throttling us. Beyond this the
-/// source is decimated: 4K of pixels at screen-share bitrates is a blur, and it costs
-/// capture, colour-conversion and encode time to produce. The encode governor lowers
+/// Widest frame handed to the encoder when nothing is throttling us. Wider sources are
+/// scaled to this width (2560×1440 to 1920×1080, 3440×1440 to 1920×804): 4K of pixels at
+/// screen-share bitrates is a blur, and it costs capture, colour-conversion and encode
+/// time to produce. The encode governor lowers
 /// the live target below this when the machine cannot keep up
 /// (`client_core::media::SCREEN_WIDTHS`).
 #[cfg(not(target_os = "android"))]
 const SCREEN_MAX_W: usize = 1920;
 
+/// What the engine is asking of the capture right now (`client_core::media::CaptureAsk`).
+#[cfg(not(target_os = "android"))]
+fn asked(
+    ask: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+) -> client_core::media::CaptureAsk {
+    client_core::media::CaptureAsk::unpack(
+        ask.as_ref().map_or(0, |word| word.load(Ordering::Relaxed)),
+    )
+}
+
 /// The governor's current target, or [`SCREEN_MAX_W`] when there is none.
 #[cfg(not(target_os = "android"))]
-fn target_width(width: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> usize {
-    width
-        .as_ref()
-        .map(|w| w.load(Ordering::Relaxed) as usize)
-        .filter(|w| *w > 0)
-        .unwrap_or(SCREEN_MAX_W)
+fn target_width(ask: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> usize {
+    match asked(ask).width {
+        0 => SCREEN_MAX_W,
+        width => width as usize,
+    }
+}
+
+/// How often to hand over a frame: as often as the engine asks — the share's rung, and
+/// more at the top of the ladder so that a capture able to feed the rungs at thirty
+/// frames a second can show it — or [`SCREEN_FPS_INTERVAL`] if it has not said. Grabbing
+/// and converting a frame the encoder will not take is a core's time for nothing: at
+/// the bottom rung it takes six a second.
+#[cfg(not(target_os = "android"))]
+fn interval(ask: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> Duration {
+    match asked(ask).fps {
+        0 => SCREEN_FPS_INTERVAL,
+        fps => Duration::from_secs_f64(1.0 / f64::from(fps.min(60))),
+    }
 }
 
 /// Linux/X11: grab the chosen monitor or window via pure-Rust XCB. No system deps
@@ -313,12 +335,11 @@ pub(super) fn capture_screen(
             continue;
         };
         let (w, h) = (a.w as usize, a.h as usize);
-        let d = decim_for(w, target_width(&width));
         match g.grab(a) {
             // Z_PIXMAP depth-24 on little-endian X: B,G,R,X per pixel.
             Ok(data) => {
                 failures = 0;
-                if let Some(f) = packed_to_i420(data, w, h, 4, (2, 1, 0), d) {
+                if let Some(f) = screen_to_i420(data, w, h, Order::Bgrx, target_width(&width)) {
                     shared.publish(f);
                 }
             }
@@ -342,7 +363,7 @@ pub(super) fn capture_screen(
                 area = None; // re-resolve on the next tick
             }
         }
-        std::thread::sleep(SCREEN_FPS_INTERVAL.saturating_sub(t.elapsed()));
+        std::thread::sleep(interval(&width).saturating_sub(t.elapsed()));
     }
     Ok(())
 }
@@ -447,6 +468,10 @@ pub(super) fn capture_screen(
     let mut ticks = 0u32;
     #[cfg(target_os = "windows")]
     let mut stream: Option<Stream> = None;
+    // The last frame the monitor's session produced, and the width it was last handed
+    // over at. See below.
+    #[cfg(target_os = "windows")]
+    let mut kept: Option<(xcap::Frame, usize)> = None;
     while shared.wanted() {
         let t = Instant::now();
         let now = TARGET_EPOCH.load(Ordering::Relaxed);
@@ -483,6 +508,7 @@ pub(super) fn capture_screen(
                 // session first and release the old one after, leaving two duplication
                 // sessions briefly live on the same output.
                 drop(stream.take());
+                kept = None;
                 stream = match src.as_ref() {
                     Some(Src::Mon(m)) => Stream::open(m),
                     _ => None,
@@ -492,17 +518,29 @@ pub(super) fn capture_screen(
         // Windows monitors: take whatever the persistent session has produced. An
         // unchanged screen yields nothing, which is not a failure — publish nothing and
         // leave the peer on the frame it already has.
+        //
+        // Except when the engine asks for another width. Then the picture is not new but
+        // the frame the far end needs is: no frame at the new size would ever come from a
+        // screen that is not changing — the picture could not grow to a size it had
+        // earned, and a share's opening frame, captured before its width was set, is
+        // dropped by the engine and never followed. So the last frame is kept, and
+        // converted again at the new width — once per change of width, from the one
+        // frame kept, never on a timer.
         #[cfg(target_os = "windows")]
         if let Some(st) = stream.as_ref() {
             failures = 0;
+            let target = target_width(&width);
             if let Some(f) = st.latest() {
+                kept = Some((f, 0)); // new: handed over whatever the width
+            }
+            if let Some((f, at)) = kept.as_mut().filter(|(_, at)| *at != target) {
                 let (w, h) = (f.width as usize, f.height as usize);
-                let d = decim_for(w, target_width(&width));
-                if let Some(frame) = packed_to_i420(&f.raw, w, h, 4, (0, 1, 2), d) {
+                if let Some(frame) = screen_to_i420(&f.raw, w, h, Order::Rgbx, target) {
                     shared.publish(frame);
                 }
+                *at = target;
             }
-            std::thread::sleep(SCREEN_FPS_INTERVAL.saturating_sub(t.elapsed()));
+            std::thread::sleep(interval(&width).saturating_sub(t.elapsed()));
             continue;
         }
         let img = match src.as_ref() {
@@ -517,8 +555,9 @@ pub(super) fn capture_screen(
             Ok(img) => {
                 failures = 0;
                 let (w, h) = (img.width() as usize, img.height() as usize);
-                let d = decim_for(w, target_width(&width));
-                if let Some(f) = packed_to_i420(img.as_raw(), w, h, 4, (0, 1, 2), d) {
+                if let Some(f) =
+                    screen_to_i420(img.as_raw(), w, h, Order::Rgbx, target_width(&width))
+                {
                     shared.publish(f);
                 }
             }
@@ -552,7 +591,7 @@ pub(super) fn capture_screen(
                 }
             }
         }
-        std::thread::sleep(SCREEN_FPS_INTERVAL.saturating_sub(t.elapsed()));
+        std::thread::sleep(interval(&width).saturating_sub(t.elapsed()));
     }
     Ok(())
 }
@@ -560,6 +599,43 @@ pub(super) fn capture_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What one frame of the X11 capture costs this machine — the grab, and the conversion
+    /// and scaling to what the encoder is handed — at each width the engine asks for. The
+    /// capture thread's share of a core is this times the frames a second it is asked for
+    /// (`interval`). On a desktop session:
+    /// `cargo test --release --lib -- --ignored --nocapture capture_costs`.
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn capture_costs() {
+        let mut g = x11::Grabber::open().expect("X11");
+        let a = x11::resolve(&g, ScreenTarget::Primary).expect("the primary monitor");
+        let (w, h) = (a.w as usize, a.h as usize);
+        for target in [1920, 1440, 1280, 960] {
+            let (mut grab, mut convert) = (Duration::ZERO, Duration::ZERO);
+            const N: u32 = 60;
+            for _ in 0..N {
+                let t = Instant::now();
+                let data = g.grab(&a).expect("grab");
+                grab += t.elapsed();
+                let t = Instant::now();
+                let f = screen_to_i420(data, w, h, Order::Bgrx, target).expect("converted");
+                convert += t.elapsed();
+                assert!(f.width <= target);
+            }
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(N);
+            eprintln!(
+                "{w}x{h} to {target} wide: grab {:.2} ms, convert {:.2} ms a frame — {:.0} % of a \
+                 core at 30 a second, {:.0} % at 20, {:.0} % at 10",
+                ms(grab),
+                ms(convert),
+                (ms(grab) + ms(convert)) * 3.0,
+                (ms(grab) + ms(convert)) * 2.0,
+                ms(grab) + ms(convert),
+            );
+        }
+    }
 
     /// Real display, real X server: `cargo test -- --ignored share_sources_smoke` on a
     /// machine with a desktop session. Ignored by default (CI runners have no display),

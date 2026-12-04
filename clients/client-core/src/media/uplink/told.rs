@@ -60,6 +60,14 @@ impl Path {
         track.queued = None;
         track.acked = None;
         track.released = None;
+        if slot == SCREEN && on {
+            // A new share: what its encoder makes of the picture is found out afresh — and
+            // what the last one's picture did (drowned, and when) is not this one's.
+            self.quant = quant::Quant::new();
+            self.drowned_at = None;
+            self.why = Why::Link;
+            self.source = source::Source::new(Some(now));
+        }
         if !on && self.tracks.iter().all(|t| !t.on) {
             // Nothing is being sent, so nothing is owed a report.
             self.expecting_since = None;
@@ -103,7 +111,8 @@ impl Path {
     }
 
     /// A frame sealed into cells `first..=last` (`bytes` on the wire) was handed to the
-    /// pacer. `key` with a width records what a keyframe costs at that size.
+    /// pacer. `key` with a size (the frame's longer side) records what a keyframe costs
+    /// at that size.
     pub fn queued(
         &mut self,
         slot: usize,
@@ -143,6 +152,33 @@ impl Path {
             mark: None,
             counted: 0,
         });
+    }
+
+    /// The track's source handed over a new frame (not the same one again: see
+    /// `source`). Only the screen's are counted.
+    pub fn fresh(&mut self, slot: usize, now: Instant) {
+        if slot == SCREEN && self.tracks[SCREEN].on {
+            let asked = self.cadence(SCREEN);
+            self.source.fresh(asked, now);
+        }
+    }
+
+    /// Can the track's encoder take frames at the rate of the rungs above
+    /// [`SCREEN_UNSTEERED`], at the size it is encoding, within its share of the machine?
+    /// The engine's governor says, and the rungs are not the screen's while it cannot (see
+    /// `source`): a machine that cannot encode thirty frames a second stays where it
+    /// always was, so that a rung at thirty can never be what makes it give up a size.
+    pub fn encoder_keeps_up(&mut self, slot: usize, keeps_up: bool) {
+        if slot == SCREEN {
+            self.source.encoder = keeps_up;
+        }
+    }
+
+    /// A screen frame the encoder made was sent: what its quantiser says about the size.
+    /// See `quant`. (A frame that was not sent — held back, or too large to send — says
+    /// nothing about the picture the far end is looking at, and is not reported.)
+    pub fn coded(&mut self, frame: Coded, now: Instant) {
+        self.quant.coded(frame, now);
     }
 
     /// The pacer released the cell `seq` of a track at `at`.
