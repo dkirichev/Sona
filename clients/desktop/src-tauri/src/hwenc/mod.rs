@@ -206,6 +206,7 @@ pub(super) fn whole_fps(fps: f32) -> u32 {
 /// search in [`factory`].
 #[cfg(target_os = "windows")]
 fn open(content: video::Content, skip: usize) -> Result<Box<dyn video::H264Encode>, OpenFailure> {
+    crate::crumb!("hwenc: opening a Media Foundation encoder");
     mediafoundation::Encoder::open(content, skip)
         .map(|e| Box::new(e) as Box<dyn video::H264Encode>)
         .map_err(OpenFailure::Permanent)
@@ -217,6 +218,7 @@ fn open(content: video::Content, skip: usize) -> Result<Box<dyn video::H264Encod
     if skip > 0 {
         return Err(OpenFailure::Permanent("no other NVENC device".into()));
     }
+    crate::crumb!("hwenc: opening NVENC");
     nvenc::open(content)
 }
 

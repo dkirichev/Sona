@@ -38,7 +38,23 @@ mod backend;
 #[cfg(target_os = "linux")]
 pub(crate) mod pulse;
 mod routing;
-pub(crate) use routing::session_started;
+
+/// A media session has started — a new call, or a dropped one resumed (see
+/// [`routing::session_started`]). On Windows the previous session's capture side is
+/// woken at once, so that it sees it is no longer wanted and lets go (below).
+pub(crate) fn session_started() -> u64 {
+    let generation = routing::session_started();
+    #[cfg(target_os = "windows")]
+    wake();
+    generation
+}
+
+/// Windows: held by a capture side for as long as its captures are open, so that a new
+/// session's capture side opens nothing until the previous one has closed everything. A
+/// build that refuses a second capture of one process tree (20348 does) would otherwise
+/// refuse the new session's capture of an application the old one still held.
+#[cfg(target_os = "windows")]
+static CAPTURE_SIDE: Mutex<()> = Mutex::new(());
 // A real sound server, real players, and the question that matters: is anything but the
 // chosen application in the share?
 #[cfg(all(test, target_os = "linux"))]
@@ -70,6 +86,9 @@ pub(crate) struct Candidate {
 pub(crate) struct Want {
     /// Everything the machine plays except this process.
     pub everything_else: bool,
+    /// How: one capture per application rather than one of everything but us. Windows
+    /// only; the Linux backend builds it per stream either way.
+    pub by_app: bool,
     pub apps: Vec<String>,
 }
 
@@ -82,6 +101,9 @@ pub(crate) struct Outcome {
     pub failed: Vec<(String, String)>,
     /// "Everything except us" cannot be captured this session, and why.
     pub everything_else_failed: Option<String>,
+    /// Windows: the single exclude-self capture cannot be used this session, and why.
+    /// App by app takes over; it is not the route failing.
+    pub exclude_failed: Option<String>,
     /// "Everything except us" is not safe for now — our own playout cannot be found to
     /// leave out, or the server stopped answering — and why. Looked at again.
     pub everything_else_unavailable: Option<String>,
@@ -294,21 +316,72 @@ fn merge(offered: Vec<Candidate>) -> AppList {
     }
 }
 
-/// Can the system-audio path be captured as "everything except us" on this machine?
-fn structural_system() -> bool {
-    // The way out from the command line if the structural capture ever misbehaves on
-    // some machine: `SONA_SHARE_AUDIO=endpoint` is the old path, untouched.
-    static FORCED_ENDPOINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let forced = *FORCED_ENDPOINT.get_or_init(|| {
-        std::env::var("SONA_SHARE_AUDIO").is_ok_and(|v| v.eq_ignore_ascii_case("endpoint"))
-    });
-    !forced && backend::exclude_self() && routing::usable()
+/// How "everything except us" is being captured, when it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Everything {
+    /// One capture of everything but this process: Windows 11's exclude mode, or Linux's
+    /// own construction.
+    Exclude,
+    /// One capture per application, summed (Windows 10, or after the single one failed).
+    ByApp,
+}
+
+/// `SONA_SHARE_AUDIO`, for diagnosing a machine from the command line:
+///
+/// * `endpoint` — always the output device and the echo canceller (every platform);
+/// * `byapp` — Windows: "everything except us" built app by app, never the single
+///   exclude-self capture;
+/// * `exclude` — Windows: the single exclude-self capture even below Windows 11, and the
+///   output device if it fails, skipping app by app.
+///
+/// Anything else, or nothing, is the automatic order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Forced {
+    Endpoint,
+    ByApp,
+    Exclude,
+}
+
+/// Set by tests: 1 endpoint, 2 byapp, 3 exclude — as if `SONA_SHARE_AUDIO` said so.
+#[cfg(test)]
+pub(crate) static FORCED_FOR_TESTS: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+fn forced() -> Option<Forced> {
+    #[cfg(test)]
+    match FORCED_FOR_TESTS.load(Ordering::Relaxed) {
+        1 => return Some(Forced::Endpoint),
+        2 => return Some(Forced::ByApp),
+        3 => return Some(Forced::Exclude),
+        _ => {}
+    }
+    static FORCED: std::sync::OnceLock<Option<Forced>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let v = std::env::var("SONA_SHARE_AUDIO").unwrap_or_default();
+        match v.to_ascii_lowercase().as_str() {
+            "endpoint" => Some(Forced::Endpoint),
+            "byapp" => Some(Forced::ByApp),
+            "exclude" => Some(Forced::Exclude),
+            _ => None,
+        }
+    })
+}
+
+/// How the system-audio path is captured as "everything except us" right now — `None`
+/// when it is the output device and the canceller.
+fn structural_system() -> Option<Everything> {
+    if forced() == Some(Forced::Endpoint) || !routing::usable() {
+        return None;
+    }
+    backend::everything(routing::exclude_usable(), forced())
 }
 
 /// Where share audio comes from right now.
 pub(crate) fn route() -> Route {
     let system = share(|s| s.system);
-    if system && !structural_system() {
+    let how = if system { structural_system() } else { None };
+    say_tier(system, how);
+    if system && how.is_none() {
         Route::Endpoint
     } else {
         Route::Mixed
@@ -318,17 +391,92 @@ pub(crate) fn route() -> Route {
 fn want() -> Want {
     share(|s| {
         if s.system {
+            let how = structural_system();
             Want {
-                everything_else: structural_system(),
+                everything_else: how.is_some(),
+                by_app: how == Some(Everything::ByApp),
                 apps: Vec::new(),
             }
         } else {
             Want {
                 everything_else: false,
+                by_app: false,
                 apps: s.apps.clone(),
             }
         }
     })
+}
+
+/// Which way share audio is being taken, as one word for the call's diagnostics, and why
+/// when it is not the way this machine would start with.
+///
+/// `"exclude"` — everything except this app, one capture; `"byapp"` — everything except
+/// this app, one capture per application; `"endpoint"` — the output device and the echo
+/// canceller; `"apps"` — the applications ticked; `"off"`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn status() -> (&'static str, Option<String>) {
+    let (system, apps) = share(|s| (s.system, !s.apps.is_empty()));
+    if !system {
+        return (if apps { "apps" } else { "off" }, None);
+    }
+    let (exclude_why, broken_why) = routing::reasons();
+    match structural_system() {
+        Some(Everything::Exclude) => ("exclude", None),
+        Some(Everything::ByApp) => (
+            "byapp",
+            exclude_why
+                .map(|w| format!("one capture of everything failed: {w}"))
+                .or_else(|| backend::why_not_exclude(forced())),
+        ),
+        None => (
+            "endpoint",
+            if forced() == Some(Forced::Endpoint) {
+                Some("SONA_SHARE_AUDIO=endpoint".into())
+            } else {
+                broken_why
+                    .or_else(|| {
+                        exclude_why.map(|w| format!("one capture of everything failed: {w}"))
+                    })
+                    .or_else(backend::why_endpoint)
+            },
+        ),
+    }
+}
+
+/// Say so, once, whenever Windows' system-audio path changes — which way, and why.
+fn say_tier(system: bool, how: Option<Everything>) {
+    use std::sync::atomic::AtomicU8;
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+    let now = match (system, how) {
+        (false, _) => 0,
+        (true, Some(Everything::Exclude)) => 1,
+        (true, Some(Everything::ByApp)) => 2,
+        (true, None) => 3,
+    };
+    if LAST.swap(now, Ordering::Relaxed) != now && now != 0 {
+        let (word, why) = status();
+        crate::diag!(
+            "[media] share-audio: system audio is now taken as \"{word}\"{}",
+            why.map(|w| format!(" ({w})")).unwrap_or_default()
+        );
+    }
+}
+
+/// For the harnesses that measure the output device and its canceller: this session
+/// takes system audio that way, whatever this machine would otherwise do.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn use_endpoint_for_tests() {
+    let now = routing::generation();
+    routing::report(
+        now,
+        None,
+        Some("a test asked for the output device".into()),
+        None,
+    );
 }
 
 /// Take in what a pass found. `generation`: the session whose capture made the pass —
@@ -339,10 +487,14 @@ fn settle(generation: u64, out: Outcome) {
     }
     match routing::report(
         generation,
+        out.exclude_failed,
         out.everything_else_failed,
         out.everything_else_unavailable,
     ) {
         routing::Change::Nothing => {}
+        routing::Change::ExcludeBroken(why) => crate::diag!(
+            "[media] share-audio: capturing everything except this app in one capture failed ({why}) — one capture per application for the rest of this session"
+        ),
         routing::Change::Broken(why) => crate::diag!(
             "[media] share-audio: capturing everything except this app failed ({why}) — using the output device and the echo canceller for the rest of this session"
         ),
@@ -377,24 +529,38 @@ fn settle(generation: u64, out: Outcome) {
 /// sound server can take its time — and on its own, because the per-application capture
 /// is not being read while the output device stands in.
 fn look_again(generation: u64) {
+    /// A look-again that dies mid-wait must not leave the session waiting on a look that
+    /// is no longer happening — the share would stay on the output device for the rest
+    /// of the call. Every ordinary way out already settles the wait; a panic does not.
+    struct Stopped(u64);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                routing::stopped_looking(self.0);
+            }
+        }
+    }
     let spawned = std::thread::Builder::new()
         .name("sona-appaudio-look".into())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if routing::generation() != generation
-                || !routing::waiting(generation)
-                || !share(|s| s.system)
-            {
-                routing::stopped_looking(generation);
-                return;
-            }
-            if backend::playout_visible() == Some(true) {
-                if routing::found_again(generation) {
-                    crate::diag!(
-                        "[media] share-audio: the call's own playout is back — capturing everything except this app again"
-                    );
+        .spawn(move || {
+            let _stopped = Stopped(generation);
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                if routing::generation() != generation
+                    || !routing::waiting(generation)
+                    || !share(|s| s.system)
+                {
+                    routing::stopped_looking(generation);
+                    return;
                 }
-                return;
+                if backend::playout_visible() == Some(true) {
+                    if routing::found_again(generation) {
+                        crate::diag!(
+                            "[media] share-audio: the call's own playout is back — capturing everything except this app again"
+                        );
+                    }
+                    return;
+                }
             }
         });
     if spawned.is_err() {
@@ -432,6 +598,42 @@ fn wait(limit: Duration) {
 /// The backends are woken by the platform when something changes; this is the net
 /// under that, and what notices an application exiting.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+/// The capture side's thread winding down, however it ends.
+///
+/// Its ordinary end empties the mix and lets the next read start it again. A panic used
+/// to end it with `running` still set, which no read ever starts again: the share sent
+/// silence for the rest of the session and nothing anywhere said why. Now a panic is
+/// said, and whatever was being captured is reported as failed — ticked applications
+/// are greyed with the reason, system audio goes back to the output device and its
+/// canceller — before the next read is free to start afresh.
+struct Winding {
+    mixer: Arc<Mixer>,
+    running: Arc<AtomicBool>,
+    generation: u64,
+}
+
+impl Drop for Winding {
+    fn drop(&mut self) {
+        self.mixer.clear();
+        if std::thread::panicking() {
+            crate::diag!(
+                "[media] share-audio: the capture side stopped on a panic — reporting what it was capturing as failed"
+            );
+            let want = want();
+            let why = "capturing it stopped unexpectedly";
+            settle(
+                self.generation,
+                Outcome {
+                    failed: want.apps.into_iter().map(|id| (id, why.into())).collect(),
+                    everything_else_failed: want.everything_else.then(|| why.into()),
+                    ..Outcome::default()
+                },
+            );
+        }
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
 
 /// The engine's end of the mix. Starts the capture side on first use, and lets it stop
 /// when frames stop being asked for — the same lifecycle as every other capture.
@@ -473,6 +675,15 @@ impl Reader {
             let spawned = std::thread::Builder::new()
                 .name("sona-appaudio".into())
                 .spawn(move || {
+                    // First in, so last out: whatever ends this thread, it winds down
+                    // after the captures below are stopped.
+                    #[cfg(target_os = "windows")]
+                    let _side = CAPTURE_SIDE.lock().unwrap_or_else(|p| p.into_inner());
+                    let _winding = Winding {
+                        mixer: mixer.clone(),
+                        running,
+                        generation,
+                    };
                     let mut captures = backend::Captures::new(mixer.clone());
                     let unread = || {
                         last_poll
@@ -490,9 +701,6 @@ impl Reader {
                         }
                         wait(LOOK_EVERY);
                     }
-                    drop(captures);
-                    mixer.clear();
-                    running.store(false, Ordering::Relaxed);
                 });
             if spawned.is_err() {
                 self.running.store(false, Ordering::Relaxed);
@@ -582,5 +790,36 @@ mod tests {
         stopped();
         assert!(!flag.load(Ordering::Relaxed));
         assert!(merge(Vec::new()).apps.is_empty());
+
+        // The capture side dies on a panic while an application is ticked: that is
+        // said, not left looking like a quiet share — the application is reported as
+        // failed, the track goes off, and the reader may start the capture side again.
+        share(|s| {
+            s.apps = vec!["d".into()];
+            s.apply();
+        });
+        let running = Arc::new(AtomicBool::new(true));
+        let winding = Winding {
+            mixer: Arc::new(Mixer::default()),
+            running: running.clone(),
+            generation: routing::generation(),
+        };
+        let died = std::thread::spawn(move || {
+            let _winding = winding;
+            panic!("a capture side that dies");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(
+            !running.load(Ordering::Relaxed),
+            "nothing could start it again"
+        );
+        assert!(!flag.load(Ordering::Relaxed), "the track is still on");
+        let rows = merge(Vec::new()).apps;
+        assert!(
+            rows.is_empty() && share(|s| s.failed.contains_key("d")),
+            "the application it was capturing is not reported as failed"
+        );
+        stopped();
     }
 }

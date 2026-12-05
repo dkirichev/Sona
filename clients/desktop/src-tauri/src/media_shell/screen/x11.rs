@@ -91,6 +91,7 @@ pub(super) struct Grabber {
 
 impl Grabber {
     pub(super) fn open() -> Result<Grabber, String> {
+        crate::crumb!("screen: connecting to the X server for capture");
         let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("X11: {e}"))?;
         let root = conn.setup().roots[screen_num].root;
         // 1.2 is where `create_segment` (server-allocated, fd-passed) arrives; the

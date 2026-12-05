@@ -401,6 +401,7 @@ pub(super) fn capture_screen(
     #[cfg(target_os = "windows")]
     impl Stream {
         fn open(m: &xcap::Monitor) -> Option<Stream> {
+            crate::crumb!("screen: starting desktop duplication");
             let (rec, rx) = m.video_recorder().ok()?;
             rec.start().ok()?;
             Some(Stream { rec, rx })

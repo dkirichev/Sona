@@ -54,6 +54,8 @@ struct State {
     primed: bool,
     /// The next frame out is the first after a silence: fade it in.
     fade_in: bool,
+    /// The next audio pushed follows a seam (see [`Feed::seam`]): fade it in.
+    after_seam: bool,
 }
 
 /// One capture's audio on its way to the mix.
@@ -72,12 +74,49 @@ impl Feed {
         };
         // Whole stereo pairs only — a stray odd sample would swap the channels of
         // everything after it.
+        let from = s.buf.len();
         s.buf.extend(&samples[..samples.len() & !1]);
+        if std::mem::take(&mut s.after_seam) {
+            let fade = FADE.min((s.buf.len() - from) / 2);
+            for k in 0..fade {
+                let w = k as f32 / fade as f32;
+                let i = from + 2 * k;
+                s.buf[i] = (s.buf[i] as f32 * w) as i16;
+                s.buf[i + 1] = (s.buf[i + 1] as f32 * w) as i16;
+            }
+        }
         if s.buf.len() > CAP * FRAME {
             let surplus = s.buf.len() - SETTLE * FRAME;
             s.buf.drain(..surplus - surplus % 2);
             crate::audio::probe::APP_SKIP.add((surplus / FRAME) as u64);
         }
+    }
+
+    /// The capture behind this feed is being replaced mid-stream (Windows re-creates its
+    /// streams; see `windows_capture.rs`): what is pushed next does not continue what is
+    /// queued — a few milliseconds are missing between them. The end of what is queued
+    /// is faded out and the start of what comes next faded in, so the join is a dip of a
+    /// few milliseconds rather than a step, which is a click.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn seam(&self) {
+        let Ok(mut s) = self.state.lock() else {
+            return;
+        };
+        let pairs = s.buf.len() / 2;
+        let fade = FADE.min(pairs);
+        for k in 0..fade {
+            let w = (fade - 1 - k) as f32 / fade as f32;
+            let i = (pairs - fade + k) * 2;
+            s.buf[i] = (s.buf[i] as f32 * w) as i16;
+            s.buf[i + 1] = (s.buf[i + 1] as f32 * w) as i16;
+        }
+        s.after_seam = true;
+    }
+
+    /// Has the capture behind this feed been declared gone?
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// The capture is gone. What it already delivered is still played.
@@ -364,6 +403,30 @@ mod tests {
             m.feeds.lock().unwrap().len(),
             0,
             "the feed was never pruned"
+        );
+    }
+
+    /// A capture replaced mid-stream loses a few milliseconds at the join; faded at the
+    /// seam, the far end hears no step there.
+    #[test]
+    fn a_seam_between_two_streams_is_faded_not_stepped() {
+        let m = Mixer::default();
+        let f = m.add();
+        let mut out = [0i16; FRAME];
+        // The old stream ends at the sine's peak; the new one starts 17 ms on, at the
+        // trough: unfaded, a full-scale step.
+        f.push(&tone(440.0, 27, PRIME + 1));
+        f.seam();
+        f.push(&tone(440.0, 27 + (PRIME + 1) * FRAME / 2 + 816, 2));
+        let mut played = vec![0i16; 2];
+        while m.mix(&mut out) {
+            played.extend_from_slice(&out);
+        }
+        assert!(played.len() > (PRIME + 2) * FRAME, "audio went missing");
+        assert!(
+            worst_step(&played) < SMOOTH,
+            "the seam left an edge of {}",
+            worst_step(&played)
         );
     }
 

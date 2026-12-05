@@ -11,6 +11,9 @@ const callUi = {
   // ('hardware' | 'software' | 'idle'), why if it declined, and which media transport
   // the call negotiated ('quic' | 'ws').
   videoEncode: 'idle', videoEncodeWhy: null, transport: null,
+  // Which way the share's audio is taken ('exclude' | 'byapp' | 'endpoint' | 'apps' |
+  // 'off' | 'android'), and why when it fell back.
+  shareAudioRoute: 'off', shareAudioWhy: null,
   // user hung up while setup was still in flight → kill the call when it lands
   cancelled: false,
   // group call: same overlay, voice-only; `peers` = usernames with audio flowing
@@ -402,10 +405,22 @@ $('#call-gear').onclick = async () => {
     }[callUi.videoEncode] || 'software (CPU)';
     const via = callUi.transport === 'quic' ? 'QUIC'
       : callUi.transport === 'ws' ? 'WebSocket (fallback)' : null;
+    // And, while a share sends audio, which way that audio is taken: on Windows there
+    // are three, and only one of them leans on the echo canceller.
+    const route = {
+      exclude: 'everything except Sona',
+      byapp: 'everything except Sona, app by app',
+      endpoint: 'output device + echo canceller',
+      apps: 'chosen apps',
+    }[callUi.shareAudioRoute];
     hw.textContent = `Video encoding: ${enc}`
       + (via ? ` · media over ${via}` : '')
       + (callUi.videoEncode === 'software' && callUi.videoEncodeWhy
-        ? ` — ${callUi.videoEncodeWhy}` : '');
+        ? ` — ${callUi.videoEncodeWhy}` : '')
+      + (callUi.screenAudioOn && route
+        ? ` · share audio: ${route}`
+          + (callUi.shareAudioWhy ? ` (${callUi.shareAudioWhy})` : '')
+        : '');
   }
   if (typeof syncShareApps === 'function') syncShareApps();
 };
@@ -628,6 +643,8 @@ async function resyncCall() {
       callUi.screenAudioAvail = !!st.active.screen_audio_available;
       callUi.videoEncode = st.active.video_encode || 'idle';
       callUi.videoEncodeWhy = st.active.video_encode_why || null;
+      callUi.shareAudioRoute = st.active.share_audio_route || 'off';
+      callUi.shareAudioWhy = st.active.share_audio_why || null;
       callUi.transport = st.active.transport || null;
       callUi.peerCam = !!st.active.peer_camera;
       callUi.peerScr = !!st.active.peer_screen;
@@ -691,6 +708,8 @@ async function refreshScreenAudioAvail() {
     callUi.screenAudioAvail = !!(st.active && st.active.screen_audio_available);
     callUi.videoEncode = (st.active && st.active.video_encode) || 'idle';
     callUi.videoEncodeWhy = (st.active && st.active.video_encode_why) || null;
+    callUi.shareAudioRoute = (st.active && st.active.share_audio_route) || 'off';
+    callUi.shareAudioWhy = (st.active && st.active.share_audio_why) || null;
     callUi.transport = (st.active && st.active.transport) || null;
   } catch (_) {}
   setCallButtons();

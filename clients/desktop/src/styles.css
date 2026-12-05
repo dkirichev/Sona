@@ -731,6 +731,11 @@ textarea { line-height: 1.4; }
 .toast.show { transform: translate(-50%, 0); opacity: 1; }
 .toast.err { border-color: var(--danger-dim); }
 .toast.ok  { border-color: var(--brand-dim); }
+/* A toast with a button in it (the crash notice): clickable, the button beside the text. */
+.toast.act { pointer-events: auto; display: flex; align-items: center; gap: 12px; }
+.toast.act .btn { width: auto; margin: 0; white-space: nowrap; }
+/* Crash records keep their lines (a stack is a column of module+offset): scroll, don't break. */
+.linkcode.crashtext { white-space: pre; word-break: normal; overflow-x: auto; }
 
 /* ── Voice messages ─────────────────────────────────────────────── */
 .mic-btn { color: var(--muted); }
@@ -2005,10 +2010,13 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .volrow:hover { background: var(--panel); }
 .volrow.danger { color: var(--danger); }
 .volrow svg { width: 16px; height: 16px; flex: none; }
-.volrow span { flex: 1 1 auto; }
-/* The longest label is "Unmute voice audio"; it has to stay on one line next to the
+/* Only the label takes the row's spare width. A bare `.volrow span` here also matched
+   the switch, and outranked its own `flex: none`: the pill grew with whatever the label
+   left over, so a short label drew a wide track with a small knob — a slider, not a
+   switch.
+   The longest label is "Unmute voice audio"; it has to stay on one line next to the
    switch or the row grows and the menu jumps height as you toggle it. */
-.volrow > span:not(.volcheck) { white-space: nowrap; }
+.volrow > span:not(.volcheck) { flex: 1 1 auto; white-space: nowrap; }
 /* The checkbox: a Discord-ish pill that fills when on. */
 .volcheck {
   flex: none; width: 34px; height: 20px; border-radius: 999px;

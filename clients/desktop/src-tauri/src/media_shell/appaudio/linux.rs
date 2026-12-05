@@ -40,6 +40,25 @@ pub(super) fn exclude_self() -> bool {
     super::peer_share_playing() && pulse::reachable()
 }
 
+/// How system audio is taken as "everything except us" here, when it is: always the
+/// backend's own construction, whenever [`exclude_self`] says so.
+pub(super) fn everything(
+    _exclude_usable: bool,
+    _forced: Option<super::Forced>,
+) -> Option<super::Everything> {
+    exclude_self().then_some(super::Everything::Exclude)
+}
+
+/// Nothing on this platform comes between the two.
+pub(super) fn why_not_exclude(_forced: Option<super::Forced>) -> Option<String> {
+    None
+}
+
+/// The output device is this platform's ordinary way while only one end shares.
+pub(super) fn why_endpoint() -> Option<String> {
+    None
+}
+
 /// The id of the application a stream belongs to: its process and its name.
 ///
 /// Both, because either alone is wrong somewhere. A process id is reused by the kernel

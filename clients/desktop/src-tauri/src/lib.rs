@@ -46,6 +46,8 @@ mod audio;
 mod bio;
 mod call;
 mod cmd;
+// Crash capture, kept on this machine (desktop; only `crumb!` and stubs on Android).
+mod crash;
 mod delivery_service;
 mod diag;
 pub(crate) mod engine;
@@ -485,6 +487,13 @@ pub(crate) fn redirect_stdio_to_logcat() {
 pub fn run() {
     #[cfg(target_os = "android")]
     redirect_stdio_to_logcat();
+    let context = tauri::generate_context!();
+    // First, so the rest of startup — window, webview, plugins — is covered.
+    #[cfg(not(target_os = "android"))]
+    crash::start(
+        &context.config().identifier,
+        &context.package_info().version,
+    );
     let builder = tauri::Builder::default();
     // Single-instance guard (desktop only — Android has one activity by construction).
     // MUST be the first plugin registered. A second launch never spins up a rival
@@ -638,6 +647,8 @@ pub fn run() {
             update::update_check,
             update::update_install,
             update::update_open_install_settings,
+            crash::crash_reports,
+            crash::crash_notice,
             cmd::setup::app_status,
             cmd::setup::password_strength,
             cmd::setup::fetch_kt_pubkey,
@@ -805,9 +816,14 @@ pub fn run() {
             call::group_end::group_call_hangup,
             call::group_end::group_call_set_muted,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running Sona")
         .run(|_app, _event| {
+            // Desktop: tray Quit, an update's hand-off, Windows ending the session.
+            #[cfg(not(target_os = "android"))]
+            if let tauri::RunEvent::Exit = &_event {
+                crash::ending_cleanly();
+            }
             // E-16. **Android must never run `exit()`'s finalizers.**
             //
             // Destroying the activity (a swipe out of recents, or the system reclaiming it)

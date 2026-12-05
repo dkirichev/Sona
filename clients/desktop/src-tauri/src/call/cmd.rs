@@ -135,6 +135,23 @@ fn hw_encode_status() -> (&'static str, Option<String>) {
     }
 }
 
+/// Which way a share's audio is being taken (see `appaudio::status`), and why when it
+/// is not the way this machine starts with — so a tester's screenshot answers "which
+/// path ran".
+///
+/// Windows only, where there are three ways and only one leans on the echo canceller;
+/// elsewhere the call settings show nothing new.
+fn share_audio_status() -> (&'static str, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        crate::media_shell::appaudio::status()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ("", None)
+    }
+}
+
 /// The display name a native ring (and its missed-call entry) may show, honoring the
 /// notification privacy level: `"generic"` reveals nothing — the ring says just "Sona".
 pub(crate) fn ring_title(s: &Session, name: &str) -> String {
@@ -152,6 +169,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
     Ok(CallStatusView {
         active: s.call.as_ref().map(|c| {
             let (encode, encode_why) = hw_encode_status();
+            let share_audio = share_audio_status();
             serde_json::json!({
                 "username": c.peer_username,
                 "call_id": c.call_id,
@@ -167,6 +185,8 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "screen_audio_available": media_shell::screen_audio_available(),
                 "video_encode": encode,
                 "video_encode_why": encode_why,
+                "share_audio_route": share_audio.0,
+                "share_audio_why": share_audio.1,
                 "transport": c.transport,
             })
         }),

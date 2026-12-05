@@ -350,10 +350,17 @@ pub async fn update_install(
         // in place, auto-relaunches the new version) — NEVER the interactive installer:
         // its maintenance flow let a user reach the uninstall page, whose "remove app
         // data" option wipes the vault and forces a relink. Data must survive updates.
+        // A clean end, marked before the installer starts: in passive mode it closes a
+        // running Sona itself, and may get there before `exit` does.
+        crate::crumb!("update: handing off to the installer");
+        crate::crash::ending_cleanly();
         std::process::Command::new(&path)
             .args(["/P", "/R"])
             .spawn()
-            .map_err(|e| format!("launch installer: {e}"))?;
+            .map_err(|e| {
+                crate::crash::still_running();
+                format!("launch installer: {e}")
+            })?;
         app.exit(0);
         return Ok("installer started".into());
     }

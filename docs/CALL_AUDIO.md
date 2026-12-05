@@ -144,13 +144,19 @@ captures goes anywhere near `aec/`.
 | "Share system audio" | Platform | What is captured | Canceller |
 |---|---|---|---|
 | on | Linux | the monitor of the call's sink — **except while the far end's share audio is playing here**: then every other application stream on the call's sink, one by one | `aec/` for the monitor; none needed app by app |
-| on | Windows 10 | the output device (endpoint loopback) | `aec/`, as above |
-| on | Windows 11 | **everything except this process** (process loopback, exclude mode) | none needed |
+| on | Windows 11 (22000+) | **everything except this process**, one capture (process loopback, exclude mode); if refused or deaf: app by app, as below; if that fails: the output device | none needed, until the output device |
+| on | Windows 10 2004+ (19041–21999) | **everything except this process, app by app**: one include-mode capture per application with an audio session, summed; if that fails: the output device | none needed, until the output device |
+| on | older Windows | the output device (endpoint loopback) | `aec/`, as above |
 | off | Linux, Windows 10 2004+ / 11 | exactly the apps ticked in the list | none needed |
 
 The list is in the share picker and in the call settings, and can be changed mid-share.
 An app that exits is unticked. One that cannot be captured stays listed, greyed, with the
-reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old path.
+reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old path;
+on Windows `SONA_SHARE_AUDIO=byapp` forces app by app (never the single exclude capture)
+and `SONA_SHARE_AUDIO=exclude` the single exclude capture, even below Windows 11, with the
+output device — not app by app — when it fails. Which way is in use is in the call
+settings line ("share audio: …", with the reason when it fell back) and, with `--debug`,
+one log line each time it changes.
 
 **Linux** is one PulseAudio-protocol record stream per application stream
 (`direct_on_input`) — the mechanism a volume applet draws its per-app meters from — so it
@@ -196,9 +202,120 @@ no canceller on this route.
 **Windows** is WASAPI process loopback (`ActivateAudioInterfaceAsync` on
 `VAD\Process_Loopback`): one process tree, or everything but one. No injection, no
 driver. Documented from build 20348; present and working from 19041, which is the floor
-OBS ships it on. A system capture that stays silent while other apps are audibly playing
-is abandoned for the endpoint loopback — a share with a canceller behind it is a working
-share, a silent one is not.
+OBS ships it on — for include mode. Exclude mode is relied on only from Windows 11
+(Chromium gates all process loopback there), so below it "everything except us" is built
+from include-mode captures, one per application. A system capture that stays silent while
+other apps are audibly playing is abandoned — the single exclude capture for app by app,
+app by app for the endpoint loopback — a share with a canceller behind it is a working
+share, a silent one is not. Each of those is remembered for the session only
+(`appaudio/routing.rs`).
+
+**Windows, measured.** Nobody working on this has a Windows machine, so the `Windows`
+workflow (`.github/workflows/windows.yml`) builds the crate natively on GitHub's Server
+2022 (build 20348) and Server 2025 (26100) runners, installs a virtual output device
+(Scream), and runs `appaudio/windows_*tests.rs`: separate player processes play tones,
+and what each kind of capture actually got is measured. What that has shown:
+
+- Up to 0.1.67 every activation freed its parameters twice — in the `windows` crate a
+  `PROPVARIANT` frees a `VT_BLOB` when dropped — and Windows ended the process with
+  STATUS_HEAP_CORRUPTION (0xc0000374) the moment a share captured an application, or on
+  Windows 11 captured system audio. Reproduced on both runners; see `Request` in
+  `appaudio/windows_capture.rs`.
+- One application comes out at exactly the level it plays at (−12.0 dBFS in, −12.0 out,
+  both channels); another application and this process are 120 dB and more below it.
+  "Everything except this app" leaves out this process and its children by as much —
+  but **not its grandchildren**, which come through at full level on both builds.
+  WebView2 plays the page's audio from a grandchild, so on Windows 11 the app's own web
+  audio is in a system-audio share. The call is not: it is rendered by this process.
+- The engine converts to 48 kHz stereo 16-bit as asked and sends a 480-frame packet every
+  10 ms — whether its target is playing, playing silence, has no audio at all, or has
+  exited. No packet was flagged silent or discontinuous. A capture therefore never ends
+  when its application does; `reconcile` notices from the process list, within a pass.
+- Server 2022 refuses a second capture of a process tree already being captured
+  (E_UNEXPECTED at `Initialize`); Server 2025 allows it. A dropped tap therefore waits
+  for its thread, so an application unticked and ticked again is not refused.
+- The output device's own loopback (what the share falls back to, through cpal) hears
+  everything played on the device, this process included, at the level it was played —
+  on Scream. On VB-CABLE it delivered nothing but zeros on both builds, while process
+  loopback and the cable's own input side carried every tone: a quirk of that driver,
+  which is why the workflow installs Scream.
+- **App by app** (`appaudio/windows_union.rs`): an include-mode capture of a tree holds
+  the process and its child at full level and its grandchild not at all (−147 dBFS) —
+  one generation, like exclude mode — so the captures are chosen by
+  `windows_procs.rs::capture_targets`: each process with a session, unless an ancestor
+  one generation up is already captured (a launcher holds its game); nothing descended
+  from this process at *any* depth, nothing whose tree contains it; parent links checked
+  against start times, so a reused parent id cuts a family rather than joining one — for
+  "is this ours". For "would capturing this hold us" the recorded ids are taken as they
+  are: whatever process now holds the id of Sona's exited parent (its updater, after an
+  update) is never captured, since to the engine its tree may well contain us (assumed,
+  not measured).
+  Measured: two players, a launcher and its game each at −12.0 dBFS (none doubled); this
+  process, its child and its grandchild at −131 to −145. A player started mid-share is
+  heard about 400 ms later (a pass over the process table and the sessions costs about
+  3.3 ms, done every 250 ms). Captures are kept while their process lives, so a pause is
+  not a teardown; one that cannot be opened is left out, said once and tried again every
+  ten seconds (a refusal may have been passing); the route fails
+  over only when deaf — see below.
+- **Refresh below build 26100.** On Windows 10 and Windows 11 before 24H2 a process-loopback
+  stream turns crackly after anything from ten minutes to hours and stays so until it is
+  re-created (OBS issue 8064; fixed by Microsoft in 24H2 only). Every such capture is
+  re-created before it is ten minutes old — once past eight, at the first 300 ms of
+  quiet — staggered by process, into the same feed: the feed's cushion bridges the join
+  (no empty engine read in 16 s with ten and eleven re-creations), and the 5–7.5 ms of
+  the application's sound lost at each join are faded out and in (2 ms each) rather than
+  left as a step. A capture opened into a new feed instead is first heard 80 ms later.
+  `SONA_PROCLOOP_REFRESH_SECS`
+  overrides the interval (0: never). A capture that died on its own is reported, never
+  re-created into a feed the mix has already dropped; a re-creation that fails costs one
+  fresh start, not the application. Whether the Microsoft bug itself reproduces on a
+  runner was not tried.
+- **Known limits of the process-based routes.** App by app has no Windows system sounds
+  (they belong to no process); the single exclude capture on Windows 11 carries the
+  app's own web audio (WebView2's grandchild, above). Process loopback delivers other
+  applications' Communications-category streams (a voice app's call) as silence —
+  measured on builds 20348 and 26100: a call-category tone at −12 dBFS came through an
+  include capture of its player at −136 dBFS and the exclude capture at −140, while its
+  session meter read 0.25, the same as an ordinary player's. Meanwhile the ordinary
+  player came through at −30 dBFS instead of −12 — by all appearances Windows' default
+  ducking of other sounds during a call, not checked further. A voice app's call is not
+  in a share taken by process (whether the output device's loopback carries it was not
+  measured). And any virtual mixer that re-plays the call from a process of its own —
+  Voicemeeter, SteelSeries Sonar, Voicemod — brings the call back into a share that is
+  built by process; only the output device with its canceller is not fooled by that.
+- **The output device and its canceller**, the last tier (`media_shell/echo_windows_test.rs`,
+  the workflow's `canceller` job: the call's real playout into Scream, VB-CABLE's input
+  as the microphone, white-noise bursts). The delay from playout to the output device's
+  loopback, searched over 0–3 s: 62 ms. The share canceller, forced onto that path: no
+  lock for the first 1.4 s (the share sent 20 dB down meanwhile), then locked at 22 ms
+  (the reference is published when playout takes a frame, about 40 ms after it is
+  pushed) and removing 71.6 dB, on both builds. So on Windows the path is intact in this
+  build; what a virtual card cannot say is anything about a real card's latency, or
+  about whatever made a Windows 10 tester's far end hear themselves.
+- **When a structural route is given up for silence** (`union::DeafCheck`). Only if it has
+  *never* delivered anything audible this session while something it covers was audibly
+  playing for four one-second checks in a row — the "activates, then delivers nothing"
+  failure of unpatched Windows 10 2004/20H2. Once it has delivered sound it is proven, and
+  silence alone never demotes it again; errors still do. App by app counts as playing
+  only the applications its captures cover (or any, when it has none). Before this, any
+  loud meter that the capture did not hear counted — which a voice app's call, or an
+  application that failed to open, produces on a perfectly working capture, and the
+  route it fell to is the output device, where the far end can hear themselves. Held to
+  real captures: each route, once it had delivered a tone, stayed put for 12 s with only
+  a call-category stream playing, and for 12 s with its captures made deaf while a
+  covered application played; a route that never heard anything still went within 4.4 s.
+  Left over: a share whose very first sound is one the route cannot hear, alone, for the
+  whole four seconds, still demotes it — there is no public way to ask a session for its
+  stream category, so a call cannot be told apart in advance.
+- **Order and edges.** What is no longer wanted is closed before anything is opened —
+  switching system audio on or off over a ticked application would otherwise open a
+  second capture of the same tree, which build 20348 refuses (the application was then
+  lost for the session) and 26100 allows (it was then sent twice). A new media session's
+  captures wait for the previous session's to close. A capture that does not stop within
+  a second is left behind rather than waited on, so the share can still move on. A
+  process snapshot that fails is no information for that pass, not every application
+  gone; the list of applications is then unavailable rather than offered unfiltered.
+- Not measured anywhere: Windows 10. No hosted runner runs it.
 
 ### The microphone is one re-link away
 
@@ -278,7 +395,7 @@ datagram ─→ open ─→ ShareAudioRx ─────────→ aux ring
   CELT, where Opus has no FEC to offer, so concealment is all there is — and without it a
   lost packet is 20 ms missing *and* a decoder fed the wrong predecessor. At most five in
   a row; a longer outage is the buffer's business.
-- **Late packets are absorbed by depth** (`audio/aux.rs`). Automatic by default: 100 ms
+- **Late packets are absorbed by depth** (`audio/aux_share.rs`). Automatic by default: 100 ms
   before it starts, an allowance that grows by half on each stall up to one second and
   comes back down a frame per clean ten seconds. Or the listener's choice — about 150 ms,
   half a second, a second — in the call settings, persisted, applied to a live share.
