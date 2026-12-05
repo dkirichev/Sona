@@ -6,8 +6,12 @@
 //!
 //! ```sh
 //! XDG_RUNTIME_DIR=<rig>/aud/run PULSE_COOKIE=<rig>/aud/home/.config/pulse/cookie \
-//!   SONA_APPAUDIO_LIVE=1 cargo test --lib -- --ignored --nocapture appaudio::live
+//!   SONA_APPAUDIO_LIVE=1 cargo test --lib -- --ignored --nocapture --test-threads=1 appaudio::live
 //! ```
+//!
+//! One at a time, hence `--test-threads=1`: the tests share one sound server and each
+//! other's tone players would land in each other's captures — run together, the guard
+//! against the microphone fails for a reason that has nothing to do with the code.
 //!
 //! What it holds the capture to is the property the whole feature rests on: a share of
 //! one application carries that application **and nothing else — above all not the

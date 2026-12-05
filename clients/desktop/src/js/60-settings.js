@@ -24,6 +24,7 @@ async function openSettings() {
   window.__TAURI__.app.getVersion()
     .then((v) => { if (!$('#se-update-state').textContent) $('#se-update-state').textContent = `v${v}`; })
     .catch(() => {});
+  renderCrashRow();
   await renderMyAvatar();
   await renderAppLock();
   await renderPrivacy();

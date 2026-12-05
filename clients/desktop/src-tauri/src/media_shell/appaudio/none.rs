@@ -14,6 +14,21 @@ pub(super) fn exclude_self() -> bool {
     false
 }
 
+pub(super) fn everything(
+    _exclude_usable: bool,
+    _forced: Option<super::Forced>,
+) -> Option<super::Everything> {
+    None
+}
+
+pub(super) fn why_not_exclude(_forced: Option<super::Forced>) -> Option<String> {
+    None
+}
+
+pub(super) fn why_endpoint() -> Option<String> {
+    None
+}
+
 /// Only Linux ever waits on finding its own playout (see `routing`); nothing to look at.
 pub(super) fn playout_visible() -> Option<bool> {
     None

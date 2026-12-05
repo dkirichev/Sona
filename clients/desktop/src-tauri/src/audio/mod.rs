@@ -60,17 +60,18 @@ pub mod echo;
 #[cfg(all(test, target_os = "linux"))]
 mod echo_live_test;
 // The peer's shared audio: its own jitter buffer, and the mixdown that steps it beside
-// voice without letting either see the other.
-mod aux;
+// voice without letting either see the other. (Not `aux.rs`: AUX is a reserved device
+// name on Windows, and a file called that cannot even be checked out there.)
+mod aux_share;
 mod jitter;
 pub mod probe;
 mod resample;
 #[cfg(target_os = "windows")]
 mod timer_period;
 
-use aux::Mixdown;
+use aux_share::Mixdown;
 #[allow(unused_imports)] // the share's routing is desktop-only
-pub use aux::{
+pub use aux_share::{
     forget_share_played, set_share_buffer, share_played_within, SHARE_BUFFER_CHOICES,
     SHARE_BUFFER_MS,
 };
@@ -370,7 +371,11 @@ pub fn start() -> Result<(ShellAudio, AuxSink), String> {
     let play = FrameRing::new(PLAYOUT_RING_FRAMES, &probe::PLAY_PUSH, &probe::PLAY_DROP);
     // Deeper than voice's: shared audio keeps its own depth (up to a second, by the
     // listener's choice), and the ring has to hold that plus a burst landing on it.
-    let aux = FrameRing::new(aux::AUX_RING_FRAMES, &probe::AUX_PUSH, &probe::AUX_DROP);
+    let aux = FrameRing::new(
+        aux_share::AUX_RING_FRAMES,
+        &probe::AUX_PUSH,
+        &probe::AUX_DROP,
+    );
     let stop = Arc::new(AtomicBool::new(false));
     // True until the playout side has built its first cushion, which it has not.
     let starving = Arc::new(AtomicBool::new(true));
@@ -546,6 +551,7 @@ fn open_streams(
     starving: &Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, cpal::Stream), String> {
+    crate::crumb!("call-audio: opening devices");
     let mut errors = Vec::<String>::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -868,12 +874,14 @@ fn build_duplex(
         )
     )?;
 
+    crate::crumb!("call-audio: starting streams");
     in_stream
         .play()
         .map_err(|e| format!("capture start: {e}"))?;
     out_stream
         .play()
         .map_err(|e| format!("playout start: {e}"))?;
+    crate::crash::census(); // which audio add-ons the devices brought in
     Ok((in_stream, out_stream))
 }
 

@@ -27,6 +27,10 @@ mod twoway_scene;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "twoway_test.rs"]
 mod twoway_test;
+// The same canceller on Windows: real playout, the output device's loopback, white noise.
+#[cfg(all(test, target_os = "windows"))]
+#[path = "echo_windows_test.rs"]
+mod echo_windows_test;
 
 /// Where system-audio capture comes from on this platform, if anywhere.
 ///
@@ -224,6 +228,12 @@ impl ScreenAudioSource for SystemAudioSource {
     }
 }
 
+/// Every five-second report of the share canceller — lag in samples if locked, dB
+/// removed, reference and capture levels — for the harnesses that judge it on a real
+/// machine rather than by reading the log.
+#[cfg(test)]
+pub(crate) static ECHO_REPORTS: Mutex<Vec<(Option<f64>, f32, f32, f32)>> = Mutex::new(Vec::new());
+
 /// Name the capture buffer size instead of letting the sound server choose it.
 ///
 /// **This one line is the whole screen-share echo bug. Do not "simplify" it back to
@@ -353,6 +363,7 @@ fn system_audio_thread(
     // runs; every frame lost there used to desynchronise the reference.
     let (raw_tx, raw_rx) = sync_channel::<[i16; SCREEN_AUDIO_SAMPLES]>(64);
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    crate::crumb!("share-audio: opening endpoint loopback");
     let stream = match crate::audio::build_for_format!(
         cfg.sample_format(),
         build,
@@ -375,6 +386,7 @@ fn system_audio_thread(
             )?
         }
     };
+    crate::crumb!("share-audio: starting endpoint loopback");
     stream.play().map_err(|e| e.to_string())?;
 
     // Escape hatch for the local harness: with this set the captured audio is passed
@@ -440,6 +452,10 @@ fn system_audio_thread(
             loss_base = crate::audio::probe::snapshot();
             echo_possible = plays_into(&source_id);
             let r = suppressor.report();
+            #[cfg(test)]
+            if let Ok(mut seen) = ECHO_REPORTS.lock() {
+                seen.push((r.lag, r.db, r.ref_rms, r.cap_rms));
+            }
             // `corr`/`peak` are the two numbers that say whether the *estimator* had
             // anything to work with, which is the question the delay alone cannot answer:
             // a lock that keeps moving and a lock that holds look identical on one line.
