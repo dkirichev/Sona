@@ -42,12 +42,15 @@ mod aec;
 #[cfg(target_os = "android")]
 mod android_media;
 mod attr_heal;
+#[cfg(test)]
+mod attr_heal_tests;
 mod audio;
 mod bio;
 mod call;
 mod cmd;
 // Crash capture, kept on this machine (desktop; only `crumb!` and stubs on Android).
 mod crash;
+mod delivery_link;
 mod delivery_service;
 mod diag;
 pub(crate) mod engine;
@@ -67,6 +70,8 @@ mod push;
 mod runtime;
 mod state;
 mod telecom;
+#[cfg(test)]
+mod test_device;
 mod update;
 mod views;
 pub(crate) use attr_heal::*;
@@ -106,7 +111,7 @@ pub(crate) use state::{
     PendingClaim, PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect,
     PendingUnlock, Prefs, RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS,
     MAX_BUFFERED_CLAIMS, MAX_GROUP_CALL_MEMBERS, MAX_LEG_REOFFERS, MAX_PIN_ATTEMPTS,
-    PRESENCE_WINDOW_SECS, RECONNECT_GRACE_MS, RECONNECT_WINDOW_SECS, UNLOCK_TO_ANSWER_SECS,
+    PRESENCE_WINDOW_SECS, RECONNECT_GRACE_MS, UNLOCK_TO_ANSWER_SECS,
 };
 pub(crate) use views::*;
 

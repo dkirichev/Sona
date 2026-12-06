@@ -46,7 +46,7 @@
 use std::ffi::CString;
 use std::io::{BufReader, Read};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -298,6 +298,9 @@ pub(crate) struct Stream {
     pub binary: String,
     /// `media.name` — a tab title, a file name, often just "Playback".
     pub media: String,
+    /// Paused: the application holds the stream but nothing flows through it, so a
+    /// capture of it rightly delivers nothing.
+    pub corked: bool,
 }
 
 /// A program connected to the sound server, playing or not.
@@ -312,6 +315,11 @@ pub(crate) struct Client {
 pub(crate) struct Snapshot {
     pub streams: Vec<Stream>,
     pub clients: Vec<Client>,
+    /// Clients holding one of the server's protocol slots (64 on both servers). On
+    /// PipeWire only its pulse server's own (`client.api = "pipewire-pulse"`) — the
+    /// session manager and native clients are listed too and hold none; on PulseAudio,
+    /// which labels nobody, every one.
+    pub slots_taken: usize,
 }
 
 /// A connection kept open for repeated [`Snapshot`]s.
@@ -351,9 +359,19 @@ impl Survey {
                     app: or_owner(protocol::Prop::ApplicationName),
                     binary: or_owner(protocol::Prop::ApplicationProcessBinary),
                     media: prop_str_of(&i.props, protocol::Prop::MediaName),
+                    corked: i.corked,
                 }
             })
             .collect();
+        let api = |c: &protocol::ClientInfo| c.props.get_bytes(c"client.api").map(|v| v.to_vec());
+        let slots_taken = if clients.iter().any(|c| api(c).is_some()) {
+            clients
+                .iter()
+                .filter(|c| api(c).is_some_and(|v| v.starts_with(b"pipewire-pulse")))
+                .count()
+        } else {
+            clients.len()
+        };
         let clients = clients
             .iter()
             .map(|c| Client {
@@ -361,7 +379,11 @@ impl Survey {
                 app: prop_str_of(&c.props, protocol::Prop::ApplicationName),
             })
             .collect();
-        Some(Snapshot { streams, clients })
+        Some(Snapshot {
+            streams,
+            clients,
+            slots_taken,
+        })
     }
 }
 
@@ -455,19 +477,78 @@ pub fn our_monitor_source() -> Option<String> {
 /// A running capture of one application stream, feeding a [`Feed`].
 ///
 /// Its own connection and its own thread: the reads block, and one stream's server-side
-/// trouble should not be able to hold up another's audio.
+/// trouble should not be able to hold up another's audio. Not one connection for all of
+/// a share's captures, which would spare the server's client slots (see
+/// `linux::MOST_TAPS`): measured on PipeWire 1.0.5, five captures on one connection
+/// arrived with the third to fifth in clumps up to 770 ms apart — the share's sound
+/// for those applications broke up — where five connections, and twenty, delivered
+/// every 22–72 ms.
 pub(crate) struct Tap {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     feed: Arc<Feed>,
+    /// Packets of audio this capture has handed to its feed. A capture the server
+    /// accepted and then never fed is not working, however it looks from here.
+    delivered: Arc<AtomicU64>,
+}
+
+/// A connection made ahead of need, for the next capture: connecting, authenticating and
+/// naming ourselves are three exchanges with the server that an application starting to
+/// play mid-share would otherwise wait out — and lose the first milliseconds of its sound
+/// meanwhile.
+pub(crate) struct Spare(Conn);
+
+impl Spare {
+    pub(crate) fn open() -> Option<Spare> {
+        Conn::open("Sona").map(Spare)
+    }
+}
+
+/// Faults a test can switch on, to hold what happens around a sound server that
+/// misbehaves without needing one that does.
+#[cfg(test)]
+pub(crate) mod inject {
+    use std::sync::atomic::AtomicBool;
+
+    /// Every capture is refused, as a server without `direct_on_input` would.
+    pub(crate) static REFUSE: AtomicBool = AtomicBool::new(false);
+    /// Every capture is accepted and then delivers nothing — attached, never linked.
+    pub(crate) static DEAF: AtomicBool = AtomicBool::new(false);
+    /// The call's own playout cannot be found among the server's streams.
+    pub(crate) static HIDE_PLAYOUT: AtomicBool = AtomicBool::new(false);
+    /// Only the capture of this one stream is refused (`u32::MAX`: none).
+    pub(crate) static REFUSE_STREAM: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(u32::MAX);
+
+    /// Every fault off again, however the test that set them ends.
+    pub(crate) struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            for f in [&REFUSE, &DEAF, &HIDE_PLAYOUT] {
+                f.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            REFUSE_STREAM.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl Tap {
-    /// Start capturing sink input `index` into a new feed of `mixer`. Returns once the
-    /// server has accepted the stream, so a failure is known here rather than as silence
-    /// later — and the mix gains a feed only for a capture that actually exists.
-    pub(crate) fn open(index: u32, mixer: &Mixer) -> Result<Tap, String> {
-        let mut c = Conn::open("Sona").ok_or("sound server unreachable")?;
+    /// Start capturing sink input `index` into a new feed of `mixer`, on `spare` if there
+    /// is one. Returns once the server has accepted the stream, so a failure is known here
+    /// rather than as silence later — and the mix gains a feed only for a capture that
+    /// actually exists.
+    pub(crate) fn open(index: u32, mixer: &Mixer, spare: Option<Spare>) -> Result<Tap, String> {
+        #[cfg(test)]
+        if inject::REFUSE.load(Ordering::Relaxed)
+            || inject::REFUSE_STREAM.load(Ordering::Relaxed) == index
+        {
+            return Err("refused (injected by a test)".into());
+        }
+        let mut c = match spare {
+            Some(Spare(c)) => c,
+            None => Conn::open("Sona").ok_or("sound server unreachable")?,
+        };
         let frame_bytes = (client_core::media::SCREEN_AUDIO_SAMPLES * 2) as u32;
         let reply: protocol::CreateRecordStreamReply = c
             .roundtrip(protocol::Command::CreateRecordStream(
@@ -585,7 +666,9 @@ impl Tap {
         let feed = mixer.add();
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let delivered = Arc::new(AtomicU64::new(0));
         let (t_stop, t_done, t_feed) = (stop.clone(), done.clone(), feed.clone());
+        let t_delivered = delivered.clone();
         let channel = reply.channel;
         std::thread::Builder::new()
             .name("sona-apptap".into())
@@ -620,6 +703,11 @@ impl Tap {
                     if packet.desc.channel != channel {
                         continue;
                     }
+                    #[cfg(test)]
+                    if inject::DEAF.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    t_delivered.fetch_add(1, Ordering::Relaxed);
                     // Four bytes to a stereo sample pair. The server sends whole frames,
                     // but nothing says it must, and a pair split across two packets
                     // would otherwise shift every byte after it.
@@ -649,12 +737,22 @@ impl Tap {
                 feed.close();
                 e.to_string()
             })?;
-        Ok(Tap { stop, done, feed })
+        Ok(Tap {
+            stop,
+            done,
+            feed,
+            delivered,
+        })
     }
 
     /// The capture thread has exited — the stream ended, or the server went away.
     pub(crate) fn ended(&self) -> bool {
         self.done.load(Ordering::Relaxed)
+    }
+
+    /// Packets of audio delivered so far.
+    pub(crate) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
     }
 }
 

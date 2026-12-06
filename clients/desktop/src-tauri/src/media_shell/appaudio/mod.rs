@@ -11,14 +11,14 @@
 //!
 //! * **Chosen applications** — system audio off, and a tick-list of whatever is playing.
 //!   Ticking one starts sending it at once; it can be changed mid-share.
-//! * **Everything except us** — where the platform can express that (Windows 11), the
-//!   system-audio path itself is captured this way and the canceller is not needed. On
-//!   Linux it is built from per-stream captures and used only while the far end's own
-//!   shared audio is playing here ([`peer_share_playing`]), which is where the
-//!   canceller is weakest. Otherwise, or when it fails, system audio is the endpoint
-//!   capture plus the canceller exactly as before ([`Route::Endpoint`]) — for the rest
-//!   of the session when the platform refused, and only until it is safe again when
-//!   our own playout merely could not be found ([`routing`]).
+//! * **Everything except us** — the system-audio path itself, wherever the platform can
+//!   build it: Linux from one capture per application stream on the call's sink,
+//!   Windows 10 2004+ from one capture per application, Windows 11 as one exclude-self
+//!   capture. The canceller is not needed. When it cannot be built or fails, system
+//!   audio is the endpoint capture plus the canceller exactly as before
+//!   ([`Route::Endpoint`]) — for the rest of the session when the platform refused or
+//!   its captures delivered nothing, and only until it is safe again when our own
+//!   playout merely could not be found ([`routing`]).
 //!
 //! The platform half is [`backend`]: PulseAudio/PipeWire per-stream taps on Linux,
 //! WASAPI process loopback on Windows. Everything they capture meets in a
@@ -59,6 +59,11 @@ static CAPTURE_SIDE: Mutex<()> = Mutex::new(());
 // chosen application in the share?
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod live_test;
+// The same for system audio, which is every other application, one by one.
+#[cfg(all(test, target_os = "linux"))]
+mod live_left_out_test;
+#[cfg(all(test, target_os = "linux"))]
+mod live_system_test;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,6 +112,9 @@ pub(crate) struct Outcome {
     /// "Everything except us" is not safe for now — our own playout cannot be found to
     /// leave out, or the server stopped answering — and why. Looked at again.
     pub everything_else_unavailable: Option<String>,
+    /// Applications "everything except us" is leaving out right now — their capture
+    /// failed, and they are tried again later — by name. Linux; never set on Windows.
+    pub left_out: Vec<String>,
 }
 
 /// One row of the list the UI shows.
@@ -152,6 +160,9 @@ struct Share {
     failed: HashMap<String, String>,
     /// The call's "screen audio track on" switch.
     flag: Option<Arc<AtomicBool>>,
+    /// What the capture side's last pass left out of "everything except us" (see
+    /// [`Outcome::left_out`]), for the call settings line.
+    left_out: Vec<String>,
 }
 
 static SHARE: Mutex<Option<Share>> = Mutex::new(None);
@@ -173,23 +184,11 @@ impl Share {
     }
 }
 
-/// Is the far end's shared audio playing on this machine — now, or a few seconds ago?
-///
-/// Stamped by the playout mixer as it plays each frame of theirs (see
-/// [`crate::audio::share_played_within`]). The hold keeps a share that goes quiet for a
-/// moment from flipping the capture back and forth: each flip is a short gap in what is
-/// sent.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn peer_share_playing() -> bool {
-    crate::audio::share_played_within(Duration::from_secs(10))
-}
-
 /// A call has started: forget the last one's choices and take its audio-track switch.
 ///
 /// Why app by app is not in use is the *session's*, and every session — this call's
 /// first, and each resumed one — clears it as it starts ([`session_started`]).
 pub(crate) fn bind(flag: Arc<AtomicBool>) {
-    crate::audio::forget_share_played();
     share(|s| {
         *s = Share {
             flag: Some(flag),
@@ -215,6 +214,7 @@ pub(crate) fn stopped() {
         s.system = false;
         s.apps.clear();
         s.labels.clear();
+        s.left_out.clear();
         s.apply();
     });
     wake();
@@ -319,20 +319,22 @@ fn merge(offered: Vec<Candidate>) -> AppList {
 /// How "everything except us" is being captured, when it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Everything {
-    /// One capture of everything but this process: Windows 11's exclude mode, or Linux's
-    /// own construction.
+    /// One capture of everything but this process: Windows 11's exclude mode.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Exclude,
-    /// One capture per application, summed (Windows 10, or after the single one failed).
+    /// One capture per application, summed: Windows 10, Windows 11 after the single one
+    /// failed, and always on Linux (one per application stream on the call's sink).
     ByApp,
 }
 
 /// `SONA_SHARE_AUDIO`, for diagnosing a machine from the command line:
 ///
 /// * `endpoint` — always the output device and the echo canceller (every platform);
-/// * `byapp` — Windows: "everything except us" built app by app, never the single
-///   exclude-self capture;
+/// * `byapp` — "everything except us" built app by app: on Windows never the single
+///   exclude-self capture; on Linux the default anyway;
 /// * `exclude` — Windows: the single exclude-self capture even below Windows 11, and the
-///   output device if it fails, skipping app by app.
+///   output device if it fails, skipping app by app. Linux has no single capture of
+///   everything but one client, so there it is the same as `byapp`.
 ///
 /// Anything else, or nothing, is the automatic order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,21 +415,30 @@ fn want() -> Want {
 /// `"exclude"` — everything except this app, one capture; `"byapp"` — everything except
 /// this app, one capture per application; `"endpoint"` — the output device and the echo
 /// canceller; `"apps"` — the applications ticked; `"off"`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+///
+/// From what is already known — the switches and the session's routing state — never by
+/// asking the sound server: the call settings poll this.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 pub(crate) fn status() -> (&'static str, Option<String>) {
-    let (system, apps) = share(|s| (s.system, !s.apps.is_empty()));
+    let (system, apps, left_out) = share(|s| (s.system, !s.apps.is_empty(), s.left_out.clone()));
     if !system {
         return (if apps { "apps" } else { "off" }, None);
     }
     let (exclude_why, broken_why) = routing::reasons();
     match structural_system() {
         Some(Everything::Exclude) => ("exclude", None),
-        Some(Everything::ByApp) => (
-            "byapp",
-            exclude_why
+        Some(Everything::ByApp) => {
+            let why = exclude_why
                 .map(|w| format!("one capture of everything failed: {w}"))
-                .or_else(|| backend::why_not_exclude(forced())),
-        ),
+                .or_else(|| backend::why_not_exclude(forced()));
+            // An application left out of it is part of the answer to "what is being
+            // sent": the route is right, the share is not complete.
+            let why = match (why, left_out_note(&left_out)) {
+                (Some(w), Some(n)) => Some(format!("{w}; {n}")),
+                (w, n) => w.or(n),
+            };
+            ("byapp", why)
+        }
         None => (
             "endpoint",
             if forced() == Some(Forced::Endpoint) {
@@ -443,11 +454,27 @@ pub(crate) fn status() -> (&'static str, Option<String>) {
     }
 }
 
-/// Say so, once, whenever Windows' system-audio path changes — which way, and why.
+/// "Spotify could not be captured — tried again later", for the call settings line.
+fn left_out_note(names: &[String]) -> Option<String> {
+    let list = match names {
+        [] => return None,
+        [one] => one.clone(),
+        [first @ .., last] if names.len() <= 3 => format!("{} and {last}", first.join(", ")),
+        _ => format!(
+            "{} applications ({}, {} more)",
+            names.len(),
+            names[..2].join(", "),
+            names.len() - 2
+        ),
+    };
+    Some(format!("{list} could not be captured — tried again later"))
+}
+
+/// Say so, once, whenever the system-audio path changes — which way, and why.
 fn say_tier(system: bool, how: Option<Everything>) {
     use std::sync::atomic::AtomicU8;
     static LAST: AtomicU8 = AtomicU8::new(0);
-    if !cfg!(target_os = "windows") {
+    if !cfg!(any(target_os = "windows", target_os = "linux")) {
         return;
     }
     let now = match (system, how) {
@@ -505,6 +532,8 @@ fn settle(generation: u64, out: Outcome) {
             look_again(generation);
         }
     }
+    let left_out = out.left_out;
+    share(|s| s.left_out = left_out);
     if out.gone.is_empty() && out.failed.is_empty() {
         return;
     }
@@ -556,7 +585,7 @@ fn look_again(generation: u64) {
                 if backend::playout_visible() == Some(true) {
                     if routing::found_again(generation) {
                         crate::diag!(
-                            "[media] share-audio: the call's own playout is back — capturing everything except this app again"
+                            "[media] share-audio: everything except this app can be captured again — back from the output device"
                         );
                     }
                     return;
@@ -716,6 +745,24 @@ pub use pulse::our_monitor_source;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_application_left_out_is_named_in_the_call_settings() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(left_out_note(&[]), None);
+        assert_eq!(
+            left_out_note(&names(&["Spotify"])).as_deref(),
+            Some("Spotify could not be captured — tried again later")
+        );
+        assert_eq!(
+            left_out_note(&names(&["Spotify", "Firefox", "mpv"])).as_deref(),
+            Some("Spotify, Firefox and mpv could not be captured — tried again later")
+        );
+        assert_eq!(
+            left_out_note(&names(&["a", "b", "c", "d", "e"])).as_deref(),
+            Some("5 applications (a, b, 3 more) could not be captured — tried again later")
+        );
+    }
 
     /// One test, because the state under it is one process-wide value.
     #[test]

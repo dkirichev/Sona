@@ -111,16 +111,18 @@ pub(crate) async fn handle_group_call_offer(
                 }
             }
             let username = if sender_username.is_empty() {
-                s.history
-                    .username_for_peer(&sender_identity_key)
+                super::auth::member_username(&s.history, &sender_identity_key)
                     .unwrap_or_else(|| sender_identity_key.chars().take(8).collect())
             } else {
                 sender_username
             };
 
             // Already in this call: the offer is presence + ticket — start the leg.
-            // A fresh offer also un-marks a departed member (they are rejoining) and
-            // resets their re-offer budget.
+            // A fresh offer also un-marks a departed member (they are rejoining); and a
+            // member's, to the pair's owner, gives the owner's offers of the way back their
+            // budget again (`group_recover`). Not the owner's to the member: the member's
+            // own asks are spent only on the pair being heard, or two ends whose voice never
+            // meets would wake each other for as long as the call lasts.
             if let Some(gc) = s.group_call.as_mut().filter(|g| {
                 g.call_instance == call_instance
                     && g.ring_id == ring_id
@@ -132,15 +134,37 @@ pub(crate) async fn handle_group_call_offer(
                             && g.deadline.expires_at == expires_at))
             }) {
                 gc.departed.remove(&username);
-                gc.reoffer_attempts.remove(&username);
-                eng().spawn(establish_group_leg(
-                    inner.clone(),
-                    client.clone(),
-                    call_instance,
-                    sender_identity_key,
-                    username,
-                    Some((call_id, key_b64)),
-                ));
+                if gc.my_key.as_str() < sender_identity_key.as_str() {
+                    gc.reoffer_attempts.remove(&username);
+                    // We own the pair: the offer is presence, the room is ours.
+                    eng().spawn(establish_group_leg(
+                        inner.clone(),
+                        client.clone(),
+                        call_instance,
+                        sender_identity_key,
+                        username,
+                        Some((call_id, key_b64)),
+                    ));
+                } else if let Some((call_id, key_b64)) = super::group_legs::owners_room(
+                    gc,
+                    &sender_identity_key,
+                    &username,
+                    (call_id, key_b64),
+                    created_at,
+                ) {
+                    // Their room, decided here and now, in the order the owner's offers
+                    // are delivered and by the owner's own stamp on them — a spawned task
+                    // could take two of them the other way round. Only the join waits.
+                    eng().spawn(super::group_legs::join_leg(
+                        inner.clone(),
+                        client.clone(),
+                        call_instance,
+                        sender_identity_key,
+                        call_id,
+                        key_b64,
+                        false,
+                    ));
+                }
                 return;
             }
             if resume {
@@ -161,6 +185,8 @@ pub(crate) async fn handle_group_call_offer(
                     .insert(sender_identity_key, (username, call_id, key_b64));
                 return;
             }
+            // Claimed — or won and being joined (`group_join`): another member who joined at
+            // the same moment offers its leg here, and it is held for the call, not rung.
             if let Some(pending) = s.group_claiming.as_mut().filter(|claim| {
                 claim.offer.call_instance == call_instance
                     && claim.offer.ring_id == ring_id

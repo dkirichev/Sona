@@ -1324,11 +1324,10 @@ async fn run_ends(sc: &Scenario) -> [Outcome; 2] {
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     }
-    // A session's tasks are aborted as it ends, not waited for, and one that was in the
-    // middle of a frame (`media::codec_work`, on a thread its worker handed off to) goes on
-    // to its next timer before it notices. On a runtime being shut down under it that is a
-    // panic — nothing the app does (its engine's runtime lives as long as it does), but
-    // not to be printed here: give it a frame's worth to finish.
+    // A session's tasks are aborted as it ends, not waited for, and the codec threads they
+    // own (`media::offload`) finish the frame in hand before they go. Nothing the app minds
+    // (its engine's runtime lives as long as it does), but the runtime is about to be shut
+    // down under them here: give them a frame's worth to finish.
     tokio::time::sleep(Duration::from_millis(200)).await;
     for rt in machines.into_iter().flatten() {
         rt.shutdown_background();

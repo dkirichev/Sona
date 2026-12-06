@@ -18,7 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{GroupMember, InboundEvent};
 
+mod attribution;
+#[cfg(test)]
+mod attribution_tests;
 mod model;
+pub use attribution::KT_BINDING_TTL;
 pub use model::*;
 
 /// The result of adopting a signed group-membership epoch (see
@@ -99,6 +103,10 @@ pub struct History {
     /// verified rosters. Drives inbound device→account attribution.
     #[serde(default)]
     device_owner: HashMap<String, String>,
+    /// Single-device KT bindings learned on a resolve, device key → username and when. In
+    /// memory only (see `attribution`).
+    #[serde(skip)]
+    kt_bindings: HashMap<String, attribution::KtBinding>,
     /// This account's own primary (KT-bound) identity key, so a self-sync from one of our
     /// own devices can be authenticated as ours. Set once we know our roster.
     #[serde(default)]
@@ -2978,10 +2986,14 @@ impl History {
     /// yet, or rotated their key. Without a refresh,
     /// [`screen_inbound`](Self::screen_inbound)'s spoof rule drops the content.
     /// Returns the username whose roster should be re-resolved.
+    ///
+    /// Nor is a key a recent resolve found to be `claimed`'s KT binding — an account with
+    /// no roster, whose key nothing else attributes (`attribution`).
     pub fn device_resolution_candidate(&self, sender_key: &str, claimed: &str) -> Option<String> {
         if claimed.is_empty()
             || self.device_owner.contains_key(sender_key)
             || self.contacts.values().any(|p| p.identity_key == sender_key)
+            || self.kt_bound(sender_key, claimed)
         {
             return None;
         }

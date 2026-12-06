@@ -145,6 +145,7 @@ pub(crate) async fn apply_answer_claim(
                 client_core::media::peer_supports_media2(&caps),
                 std::sync::atomic::Ordering::Relaxed,
             );
+            call.peer_resumes = client_core::media::peer_holds_resumes(&caps);
             call.peer_device_key = sender_identity_key.clone();
             call.peer_reply_to_mailbox = claim.reply_to_mailbox.clone();
         }

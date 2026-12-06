@@ -69,6 +69,12 @@ impl Mute {
     pub(crate) fn user(&self) -> bool {
         self.why.lock().unwrap_or_else(PoisonError::into_inner).0
     }
+
+    /// The flag itself, for an engine started before these switches reach the call they
+    /// belong to (a group call being joined: `PendingGroupClaim::won`).
+    pub(crate) fn engine_flag(&self) -> Arc<AtomicBool> {
+        self.engine.clone()
+    }
 }
 
 /// What was being captured when a call ended.

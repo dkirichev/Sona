@@ -25,13 +25,22 @@
 //! The scenes (`SONA_TWOWAY`, comma-separated): `oneway` — they talk, I share; `twoway` —
 //! they talk and share music, I share; `share` — they only share; `loud` — `twoway` with
 //! their share at 100 % instead of the default 50 %; `flip` — `twoway`, but their share
-//! only from 20 s to 45 s. My programme and their share are
-//! loop-built music at −16 dBFS (theirs then played at the listener's level), their voice
-//! −22 dBFS while talking: synthesised, or a real recording (`SONA_TWOWAY_VOICE`, see
-//! [`super::twoway_scene::recorded_voice`]). `SONA_TWOWAY_DUMP=1` keeps the raw takes,
+//! only from 20 s to 45 s; `quiet` — they neither talk nor share, the control: whatever
+//! is "back" in it is the floor of the measurement itself. My programme and their share
+//! are loop-built music at −16 dBFS (theirs then played at the listener's level), their
+//! voice −22 dBFS while talking: synthesised, or a real recording (`SONA_TWOWAY_VOICE`,
+//! see [`super::twoway_scene::recorded_voice`]). `SONA_TWOWAY_MINE=speech` makes my
+//! programme somebody talking almost without a break at the same −16 dBFS (a recording
+//! in `SONA_TWOWAY_MINE_VOICE`, or synthesised), `SONA_TWOWAY_MINE=silence` an
+//! application playing nothing but silence. `SONA_TWOWAY_DUMP=1` keeps the raw takes,
 //! `SONA_TWOWAY_FROM=1` replays them with no sound server at all, `SONA_TWOWAY_SUBST`
 //! swaps my programme out of a replayed take, `SONA_TWOWAY_TIMELINE=1` prints every
 //! second.
+//!
+//! Which way the share's audio was taken is printed for every scene. Since the Linux
+//! default became every other application one by one, measuring the output device and
+//! its canceller takes `SONA_SHARE_AUDIO=endpoint` — and a replay (`SONA_AEC_BYPASS=1`)
+//! means nothing without it.
 //!
 //! ## What it found
 //!
@@ -94,7 +103,7 @@ struct Scene {
     until: f32,
 }
 
-const SCENES: [Scene; 5] = [
+const SCENES: [Scene; 6] = [
     Scene {
         name: "oneway",
         voice: true,
@@ -137,7 +146,35 @@ const SCENES: [Scene; 5] = [
         from: 20.0,
         until: 45.0,
     },
+    // The control: nothing of theirs is played at all, so whatever comes out as "their
+    // sound back" is the measurement's own floor.
+    Scene {
+        name: "quiet",
+        voice: false,
+        share: false,
+        gain: 50,
+        from: 0.0,
+        until: f32::INFINITY,
+    },
 ];
+
+/// My programme: what the other application plays, `secs` long (`SONA_TWOWAY_MINE`).
+fn my_programme(secs: f32) -> Vec<[f32; 2]> {
+    match std::env::var("SONA_TWOWAY_MINE").as_deref() {
+        Ok("speech") => match std::env::var_os("SONA_TWOWAY_MINE_VOICE") {
+            Some(path) => scene::recorded_programme(Path::new(&path), secs, 0.16)
+                .expect("SONA_TWOWAY_MINE_VOICE must be a 16-bit 48 kHz WAV"),
+            None => scene::speech(5, secs, 0.16)
+                .into_iter()
+                .map(|s| [s, s])
+                .collect(),
+        },
+        Ok("silence") => vec![[0.0; 2]; (secs * scene::SR as f32) as usize],
+        // About −16 dBFS: a mastered track at full application volume. Their share is
+        // the same kind of thing at the same level, before the listener's slider.
+        _ => scene::music(99, 96.0, 98.0, secs, 0.16),
+    }
+}
 
 /// Another application, playing my programme. Not a child of this process.
 struct Player(u32);
@@ -185,9 +222,7 @@ fn record(scene: &Scene, secs: f32) -> Option<Take> {
     let dir = std::env::temp_dir().join("sona-twoway");
     std::fs::create_dir_all(&dir).ok()?;
     let total = secs + 8.0;
-    // About −16 dBFS: a mastered track at full application volume. Their share is the
-    // same kind of thing at the same level, before the listener's slider.
-    let mine = scene::music(99, 96.0, 98.0, total + 4.0, 0.16);
+    let mine = my_programme(total + 4.0);
     let wav = dir.join("mine.wav");
     scene::write_wav(&wav, &mine).ok()?;
     let voice = match (scene.voice, std::env::var_os("SONA_TWOWAY_VOICE")) {
@@ -236,6 +271,8 @@ fn record(scene: &Scene, secs: f32) -> Option<Take> {
     };
     let mut capture: Option<super::SystemAudioSource> = None;
     let mut base = None;
+    // Which way the share's audio was taken, frame by frame, as the call settings say it.
+    let mut routes: Vec<(&'static str, usize)> = Vec::new();
     let mut sink = [0i16; SCREEN_AUDIO_SAMPLES];
     let lead = Duration::from_secs(2);
     let start = Instant::now();
@@ -284,6 +321,11 @@ fn record(scene: &Scene, secs: f32) -> Option<Take> {
         // doing.) A recording for the replay is the exception: it needs every frame the
         // output device's capture produced, so that one is drained as it comes.
         if let Some(c) = capture.as_mut() {
+            let (word, _) = super::super::appaudio::status();
+            match routes.iter_mut().find(|(w, _)| *w == word) {
+                Some((_, n)) => *n += ticks,
+                None => routes.push((word, ticks)),
+            }
             if bypass {
                 while c.read_frame(&mut sink) {
                     take.frames.extend_from_slice(&sink);
@@ -305,6 +347,20 @@ fn record(scene: &Scene, secs: f32) -> Option<Take> {
         eprintln!(
             "frame paths while it ran:\n{}",
             crate::audio::probe::report_since(&base)
+        );
+    }
+    let ticks: usize = routes.iter().map(|(_, n)| n).sum();
+    eprintln!(
+        "share audio taken as: {}",
+        routes
+            .iter()
+            .map(|(w, n)| format!("{w} {:.1} %", 100.0 * *n as f64 / ticks.max(1) as f64))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if bypass && routes.iter().any(|(w, _)| *w != "endpoint") {
+        eprintln!(
+            "NOTE: a replay measures the output device and its canceller; this take was not (all) taken that way — run it with SONA_SHARE_AUDIO=endpoint"
         );
     }
     // The call and the share end together, the playout first — hanging up while

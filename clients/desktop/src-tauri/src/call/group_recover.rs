@@ -1,0 +1,650 @@
+//! A group pair whose leg dropped, brought back as persistently as a dropped 1:1 call is
+//! resumed (`resume_offer`).
+//!
+//! The pair's owner (the smaller key) used to post one fresh room after the drop and stop
+//! there: if that post failed — its own network was the one that went — nothing tried
+//! again, and the pair stayed apart for the rest of the call. Now each end keeps at it
+//! until the pair is heard again, the other leaves, or the call ends:
+//!
+//! * **The owner** offers the member a room, freshly stamped each time (an offer is only
+//!   good for a minute), and sits in it itself. A round that does not get out is tried
+//!   again within seconds, and at once when the network is back (`Engine::network_back`);
+//!   one that does is posted again every [`Cadence::again`] while the member has not come.
+//!   The room is a fresh one when ours in it has ended, when it is getting old (the relay
+//!   reaps a room that has had one member for two minutes), and when the member asks
+//!   again long after we offered it (it may have used that room once already, alone).
+//! * **The member** waits for the owner's room; when none has brought the pair back after
+//!   [`Cadence::again`], it says it is there — a resume-flagged offer, which the owner
+//!   takes as presence (`group_offer`) — and goes on saying so on the same terms.
+//!
+//! **What bounds it.** Only offers that reached the relay count: at most
+//! [`MAX_LEG_REOFFERS`] each way without the pair coming back, and then that side waits
+//! for the other to ask. A device whose network is gone keeps trying for as long as the
+//! call lasts without spending any of that, so whichever end comes back first finds the
+//! other still listening — or asks it, which starts its side again. A member gone for
+//! longer than an offer lives (a minute) comes back that way too, while the call lasts.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex as StdMutex;
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+use crate::*;
+
+/// How a dropped pair is pursued.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cadence {
+    /// Between rounds that did not get out: quick at first — a relay restart is over in
+    /// seconds — then the last, for as long as it takes.
+    pub(crate) retry: [Duration; 3],
+    /// Between rounds that did; and the member's wait for the owner's room before it
+    /// first asks.
+    pub(crate) again: Duration,
+    /// One post may take this long: the HTTP client has no timeout of its own, and on a
+    /// network that drops everything a post never returns.
+    pub(crate) post: Duration,
+}
+
+/// What a call runs with.
+pub(crate) const CADENCE: Cadence = Cadence {
+    retry: [
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    ],
+    again: Duration::from_secs(10),
+    post: Duration::from_secs(8),
+};
+
+impl Cadence {
+    /// For tests that do not exercise recovery: nothing after the first round.
+    #[cfg(test)]
+    pub(crate) const STILL: Cadence = Cadence {
+        retry: [Duration::from_secs(3600); 3],
+        again: Duration::from_secs(3600),
+        post: Duration::from_secs(8),
+    };
+}
+
+/// A room is not offered again once this old: the relay reaps a room that has had one
+/// member for 120 s, and an owner waiting alone in it would wait in a room nobody can join.
+const ROOM_MAX_AGE: Duration = Duration::from_secs(90);
+
+/// One pair's recovery, as the call holds it (`GroupCallCtl::recovering`).
+#[derive(Clone, Default)]
+pub(crate) struct Recovery {
+    kick: Arc<Notify>,
+    /// Owner: the member asked again long after our room went out — offer a fresh one.
+    fresh: Arc<AtomicBool>,
+    /// The last round did not get out.
+    offline: Arc<AtomicBool>,
+    /// Owner: when the room we are offering first reached the relay.
+    delivered_at: Arc<StdMutex<Option<Instant>>>,
+}
+
+impl Recovery {
+    /// Owner: the member says it is there (`group_offer`). If nothing of ours is getting
+    /// out, try now; if our room went out long enough ago for them to have had it, give
+    /// them a fresh one; if it went out moments ago, it is on its way.
+    pub(crate) fn asked(&self, again: Duration) {
+        if self.offline.load(Ordering::SeqCst) {
+            self.kick.notify_one();
+        } else if self
+            .delivered_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() >= again)
+        {
+            self.fresh.store(true, Ordering::SeqCst);
+            self.kick.notify_one();
+        }
+    }
+
+    /// The pair is heard: whatever is waiting for it, stop.
+    pub(crate) fn heard(&self) {
+        self.kick.notify_one();
+    }
+
+    /// The last round did not get out.
+    #[cfg(test)]
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::SeqCst)
+    }
+
+    fn same(&self, other: &Recovery) -> bool {
+        Arc::ptr_eq(&self.kick, &other.kick)
+    }
+}
+
+/// The call `call_instance`, if this device is still in it.
+fn live<'a>(s: &'a mut Session, call_instance: &str) -> Option<&'a mut GroupCallCtl> {
+    s.group_call
+        .as_mut()
+        .filter(|g| g.call_instance == call_instance)
+}
+
+fn heard(gc: &GroupCallCtl, peer_key: &str) -> bool {
+    gc.connected.lock().unwrap().contains_key(peer_key)
+}
+
+/// A pair is heard again (the media pump's `PeerConnected`), under the session lock: its
+/// budget is whole again, and its recovery stops. The first pair heard is when the call
+/// connected for this device (`GroupCallCtl::connected_at`: the history chip's duration,
+/// and what tells the no-answer timeout this call was answered). Returns the member's name.
+pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -> String {
+    let name = super::auth::member_username(&s.history, peer_key)
+        .unwrap_or_else(|| peer_key.chars().take(8).collect());
+    if let Some(gc) = live(s, call_instance) {
+        let _ =
+            gc.connected_at
+                .compare_exchange(0, now_secs(), Ordering::Relaxed, Ordering::Relaxed);
+        gc.reoffer_attempts.remove(&name);
+        gc.connected
+            .lock()
+            .unwrap()
+            .insert(peer_key.to_string(), name.clone());
+        if let Some(recovery) = gc.recovering.get(peer_key) {
+            recovery.heard();
+        }
+    }
+    name
+}
+
+/// Who a recovery is for.
+#[derive(Clone)]
+pub(crate) struct Pair {
+    pub(crate) inner: Arc<Mutex<Session>>,
+    pub(crate) client: Arc<Client>,
+    pub(crate) call_instance: String,
+    pub(crate) peer_key: String,
+    pub(crate) username: String,
+}
+
+/// The room the owner is offering.
+struct Room {
+    ticket: (String, String),
+    minted: Instant,
+    /// We have taken it for our own leg (and joined it, or tried to).
+    joined: bool,
+}
+
+enum Round {
+    /// Got out (to the relay).
+    Out,
+    /// Nothing tried yet: wait as after one round that did not get out, then go.
+    Wait,
+    /// Did not get out; the round began then.
+    NotOut(Instant),
+    /// Nothing more to do: heard, left, ended, or out of budget.
+    Done,
+}
+
+/// The media pump's `PeerLeft` for `peer_key`: what the dropped leg leaves to do, done.
+/// `name`: the username the leg connected as, when it did.
+pub(crate) async fn peer_left(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    call_instance: &str,
+    peer_key: &str,
+    name: Option<String>,
+) {
+    let (dropped, member_waits) = {
+        let mut s = inner.lock().await;
+        let dropped = super::group_legs::leg_dropped(&mut s, call_instance, peer_key, name.clone());
+        // Not ours to offer, and nothing of the owner's held: wait for the owner's room,
+        // and ask for one if it does not come.
+        let member_waits = (dropped.rejoin.is_none() && dropped.reoffer_as.is_none())
+            .then(|| {
+                let name = name.or_else(|| super::auth::member_username(&s.history, peer_key))?;
+                let gc = live(&mut s, call_instance)?;
+                (gc.my_key.as_str() > peer_key && !gc.departed.contains(&name))
+                    .then(|| register(gc, peer_key).map(|r| (r, name)))
+                    .flatten()
+            })
+            .flatten();
+        (dropped, member_waits)
+    };
+    // The way back comes on the delivery socket: keep it proving itself meanwhile. (Not
+    // in tests: it is process-wide, and would cut every other test's backoffs short.)
+    #[cfg(not(test))]
+    crate::delivery_link::call_dropped(Instant::now() + Duration::from_secs(120));
+    let pair = |username: String| Pair {
+        inner: inner.clone(),
+        client: client.clone(),
+        call_instance: call_instance.to_string(),
+        peer_key: peer_key.to_string(),
+        username,
+    };
+    if let Some((_, (call_id, key_b64))) = dropped.rejoin {
+        eng().spawn(super::group_legs::join_leg(
+            inner.clone(),
+            client.clone(),
+            call_instance.to_string(),
+            peer_key.to_string(),
+            call_id,
+            key_b64,
+            false,
+        ));
+    }
+    if let Some(name) = dropped.reoffer_as {
+        let pair = pair(name);
+        eng().spawn(async move {
+            // Grace: if the peer meant to leave, their terminal lands within it and marks
+            // them departed.
+            tokio::time::sleep(Duration::from_millis(LEG_REOFFER_DELAY_MS)).await;
+            let cancelled = {
+                let mut s = pair.inner.lock().await;
+                live(&mut s, &pair.call_instance)
+                    .is_none_or(|g| g.departed.contains(&pair.username))
+            };
+            if !cancelled {
+                super::group::establish_group_leg(
+                    pair.inner,
+                    pair.client,
+                    pair.call_instance,
+                    pair.peer_key,
+                    pair.username,
+                    None,
+                )
+                .await;
+            }
+        });
+    }
+    if let Some((recovery, name)) = member_waits {
+        eng().spawn(run_member(pair(name), recovery));
+    }
+}
+
+/// A recovery for the pair with `peer_key`, if none is running: registered, to be run.
+pub(crate) fn register(gc: &mut GroupCallCtl, peer_key: &str) -> Option<Recovery> {
+    if gc.recovering.contains_key(peer_key) {
+        return None;
+    }
+    let recovery = Recovery::default();
+    gc.recovering.insert(peer_key.to_string(), recovery.clone());
+    Some(recovery)
+}
+
+/// The owner's side: its first round now (the caller awaits it), the rest in a task.
+/// `sitting_in`: the room we are in for them already, which that round offers again.
+pub(crate) async fn run_owner(
+    pair: Pair,
+    recovery: Recovery,
+    sitting_in: Option<(String, String)>,
+) {
+    let mut owner = Owner {
+        pair,
+        recovery,
+        room: sitting_in.map(|ticket| Room {
+            ticket,
+            minted: Instant::now(),
+            joined: true,
+        }),
+        failed: 0,
+    };
+    let first = owner.round().await;
+    eng().spawn(owner.go_on(first));
+}
+
+/// The owner's side, its first round after a moment (our own join of the pair's room
+/// failed).
+async fn run_owner_later(pair: Pair, recovery: Recovery) {
+    let owner = Owner {
+        pair,
+        recovery,
+        room: None,
+        failed: 0,
+    };
+    owner.go_on(Round::Wait).await;
+}
+
+/// A join of the pair's room failed and nothing else is bringing the pair back: our side
+/// does — the owner after a moment, the member as it waits for the owner's room. (Spawned
+/// from here, not from `join_leg`: the owner's rounds join rooms themselves.)
+pub(crate) fn after_failed_join(pair: Pair, recovery: Recovery, owner: bool) {
+    if owner {
+        eng().spawn(run_owner_later(pair, recovery));
+    } else {
+        eng().spawn(run_member(pair, recovery));
+    }
+}
+
+struct Owner {
+    pair: Pair,
+    recovery: Recovery,
+    room: Option<Room>,
+    failed: usize,
+}
+
+impl Owner {
+    async fn go_on(mut self, mut round: Round) {
+        let Some((cadence, mut stop)) = watch(&self.pair).await else {
+            return finish(&self.pair, &self.recovery).await;
+        };
+        loop {
+            let pause = match round {
+                Round::Done => break,
+                Round::Wait => cadence.retry[0],
+                Round::Out => {
+                    self.failed = 0;
+                    cadence.again
+                }
+                Round::NotOut(began) => {
+                    self.failed += 1;
+                    cadence.retry[(self.failed - 1).min(cadence.retry.len() - 1)]
+                        .saturating_sub(began.elapsed())
+                }
+            };
+            if !wait(pause, &self.recovery, self.failed > 0, &mut stop).await {
+                break;
+            }
+            round = self.round().await;
+        }
+        finish(&self.pair, &self.recovery).await;
+    }
+
+    /// Offer the member our room, freshly stamped, and sit in it.
+    async fn round(&mut self) -> Round {
+        let p = &self.pair;
+        let began = Instant::now();
+        let (offers, ticket, post) = {
+            let mut s = p.inner.lock().await;
+            if !is_current(&s, &p.client) {
+                return Round::Done;
+            }
+            let Some(gc) = live(&mut s, &p.call_instance) else {
+                return Round::Done;
+            };
+            if gc.departed.contains(&p.username) || heard(gc, &p.peer_key) {
+                return Round::Done;
+            }
+            if gc.reoffer_attempts.get(&p.username).copied().unwrap_or(0) >= MAX_LEG_REOFFERS {
+                crate::diag!(
+                    "[group] {}: {MAX_LEG_REOFFERS} rooms offered, none taken: waiting for them",
+                    p.username
+                );
+                return Round::Done;
+            }
+            let in_place = gc.legs_added.contains(&p.peer_key);
+            let stale = self.room.as_ref().is_none_or(|room| {
+                self.recovery.fresh.swap(false, Ordering::SeqCst)
+                    || room.minted.elapsed() >= ROOM_MAX_AGE
+                    || (room.joined && !in_place)
+            });
+            if stale {
+                let fresh = client_core::call::CallTicket::mint();
+                self.room = Some(Room {
+                    ticket: (fresh.call_id, fresh.key_b64),
+                    minted: Instant::now(),
+                    joined: false,
+                });
+                *self.recovery.delivered_at.lock().unwrap() = None;
+                self.recovery.fresh.store(false, Ordering::SeqCst);
+            }
+            let ticket = self.room.as_ref().expect("minted above").ticket.clone();
+            let (group_id, ring_id, coordinator) = (
+                gc.group_id.clone(),
+                gc.ring_id.clone(),
+                gc.coordinator.clone(),
+            );
+            let post = gc.recover_cadence.post;
+            let Some(offers) = seal_group_offer(
+                &p.client,
+                &mut s,
+                &group_id,
+                &p.call_instance,
+                &ring_id,
+                &coordinator,
+                &p.username,
+                &ticket,
+            ) else {
+                return Round::Done;
+            };
+            let _ = s.persist();
+            (offers, ticket, post)
+        };
+        if !posted(&p.client, &offers, post).await {
+            self.recovery.offline.store(true, Ordering::SeqCst);
+            return Round::NotOut(began);
+        }
+        self.recovery.offline.store(false, Ordering::SeqCst);
+        let room = self.room.as_mut().expect("minted above");
+        let join = {
+            let mut s = p.inner.lock().await;
+            let Some(gc) = live(&mut s, &p.call_instance) else {
+                return Round::Done;
+            };
+            // Heard while the offer was out — it was sealed under the same lock as the
+            // check and posted at once, but a post takes its time: nothing more, and no
+            // room joined. What went out is inert at the member: a room it is in is refused
+            // (a key is used once), a newer one is held behind a leg that is heard.
+            if heard(gc, &p.peer_key) {
+                return Round::Done;
+            }
+            *gc.reoffer_attempts.entry(p.username.clone()).or_insert(0) += 1;
+            gc.my_tickets.insert(p.username.clone(), ticket.clone());
+            self.recovery
+                .delivered_at
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
+            // Our own leg: into the room we offer (replacing one the member never came to).
+            let join = !room.joined && gc.used_call_ids.insert(ticket.0.clone());
+            if join {
+                gc.legs_added.insert(p.peer_key.clone());
+                room.joined = true;
+            }
+            join
+        };
+        if join {
+            super::group_legs::join_leg(
+                p.inner.clone(),
+                p.client.clone(),
+                p.call_instance.clone(),
+                p.peer_key.clone(),
+                ticket.0,
+                ticket.1,
+                true,
+            )
+            .await;
+        }
+        Round::Out
+    }
+}
+
+/// The member's side: wait for the owner's room; ask for one while none brings the pair
+/// back.
+pub(crate) async fn run_member(pair: Pair, recovery: Recovery) {
+    let Some((cadence, mut stop)) = watch(&pair).await else {
+        return finish(&pair, &recovery).await;
+    };
+    let mut failed = 0usize;
+    let mut pause = cadence.again;
+    while wait(pause, &recovery, failed > 0, &mut stop).await {
+        let began = Instant::now();
+        let offers = {
+            let mut s = pair.inner.lock().await;
+            if !is_current(&s, &pair.client) {
+                break;
+            }
+            let Some(gc) = live(&mut s, &pair.call_instance) else {
+                break;
+            };
+            if gc.departed.contains(&pair.username) || heard(gc, &pair.peer_key) {
+                break;
+            }
+            if gc
+                .reoffer_attempts
+                .get(&pair.username)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_LEG_REOFFERS
+            {
+                crate::diag!(
+                    "[group] {}: asked {MAX_LEG_REOFFERS} times, no room: waiting for them",
+                    pair.username
+                );
+                break;
+            }
+            let (group_id, ring_id, coordinator) = (
+                gc.group_id.clone(),
+                gc.ring_id.clone(),
+                gc.coordinator.clone(),
+            );
+            // Presence: what the owner joins is its own room, never this one.
+            let presence = client_core::call::CallTicket::mint();
+            let Some(offers) = seal_group_offer(
+                &pair.client,
+                &mut s,
+                &group_id,
+                &pair.call_instance,
+                &ring_id,
+                &coordinator,
+                &pair.username,
+                &(presence.call_id, presence.key_b64),
+            ) else {
+                break;
+            };
+            offers
+        };
+        if posted(&pair.client, &offers, cadence.post).await {
+            failed = 0;
+            if let Some(gc) = live(&mut *pair.inner.lock().await, &pair.call_instance) {
+                *gc.reoffer_attempts
+                    .entry(pair.username.clone())
+                    .or_insert(0) += 1;
+            }
+            pause = cadence.again;
+        } else {
+            failed += 1;
+            pause = cadence.retry[(failed - 1).min(cadence.retry.len() - 1)]
+                .saturating_sub(began.elapsed());
+        }
+        recovery.offline.store(failed > 0, Ordering::SeqCst);
+    }
+    finish(&pair, &recovery).await;
+}
+
+/// The call's cadence, and its end.
+async fn watch(pair: &Pair) -> Option<(Cadence, tokio::sync::watch::Receiver<bool>)> {
+    let mut s = pair.inner.lock().await;
+    let gc = live(&mut s, &pair.call_instance)?;
+    Some((gc.recover_cadence, gc.stop.subscribe()))
+}
+
+/// Out `pause`, or until kicked (the member asked, the pair is heard), or — after a round
+/// that did not get out — until the network is back. `false`: the call ended.
+async fn wait(
+    pause: Duration,
+    recovery: &Recovery,
+    offline: bool,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *stop.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(pause) => true,
+        _ = recovery.kick.notified() => true,
+        _ = eng().network_back(), if offline => true,
+        changed = stop.changed() => changed.is_ok() && !*stop.borrow(),
+    }
+}
+
+/// Post, bounded: whether any copy reached the relay.
+async fn posted(client: &Client, offers: &[client_core::Envelope], within: Duration) -> bool {
+    tokio::time::timeout(within, client.post_envelopes_concurrent(offers))
+        .await
+        .is_ok_and(|results| results.iter().any(Result::is_ok))
+}
+
+async fn finish(pair: &Pair, recovery: &Recovery) {
+    if let Some(gc) = live(&mut *pair.inner.lock().await, &pair.call_instance) {
+        if gc
+            .recovering
+            .get(&pair.peer_key)
+            .is_some_and(|r| r.same(recovery))
+        {
+            gc.recovering.remove(&pair.peer_key);
+        }
+    }
+}
+
+/// Seal our resume-flagged offer of `ticket` for the pair with `username` (and, on a
+/// multi-device account, its other devices), stamped now. `None` when the member is not
+/// reachable.
+#[allow(clippy::too_many_arguments)]
+fn seal_group_offer(
+    client: &Arc<Client>,
+    s: &mut Session,
+    group_id: &str,
+    call_instance: &str,
+    ring_id: &str,
+    coordinator: &GroupCoordinator,
+    username: &str,
+    ticket: &(String, String),
+) -> Option<Vec<client_core::Envelope>> {
+    let offer_id = client_core::callstate::random_call_id();
+    let created_at = now_secs();
+    let ring_expires_at = created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS);
+    let expires_at = created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+    let member = s
+        .history
+        .group(group_id)
+        .and_then(|g| g.members.iter().find(|m| m.username == username).cloned())?;
+    let caller_device_id = s.history.self_device_id();
+    let multi = s.multi_device;
+    let sess = &mut *s;
+    let account = sess.account.as_mut()?;
+    let contact = client.member_contact_pinned(account, &member)?;
+    let (call_id, key_b64) = ticket;
+    let primary = client
+        .prepare_group_call_offer_v2(
+            account,
+            &contact,
+            group_id,
+            call_instance,
+            ring_id,
+            &offer_id,
+            call_id,
+            key_b64,
+            created_at,
+            ring_expires_at,
+            expires_at,
+            &caller_device_id,
+            &coordinator.username,
+            &coordinator.identity_key,
+            &coordinator.device_id,
+            &coordinator.reply_to_mailbox,
+            true,
+        )
+        .ok()?;
+    let mut offers = vec![primary];
+    if multi {
+        if let Ok(mut extras) = client.extra_group_call_offer_envelopes_v2(
+            account,
+            &sess.history,
+            &contact,
+            group_id,
+            call_instance,
+            ring_id,
+            &offer_id,
+            call_id,
+            key_b64,
+            created_at,
+            ring_expires_at,
+            expires_at,
+            &caller_device_id,
+            &coordinator.username,
+            &coordinator.identity_key,
+            &coordinator.device_id,
+            &coordinator.reply_to_mailbox,
+            true,
+        ) {
+            offers.append(&mut extras);
+        }
+    }
+    Some(offers)
+}

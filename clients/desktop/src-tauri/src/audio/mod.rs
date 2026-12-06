@@ -70,11 +70,7 @@ mod resample;
 mod timer_period;
 
 use aux_share::Mixdown;
-#[allow(unused_imports)] // the share's routing is desktop-only
-pub use aux_share::{
-    forget_share_played, set_share_buffer, share_played_within, SHARE_BUFFER_CHOICES,
-    SHARE_BUFFER_MS,
-};
+pub use aux_share::{set_share_buffer, SHARE_BUFFER_CHOICES, SHARE_BUFFER_MS};
 use jitter::Jitter;
 
 #[cfg(not(target_os = "android"))]

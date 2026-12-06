@@ -10,6 +10,22 @@ use super::auth::local_group_coordinator;
 use super::group_control::send_group_call_terminal_everywhere;
 use crate::*;
 
+/// Say in the log that the group call `gc` ended on this device, and why — every path that
+/// ends one locally does. A call that vanished without a word was itself the defect once
+/// (a member cut off early in a call was ended by its no-answer timeout, silently).
+pub(crate) fn log_group_end(gc: &GroupCallCtl, why: &str) {
+    let connected_at = gc.connected_at.load(std::sync::atomic::Ordering::Relaxed);
+    crate::diag!(
+        "[group] call {} ended here: {why} ({})",
+        gc.call_instance.chars().take(8).collect::<String>(),
+        if connected_at == 0 {
+            "never connected".to_string()
+        } else {
+            format!("connected {} s", now_secs().saturating_sub(connected_at))
+        }
+    );
+}
+
 /// Decline the pending group ring: tell everyone already in the call (they offered us
 /// a leg) that we're not coming.
 #[tauri::command]
@@ -79,9 +95,23 @@ pub async fn group_call_hangup(state: tauri::State<'_, AppState>) -> Result<(), 
 pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(), String> {
     let mut s = inner.lock().await;
     let Some(gc) = s.group_call.take() else {
-        // Waiting on the coordinator's winner: the same button ends it, so the state has
-        // a user-visible exit and not only a timer (see `spawn_claim_timeout`).
+        // Waiting on the coordinator's winner, or won and joining: the same button ends it,
+        // so the state has a user-visible exit and not only a timer (see
+        // `spawn_claim_timeout`). A call being joined is not installed after this — it is
+        // installed only by taking the claim — and the join, which knows whether our
+        // offers went out, tells the members we are not coming (`group_join`).
         if let Some(pending) = s.group_claiming.take() {
+            // The coordinator knows of this answer, and nobody else yet: tell it, or it
+            // waits for this device until the signal lifetime runs out. (Once our offers
+            // are out, the join tells every member instead.)
+            if let Some(client) = s.client.clone() {
+                super::group_join::tell_coordinator(
+                    &client,
+                    &mut s,
+                    &pending,
+                    client_core::callstate::CallTerminalReason::DeclinedHere,
+                );
+            }
             eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
             let _ = record_call_terminal(
                 &mut s,
@@ -93,8 +123,22 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
             return s.persist();
         }
+        // Ringing a call that is not installed yet: it ends here, for everyone it rang, and
+        // is not installed after (`group_start`).
+        if let Some(start) = s.group_starting.take() {
+            let client = s.client.clone();
+            super::group_start::end_start(
+                client.as_ref(),
+                &mut s,
+                start,
+                client_core::callstate::CallTerminalReason::CallerCancelled,
+            );
+            eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
+            return s.persist();
+        }
         return Ok(());
     };
+    log_group_end(&gc, "hung up");
     let _ = gc.stop.send(true);
     eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     let client = s.client.clone().ok_or("not configured")?;
@@ -136,7 +180,15 @@ pub async fn group_call_set_muted(
     muted: bool,
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
-    let gc = s.group_call.as_ref().ok_or("no active group call")?;
-    gc.mute.set_user(muted);
+    // A call still being joined has its mute already: what is pressed now is what it starts
+    // with.
+    let mute = s
+        .group_call
+        .as_ref()
+        .map(|gc| &gc.mute)
+        .or_else(|| s.group_claiming.as_ref().and_then(|c| c.won.as_ref()))
+        .or_else(|| s.group_starting.as_ref().map(|start| &start.mute))
+        .ok_or("no active group call")?;
+    mute.set_user(muted);
     Ok(())
 }

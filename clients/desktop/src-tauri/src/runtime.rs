@@ -275,21 +275,17 @@ pub(crate) fn spawn_delivery_loop(
         let mut backoff = engine::Backoff::new();
         // Ensures drain bookkeeping runs on EVERY exit path of this task.
         let _drain_guard = drain.then(|| DrainGuard);
+        // A call being resumed makes this socket prove itself (see `delivery_link`).
+        let mut urgent_rx = crate::delivery_link::watch();
         'reconnect: loop {
             if *stop_rx.borrow() {
                 break;
             }
-            // (Re)establish the subscription. The lock is held for the auth round-trip
-            // only (challenge + signed nonce), once per connection.
-            let sub = {
-                let s = inner.lock().await;
-                let Some(account) = s.account.as_ref() else {
-                    break;
-                };
-                match &subscribe_hash {
-                    None => client.subscribe(account).await,
-                    Some(hash) => client.subscribe_as(account, hash).await,
-                }
+            // (Re)establish the subscription. The lock is held for the signature only — never
+            // across the network, where a dead path can hang for minutes.
+            let sub = crate::delivery_link::subscribe(&inner, &client, subscribe_hash.as_deref());
+            let Some(sub) = sub.await else {
+                break;
             };
             let mut sub = match sub {
                 Ok(sub) => sub,
@@ -364,7 +360,7 @@ pub(crate) fn spawn_delivery_loop(
                 // and the drain-idle timeout below can only ever cancel the WAIT, never
                 // a decrypted-but-unacked frame).
                 let frame = tokio::select! {
-                    f = sub.next_frame() => f,
+                    f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &inner) => f,
                     _ = tokio::time::sleep(drain_idle), if drain => {
                         // Backlog flushed and nothing new: this wake is served.
                         sub.close().await;
@@ -432,30 +428,15 @@ pub(crate) fn spawn_delivery_loop(
                                 let _ = s.persist(); // ratchet advanced during decrypt
                                 ack_id = Some(ack_msg_id);
                                 false
-                            } else if let Some(uname) = event
-                                .attribution_claim()
-                                .and_then(|(sender_identity_key, sender_username)| {
-                                // Attribution self-heal: content from an unattributed
-                                // device key claiming a name we know would be silently
-                                // dropped by the request gate's spoof rule — but it may
-                                // simply be a device the contact linked (or their key
-                                // rotated) that we never resolved. Quarantine the event
-                                // and re-resolve the claimed account's roster
-                                // (KT-verified); replay happens on success. The frame is
-                                // acked — we own delivery of the quarantined copy now.
-                                    s.history.device_resolution_candidate(
-                                        sender_identity_key,
-                                        sender_username,
-                                    )
-                                })
+                            } else if let Some(resolve) =
+                                // Attribution self-heal: an event from an unattributed
+                                // device key claiming a name we know is quarantined and
+                                // the claimed account re-resolved (KT-verified); replay
+                                // happens on success. The frame is acked — we own
+                                // delivery of the quarantined copy now (`attr_heal`).
+                                crate::attr_heal::quarantine(&mut s, &event)
                             {
-                                let q = s.pending_attr.entry(uname.clone()).or_default();
-                                if q.len() < PENDING_ATTR_CAP {
-                                    q.push(event.clone());
-                                }
-                                if s.attr_inflight.insert(uname.clone()) {
-                                    attr_resolve = Some(uname);
-                                }
+                                attr_resolve = resolve;
                                 let _ = s.persist(); // ratchet advanced during decrypt
                                 ack_id = Some(ack_msg_id);
                                 false

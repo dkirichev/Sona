@@ -9,6 +9,27 @@
 //! loss-intolerant and allowed to take its time. Keeping them apart is what
 //! [`CellSender`] exists for, and having the transport in its own file makes the
 //! asymmetry visible instead of buried in a thousand-line module.
+//!
+//! # Liveness
+//!
+//! A path can die without a word: a network that drops everything, a relay that is gone.
+//! Three things notice, from the most to the least specific:
+//!
+//! * **The peer's voice stops** ([`crate::media::PEER_SILENCE_DROP`], 8 s). A call that
+//!   has been heard always goes on being heard — a muted or silent peer sends encoded
+//!   silence every 20 ms — so a session that hears nothing at all for that long ends, and
+//!   the shell resumes the call. This is what catches every way a path can die, the far
+//!   end's included, on either transport.
+//! * **The leg's own transport goes quiet** (10 s): QUIC's negotiated idle timeout
+//!   ([`crate::quicmedia`]), and on WebSocket a read watchdog with a ping every 2 s
+//!   ([`WS_IDLE_TIMEOUT`]). These cover a leg that has no voice to hear — waiting alone in
+//!   its room, a group leg — and, on QUIC, make the *relay* let go of a dead member as
+//!   soon (an idle timeout is the smaller of the two ends'), which is how a peer without
+//!   the watchdog above learns of the drop at all.
+//! * The relay saying the peer left (`peer_left`).
+//!
+//! None of them may be tripped by a link that is only bad: `tests/call_liveness_lossy`
+//! holds them to that.
 
 use std::sync::Arc;
 
@@ -52,6 +73,37 @@ pub struct CallMedia {
     /// media loop needs it too: its `peers` count is what tells a second joiner the peer is
     /// already in the room, and dropping it would trade one hang for another.
     pending: Option<CallWireEvent>,
+    /// How long a session on this leg waits for the peer to join; see
+    /// [`CallMedia::set_join_giveup`].
+    join_giveup: std::time::Duration,
+}
+
+/// A WebSocket leg that has received nothing at all — no frame, no pong — for this long is
+/// dead (see the module docs, "Liveness"). The QUIC leg's idle timeout is the same.
+pub const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A WebSocket leg that has received nothing for this long pings the relay, whose answer
+/// is what keeps a quiet leg — alone in its room, waiting — from looking dead. A leg with
+/// a peer in it hears a voice frame every 20 ms and never pings.
+const WS_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// When a WebSocket leg last received anything, and last pinged — counted from the first
+/// time it is read, not from the join: the shell may spend up to 15 s on the audio devices
+/// before the session reads anything, and a leg nobody was listening to has not been silent.
+struct WsAlive {
+    heard: tokio::time::Instant,
+    pinged: tokio::time::Instant,
+    read_yet: bool,
+}
+
+impl WsAlive {
+    fn new() -> WsAlive {
+        let now = tokio::time::Instant::now();
+        WsAlive {
+            heard: now,
+            pinged: now,
+            read_yet: false,
+        }
+    }
 }
 
 /// How long a join waits for the relay to confirm it (`joined`) before failing.
@@ -75,6 +127,7 @@ enum MediaTransport {
     Ws {
         sink: WsSink,
         source: futures_util::stream::SplitStream<crate::WsStream>,
+        alive: WsAlive,
     },
     Quic(crate::quicmedia::QuicMedia),
 }
@@ -302,6 +355,7 @@ impl Client {
                 // The QUIC join negotiates on its own control stream and does not upgrade
                 // first, so it has nothing to hold back here.
                 pending: None,
+                join_giveup: crate::media::PEER_JOIN_GIVEUP,
             });
         }
         self.join_call_ws(call_id).await
@@ -318,8 +372,10 @@ impl Client {
             inner: MediaTransport::Ws {
                 sink: Arc::new(tokio::sync::Mutex::new(sink)),
                 source,
+                alive: WsAlive::new(),
             },
             pending: None,
+            join_giveup: crate::media::PEER_JOIN_GIVEUP,
         };
         // Not joined until the relay says so. The upgrade proves only that the socket opened,
         // and every server-side refusal happens after it — so accepting the upgrade as a join
@@ -409,6 +465,21 @@ impl Client {
 }
 
 impl CallMedia {
+    /// Let a session on this leg wait `d` for the peer to join, instead of
+    /// [`crate::media::PEER_JOIN_GIVEUP`].
+    ///
+    /// For a **resumed** call: whichever end re-dials joins its fresh room as soon as its
+    /// offer is through, and the other end may be on a network that is still down — it
+    /// joins when it comes back, which may be most of the resume window later. The shell
+    /// bounds that wait with the window itself.
+    pub fn set_join_giveup(&mut self, d: std::time::Duration) {
+        self.join_giveup = d.max(crate::media::PEER_JOIN_GIVEUP);
+    }
+
+    pub(crate) fn join_giveup(&self) -> std::time::Duration {
+        self.join_giveup
+    }
+
     /// Which transport this leg runs on (`"quic"` or `"ws"`), for status/UI/tests.
     pub fn transport(&self) -> &'static str {
         match &self.inner {
@@ -494,8 +565,44 @@ impl CallMedia {
         }
         match &mut self.inner {
             MediaTransport::Quic(q) => Ok(q.next_event().await),
-            MediaTransport::Ws { sink, source } => {
-                while let Some(frame) = source.next().await {
+            MediaTransport::Ws {
+                sink,
+                source,
+                alive,
+            } => {
+                if !alive.read_yet {
+                    *alive = WsAlive {
+                        read_yet: true,
+                        ..WsAlive::new()
+                    };
+                }
+                loop {
+                    // Cancel-safe as before: the deadlines live in `alive`, not in this future,
+                    // and a ping that is cut short has at worst been queued for the next write.
+                    let dead_at = alive.heard + WS_IDLE_TIMEOUT;
+                    let ping_at = alive.heard.max(alive.pinged) + WS_KEEPALIVE;
+                    // Biased: what has arrived is read before any timer is believed.
+                    let frame = tokio::select! {
+                        biased;
+                        frame = source.next() => frame,
+                        _ = tokio::time::sleep_until(ping_at) => {
+                            alive.pinged = tokio::time::Instant::now();
+                            // Never waits for the sink: if something else is writing, the
+                            // ping goes at the next look.
+                            if let Ok(mut sink) = sink.try_lock() {
+                                let _ = sink.send(WsMessage::Ping(Vec::new())).await;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(dead_at) => {
+                            return Err(ClientError::Ws(format!(
+                                "call socket: nothing received for {} s",
+                                WS_IDLE_TIMEOUT.as_secs()
+                            )));
+                        }
+                    };
+                    let Some(frame) = frame else { break };
+                    alive.heard = tokio::time::Instant::now();
                     match frame.map_err(|e| ClientError::Ws(e.to_string()))? {
                         WsMessage::Binary(b) => return Ok(CallWireEvent::Frame(b.to_vec())),
                         WsMessage::Text(t) => {

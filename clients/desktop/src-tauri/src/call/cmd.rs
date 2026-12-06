@@ -139,14 +139,15 @@ fn hw_encode_status() -> (&'static str, Option<String>) {
 /// is not the way this machine starts with — so a tester's screenshot answers "which
 /// path ran".
 ///
-/// Windows only, where there are three ways and only one leans on the echo canceller;
-/// elsewhere the call settings show nothing new.
+/// Windows and Linux, where only the fallback leans on the echo canceller; Android and
+/// macOS show nothing new. Read from state already known, never by asking the sound
+/// server: this is polled.
 fn share_audio_status() -> (&'static str, Option<String>) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         crate::media_shell::appaudio::status()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         ("", None)
     }
@@ -175,6 +176,8 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "call_id": c.call_id,
                 "outgoing": c.caller,
                 "connected": c.connected.load(Relaxed),
+                // A resumed session the peer has not joined yet: still "reconnecting…".
+                "reconnecting": c.unjoined_resume().is_some(),
                 "muted": c.media.mute.user(),
                 "video_ready": c.video_ready.load(Relaxed),
                 "camera_on": c.media.toggles.camera_on.load(Relaxed),
@@ -548,27 +551,19 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         {
             eng().end_system_call(&rc.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
-            if rc.caller {
-                send_call_terminal_everywhere(
-                    &client,
-                    &mut s,
-                    &rc.peer_username,
-                    &rc.peer_key,
-                    &rc.call_instance_id,
-                    &rc.offer_id,
-                    client_core::callstate::CallTerminalReason::CallerCancelled,
-                );
-            } else {
-                let _ = send_call_terminal_to_device(
-                    &client,
-                    &mut s,
-                    &rc.peer_device_key,
-                    &rc.peer_reply_to_mailbox,
-                    &rc.call_instance_id,
-                    &rc.offer_id,
-                    client_core::callstate::CallTerminalReason::DeclinedHere,
-                );
-            }
+            // Told until the peer's window closes: either network may be down — often why
+            // the call dropped — and the peer is resuming until it hears (`keep_telling`).
+            let (ended, reason) = (EndedCall::of_reconnect(&rc), hang_up_reason(rc.caller));
+            let sent = tell_peer(&client, &mut s, &ended, reason);
+            keep_telling(
+                inner.clone(),
+                client,
+                ended,
+                reason,
+                sent,
+                rc.deadline,
+                RETELL_EVERY,
+            );
             log_call_event(
                 &mut s,
                 &rc.peer_key,
@@ -583,25 +578,18 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
     // nothing can end, audio focus is never released, and the next `addCall` is refused.
     eng().end_system_call(&call.ring_handle, telecom::cause::LOCAL);
     let client = s.client.clone().ok_or("not configured")?;
-    if call.caller {
-        send_call_terminal_everywhere(
-            &client,
-            &mut s,
-            &call.peer_username,
-            &call.peer_key,
-            &call.call_instance_id,
-            &call.offer_id,
-            client_core::callstate::CallTerminalReason::CallerCancelled,
-        );
-    } else {
-        let _ = send_call_terminal_to_device(
-            &client,
-            &mut s,
-            &call.peer_device_key,
-            &call.peer_reply_to_mailbox,
-            &call.call_instance_id,
-            &call.offer_id,
-            client_core::callstate::CallTerminalReason::DeclinedHere,
+    let (ended, reason) = (EndedCall::of_call(&call), hang_up_reason(call.caller));
+    let sent = tell_peer(&client, &mut s, &ended, reason);
+    // In a resume room the peer has not come to: as while waiting for one, above.
+    if let Some(of) = call.unjoined_resume() {
+        keep_telling(
+            inner.clone(),
+            client,
+            ended,
+            reason,
+            sent,
+            of.deadline,
+            RETELL_EVERY,
         );
     }
     log_call_event(
@@ -615,6 +603,15 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
     );
     s.persist()?;
     Ok(())
+}
+
+/// What a hang-up tells the peer: the caller cancelled, the callee declined.
+fn hang_up_reason(caller: bool) -> client_core::callstate::CallTerminalReason {
+    if caller {
+        client_core::callstate::CallTerminalReason::CallerCancelled
+    } else {
+        client_core::callstate::CallTerminalReason::DeclinedHere
+    }
 }
 
 /// The microphones, outputs and cameras this machine offers, plus which are pinned.

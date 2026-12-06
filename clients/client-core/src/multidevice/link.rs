@@ -20,7 +20,7 @@ impl Client {
         username: &str,
     ) -> Result<ResolvedDevices> {
         let (resolved, update) = self.fetch_account_devices(username).await?;
-        history.apply_roster_update(username, &update)?;
+        history.apply_resolved(username, &resolved, &update)?;
         Ok(resolved)
     }
     /// Prepare a delivery/read receipt addressed to the DEVICE that actually sent us the

@@ -12,9 +12,36 @@ pub(crate) fn send_group_call_terminal_everywhere(
     coordinator: &GroupCoordinator,
     reason: client_core::callstate::CallTerminalReason,
 ) {
-    let Some(group) = s.history.group(group_id).cloned() else {
+    send_group_call_terminal_to(
+        client,
+        s,
+        group_id,
+        call_instance,
+        ring_id,
+        coordinator,
+        reason,
+        None,
+    );
+}
+
+/// The same, to one member only (`only`, by username) — or to every member (`None`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_group_call_terminal_to(
+    client: &Arc<Client>,
+    s: &mut Session,
+    group_id: &str,
+    call_instance: &str,
+    ring_id: &str,
+    coordinator: &GroupCoordinator,
+    reason: client_core::callstate::CallTerminalReason,
+    only: Option<&str>,
+) {
+    let Some(mut group) = s.history.group(group_id).cloned() else {
         return;
     };
+    if let Some(only) = only {
+        group.members.retain(|member| member.username == only);
+    }
     let multi = s.multi_device;
     let actor_device_id = s.history.self_device_id();
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
@@ -239,6 +266,14 @@ pub(crate) async fn send_offers_for_group(
 }
 
 /// Bound the connecting state when no group pair leg ever starts flowing.
+///
+/// Only that: a call this device has been connected in (a pair heard —
+/// `GroupCallCtl::connected_at`) is never ended here. With no leg up it is a call whose
+/// pairs are being brought back (`group_recover`), which a dead network makes the normal
+/// state for a while. It used to look at the legs up *now*: a member whose network died in
+/// the first seconds of a call (since 0.1.69 the legs of a silent path drop within 8 s) was
+/// ended at the signal's expiry, silently, as an "Unanswered group call", and told everyone
+/// it had gone — the coordinator so ending the call for all.
 pub(crate) fn spawn_group_no_answer_timeout(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
@@ -267,7 +302,7 @@ pub(crate) fn spawn_group_no_answer_timeout(
             else {
                 return;
             };
-            if !call.connected.lock().unwrap().is_empty() {
+            if ever_connected(call) {
                 return;
             }
             !local_group_coordinator(&s, &call.coordinator) || !call.answer_arbiters.is_empty()
@@ -279,11 +314,16 @@ pub(crate) fn spawn_group_no_answer_timeout(
             .await;
         }
         let mut s = inner.lock().await;
-        let nobody = s.group_call.as_ref().is_some_and(|call| {
-            call.call_instance == call_instance && call.connected.lock().unwrap().is_empty()
-        });
+        let nobody = s
+            .group_call
+            .as_ref()
+            .is_some_and(|call| call.call_instance == call_instance && !ever_connected(call));
         if nobody {
             if let Some(call) = s.group_call.take() {
+                super::group_end::log_group_end(
+                    &call,
+                    "no pair ever connected before its ring and signal ran out",
+                );
                 let _ = call.stop.send(true);
                 eng().end_system_call(&call.ring_handle, telecom::cause::MISSED);
                 let _ = record_call_terminal(
@@ -306,6 +346,12 @@ pub(crate) fn spawn_group_no_answer_timeout(
             }
         }
     });
+}
+
+/// Whether this device has been connected in the call: a pair heard, now or before.
+fn ever_connected(call: &GroupCallCtl) -> bool {
+    call.connected_at.load(std::sync::atomic::Ordering::Relaxed) != 0
+        || !call.connected.lock().unwrap().is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]

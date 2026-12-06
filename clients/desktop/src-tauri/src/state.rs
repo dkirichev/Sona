@@ -1,5 +1,7 @@
 use crate::*;
 
+mod reconnect;
+
 /// The process-global delivery engine (see `engine.rs`).
 pub(crate) fn eng() -> &'static engine::Engine {
     engine::global()
@@ -235,6 +237,11 @@ pub(crate) struct Session {
     /// joined. Neither `reconnect` nor `call` exists while that happens, and this is where
     /// the call is meanwhile (see [`Resuming`]).
     pub(crate) resuming: Option<Resuming>,
+    /// Every 1:1 call room this device has run a media session in: a room's key is used
+    /// once, ever (`call::reconnect::claim_room`). A session derives its keys afresh and
+    /// starts its frame counters again, so a second session in the same room would reuse
+    /// nonces under keys it has already sealed with. Group legs keep `used_call_ids`.
+    pub(crate) used_rooms: std::collections::HashSet<String>,
     /// An answer this device won, joining the call's room: one step on from `claiming`,
     /// before `call` exists. The same gap the resume had — a hang-up found nothing to end,
     /// Telecom's End was ignored, the account looked free — closed the same way: the won
@@ -247,7 +254,13 @@ pub(crate) struct Session {
     /// An unanswered inbound group-call ring. Never persisted: pair tickets are key
     /// material and must not touch disk.
     pub(crate) group_incoming: Option<PendingGroupOffer>,
-    /// A group answer claim awaiting the stable coordinator's exact winner decision.
+    /// A group call this device is ringing, from just before its offers go out until
+    /// `spawn_group_call` installs it (`call::group_start`): a member's answer claim that
+    /// lands meanwhile waits here for the call's arbiters, and a hang-up finds the call.
+    pub(crate) group_starting: Option<GroupStarting>,
+    /// A group answer claim awaiting the stable coordinator's exact winner decision — and,
+    /// once it won ([`PendingGroupClaim::won`]), the call being joined, until
+    /// `spawn_group_call` installs `group_call` by taking it.
     pub(crate) group_claiming: Option<PendingGroupClaim>,
     /// The relay advertises the multi-device surface (`/v1/capabilities`). Gates every
     /// multi-device code path — false ⇒ the exact single-device behavior.
@@ -351,6 +364,58 @@ pub(crate) struct CallCtl {
     /// Deduplicate at-least-once busy controls before decrementing `ring_fanout`.
     pub(crate) busy_devices: std::collections::HashSet<String>,
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
+    /// The peer holds a dropped call for the whole [`RESUME_WINDOW`] and re-dials through
+    /// it (it advertised [`client_core::media::RESUME2_CAP`]), so this end may wait as long.
+    pub(crate) peer_resumes: bool,
+    /// This session resumes a dropped call (see [`ResumeOf`]); what it means is read only
+    /// until its voice flows — see [`CallCtl::unjoined_resume`].
+    pub(crate) resume_of: Option<ResumeOf>,
+    /// This media session has opened a voice frame of the peer's (`MediaEvent::VoiceFlowing`).
+    pub(crate) voice: Arc<std::sync::atomic::AtomicBool>,
+    /// Every room this logical call has been in, oldest first, this one last (see
+    /// [`PendingReconnect::rooms`]).
+    pub(crate) rooms: Vec<String>,
+}
+
+impl CallCtl {
+    /// The dropped call this session is resuming, while it has not got the peer back: until
+    /// its voice flows the call is still "reconnecting…", bounded by the drop's window.
+    ///
+    /// Voice, not the relay pairing the room (`connected`): a join the other end made, gave
+    /// up on and left — its bytes held up by the network it was made on, delivered when that
+    /// came back — pairs the room for a moment and leaves it. Measured in the rig with one
+    /// direction of a path dead: taken for the call coming back and dropping again, it
+    /// started a second resume from the room the other end was by then waiting in for the
+    /// first, and the two ends sat in different rooms until their windows closed.
+    pub(crate) fn unjoined_resume(&self) -> Option<&ResumeOf> {
+        self.resume_of
+            .as_ref()
+            .filter(|_| !self.voice.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The offer a terminal for this call has to name for the peer to recognise it.
+    ///
+    /// A resume the peer has not joined may be one it never heard of — its offer can still
+    /// be on its way, or lost with the network — and a terminal naming an offer the peer
+    /// does not know is refused as a conflict and dropped. The dropped call's offer is the
+    /// one both ends know, and it ends a resume the peer *has* taken too (as a prior offer).
+    pub(crate) fn terminal_offer_id(&self) -> &str {
+        self.unjoined_resume()
+            .map_or(&self.offer_id, |r| &r.old_offer_id)
+    }
+}
+
+/// What a resumed session is resuming: set on the [`CallCtl`] of every session a resume
+/// installs, and the way back to [`PendingReconnect`] if that session ends before the
+/// peer has joined it — within the window, a failed attempt is one attempt, not the end.
+#[derive(Clone)]
+pub(crate) struct ResumeOf {
+    /// The room of the call that dropped: what every resume offer for it names.
+    pub(crate) old_call_id: String,
+    /// The offer that call was on (see [`CallCtl::terminal_offer_id`]).
+    pub(crate) old_offer_id: String,
+    /// When the drop's resume window closes.
+    pub(crate) deadline: tokio::time::Instant,
 }
 
 /// A dropped-but-resumable 1:1 call (see `Session::reconnect`).
@@ -373,27 +438,15 @@ pub(crate) struct PendingReconnect {
     /// The user's switches — mute above all — carried into the resumed session, and with
     /// them the call's capture: dropping this without resuming ends it.
     pub(crate) media: crate::call::switches::CallMedia,
-}
-
-impl PendingReconnect {
-    /// The state a connected call's dropped media leg leaves behind, to resume it from.
-    pub(crate) fn of(call: &CallCtl) -> PendingReconnect {
-        use std::sync::atomic::Ordering::Relaxed;
-        PendingReconnect {
-            call_instance_id: call.call_instance_id.clone(),
-            offer_id: call.offer_id.clone(),
-            ring_handle: call.ring_handle.clone(),
-            old_call_id: call.call_id.clone(),
-            peer_username: call.peer_username.clone(),
-            peer_key: call.peer_key.clone(),
-            peer_device_key: call.peer_device_key.clone(),
-            peer_reply_to_mailbox: call.peer_reply_to_mailbox.clone(),
-            caller: call.caller,
-            peer_media2: call.peer_media2.load(Relaxed),
-            connected_at: call.connected_at.load(Relaxed),
-            media: call.media.clone(),
-        }
-    }
+    /// When this drop's resume window closes (see [`resume_window`]).
+    pub(crate) deadline: tokio::time::Instant,
+    /// See [`CallCtl::peer_resumes`].
+    pub(crate) peer_resumes: bool,
+    /// Every room this logical call has been in, oldest first. A resume offer names one of
+    /// them (`resume_of`) — whichever drop the offering end is resuming, which need not be
+    /// this end's: after a resumed session that broke with voice reaching only one end, one
+    /// end resumes the drop of the new room and the other the drop before it.
+    pub(crate) rooms: Vec<String>,
 }
 
 /// A dropped 1:1 call whose resume is joining its new room — up to `CALL_SETUP_GIVEUP` of
@@ -419,8 +472,36 @@ pub(crate) struct Resuming {
 /// the media room first and the terminal lands within this window — so a normal
 /// hangup still shows "call ended", never "reconnecting".
 pub(crate) const RECONNECT_GRACE_MS: u64 = 2000;
-/// How long a silent resume may take end-to-end before the call is declared dead.
-pub(crate) const RECONNECT_WINDOW_SECS: u64 = 15;
+
+/// How long a dropped 1:1 call is held for its resume, from the moment the drop is noticed
+/// — when the peer holds it as long. Both ends notice a dead path within a second of each
+/// other (eight seconds of hearing nothing, `client_core::media::PEER_SILENCE_DROP`, or the
+/// relay telling one end the other left), so both windows close together, and both end the
+/// call then with the same words ("connection lost"). Whichever end closes first also
+/// tells the other, which settles it at once if the network is back by then.
+///
+/// Two minutes: an outage of up to about a minute and a half — a relay restart, a tunnel,
+/// a lift — comes back on its own, and a call is not left "reconnecting…" much longer than
+/// anyone would wait for it. Less than the relay's 120 s reap of a room with one member
+/// in it, which is where the re-dialling end waits for the other (it joins a couple of
+/// seconds after the drop, at the earliest).
+pub(crate) const RESUME_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The window when the peer is a client from before (0.1.68 and earlier, no
+/// `client_core::media::RESUME2_CAP`). Such a peer gives up 15 s after *it* notices the
+/// drop — on QUIC up to 30 s after the path died — and re-dials once, about 32 s after.
+/// Forty seconds from here (we notice at about 8 s) covers the last moment it can still
+/// take or send a resume, and ends not long after it has.
+pub(crate) const LEGACY_RESUME_WINDOW: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The resume window for a call with this peer.
+pub(crate) fn resume_window(peer_resumes: bool) -> std::time::Duration {
+    if peer_resumes {
+        RESUME_WINDOW
+    } else {
+        LEGACY_RESUME_WINDOW
+    }
+}
 
 /// An inbound call offer waiting for the user's accept/decline.
 pub(crate) struct PendingOffer {
@@ -488,8 +569,10 @@ pub(crate) struct PendingClaim {
 /// using a server mixer.
 pub(crate) const MAX_GROUP_CALL_MEMBERS: usize = 8;
 
-/// How many times a dropped (not deliberately ended) pair leg is automatically
-/// re-offered by its owner before giving up on that member for this call.
+/// How many offers of a dropped pair's way back (the owner's rooms, the member's presence)
+/// may reach the relay without the pair coming back before that side stops sending them —
+/// until the other side asks again or the pair is heard (`call::group_recover`). Offers
+/// that never left the device are not counted.
 pub(crate) const MAX_LEG_REOFFERS: u32 = 3;
 /// Grace before an owner re-offers a dropped leg: long enough for the peer's
 /// a group terminal (deliberate leave) to arrive and cancel the re-offer, short enough
@@ -527,10 +610,27 @@ pub(crate) struct GroupCallCtl {
     /// Members (by username) who deliberately left/declined (v2 terminal). A dead
     /// leg to them is NOT re-offered; their own fresh offer clears the entry (rejoin).
     pub(crate) departed: std::collections::HashSet<String>,
-    /// Automatic re-offer attempts per member since their last connect — a dropped leg
-    /// is re-established at most [`MAX_LEG_REOFFERS`] times (a peer that crashed
-    /// without a terminal must not be re-rung forever).
+    /// Offers of a dropped pair's way back that reached the relay, per member, since the
+    /// pair was last heard or they last asked — at most [`MAX_LEG_REOFFERS`] (a peer that
+    /// crashed without a terminal must not be offered rooms forever).
     pub(crate) reoffer_attempts: std::collections::HashMap<String, u32>,
+    /// Fresh rooms from a pair's owner that arrived while our leg to them was, as far as
+    /// we knew, still up — keyed by the owner's device key, the newest by the owner's own
+    /// stamp kept (`group_legs::owners_room`). The owner
+    /// re-offers only once *its* side of the leg has died, and is already waiting in the new
+    /// room; ours notices a moment later (the relay has not given up on the owner's old
+    /// socket yet). Taken when our side does notice (`group_legs::leg_dropped`), so the pair
+    /// comes back instead of waiting for an offer that already came. A leg that never
+    /// drops leaves it unused until it expires.
+    pub(crate) held_reoffers: std::collections::HashMap<String, HeldReoffer>,
+    /// Pairs being brought back after their leg dropped, by the peer's device key: one
+    /// recovery per pair (`call::group_recover`), or two rooms go out and the two ends can
+    /// pick different ones.
+    pub(crate) recovering: std::collections::HashMap<String, crate::call::group_recover::Recovery>,
+    /// For each pair we do not own, the owner's stamp on the room we took for it.
+    pub(crate) leg_rooms: std::collections::HashMap<String, u64>,
+    /// How a dropped pair is pursued (tests shorten or stretch it).
+    pub(crate) recover_cadence: crate::call::group_recover::Cadence,
     /// Coordinator-only, one first-answer arbiter per participant account key.
     pub(crate) answer_arbiters:
         std::collections::HashMap<String, client_core::callstate::AnswerArbiter>,
@@ -541,6 +641,35 @@ pub(crate) struct GroupCallCtl {
     /// Feed of new pair legs into the running engine.
     pub(crate) leg_tx: tokio::sync::mpsc::UnboundedSender<client_core::groupcall::GroupLeg>,
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
+}
+
+/// A group call being started by this device, its coordinator (see `call::group_start`).
+pub(crate) struct GroupStarting {
+    pub(crate) group_id: String,
+    pub(crate) call_instance: String,
+    pub(crate) ring_id: String,
+    /// The handle its system call is, or is about to be, presented under.
+    pub(crate) ring_handle: String,
+    pub(crate) coordinator: GroupCoordinator,
+    /// The call's microphone mute from the start: a hold (or the mute button) while it is
+    /// set up is what its engine starts with, as for a call being joined.
+    pub(crate) mute: crate::call::switches::Mute,
+    /// Answer claims that arrived before the call was installed, verbatim and in arrival
+    /// order, at most [`MAX_BUFFERED_CLAIMS`]: decided by the ordinary handler once it is.
+    pub(crate) claims: Vec<client_core::InboundEvent>,
+}
+
+/// A pair owner's fresh room, held until our side of the old leg notices it is gone (see
+/// [`GroupCallCtl::held_reoffers`]).
+pub(crate) struct HeldReoffer {
+    pub(crate) username: String,
+    pub(crate) call_id: String,
+    pub(crate) key_b64: String,
+    /// When the owner stamped its offer (`created_at`): which of two rooms is the newer is
+    /// the owner's word, not the order they were handled in here.
+    pub(crate) offered_at: u64,
+    /// Unix time after which it is not used: one call-signal lifetime from its arrival.
+    pub(crate) until: u64,
 }
 
 /// An inbound group-call ring waiting for accept/decline. Collects every pair ticket
@@ -563,6 +692,27 @@ pub(crate) struct PendingGroupClaim {
     pub(crate) offer: PendingGroupOffer,
     pub(crate) claim_nonce: String,
     pub(crate) answering_device_id: String,
+    /// The coordinator named this device: the call is being joined — rosters warmed, our
+    /// offers posted, audio started, all with the session lock released, which is seconds
+    /// on a slow link. `Some` holds the call's microphone mute from that moment.
+    ///
+    /// The claim used to be taken out of the session at the win, leaving the device with
+    /// no group state at all until the call was installed. Several members answering the
+    /// same ring within a couple of seconds is ordinary, and a member who joined in that
+    /// gap offered its leg into it: the offer fell through to a fresh ring — the joining
+    /// device rang again for the call it was joining, the member's ticket went into that
+    /// ring instead of the call (so if that member owned the pair, the two never heard each
+    /// other), and the ring's expiry later wrote a terminal onto the live call, ending it at
+    /// the next leg to connect. Kept here instead, the won claim is the account's call (busy
+    /// to any other), collects the offers that arrive (`group_offer.rs`), and is what a
+    /// hang-up, Telecom's End, a hold, the vault locking or the coordinator ending the call
+    /// finds and acts on — exactly as for a claim still waiting. The call is installed only
+    /// by taking it, as the 1:1 `Session::answering` is.
+    pub(crate) won: Option<crate::call::switches::Mute>,
+    /// Our offers for the call may be out (set, under the lock, just before they are
+    /// posted). Until then only the coordinator knows of this answer, and whoever ends it
+    /// tells the coordinator; from then on the join tells every member (`group_join`).
+    pub(crate) offers_out: bool,
 }
 
 #[derive(Clone)]

@@ -8,9 +8,9 @@ use crate::*;
 /// The lexicographically smaller identity key owns each pair room.
 ///
 /// A room key is used **once, ever** (`used_call_ids`): if we own the pair and our
-/// current ticket was already consumed (their leg died and they are rejoining), we
-/// mint a fresh ticket, offer it, and join the fresh room — re-deriving a consumed
-/// key would restart the seal counter and reuse nonces.
+/// current ticket was already consumed (their leg died and they are rejoining), the pair's
+/// recovery mints fresh rooms, offers them and joins them (`group_recover`) — re-deriving a
+/// consumed key would restart the seal counter and reuse nonces.
 pub(crate) async fn establish_group_leg(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
@@ -19,58 +19,7 @@ pub(crate) async fn establish_group_leg(
     username: String,
     their_ticket: Option<(String, String)>,
 ) {
-    let (i_own, group_id, ring_id, coordinator, current_ticket, known_member) = {
-        let s = inner.lock().await;
-        let Some(gc) = s
-            .group_call
-            .as_ref()
-            .filter(|g| g.call_instance == call_instance)
-        else {
-            return;
-        };
-        if gc.legs_added.contains(&peer_key) {
-            return;
-        }
-        (
-            gc.my_key.as_str() < peer_key.as_str(),
-            gc.group_id.clone(),
-            gc.ring_id.clone(),
-            gc.coordinator.clone(),
-            gc.my_tickets
-                .get(&username)
-                .filter(|(id, _)| !gc.used_call_ids.contains(id))
-                .cloned(),
-            gc.my_tickets.contains_key(&username),
-        )
-    };
-    let ticket = if i_own {
-        match current_ticket {
-            Some(t) => Some(t),
-            // Our ticket was consumed — the peer's old leg died and they are
-            // rejoining. Mint a fresh room (a key is used once, ever) and offer it
-            // through the roster-resolved member (not the claimed username).
-            None if known_member => {
-                reoffer_group_leg(
-                    &inner,
-                    &client,
-                    &call_instance,
-                    &group_id,
-                    &ring_id,
-                    &coordinator,
-                    &username,
-                )
-                .await
-            }
-            None => return, // not a member we rang — refuse quietly
-        }
-    } else {
-        // They own the pair: join the room from THEIR offer (arrives with presence).
-        their_ticket
-    };
-    let Some((call_id, key_b64)) = ticket else {
-        return; // their offer hasn't arrived yet; it will
-    };
-    let (caller, leg_tx) = {
+    {
         let mut s = inner.lock().await;
         let Some(gc) = s
             .group_call
@@ -79,142 +28,99 @@ pub(crate) async fn establish_group_leg(
         else {
             return;
         };
-        if gc.legs_added.contains(&peer_key) || !gc.used_call_ids.insert(call_id.clone()) {
-            return; // raced another establish, or the key was already used once — never re-derive
-        }
-        gc.legs_added.insert(peer_key.clone());
-        (i_own, gc.leg_tx.clone())
-    };
-
-    // ── Join the room off-lock and hand the leg to the engine. ──
-    match client.join_call(&call_id).await {
-        Ok(media) => {
-            let _ = leg_tx.send(client_core::groupcall::GroupLeg {
+        if gc.my_key.as_str() >= peer_key.as_str() {
+            // They own the pair: the room is theirs, decided under this lock (held while
+            // our leg to them is still up — `group_legs::owners_room`).
+            let Some(ticket) = their_ticket else {
+                return; // their offer hasn't arrived yet; it will
+            };
+            let Some((call_id, key_b64)) =
+                super::group_legs::owners_room(gc, &peer_key, &username, ticket, 0)
+            else {
+                return;
+            };
+            drop(s);
+            super::group_legs::join_leg(
+                inner,
+                client,
+                call_instance,
                 peer_key,
-                media,
+                call_id,
                 key_b64,
-                caller,
-            });
-        }
-        Err(_) => {
-            // Network blip: un-mark the pair so a later offer retries the leg. The
-            // room id is released too — its key was never derived, so a retry is
-            // its first (and only) use.
-            let mut s = inner.lock().await;
-            if let Some(gc) = s
-                .group_call
-                .as_mut()
-                .filter(|g| g.call_instance == call_instance)
-            {
-                gc.legs_added.remove(&peer_key);
-                gc.used_call_ids.remove(&call_id);
-            }
-        }
-    }
-}
-
-/// Mint and offer a fresh pair room to one member whose leg died, with the session lock
-/// released across the relay post. `None` when the member is unreachable or the call
-/// ended meanwhile.
-async fn reoffer_group_leg(
-    inner: &Arc<Mutex<Session>>,
-    client: &Arc<Client>,
-    call_instance: &str,
-    group_id: &str,
-    ring_id: &str,
-    coordinator: &GroupCoordinator,
-    username: &str,
-) -> Option<(String, String)> {
-    let fresh = client_core::call::CallTicket::mint();
-    let offer_id = client_core::callstate::random_call_id();
-    let created_at = now_secs();
-    let ring_expires_at = created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS);
-    let expires_at = created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let offers = {
-        let mut s = inner.lock().await;
-        if !is_current(&s, client) {
-            return None;
-        }
-        let member = s
-            .history
-            .group(group_id)
-            .and_then(|g| g.members.iter().find(|m| m.username == username).cloned())?;
-        let caller_device_id = s.history.self_device_id();
-        let multi = s.multi_device;
-        let sess = &mut *s;
-        let account = sess.account.as_mut()?;
-        let contact = client.member_contact_pinned(account, &member)?;
-        let primary = client
-            .prepare_group_call_offer_v2(
-                account,
-                &contact,
-                group_id,
-                call_instance,
-                ring_id,
-                &offer_id,
-                &fresh.call_id,
-                &fresh.key_b64,
-                created_at,
-                ring_expires_at,
-                expires_at,
-                &caller_device_id,
-                &coordinator.username,
-                &coordinator.identity_key,
-                &coordinator.device_id,
-                &coordinator.reply_to_mailbox,
-                true,
+                false,
             )
-            .ok()?;
-        let mut offers = vec![primary];
-        if multi {
-            if let Ok(mut extras) = client.extra_group_call_offer_envelopes_v2(
-                account,
-                &sess.history,
-                &contact,
-                group_id,
-                call_instance,
-                ring_id,
-                &offer_id,
-                &fresh.call_id,
-                &fresh.key_b64,
-                created_at,
-                ring_expires_at,
-                expires_at,
-                &caller_device_id,
-                &coordinator.username,
-                &coordinator.identity_key,
-                &coordinator.device_id,
-                &coordinator.reply_to_mailbox,
-                true,
-            ) {
-                offers.append(&mut extras);
-            }
+            .await;
+            return;
         }
-        let _ = s.persist();
-        offers
-    };
-    if !client
-        .post_envelopes_concurrent(&offers)
-        .await
-        .iter()
-        .any(Result::is_ok)
-    {
-        return None;
+        // We own the pair: our room. Nothing to do while they are heard.
+        if gc.connected.lock().unwrap().contains_key(&peer_key) {
+            return;
+        }
+        let asked = their_ticket.is_some();
+        if !gc.my_tickets.contains_key(&username) {
+            return; // not a member we rang — refuse quietly
+        }
+        if !gc.legs_added.contains(&peer_key) {
+            // The room we announced to them, if it is still unused: theirs to join, ours
+            // to join now.
+            let current = gc
+                .my_tickets
+                .get(&username)
+                .filter(|(id, _)| !gc.used_call_ids.contains(id))
+                .cloned();
+            if let Some((call_id, key_b64)) = current {
+                gc.used_call_ids.insert(call_id.clone());
+                gc.legs_added.insert(peer_key.clone());
+                drop(s);
+                super::group_legs::join_leg(
+                    inner,
+                    client,
+                    call_instance,
+                    peer_key,
+                    call_id,
+                    key_b64,
+                    true,
+                )
+                .await;
+                return;
+            }
+        } else if !asked {
+            return; // in a room for them already, or joining one
+        }
+        // Used once already: the pair dropped, or they ask again while not heard in the room
+        // we sit in. Bring it back (`group_recover`) — one recovery per pair, or two rooms
+        // go out and the two ends can each take a different one.
+        let again = gc.recover_cadence.again;
+        // The room we sit in for them (they ask while not heard in it): offered again
+        // first — they may never have had it.
+        let sitting_in = gc
+            .legs_added
+            .contains(&peer_key)
+            .then(|| gc.my_tickets.get(&username).cloned())
+            .flatten();
+        let Some(recovery) = super::group_recover::register(gc, &peer_key) else {
+            if asked {
+                if let Some(recovery) = gc.recovering.get(&peer_key) {
+                    recovery.asked(again);
+                }
+            }
+            return;
+        };
+        let pair = super::group_recover::Pair {
+            inner: inner.clone(),
+            client: client.clone(),
+            call_instance,
+            peer_key,
+            username,
+        };
+        drop(s);
+        super::group_recover::run_owner(pair, recovery, sitting_in).await;
     }
-    let mut s = inner.lock().await;
-    let gc = s
-        .group_call
-        .as_mut()
-        .filter(|g| g.call_instance == call_instance)?;
-    gc.my_tickets.insert(
-        username.to_string(),
-        (fresh.call_id.clone(), fresh.key_b64.clone()),
-    );
-    Some((fresh.call_id, fresh.key_b64))
 }
 
 /// Start local audio + the mesh engine and install the [`GroupCallCtl`]. Legs are fed
-/// in later as presence is learned (see [`start_group_leg`]).
+/// in later as presence is learned (see [`start_group_leg`]). Returns what was held for the
+/// call meanwhile (see `group_join::install_group_call`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_group_call(
     inner: &Arc<Mutex<Session>>,
@@ -228,9 +134,11 @@ pub(crate) async fn spawn_group_call(
     deadline: GroupRingDeadline,
     my_key: String,
     my_tickets: std::collections::HashMap<String, (String, String)>,
-) -> Result<(), String> {
-    use std::sync::atomic::AtomicBool;
-
+    setup: super::group_join::GroupSetup,
+) -> Result<super::group_join::Installed, String> {
+    // Before the microphone opens: a join whose call ended meanwhile stops here, and one
+    // still going starts with the mute its claim has held since the win.
+    let mute = super::group_join::starting_mute(&*inner.lock().await, &call_instance, &setup)?;
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
     let (audio, _aux_tx) = eng()
@@ -238,7 +146,7 @@ pub(crate) async fn spawn_group_call(
         .await
         .map_err(|e| e.to_string())??;
 
-    let muted = Arc::new(AtomicBool::new(false));
+    let muted = mute.engine_flag();
     // Per-listener volumes, shared with the mixing engine. Seeded per member as their
     // leg connects (below) — that is the first moment the peer key can be resolved to a
     // username, and it lands with the first frames.
@@ -268,7 +176,6 @@ pub(crate) async fn spawn_group_call(
         let inner = inner.clone();
         let client = client.clone();
         let connected = connected.clone();
-        let connected_at = connected_at.clone();
         let call_instance = call_instance.clone();
         let ring_id = ring_id.clone();
         let gains = gains.clone();
@@ -292,6 +199,10 @@ pub(crate) async fn spawn_group_call(
                                 if let Some(gc) =
                                     s.group_call.take_if(|g| g.call_instance == call_instance)
                                 {
+                                    super::group_end::log_group_end(
+                                        &gc,
+                                        "its ring is no longer active here",
+                                    );
                                     let _ = gc.stop.send(true);
                                 }
                                 let _ = record_call_terminal(
@@ -304,29 +215,14 @@ pub(crate) async fn spawn_group_call(
                                 break;
                             }
                         }
-                        // First flowing leg = the call connected (history-chip duration).
-                        let _ = connected_at.compare_exchange(
-                            0,
-                            now_secs(),
-                            std::sync::atomic::Ordering::Relaxed,
-                            std::sync::atomic::Ordering::Relaxed,
+                        // A working leg: the member's budget is whole again, any recovery
+                        // of the pair stops, and it counts as connected (the first one: the
+                        // call connected — `connected_at`).
+                        let username = super::group_recover::mark_heard(
+                            &mut *inner.lock().await,
+                            &call_instance,
+                            &peer_key,
                         );
-                        let username = {
-                            let mut s = inner.lock().await;
-                            let name = s
-                                .history
-                                .username_for_peer(&peer_key)
-                                .unwrap_or_else(|| peer_key.chars().take(8).collect());
-                            // A working leg resets the member's re-offer budget.
-                            if let Some(gc) = s
-                                .group_call
-                                .as_mut()
-                                .filter(|g| g.call_instance == call_instance)
-                            {
-                                gc.reoffer_attempts.remove(&name);
-                            }
-                            name
-                        };
                         // Apply this member's remembered volume now that the leg has a
                         // name to look it up by. Until this point they play as sent,
                         // which is a frame or two — the event lands with their audio.
@@ -337,10 +233,6 @@ pub(crate) async fn spawn_group_call(
                                 gains.set(&peer_key, gain);
                             }
                         }
-                        connected
-                            .lock()
-                            .unwrap()
-                            .insert(peer_key.clone(), username.clone());
                         eng().emit(
                             "group_call",
                             serde_json::json!({ "kind": "peer_connected", "username": username }),
@@ -348,71 +240,14 @@ pub(crate) async fn spawn_group_call(
                     }
                     GroupCallEvent::PeerLeft { peer_key } => {
                         let username = connected.lock().unwrap().remove(&peer_key);
-                        let mut s = inner.lock().await;
-                        // Name resolution first (history), before the ctl borrow: the
-                        // leg may have died before it ever connected.
-                        let name_lookup = username
-                            .clone()
-                            .or_else(|| s.history.username_for_peer(&peer_key));
-                        let mut reoffer_as: Option<String> = None;
-                        if let Some(gc) = s
-                            .group_call
-                            .as_mut()
-                            .filter(|g| g.call_instance == call_instance)
-                        {
-                            gc.legs_added.remove(&peer_key);
-                            // A leg that died WITHOUT a group terminal is a network drop,
-                            // not a leave: the pair's owner re-offers a fresh room (see
-                            // establish_group_leg — a room key is never reused). The
-                            // non-owner side just waits for that offer. Deliberate
-                            // leavers (`departed`) are never re-rung.
-                            if let Some(name) = name_lookup {
-                                let i_own = gc.my_key.as_str() < peer_key.as_str();
-                                let attempts = gc.reoffer_attempts.entry(name.clone()).or_insert(0);
-                                if i_own
-                                    && !gc.departed.contains(&name)
-                                    && *attempts < MAX_LEG_REOFFERS
-                                {
-                                    *attempts += 1;
-                                    reoffer_as = Some(name);
-                                }
-                            }
-                        }
-                        drop(s);
-                        if let Some(name) = reoffer_as {
-                            let inner = inner.clone();
-                            let client = client.clone();
-                            let call_instance = call_instance.clone();
-                            let peer_key = peer_key.clone();
-                            eng().spawn(async move {
-                                // Grace period: if the peer meant to leave, their
-                                // The terminal lands within it and marks them departed.
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    LEG_REOFFER_DELAY_MS,
-                                ))
-                                .await;
-                                {
-                                    let s = inner.lock().await;
-                                    let cancelled = s
-                                        .group_call
-                                        .as_ref()
-                                        .filter(|g| g.call_instance == call_instance)
-                                        .is_none_or(|g| g.departed.contains(&name));
-                                    if cancelled {
-                                        return;
-                                    }
-                                }
-                                establish_group_leg(
-                                    inner,
-                                    client,
-                                    call_instance,
-                                    peer_key,
-                                    name,
-                                    None, // owner path mints the fresh ticket itself
-                                )
-                                .await;
-                            });
-                        }
+                        super::group_recover::peer_left(
+                            &inner,
+                            &client,
+                            &call_instance,
+                            &peer_key,
+                            username.clone(),
+                        )
+                        .await;
                         eng().emit(
                             "group_call",
                             serde_json::json!({
@@ -425,6 +260,7 @@ pub(crate) async fn spawn_group_call(
                         let mut s = inner.lock().await;
                         if let Some(gc) = s.group_call.take_if(|g| g.call_instance == call_instance)
                         {
+                            super::group_end::log_group_end(&gc, "the media engine stopped");
                             log_group_call_event(
                                 &mut s,
                                 &gc.group_id,
@@ -443,14 +279,9 @@ pub(crate) async fn spawn_group_call(
         });
     }
 
-    let mut s = inner.lock().await;
     // The lock was released across audio start-up: a coordinator cancellation or our own
-    // hangup may have ended this call in the meantime.
-    if let Err(error) = call_still_live(&s, client, &call_instance) {
-        let _ = stop_tx.send(true);
-        return Err(error);
-    }
-    s.group_call = Some(GroupCallCtl {
+    // hangup may have ended this call in the meantime — the install refuses then.
+    let call = GroupCallCtl {
         call_instance,
         ring_id,
         ring_handle,
@@ -459,20 +290,24 @@ pub(crate) async fn spawn_group_call(
         coordinator,
         deadline,
         my_key,
-        mute: crate::call::switches::Mute::new(muted),
+        mute,
         gains: gains.clone(),
         legs_added: std::collections::HashSet::new(),
         my_tickets,
         used_call_ids: std::collections::HashSet::new(),
         departed: std::collections::HashSet::new(),
         reoffer_attempts: std::collections::HashMap::new(),
+        held_reoffers: std::collections::HashMap::new(),
+        recovering: std::collections::HashMap::new(),
+        leg_rooms: std::collections::HashMap::new(),
+        recover_cadence: super::group_recover::CADENCE,
         answer_arbiters: std::collections::HashMap::new(),
         connected,
         connected_at,
         leg_tx,
         stop: stop_tx,
-    });
-    Ok(())
+    };
+    super::group_join::install_group_call(&mut *inner.lock().await, client, call, &setup)
 }
 
 /// Start a group call: ring every member and wait in the (per-pair) rooms we own.
@@ -550,61 +385,43 @@ async fn group_call_start_inner(inner: &Arc<Mutex<Session>>, group_id: &str) -> 
         }
     };
 
-    let my_tickets = send_offers_for_group(
-        inner,
-        &client,
+    // The call is the session's from before a single offer leaves: a member's claim that
+    // beats the install is held for it, and a hang-up finds it (`group_start`).
+    let ring_handle = client_core::callstate::random_call_id();
+    super::group_start::begin_start(
+        &mut *inner.lock().await,
         group_id,
         &call_instance,
         &ring_id,
+        &ring_handle,
         &coordinator,
-        deadline,
-        &others,
-    )
-    .await?;
-    {
-        let mut s = inner.lock().await;
-        call_still_live(&s, &client, &call_instance)?;
-        let retention = call_retention_secs(&s); // before `s.calls()` borrows mutably
-        let _ = s.calls().registry.receive_offer(
-            &call_instance,
-            &ring_id,
-            deadline.created_at,
-            deadline.ring_expires_at,
-            created_at,
-            retention,
-        );
-        let _ = s.calls().registry.transition(
-            &call_instance,
-            &ring_id,
-            client_core::callstate::CallPhase::Winner,
-            created_at,
-        );
-        s.persist()?;
-    }
-    eng().emit(
-        "group_call",
-        serde_json::json!({ "kind": "outgoing", "group_id": group_id, "name": group_name }),
     );
-    let ring_handle = client_core::callstate::random_call_id();
-    eng().start_system_call(&ring_handle, &group_name, false, false);
-    spawn_group_call(
+    let started = super::group_start::start_offered_group_call(
         inner,
         &client,
-        group_id.to_string(),
+        group_id,
         group_name,
-        call_instance.clone(),
-        ring_id,
-        ring_handle,
+        &call_instance,
+        &ring_id,
+        &ring_handle,
         coordinator,
         deadline,
         my_key,
-        my_tickets,
+        &others,
     )
-    .await?;
-
-    // Ring timeout: nobody joined → tear down and tell everyone we're gone.
-    spawn_group_no_answer_timeout(inner.clone(), client, call_instance);
-    Ok(())
+    .await;
+    match started {
+        Ok(installed) => {
+            super::group_start::decide_held_claims(inner, &client, installed.claims).await;
+            // Ring timeout: nobody joined → tear down and tell everyone we're gone.
+            spawn_group_no_answer_timeout(inner.clone(), client, call_instance);
+            Ok(())
+        }
+        Err(error) => {
+            super::group_start::abandon_start(&client, &mut *inner.lock().await, &call_instance);
+            Err(error)
+        }
+    }
 }
 
 /// Accept the pending group ring: announce ourselves to every member (fresh pair
@@ -667,47 +484,53 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         expires_at,
     )?;
     s.persist()?;
-    let timeout_claim_nonce = claim_nonce.clone();
-    let timeout_call_instance = offer.call_instance.clone();
+    let call_instance = offer.call_instance.clone();
     s.group_claiming = Some(PendingGroupClaim {
         offer,
-        claim_nonce,
+        claim_nonce: claim_nonce.clone(),
         answering_device_id,
+        won: None,
+        offers_out: false,
     });
     eng().emit("group_call", serde_json::json!({ "kind": "claiming" }));
-    let inner = inner.clone();
-    eng().spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(
-            expires_at.saturating_sub(now_secs()),
-        ))
-        .await;
-        let mut s = inner.lock().await;
-        if let Some(pending) = s.group_claiming.take_if(|pending| {
-            pending.claim_nonce == timeout_claim_nonce
-                && pending.offer.call_instance == timeout_call_instance
-        }) {
-            let _ = record_call_terminal(
-                &mut s,
-                &pending.offer.call_instance,
-                &pending.offer.ring_id,
-                client_core::callstate::CallTerminalReason::Expired,
-            );
-            log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
-            eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
-        }
-    });
+    super::group_join::spawn_claim_timeout(inner, call_instance, claim_nonce, expires_at);
     Ok(())
 }
 
 /// Complete a coordinator-approved group answer. Only the exact winning device reaches
-/// this path; media capabilities remain in the in-memory pending offer until now.
+/// this path. The call being joined is its won claim in `group_claiming` (see
+/// `group_join`), which keeps collecting other members' offers until `spawn_group_call`
+/// installs the call by taking it; `Err(JOIN_ENDED)` when something else ended it first.
 pub(crate) async fn finish_group_call_accept(
     inner: &Arc<Mutex<Session>>,
     client: &Arc<Client>,
-    offer: PendingGroupOffer,
+    call_instance: &str,
+    claim_nonce: &str,
 ) -> Result<(), String> {
-    let (me, my_key, others) = {
+    finish_group_call_accept_within(
+        inner,
+        client,
+        call_instance,
+        claim_nonce,
+        super::group_join::JOIN_WARM_UP_GIVEUP,
+    )
+    .await
+}
+
+/// [`finish_group_call_accept`], its warm-up bounded by `warm_up` (tests shorten it).
+pub(crate) async fn finish_group_call_accept_within(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    call_instance: &str,
+    claim_nonce: &str,
+    warm_up: std::time::Duration,
+) -> Result<(), String> {
+    use super::group_join::{won_claim, GroupSetup, JOIN_ENDED};
+    let (me, my_key, others, target) = {
         let s = inner.lock().await;
+        let offer = &won_claim(&s, call_instance, claim_nonce)
+            .ok_or(JOIN_ENDED)?
+            .offer;
         let account = s.account.as_ref().ok_or("locked")?;
         let me = account.account_id().to_string();
         let my_key = account.ratchet_ref().identity_key();
@@ -718,60 +541,118 @@ pub(crate) async fn finish_group_call_accept(
             .filter(|member| member.username != me)
             .cloned()
             .collect();
-        (me, my_key, others)
+        let target = (
+            offer.group_id.clone(),
+            offer.group_name.clone(),
+            offer.ring_id.clone(),
+            offer.ring_handle.clone(),
+            offer.coordinator.clone(),
+            offer.deadline,
+        );
+        (me, my_key, others, target)
     };
+    let (group_id, group_name, ring_id, ring_handle, coordinator, deadline) = target;
     // Announce ourselves to every member: warm their rosters off-lock first, exactly as
-    // the coordinator did when it rang.
-    for member in &others {
-        warm_call_routes(inner, client, &member.username).await;
+    // the coordinator did when it rang — within a bound, because the won claim keeps the
+    // account busy meanwhile, and stopping as soon as the join is ended.
+    let warmed = tokio::time::timeout(warm_up, async {
+        for member in &others {
+            warm_call_routes(inner, client, &member.username).await;
+            if won_claim(&*inner.lock().await, call_instance, claim_nonce).is_none() {
+                return false;
+            }
+        }
+        warm_call_routes(inner, client, &me).await;
+        true
+    })
+    .await;
+    match warmed {
+        Err(_) => return Err("the group call could not be prepared in time".into()),
+        Ok(false) => return Err(JOIN_ENDED.into()),
+        Ok(true) => {}
     }
-    warm_call_routes(inner, client, &me).await;
-    let my_tickets = send_offers_for_group(
+    // Still ours — and from this moment our offers may be out: an end of the join is told
+    // to every member from here (`leave_unjoined`), not to the coordinator alone.
+    {
+        let mut s = inner.lock().await;
+        let Some(claim) = s.group_claiming.as_mut().filter(|claim| {
+            claim.won.is_some()
+                && claim.claim_nonce == claim_nonce
+                && claim.offer.call_instance == call_instance
+        }) else {
+            return Err(JOIN_ENDED.into());
+        };
+        claim.offers_out = true;
+    }
+    let my_tickets = match send_offers_for_group(
         inner,
         client,
-        &offer.group_id,
-        &offer.call_instance,
-        &offer.ring_id,
-        &offer.coordinator,
-        offer.deadline,
+        &group_id,
+        call_instance,
+        &ring_id,
+        &coordinator,
+        deadline,
         &others,
     )
-    .await?;
-    spawn_group_call(
+    .await
+    {
+        Ok(tickets) => tickets,
+        Err(error) => {
+            // Some may have got through before it failed (or timed out).
+            super::group_join::leave_unjoined(
+                client,
+                &mut *inner.lock().await,
+                &group_id,
+                call_instance,
+                &ring_id,
+                &coordinator,
+            );
+            return Err(error);
+        }
+    };
+    let held = match spawn_group_call(
         inner,
         client,
-        offer.group_id.clone(),
-        offer.group_name.clone(),
-        offer.call_instance.clone(),
-        offer.ring_id.clone(),
-        offer.ring_handle.clone(),
-        offer.coordinator.clone(),
-        offer.deadline,
+        group_id.clone(),
+        group_name,
+        call_instance.to_string(),
+        ring_id.clone(),
+        ring_handle,
+        coordinator.clone(),
+        deadline,
         my_key,
         my_tickets,
+        GroupSetup::Join {
+            claim_nonce: claim_nonce.to_string(),
+        },
     )
-    .await?;
-    // Join everyone whose offer arrived while we were ringing. (Spawned: each
-    // establish re-locks the session after this command releases it.)
-    for (peer_key, (username, call_id, key_b64)) in &offer.offers {
-        eng().spawn(establish_group_leg(
-            inner.clone(),
-            client.clone(),
-            offer.call_instance.clone(),
-            peer_key.clone(),
-            username.clone(),
-            Some((call_id.clone(), key_b64.clone())),
-        ));
-    }
+    .await
+    {
+        Ok(installed) => installed.offers,
+        Err(error) => {
+            // Our offers are out and the call is not coming up here, whoever ended it.
+            super::group_join::leave_unjoined(
+                client,
+                &mut *inner.lock().await,
+                &group_id,
+                call_instance,
+                &ring_id,
+                &coordinator,
+            );
+            return Err(error);
+        }
+    };
+    // Join everyone whose offer arrived while we rang, claimed or joined.
+    super::group_join::join_held_offers(inner, client, call_instance, held);
     // Redundant self-terminal survives a reordered or lost coordinator winner.
     ring_terminal_selfsync(
         client,
         &mut *inner.lock().await,
-        &offer.call_instance,
-        &offer.ring_id,
+        call_instance,
+        &ring_id,
         client_core::callstate::CallTerminalReason::AnsweredElsewhere,
     );
     // Bound connecting if everyone left between the ring and our accept.
-    spawn_group_no_answer_timeout(inner.clone(), client.clone(), offer.call_instance.clone());
+    spawn_group_no_answer_timeout(inner.clone(), client.clone(), call_instance.to_string());
     Ok(())
 }

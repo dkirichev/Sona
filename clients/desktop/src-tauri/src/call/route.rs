@@ -313,6 +313,11 @@ impl CallSlot {
     pub(crate) async fn release(self) {
         let mut s = self.inner.lock().await;
         s.call_setup = false;
+        // A group call's start is the start path's to end or install; one left behind would
+        // hold claims for a call nothing will install.
+        if s.group_starting.take().is_some() {
+            crate::diag!("[call] call setup released with a group call start still open");
+        }
         // The claim buffer lives exactly as long as the setup does (E-6). A claim that could
         // not be applied — the start failed, the call ended while the room was coming up —
         // must not survive into the next call, where its ids would match nothing anyway.

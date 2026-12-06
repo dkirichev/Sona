@@ -15,8 +15,13 @@ that document is rewritten on the way through to the one this listens on (same n
 digits, so nothing else about the response changes).
 
 `--conf` names a JSON file re-read four times a second: {"up": bps, "down": bps,
-"delay_ms": n}. A rate of -1 is an outage (everything waits); 0 is unshaped. Edit it
-while a call is running to make the link collapse and recover.
+"delay_ms": n, "drop": bool}. A rate of -1 is an outage (everything waits); 0 is
+unshaped. With "drop": true an outage is a *dead* network instead of a stalled one:
+datagrams in that direction are dropped, not held; TCP connections already open still
+wait (as their retransmissions would carry them once the path is back), and ones opened
+during it go nowhere. Edit it while a call is running
+to make the link collapse and recover — {"up": -1, "down": -1, "drop": true} is a
+network gone silent both ways, {"up": -1, "drop": true} an uplink that died alone.
 
 Standard library only.
 """
@@ -33,6 +38,11 @@ class Link:
         self.delay = args.delay / 1000.0
         self.conf = args.conf
         self.queued = {"up": 0, "down": 0}
+        self.drop = False
+
+    def dead(self, direction):
+        """Datagrams this way go nowhere: an outage on a network that drops, not queues."""
+        return self.drop and self.rate[direction] < 0
 
     async def watch(self):
         seen = None
@@ -50,7 +60,9 @@ class Link:
                 self.rate["up"] = conf.get("up", self.rate["up"])
                 self.rate["down"] = conf.get("down", self.rate["down"])
                 self.delay = conf.get("delay_ms", self.delay * 1000.0) / 1000.0
-                print(f"link: {self.rate} delay {self.delay * 1000:.0f} ms", flush=True)
+                self.drop = bool(conf.get("drop", False))
+                print(f"[{time.time():.3f}] link: {self.rate} delay {self.delay * 1000:.0f} ms"
+                      f"{' drop' if self.drop else ''}", flush=True)
             except (OSError, ValueError):
                 pass
 
@@ -131,6 +143,19 @@ async def tcp_side(reader, writer, pipe, rewrite=None):
 
 def tcp_handler(link, relay, rewrite):
     async def handle(client_reader, client_writer):
+        # A connection opened into a dead network never reaches the far end: its SYN is
+        # lost, and so are the retries. (The kernel here has already completed the
+        # handshake locally, so it is the bytes that go nowhere.) Without this every
+        # attempt made during an outage was replayed to the relay when the link came back
+        # — a burst no real network produces, and one that trips the relay's rate limits.
+        if link.dead("up") or link.dead("down"):
+            try:
+                while await client_reader.read(4096):
+                    pass
+            except (ConnectionError, asyncio.CancelledError):
+                pass
+            client_writer.close()
+            return
         try:
             relay_reader, relay_writer = await asyncio.open_connection(*relay)
         except OSError:
@@ -157,6 +182,8 @@ class Front(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         self.client = addr
+        if self.link.dead("up"):
+            return
         if self.back and self.back.transport:
             self.link.up.push(data, self.back.transport.sendto)
 
@@ -170,6 +197,8 @@ class Back(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, _addr):
         front = self.front
+        if self.link.dead("down"):
+            return
         if front.client:
             self.link.down.push(data, lambda d: front.transport.sendto(d, front.client))
 

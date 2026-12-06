@@ -672,10 +672,12 @@ fn wipe_local_account(s: &mut Session) {
     s.resuming = None;
     s.call_bindings.clear();
     if let Some(gc) = s.group_call.take() {
+        crate::call::group_end::log_group_end(&gc, "the account was wiped from this device");
         let _ = gc.stop.send(true);
     }
     s.group_incoming = None;
     s.group_claiming = None;
+    s.group_starting = None;
     s.pending_link = None;
     s.last_presence_ok = None;
 }

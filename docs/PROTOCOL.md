@@ -368,8 +368,38 @@ lands within a 2 s grace) is a network drop: the pair's owner (lexicographically
 identity key) mints a **fresh** room + key — a call key is never reused — and sends the
 offer with `resume_of` naming the dropped call. The peer's in-call device resumes
 silently; every other recipient ignores it (a reconnect never rings and is never
-declined, so it leaks nothing). Both sides give the resume 15 s, then end the call
-visibly.
+declined, so it leaks nothing).
+
+*When a drop is noticed.* A dead path is often silent — a network that drops everything,
+a relay that is gone — so each end watches for it: a session that has heard the peer's
+voice and then hears nothing at all for 8 s ends (voice goes out every 20 ms whether the
+user is talking, silent or muted, so a quiet call never goes that quiet); a QUIC leg asks
+for a 10 s idle timeout (QUIC takes the smaller of the two ends', so the relay also lets
+go of a dead member that soon and sends its peer `peer_left`); a WebSocket leg pings the
+relay after 2 s with nothing received and gives up after 10 s with nothing at all; and a
+QUIC leg whose packets have gone 8 s without being acknowledged has a dead uplink, even
+while it still hears the peer. Both ends of a call notice within about a second of each
+other — except when only the *downlink* of one end's QUIC path dies: that end notices at
+8 s, but its leave cannot get out (quinn holds a close behind a congestion window no
+acknowledgement will reopen), so the far end notices by its own silence, 8 s after the
+last of the other's voice reached it — 13–15 s measured.
+
+*The resume window* is 120 s from that moment, on both ends, when both advertise the
+`resume2` capability in their offer/answer caps (0.1.69 and later); with a peer that does
+not, 40 s, which covers the last moment such a peer can still take or send a resume (it
+notices a drop up to 30 s late on QUIC and then waits 15 s). Inside the window nothing is
+final: the owner posts its offer until one is through (1, 2, then every 3 s) and then
+posts a fresh copy — same room, key and `offer_id`, new times — every 10 s while the peer
+has not joined, since an offer is good for a minute and the peer may be on a network that
+is still down; a resume whose room could not be joined, or whose session ended before
+the peer's voice was heard, goes back to waiting. The owner then offers a *fresh* room (a
+room that was joined is never offered again: a session in it may have sealed frames under
+its key), and an end waiting in an older resume room of the same drop moves to the newer
+offer. While a resume is pending each end's delivery socket
+proves itself every few seconds and reconnects every 2 s at most, because that is where
+the offer arrives. When the window closes, both ends end the call ("connection lost") and
+each sends the other a `transport_error` terminal naming the dropped call's offer — the
+one both know — which settles it at once if the network is back by then.
 
 A resume brings back the call as the user left it, not only its sound: the resumed media
 session starts with the user's own switches — mute, camera, screen share, share audio
@@ -380,8 +410,13 @@ narrowly than a ring. It is acted on only when all of these hold:
 
 * it arrived inside the ratchet, from a sender whose device route checks out against
   the KT-verified roster, like any offer;
-* this device holds a dropped call whose room is the one `resume_of` names, under the
-  same `call_instance_id`;
+* this device holds a dropped call under the same `call_instance_id`, and `resume_of`
+  names one of the rooms that call has been in (after a resumed session that broke with
+  voice reaching one end only, the two ends resume different drops of the same call and
+  each names its own);
+* the room offered is not one this device has ever run a session in: a session derives
+  the room's keys afresh and starts its frame counters at zero, so a call key is used
+  once per device, whatever copies of an offer arrive;
 * the sender is the exact device that was in that call — not merely a device of the
   same account (only the in-call device ever sends one; the pair's owner is decided
   between the two device keys);
@@ -393,6 +428,17 @@ session is up, the call is still the device's one call: a hang-up (the button, o
 system's — a headset, a watch, a car), a hold by another call, or the vault locking at
 any moment applies to it, and a resume that was hung up while it joined is never
 brought up.
+
+Ending the call here while it is being resumed — often while one of the networks is
+still down — stops the owner's offers at once; one already on its way may still land, and
+a terminal for the call is final whichever of the two arrives first (an offer after it
+finds no dropped call to resume, and the registry holds the call ended). The terminal is
+posted until the relay has it: an attempt is bounded at 8 s, a fresh one goes every 3 s
+while none has answered, and one at once when the network is back; and since a terminal
+lives a minute and the peer's window two, it is sealed afresh every 45 s while the last
+has not got out, until the window closes. Only a relay's *answer* counts toward a call
+control's attempts (a refusal backs off, 1→16 s, and gives up after six); not getting
+through is bounded by the control's own expiry.
 
 Media: each side opens `GET /v1/call/{call_id}` (WebSocket, **no authentication** — the
 random id is the capability, so the relay cannot link the room to identities). The room
@@ -437,6 +483,17 @@ buffer**, 60 ms deep on a clean link and up to 200 ms on one that keeps running 
 fill genuine gaps with libopus' concealment rather than silence. Neither depth is
 observable on the wire: the cadence, the frame size and the padding are the same whatever
 the buffer is doing.
+
+A deadline only keeps time if something is there to notice it fall due. The desktop and
+Android engines run every call task on one tokio runtime of four workers, and tokio fires
+timers (and reads sockets) only from a worker that has parked with nothing to do: a task
+whose poll holds its worker for milliseconds holds every timer on the runtime with it,
+idle workers or not, and a task it wakes waits behind it in that worker's own slot. So
+**no codec work runs on the runtime's workers**: encoders are opened and run on one
+thread per call, decoders and the hand-off of decoded frames to the shell on another,
+and the tasks that own them await the result (`media::offload`). Measured with a
+1280×720 share at thirty frames a second: the tick more than 5 ms late on 19–23 % of
+ticks with the encode in the task, on none with it on its own thread.
 
 ## Locked call delivery (the call-control layer)
 
@@ -513,6 +570,23 @@ lexicographically smaller identity key wins; both sides compute this locally, th
 ticket is ignored and its lonely room is reaped by the relay GC (§ voice calls). So every
 pair converges on exactly one two-member room with zero extra round trips.
 
+An accepter's join takes seconds (rosters warmed, its offers posted, audio started), and
+other members commonly answer the same ring within that time and offer *it* their legs.
+Its won claim therefore stays the account's call until the call is up: every offer for the
+call that arrives meanwhile is collected with the tickets received while ringing — never
+taken as a new ring — and joined (or ignored, by the glare rule) once the call is up; the
+account stays busy to any other call; and a hang-up, a decline/leave from that member, the
+coordinator's terminal, or locking the vault in that window ends the join there, the
+device then telling every member it is not coming if its offers had already gone out.
+(Clients through v0.1.68 left the device with no call state in that window: the offer rang
+it again, its ticket was lost with that ring, and the ring's expiry later wrote a terminal
+onto the live call.) The starter is in the same position until its own call is up: an
+answer claim that beats it is held and decided once it is, and a start that does not come up
+ends the call for everyone it rang with the coordinator's terminal. A member is named by the
+account its leg's device belongs to — a
+contact's key or a device of their verified roster — so one who answered on a linked
+device is that member, not an unknown key.
+
 Security is the 1:1 call's, inherited per pair: per-direction HKDF keys, AEAD-bound
 per-leg replay windows, constant-size CBR frames. There is **no shared
 group key** — a member removed from (or declining) a call simply never receives new pair
@@ -527,8 +601,17 @@ every joined room id per call and refuse to re-derive a consumed key (re-derivin
 restart the seal counter — nonce reuse — and a malicious relay could trigger it by
 replaying an old offer). A leg that dies *without* a `GroupCallTerminalV2` is a network
 drop, not a leave: after a short grace period (2 s, so a genuine leave's terminal can
-land) the pair's **owner** mints a fresh ticket, re-offers, and both sides converge on
-the new room — at most 3 automatic re-offers per member, reset when a leg connects.
+land) the pair's **owner** offers a fresh room (`resume`-flagged `GroupCallOfferV2`) and
+waits in it, posting it again — freshly stamped — until the pair is heard: an offer that
+does not reach the relay is retried within seconds (and at once when the network is back),
+one that does every 10 s. The other side waits for that room; when none has brought the
+pair back after 10 s it sends the owner its own `resume`-flagged offer, which the owner
+takes as presence. Each side stops after 3 offers that reached the relay without the pair
+coming back — reset when the leg connects, and the owner's also when the member asks (so
+the member's asks bound both); offers that never got out are not counted, so a member
+offline for any length of time comes back while the call lasts. The non-owner takes the
+owner's newest room by the owner's stamp (`created_at`): at once while the peer was never
+heard on its current room, otherwise when that leg ends; never an older one.
 Deliberate leavers are never re-offered; a leaver's own fresh offer marks a rejoin.
 
 ## Video calls & screen share (media v2)
@@ -824,7 +907,8 @@ waits for that in the same task as voice has re-created head-of-line blocking ab
 transport that was chosen to avoid it. Both ends had exactly that bug, and the symptom was
 not "video is slow" but "the whole call breaks up while someone shares": voice stopped
 being captured, sent, forwarded and decoded for as long as one video frame took to arrive.
-Two rules follow, and both are load-bearing:
+Two rules follow, and both are load-bearing (a third, that no codec work holds a runtime
+worker, is under "Clocking" above):
 
 * **Never await a reliable send or read on the voice path.** Outbound video belongs to its
   own task; a relay must read datagrams in a task that no stream read can park.

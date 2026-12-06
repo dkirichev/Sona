@@ -89,6 +89,10 @@ struct LegState {
     /// The peer's socket is in the room (stream only then — same rule as 1:1).
     peer_here: bool,
     connected_reported: bool,
+    /// When this leg's last voice frame opened. A leg that has been heard and then hears
+    /// nothing for [`crate::media::PEER_SILENCE_DROP`] is dead, as in a 1:1 call: muted
+    /// members still send encoded silence on every leg.
+    heard_at: Option<tokio::time::Instant>,
 }
 
 /// Drive one leg's socket: forward sealed frames out, room events in. Owns the
@@ -193,6 +197,20 @@ pub async fn run_group_call(
 
             leg = legs_rx.recv(), if legs_open => match leg {
                 Some(leg) => {
+                    // A newer room for a peer this engine already has a leg to: the pair is
+                    // moving (the shell moves a pair only while its peer has never been
+                    // heard on the current room — `group_legs`, `group_recover`). The old
+                    // leg goes, its socket with it, and no `PeerLeft`: the pair is not
+                    // gone, it moved. A leg the peer has been heard on stays, and the
+                    // newcomer is dropped: the pair works where it is.
+                    if let Some((&old, current)) =
+                        legs.iter().find(|(_, l)| l.peer_key == leg.peer_key)
+                    {
+                        if current.heard_at.is_some() {
+                            continue;
+                        }
+                        legs.remove(&old);
+                    }
                     let keys = CallKeys::derive(&leg.key_b64, leg.caller)?;
                     let decoder = codec::Decoder::mono(SAMPLE_RATE).map_err(ClientError::Crypto)?;
                     let (out_tx, out_rx) = unbounded_channel();
@@ -208,6 +226,7 @@ pub async fn run_group_call(
                         playing: false,
                         peer_here: false,
                         connected_reported: false,
+                        heard_at: None,
                     });
                 }
                 None => legs_open = false, // shell dropped the sender; call runs on
@@ -222,6 +241,7 @@ pub async fn run_group_call(
                         // Bad frames are dropped, never fatal: the relay is untrusted
                         // and must not be able to kill a call by injecting garbage.
                         if let Ok(opus_bytes) = leg.keys.open_frame(&wire) {
+                            leg.heard_at = Some(tokio::time::Instant::now());
                             if leg.decoder.decode(&opus_bytes, &mut decode_buf).is_ok() {
                                 if !leg.connected_reported {
                                     leg.connected_reported = true;
@@ -244,6 +264,22 @@ pub async fn run_group_call(
             }
 
             slot = pacer.tick() => {
+                // ── Legs whose path died silently: gone, as if the relay had said so (the
+                //    shell's owner re-offers a fresh room for a leg that drops). Dropping one
+                //    closes its socket. ──
+                let silent: Vec<u64> = legs
+                    .iter()
+                    .filter(|(_, l)| {
+                        l.heard_at
+                            .is_some_and(|at| at.elapsed() >= crate::media::PEER_SILENCE_DROP)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in silent {
+                    if let Some(leg) = legs.remove(&id) {
+                        let _ = events.send(GroupCallEvent::PeerLeft { peer_key: leg.peer_key });
+                    }
+                }
                 // ── Capture → encode once → seal per live leg. ──
                 if legs.values().any(|l| l.peer_here) {
                     // Queued from before the gap the resync just closed (the wait for the
