@@ -7,14 +7,37 @@
 //! server says a stream appeared, rather than capturing the streams that existed when
 //! the box was ticked: a player opens a new stream for every track, and a share that
 //! went quiet at the end of each song would be useless.
+//!
+//! ## System audio
+//!
+//! "Share system audio" is every application stream on the sink the call plays into,
+//! each captured on its own, ours left out ([`everything_but_us`]). The call's own
+//! playout — the far end's voice, and their shared audio when they share too — is not
+//! in what is captured, so there is no echo to cancel and nothing to estimate.
+//!
+//! It used to be the monitor of that sink with the echo canceller behind it, which is
+//! an estimation problem: measured on a private PipeWire with production code
+//! (`media_shell::twoway_test`), against a loud music programme the canceller took
+//! single digits of dB out of the far end's voice, so they heard themselves in the
+//! share. That route is now the fallback only — taken when this one is not usable
+//! (`routing`): the call's own playout cannot be found to be left out, the server
+//! refuses every capture or stops answering, the captures it accepts deliver nothing
+//! at all ([`Deafness`]), or more applications play on the call's sink than a share may
+//! hold captures for without crowding the server ([`MOST_TAPS`], [`SERVER_ROOM`]).
+//! `SONA_SHARE_AUDIO=endpoint` forces it.
+//!
+//! The call's sink and no other: that is what the monitor carried, and it keeps out a
+//! stream that re-plays the call's sink elsewhere — a loopback, a combined sink's legs,
+//! an effects host or filter chain whose output plays into the hardware sink — every one
+//! of which carries our own playout, invisibly to this protocol.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::mix::Mixer;
-use super::pulse::{self, Snapshot, Stream, Survey, Tap, Watch};
-use super::{Candidate, Outcome, Want};
+use super::pulse::{self, Snapshot, Spare, Stream, Survey, Tap, Watch};
+use super::{Candidate, Everything, Forced, Outcome, Want};
 
 pub(super) fn unsupported() -> Option<String> {
     (!pulse::reachable()).then(|| {
@@ -23,40 +46,46 @@ pub(super) fn unsupported() -> Option<String> {
     })
 }
 
-/// "Everything except this process" here is every application stream on the sink the
-/// call plays into, captured one by one with ours left out — and it is used only while
-/// the far end's own shared audio is playing on this machine.
-///
-/// Otherwise system audio stays the monitor of that sink with the echo canceller
-/// behind it, which is field-proven on this platform and is what a one-way share still
-/// gets. With both ends sharing, what this machine plays is no longer only a voice but
-/// the other share's music or game, continuously, and that is where the canceller is
-/// weakest. Measured on a private PipeWire with a music programme being shared
-/// (`media_shell::twoway_test`): it took 6 dB out of the far end's share where 30 had
-/// been assumed, and with music on both sides and nobody talking it held the right delay
-/// less than half the time. Taken this way, nothing of theirs is in the capture to begin
-/// with.
-pub(super) fn exclude_self() -> bool {
-    super::peer_share_playing() && pulse::reachable()
+/// Is there a sound server to take applications from? Its socket, looked for at most
+/// once a second: [`super::route`] asks on every frame of a share, and the answer is a
+/// file on disk, not a question to the server.
+fn server_present() -> bool {
+    static SEEN: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut seen = match SEEN.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match *seen {
+        Some((at, present)) if at.elapsed() < Duration::from_secs(1) => present,
+        _ => {
+            let present = pulse::reachable();
+            *seen = Some((Instant::now(), present));
+            present
+        }
+    }
 }
 
-/// How system audio is taken as "everything except us" here, when it is: always the
-/// backend's own construction, whenever [`exclude_self`] says so.
-pub(super) fn everything(
-    _exclude_usable: bool,
-    _forced: Option<super::Forced>,
-) -> Option<super::Everything> {
-    exclude_self().then_some(super::Everything::Exclude)
+/// How system audio is taken, given whether there is a server: every other application,
+/// one by one, whenever there is one. `SONA_SHARE_AUDIO=endpoint` never reaches here (see
+/// [`super::structural_system`]); `byapp` is this anyway, and so is `exclude` — there is
+/// no single capture of "everything but one client" in this protocol to force instead.
+fn system_route(server: bool, _forced: Option<Forced>) -> Option<Everything> {
+    server.then_some(Everything::ByApp)
 }
 
-/// Nothing on this platform comes between the two.
-pub(super) fn why_not_exclude(_forced: Option<super::Forced>) -> Option<String> {
+pub(super) fn everything(_exclude_usable: bool, forced: Option<Forced>) -> Option<Everything> {
+    system_route(server_present(), forced)
+}
+
+/// There is no single capture here for app by app to stand in for.
+pub(super) fn why_not_exclude(_forced: Option<Forced>) -> Option<String> {
     None
 }
 
-/// The output device is this platform's ordinary way while only one end shares.
+/// Why the output device, when nothing failed to put it there.
 pub(super) fn why_endpoint() -> Option<String> {
-    None
+    (!server_present())
+        .then(|| "no PulseAudio or PipeWire server to take applications from".to_string())
 }
 
 /// The id of the application a stream belongs to: its process and its name.
@@ -115,6 +144,16 @@ fn ours(s: &Stream) -> bool {
     (!s.binary.is_empty() && Some(&s.binary) == exe.as_ref()) || s.app.eq_ignore_ascii_case("sona")
 }
 
+/// The call's own playout: a stream this very process plays.
+fn the_calls_playout(s: &Stream) -> bool {
+    #[cfg(test)]
+    if pulse::inject::HIDE_PLAYOUT.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let me = std::process::id();
+    s.pid == Some(me) || pulse::cpal_pid(&s.app) == Some(me)
+}
+
 /// Every application stream on the sink the call plays into, ours left out — or why that
 /// cannot be worked out.
 ///
@@ -125,11 +164,10 @@ fn ours(s: &Stream) -> bool {
 /// have carried; it also keeps out a stream that re-plays the sink elsewhere (an
 /// effects host's output, a combined sink's legs), which would carry our playout too.
 fn everything_but_us(snap: &Snapshot) -> Result<Vec<&Stream>, String> {
-    let me = std::process::id();
     let sinks: Vec<u32> = snap
         .streams
         .iter()
-        .filter(|s| s.pid == Some(me) || pulse::cpal_pid(&s.app) == Some(me))
+        .filter(|s| the_calls_playout(s))
         .map(|s| s.sink)
         .collect();
     if sinks.is_empty() {
@@ -195,11 +233,70 @@ fn judge<'a>(
     }
 }
 
-/// Is the call's own playout on the sound server, where it can be left out? `None`:
-/// the server did not answer. For the look-again while system audio waits on it.
+/// Consecutive one-second checks, with a captured application running and nothing at
+/// all delivered, before "everything but us" is declared not to be working.
+const DEAF_CHECKS: u32 = 4;
+
+/// Is "everything but us" capturing nothing at all — demonstrably, not merely because
+/// nothing is playing?
+///
+/// A server can accept a capture, attach it where it was asked, pass every check in
+/// [`Tap::open`] and then never link it to anything: the stream exists and no audio
+/// ever flows. From here that looks exactly like a quiet share, and it would stay one
+/// for the whole call while the output device would have carried the sound. So: if not
+/// one packet has arrived from any capture while an application being captured was
+/// running (not paused) for [`DEAF_CHECKS`] checks in a row, the route is given up for
+/// the session and the output device with its canceller takes over.
+///
+/// Packets, not loud ones. A working capture of a running stream delivers packets
+/// whatever the application plays — silence included — so an application that is
+/// playing silence never counts against a working route, and once any packet has come
+/// the route is proven and silence alone never demotes it.
+#[derive(Debug, Default)]
+pub(super) struct Deafness {
+    proven: bool,
+    quiet: u32,
+    last: Option<Instant>,
+}
+
+impl Deafness {
+    /// One look; acts at most once a second. `delivered`: some capture has handed over
+    /// audio; `running`: an application being captured is playing. True: give up.
+    pub(super) fn deaf(&mut self, delivered: bool, running: bool, now: Instant) -> bool {
+        self.proven |= delivered;
+        if self.proven {
+            return false;
+        }
+        let last = *self.last.get_or_insert(now);
+        if now.duration_since(last) < Duration::from_secs(1) {
+            return false;
+        }
+        self.last = Some(now);
+        self.quiet = if running { self.quiet + 1 } else { 0 };
+        self.quiet >= DEAF_CHECKS
+    }
+}
+
+/// Can "everything but us" be taken again — is the call's own playout on the sound
+/// server, where it can be left out, and do the applications on its sink fit in what the
+/// server has room for? `None`: the server did not answer. For the look-again while
+/// system audio waits on the output device.
 pub(super) fn playout_visible() -> Option<bool> {
     let snap = Survey::open()?.snapshot()?;
-    Some(everything_but_us(&snap).is_ok())
+    Some(everything_but_us(&snap).is_ok_and(|wanted| fits(wanted.len(), snap.slots_taken)))
+}
+
+/// More captures a share may open, holding `open` with `slots_taken` of the server's
+/// client slots in use (ours included).
+fn budget(open: usize, slots_taken: usize) -> usize {
+    MOST_TAPS
+        .saturating_sub(open)
+        .min(SERVER_ROOM.saturating_sub(slots_taken))
+}
+
+/// Would `wanted` captures fit, starting from none, with `slots_taken` slots in use?
+fn fits(wanted: usize, slots_taken: usize) -> bool {
+    wanted <= budget(0, slots_taken)
 }
 
 fn name_of(s: &Stream) -> String {
@@ -266,14 +363,114 @@ pub(super) fn candidates() -> Result<Vec<Candidate>, String> {
 const GONE_AFTER: Duration = Duration::from_secs(3);
 /// Attempts at capturing one stream before saying it cannot be done.
 const STRIKES: u8 = 3;
+/// A stream that struck out is tried again after this long — the refusal may have been
+/// passing — and after twice as long each time it fails again, up to [`RETRY_MOST`].
+/// One failed attempt costs a connection and a few milliseconds.
+const RETRY_FIRST: Duration = Duration::from_secs(10);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+
+/// Failed attempts at capturing each stream, and when a stream that struck out may be
+/// tried again.
+#[derive(Debug, Default)]
+pub(super) struct Strikes {
+    by_stream: HashMap<u32, Strike>,
+    /// Taking "everything" as of the last pass. Strikes are a judgement made under one
+    /// way of sharing: a stream that struck out under system audio and is then ticked
+    /// starts afresh, and is greyed out with its reason if it fails again.
+    everything: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Strike {
+    count: u8,
+    /// Struck out at, and how long to wait from there before trying again.
+    out: Option<(Instant, Duration)>,
+}
+
+/// What a failed attempt did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failed {
+    /// Counted; there are attempts left.
+    Counted,
+    /// Out of attempts. `first`: for the first time (say so); a retry that failed again
+    /// is quiet.
+    StruckOut { first: bool },
+}
+
+impl Strikes {
+    /// This pass takes everything (or the ticked applications): a change starts afresh.
+    pub(super) fn mode(&mut self, everything: bool) {
+        if self.everything.replace(everything) != Some(everything) {
+            self.by_stream.clear();
+        }
+    }
+
+    /// May stream `index` be tried now?
+    pub(super) fn may_try(&self, index: u32, now: Instant) -> bool {
+        match self.by_stream.get(&index) {
+            None => true,
+            Some(s) if s.count < STRIKES => true,
+            Some(s) => s
+                .out
+                .is_some_and(|(at, wait)| now.duration_since(at) >= wait),
+        }
+    }
+
+    /// Out of attempts, retry due or not: left out of the share for now.
+    pub(super) fn is_out(&self, index: u32) -> bool {
+        self.by_stream
+            .get(&index)
+            .is_some_and(|s| s.count >= STRIKES)
+    }
+
+    pub(super) fn failed(&mut self, index: u32, now: Instant) -> Failed {
+        let s = self.by_stream.entry(index).or_insert(Strike {
+            count: 0,
+            out: None,
+        });
+        s.count = (s.count + 1).min(STRIKES);
+        if s.count < STRIKES {
+            return Failed::Counted;
+        }
+        let (wait, first) = match s.out {
+            Some((_, wait)) => ((wait * 2).min(RETRY_MOST), false),
+            None => (RETRY_FIRST, true),
+        };
+        s.out = Some((now, wait));
+        Failed::StruckOut { first }
+    }
+
+    /// Captured: whatever it failed before is forgotten.
+    pub(super) fn succeeded(&mut self, index: u32) {
+        self.by_stream.remove(&index);
+    }
+
+    /// Only streams that still exist (stream indices are not reused).
+    pub(super) fn keep(&mut self, exists: impl Fn(u32) -> bool) {
+        self.by_stream.retain(|index, _| exists(*index));
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Strikes::default();
+    }
+}
+/// Captures a share holds at most, one connection to the sound server each.
+const MOST_TAPS: usize = 24;
+/// Clients the sound server may have before a share opens no more captures. Both
+/// PipeWire's pulse server and PulseAudio refuse the 65th client (`max-clients`) — every
+/// program's, not only ours — and a share of thirty streams beside thirty players was
+/// measured running into exactly that; sixteen are left for everybody else.
+const SERVER_ROOM: usize = 48;
 
 pub(super) struct Captures {
     mixer: Arc<Mixer>,
     survey: Option<Survey>,
     watch: Option<Watch>,
+    /// A connection ready for the next capture (see [`Spare`]).
+    spare: Option<Spare>,
     /// Running captures by stream index, with the application each belongs to.
     taps: HashMap<u32, (String, Tap)>,
-    strikes: HashMap<u32, u8>,
+    strikes: Strikes,
     /// When each ticked application was first found missing.
     missing: HashMap<String, Instant>,
     /// Capturing everything but us, as of the last pass (for saying so once).
@@ -286,6 +483,10 @@ pub(super) struct Captures {
     head: (u64, Instant),
     /// Under "everything", since when the sound server has not answered.
     unanswered: Option<Instant>,
+    /// Under "everything": has any capture delivered anything yet (see [`Deafness`]).
+    deafness: Deafness,
+    /// Ticked applications have more streams than the server has room for (said once).
+    crowded: bool,
 }
 
 impl Captures {
@@ -294,14 +495,17 @@ impl Captures {
             mixer,
             survey: None,
             watch: None,
+            spare: None,
             taps: HashMap::new(),
-            strikes: HashMap::new(),
+            strikes: Strikes::default(),
             missing: HashMap::new(),
             everything: false,
             absent: None,
             holding: false,
             head: (crate::aec::reference().wpos(), Instant::now()),
             unanswered: None,
+            deafness: Deafness::default(),
+            crowded: false,
         }
     }
 
@@ -323,10 +527,12 @@ impl Captures {
             self.missing.clear();
             self.watch = None;
             self.survey = None;
+            self.spare = None;
             self.everything = false;
             self.absent = None;
             self.holding = false;
             self.unanswered = None;
+            self.deafness = Deafness::default();
             return out;
         }
         // What is no longer ticked stops now, before anything that can fail: an untick
@@ -343,6 +549,7 @@ impl Captures {
             // "everything" a server that stays silent is a share that stays silent, which
             // the output device might not be: after the grace, try that instead.
             self.survey = None;
+            self.spare = None;
             if want.everything_else {
                 let since = *self.unanswered.get_or_insert_with(Instant::now);
                 if since.elapsed() >= GRACE {
@@ -399,36 +606,82 @@ impl Captures {
         };
         let entering = want.everything_else && !self.everything;
         self.everything = want.everything_else;
+        self.strikes.mode(want.everything_else);
+        let now = Instant::now();
         if entering {
             crate::diag!(
-                "[media] share-audio: the far end is sharing audio too — capturing every other application on the call's sink one by one ({} now), so nothing of theirs is in what is sent back",
+                "[media] share-audio: system audio is every other application on the call's sink, captured one by one ({} now) — the call's own playout is not in it, so there is no echo to cancel",
                 wanted.len()
             );
         }
 
         // A capture stays only while its stream is still there, still wanted, still the
         // application it was started for, and its thread is alive. The third one is not
-        // paranoia: it is the check that a capture is of what it was started for.
+        // paranoia: it is the check that a capture is of what it was started for. One
+        // that ended without ever delivering anything counts as a refusal of its stream:
+        // a server that kills every capture it accepts must not be asked again forever.
+        let (deafness, strikes) = (&mut self.deafness, &mut self.strikes);
         self.taps.retain(|index, (id, tap)| {
+            let delivered = tap.delivered() > 0;
+            deafness.proven |= delivered;
+            if tap.ended() && !delivered {
+                strikes.failed(*index, now);
+            }
             !tap.ended()
                 && wanted
                     .iter()
                     .any(|s| s.index == *index && id_of(s.pid, &s.app) == *id)
         });
         self.strikes
-            .retain(|index, _| snap.streams.iter().any(|s| s.index == *index));
+            .keep(|index| snap.streams.iter().any(|s| s.index == index));
 
+        // The server's client slots are every program's on the machine, and each capture
+        // is a connection of its own (see `Tap`): at most MOST_TAPS of them, and none that
+        // would take the server past SERVER_ROOM clients. Under "everything" a share that
+        // cannot take every application on the call's sink is not taken this way at all —
+        // a share missing applications is a broken share; the output device and its
+        // canceller carry them all — and it is looked at again until it fits.
+        let to_open = wanted
+            .iter()
+            .filter(|s| !self.taps.contains_key(&s.index) && self.strikes.may_try(s.index, now))
+            .count();
+        let mut budget = budget(self.taps.len(), snap.slots_taken);
+        if to_open > budget {
+            if want.everything_else {
+                self.taps.clear();
+                self.spare = None;
+                self.everything = false;
+                out.everything_else_unavailable = Some(format!(
+                    "{} application streams are on the call's sink, more than can be captured one by one without crowding the sound server ({} of the server's client slots taken)",
+                    wanted.len(),
+                    snap.slots_taken
+                ));
+                return out;
+            }
+            if !std::mem::replace(&mut self.crowded, true) {
+                crate::diag!(
+                    "[media] share-audio: {} streams of the ticked applications are left uncaptured — the sound server is too crowded to take more ({} of the server's client slots taken)",
+                    to_open - budget,
+                    snap.slots_taken
+                );
+            }
+        } else {
+            self.crowded = false;
+        }
         let mut refused = None;
         for s in &wanted {
             if self.taps.contains_key(&s.index) {
                 continue;
             }
             let id = id_of(s.pid, &s.app);
-            let strikes = self.strikes.entry(s.index).or_insert(0);
-            if *strikes >= STRIKES {
+            if !self.strikes.may_try(s.index, now) {
                 continue;
             }
-            match Tap::open(s.index, &self.mixer) {
+            if budget == 0 {
+                continue;
+            }
+            budget -= 1;
+            match Tap::open(s.index, &self.mixer, self.spare.take()) {
                 Ok(tap) => {
                     crate::diag!(
                         "[media] share-audio: capturing {} (stream #{})",
@@ -436,38 +689,73 @@ impl Captures {
                         s.index
                     );
                     self.taps.insert(s.index, (id, tap));
+                    self.strikes.succeeded(s.index);
                 }
                 Err(e) => {
-                    *strikes += 1;
                     refused = Some(e.clone());
                     // One stream that will not open is only the application's fault
                     // if nothing else of it is being captured either. Under "everything"
-                    // nobody ticked it, so there is no row to grey out.
-                    if *strikes == STRIKES
-                        && !want.everything_else
-                        && !self.taps.values().any(|(t, _)| *t == id)
-                    {
-                        out.failed.push((id, e));
+                    // nobody ticked it, so there is no row to grey out: it is said once
+                    // in the log, named in the call settings for as long as it is left
+                    // out (`Outcome::left_out`, below), and tried again after a while.
+                    if self.strikes.failed(s.index, now) == (Failed::StruckOut { first: true }) {
+                        if want.everything_else {
+                            crate::diag!(
+                                "[media] share-audio: {} (stream #{}) cannot be captured ({e}) — left out, tried again in {} s",
+                                name_of(s),
+                                s.index,
+                                RETRY_FIRST.as_secs()
+                            );
+                        } else if !self.taps.values().any(|(t, _)| *t == id) {
+                            out.failed.push((id, e));
+                        }
                     }
                 }
             }
         }
 
-        // Every application on the call's sink refused, and nothing is being captured:
-        // under "everything" that is a silent share for as long as the far end shares,
-        // where the output device would have carried the sound.
-        if want.everything_else
-            && !wanted.is_empty()
-            && self.taps.is_empty()
-            && wanted
+        // Ready for the next application to start playing.
+        if self.spare.is_none() && snap.slots_taken < SERVER_ROOM {
+            self.spare = Spare::open();
+        }
+
+        if want.everything_else {
+            // Every application on the call's sink refused, and nothing is being
+            // captured: a silent share for the rest of the session, where the output
+            // device would have carried the sound.
+            if !wanted.is_empty()
+                && self.taps.is_empty()
+                && wanted.iter().all(|s| self.strikes.is_out(s.index))
+            {
+                out.everything_else_failed = Some(format!(
+                    "the sound server refused to capture any of the {} applications on the call's sink ({})",
+                    wanted.len(),
+                    refused.unwrap_or_else(|| "refused earlier".into())
+                ));
+            }
+            // Who is being left out, for the call settings: by name, once each.
+            for s in wanted
                 .iter()
-                .all(|s| self.strikes.get(&s.index).is_some_and(|n| *n >= STRIKES))
-        {
-            out.everything_else_failed = Some(format!(
-                "the sound server refused to capture any of the {} applications on the call's sink ({})",
-                wanted.len(),
-                refused.unwrap_or_else(|| "refused earlier".into())
-            ));
+                .filter(|s| self.strikes.is_out(s.index) && !self.taps.contains_key(&s.index))
+            {
+                let name = name_of(s);
+                if !out.left_out.contains(&name) {
+                    out.left_out.push(name);
+                }
+            }
+            // Or it accepts them and nothing ever comes: just as silent.
+            let delivered = self.taps.values().any(|(_, t)| t.delivered() > 0);
+            let running = self
+                .taps
+                .keys()
+                .any(|i| snap.streams.iter().any(|s| s.index == *i && !s.corked));
+            if self.deafness.deaf(delivered, running, Instant::now()) {
+                self.taps.clear();
+                out.everything_else_failed = Some(
+                    "its captures delivered nothing at all while the applications they capture were playing"
+                        .into(),
+                );
+            }
         }
 
         for id in &want.apps {
@@ -496,226 +784,5 @@ impl Captures {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn stream(index: u32, pid: Option<u32>, app: &str, media: &str) -> Stream {
-        Stream {
-            index,
-            sink: 0,
-            pid,
-            app: app.into(),
-            binary: String::new(),
-            media: media.into(),
-        }
-    }
-
-    #[test]
-    fn one_row_per_application_however_many_streams_it_has_open() {
-        let snap = Snapshot {
-            streams: vec![
-                stream(1, Some(900_001), "Firefox", "Some video"),
-                stream(2, Some(900_001), "Firefox", "AudioStream"),
-                stream(3, Some(900_002), "mpv", "Playback"),
-                stream(4, Some(900_003), "mpv", "film.mkv"),
-            ],
-            clients: Vec::new(),
-        };
-        let rows = rows(&snap);
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert_eq!(rows[0].name, "Firefox");
-        assert_eq!(rows[0].detail, "Some video + 1 more");
-        // Two players are two rows, told apart by what they are playing — and a media
-        // name that says nothing is not shown as if it did.
-        assert_eq!(
-            (rows[1].name.as_str(), rows[1].detail.as_str()),
-            ("mpv", "")
-        );
-        assert_eq!(rows[2].detail, "film.mkv");
-        assert_ne!(rows[1].id, rows[2].id);
-    }
-
-    #[test]
-    fn our_own_audio_is_never_offered() {
-        let me = std::process::id();
-        let snap = Snapshot {
-            streams: vec![
-                stream(1, Some(me), "ALSA plug-in [sona-desktop]", "playback"),
-                stream(2, None, "Sona", "ringtone"),
-                stream(3, Some(900_001), "Sonata", "a different program entirely"),
-            ],
-            clients: Vec::new(),
-        };
-        let rows = rows(&snap);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].name, "Sonata");
-    }
-
-    /// cpal's PulseAudio host: the server reports its own process id for the stream, and
-    /// only the name cpal gave the connection says it is ours.
-    #[test]
-    fn the_calls_playout_through_cpals_pulse_host_is_ours() {
-        let me = std::process::id();
-        let snap = Snapshot {
-            streams: vec![
-                stream(1, Some(1), &format!("cpal-pulseaudio-{me}"), "playback"),
-                stream(2, Some(1), "cpal-pulseaudio-1", "someone else's cpal"),
-            ],
-            clients: Vec::new(),
-        };
-        let rows = rows(&snap);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0].name, "cpal-pulseaudio-1");
-    }
-
-    #[test]
-    fn everything_but_us_needs_our_playout_and_keeps_to_its_sink() {
-        let me = std::process::id();
-        let on = |index, sink, pid, app: &str| Stream {
-            sink,
-            ..stream(index, pid, app, "")
-        };
-        let snap = Snapshot {
-            streams: vec![
-                on(1, 5, Some(me), "PipeWire ALSA [sona]"),
-                on(2, 5, Some(900_001), "Firefox"),
-                on(3, 5, Some(900_002), "mpv"),
-                // Another sink: what the monitor of ours would not have carried either —
-                // an effects host's output, re-playing everything including us.
-                on(4, 6, Some(900_003), "easyeffects"),
-            ],
-            clients: Vec::new(),
-        };
-        let got: Vec<u32> = everything_but_us(&snap)
-            .unwrap()
-            .iter()
-            .map(|s| s.index)
-            .collect();
-        assert_eq!(got, vec![2, 3]);
-        // Through cpal's PulseAudio host: found by name, the id being the server's.
-        let snap = Snapshot {
-            streams: vec![
-                on(1, 7, Some(1), &format!("cpal-pulseaudio-{me}")),
-                on(2, 7, Some(900_001), "Firefox"),
-            ],
-            clients: Vec::new(),
-        };
-        assert_eq!(everything_but_us(&snap).unwrap().len(), 1);
-        // Our playout not there: nothing at all, rather than everything including what
-        // might be us under a name not recognised.
-        let snap = Snapshot {
-            streams: vec![on(2, 5, Some(900_001), "Firefox")],
-            clients: Vec::new(),
-        };
-        assert!(everything_but_us(&snap).is_err());
-    }
-
-    fn on(index: u32, sink: u32, pid: Option<u32>, app: &str) -> Stream {
-        Stream {
-            sink,
-            ..stream(index, pid, app, "")
-        }
-    }
-
-    /// What a verdict captures, by stream index; `None` for "capture nothing new".
-    fn captured(v: &Verdict) -> Option<Vec<u32>> {
-        match v {
-            Verdict::Capture(streams) => Some(streams.iter().map(|s| s.index).collect()),
-            _ => None,
-        }
-    }
-
-    /// Picking another output in the call settings drops the call's playout and reopens
-    /// it — here on another sink, through cpal's PulseAudio host. The gap is waited out
-    /// whatever its length while the call is not playing, and so is a short stretch
-    /// where it plays before its stream is listed; then the *new* sink is the call's.
-    #[test]
-    fn an_output_switch_is_waited_out_and_the_new_sink_followed() {
-        let me = std::process::id();
-        let others = || {
-            vec![
-                on(2, 5, Some(900_001), "Firefox"),
-                on(3, 6, Some(900_002), "mpv"),
-            ]
-        };
-        let snap = |ours: Option<Stream>| Snapshot {
-            streams: ours.into_iter().chain(others()).collect(),
-            clients: Vec::new(),
-        };
-        let (before, gap, after) = (
-            snap(Some(on(1, 5, Some(me), "PipeWire ALSA [sona]"))),
-            snap(None),
-            snap(Some(on(4, 6, Some(1), &format!("cpal-pulseaudio-{me}")))),
-        );
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut absent = None;
-        assert_eq!(
-            captured(&judge(&before, &mut absent, at(0), true)),
-            Some(vec![2])
-        );
-        for k in 1..=40 {
-            let v = judge(&gap, &mut absent, at(k * 250), false);
-            assert!(matches!(v, Verdict::Hold(_)), "pass {k}: {v:?}");
-        }
-        for ms in [10_250, 11_000, 12_500] {
-            let v = judge(&gap, &mut absent, at(ms), true);
-            assert!(matches!(v, Verdict::Hold(_)), "at {ms} ms: {v:?}");
-        }
-        assert_eq!(
-            captured(&judge(&after, &mut absent, at(12_750), true)),
-            Some(vec![3]),
-            "the old sink's streams are not the call's any more"
-        );
-        assert_eq!(absent, None);
-    }
-
-    /// Playing on, through something the server does not show us: set aside after the
-    /// grace, and not a pass before. A pause in the playing starts the count again.
-    #[test]
-    fn a_playout_that_plays_on_unseen_is_set_aside_after_the_grace() {
-        let gap = Snapshot {
-            streams: vec![on(2, 5, Some(900_001), "Firefox")],
-            clients: Vec::new(),
-        };
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut absent = None;
-        assert!(matches!(
-            judge(&gap, &mut absent, at(0), true),
-            Verdict::Hold(_)
-        ));
-        assert!(matches!(
-            judge(&gap, &mut absent, at(2_900), true),
-            Verdict::Hold(_)
-        ));
-        assert!(matches!(
-            judge(&gap, &mut absent, at(3_100), false),
-            Verdict::Hold(_)
-        ));
-        assert!(matches!(
-            judge(&gap, &mut absent, at(3_200), true),
-            Verdict::Hold(_)
-        ));
-        assert!(matches!(
-            judge(&gap, &mut absent, at(6_100), true),
-            Verdict::Hold(_)
-        ));
-        let v = judge(&gap, &mut absent, at(6_300), true);
-        assert!(matches!(v, Verdict::SetAside(_)), "{v:?}");
-    }
-
-    #[test]
-    fn a_child_of_this_process_counts_as_this_process() {
-        // Our own parent is not us; we are.
-        assert!(descends_from_us(std::process::id()));
-        assert!(!descends_from_us(1));
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .spawn()
-            .unwrap();
-        assert!(descends_from_us(child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
+#[path = "linux_tests.rs"]
+mod tests;

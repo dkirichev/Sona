@@ -68,7 +68,10 @@ pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
     GroupRecord, History, StoredMessage,
 };
-pub use subscribe::{Subscription, KEEPALIVE_IDLE_SECS, WATCHDOG_IDLE_SECS};
+pub use subscribe::{
+    SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
+    WATCHDOG_IDLE_SECS,
+};
 pub(crate) use types::KtProofResponse;
 pub use types::*;
 pub(crate) use wire::{

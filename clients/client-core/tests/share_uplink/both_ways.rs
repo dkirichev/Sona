@@ -73,7 +73,20 @@ fn pairs() -> Vec<Pair> {
     ]
     .into_iter()
     .chain(physics())
+    .chain(custom())
     .collect()
+}
+
+/// `BOTH_LINK=<up>,<down>` (bits a second): a pair named "custom" with that link at A and
+/// B straight to the relay — to put a share at a rung of one's choosing.
+fn custom() -> Option<Pair> {
+    let spec = std::env::var("BOTH_LINK").ok()?;
+    let (up, down) = spec.split_once(',')?;
+    Some(Pair {
+        name: "custom",
+        a: Some(link(up.parse().ok()?, down.parse().ok()?)),
+        b: None,
+    })
 }
 
 /// The controls for the two pairs where a share has the other's traffic on its own
@@ -126,11 +139,17 @@ enum Who {
     /// worse in `Both` than here is worse for the other share being on the same links; one
     /// worse here than alone is worse for the machine running both ends of the call.
     Parallel,
+    /// Nobody shares: a voice call, through the same links — what the voice tick is
+    /// without any video on the machine.
+    Nobody,
 }
 
 impl Who {
     fn shares(self) -> [bool; 2] {
-        [self != Who::B, self != Who::A]
+        match self {
+            Who::Nobody => [false, false],
+            _ => [self != Who::B, self != Who::A],
+        }
     }
 
     fn label(self) -> &'static str {
@@ -138,6 +157,7 @@ impl Who {
             Who::A | Who::B => "alone",
             Who::Both => "both",
             Who::Parallel => "2call",
+            Who::Nobody => "none",
         }
     }
 }
@@ -154,7 +174,18 @@ fn scenario(pair: &Pair, via: Via, (content, size): Picture, who: Who, secs: u64
         watcher_shares_at_ms: b.then_some(B_AT),
         machines: true,
         verbose: std::env::var("BOTH_VERBOSE").is_ok(),
+        // `BOTH_UNSTEERED`: both ends with "Adaptive video" off — every share at the
+        // fixed rung nobody steers.
+        sharer_adaptive: unsteered(),
+        watcher_adaptive: unsteered(),
         ..Scenario::new(via, pair.a.clone(), secs)
+    }
+}
+
+fn unsteered() -> Vec<(u64, bool)> {
+    match std::env::var("BOTH_UNSTEERED") {
+        Ok(_) => vec![(0, false)],
+        Err(_) => Vec::new(),
     }
 }
 
@@ -394,8 +425,10 @@ async fn measure(
 /// (`busy`: a moving 1280×720 picture; `still`: a still 1920×1080 menu; both unless set;
 /// `busy1080` by name),
 /// `BOTH_SECS` (45), `BOTH_WHO` (`a`, `b`, `alone`, `both`, `2call` — see [`Who::Parallel`]
-/// — or `control`, the last two; all four unless set),
-/// `BOTH_REPEAT` (1), `BOTH_VERBOSE` for each engine's own account second by second.
+/// — or `control`, the last two; `none`, a voice call; all four unless set),
+/// `BOTH_REPEAT` (1), `BOTH_VERBOSE` for each engine's own account second by second,
+/// `BOTH_LINK=<up>,<down>` for a pair "custom" with that link at A, `BOTH_UNSTEERED` for
+/// "Adaptive video" off at both ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "an instrument: run in release with --ignored --nocapture --test-threads=1"]
 async fn two_way_table() {
@@ -411,6 +444,7 @@ async fn two_way_table() {
         Some("alone") => vec![Who::A, Who::B],
         Some("2call") => vec![Who::Parallel],
         Some("control") => vec![Who::Parallel, Who::Both],
+        Some("none") => vec![Who::Nobody],
         _ => vec![Who::A, Who::B, Who::Parallel, Who::Both],
     };
     let vias: Vec<(Via, &str)> = match env("BOTH_VIA").as_deref() {
@@ -645,4 +679,64 @@ async fn gate_one_small_connection_carries_both_shares() {
     assert!(b.fps >= 9.0, "B: {:.1} frames a second: {b}", b.fps);
     live("A", &a, 600);
     live("B", &b, 600);
+}
+
+/// **The voice tick keeps time while both ends share.** Each end's 20 ms voice tick, read
+/// by when the engine asks its microphone for each frame ([`tick_lateness`]), in a call in
+/// which both share a moving 1280×720 picture at the top rung — every end encoding thirty
+/// frames a second and decoding the other's thirty — held to the same call with nobody
+/// sharing, measured just before it on the same machine: under 1 % of ticks more than 5 ms
+/// late, a 99th percentile no more than a millisecond and a half over the voice call's,
+/// and the cadence never given up. Each end on four workers, as the app's engine is.
+///
+/// Measured: the voice call 0.3–0.7 ms median, p99 0.8–1.1, none over 5 ms; both sharing
+/// with the codec work on the runtime's workers (as through v0.1.68), 19–26 % over 5 ms,
+/// p99 15–32 ms, worst 21–52 — every late tick inside an encode or a decode, and a bare
+/// 20 ms timer on the same runtime as late (`media::offload`); this gate failed there
+/// (22 %). With the codec work on threads of its own, p99 1.0–1.1, none over 5 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a gate for an optimised build on a machine with cores to spare: --release -- --ignored gate_"]
+async fn gate_the_voice_tick_keeps_time_while_both_ends_share() {
+    let open = Pair {
+        name: "open",
+        a: None,
+        b: None,
+    };
+    let busy = (Content::Busy, (1280, 720));
+    let ticks = |outs: &[Outcome; 2], (from, to): (u32, u32)| {
+        [0, 1].map(|e| tick_lateness(&outs[e].ticks, from, to).expect("ticks"))
+    };
+    let quiet = ticks(
+        &run_ends(&scenario(&open, Via::Quic, busy, Who::Nobody, 15)).await,
+        (5_000, 15_000),
+    );
+    let window = (12_000, 30_000);
+    let outs = run_ends(&scenario(&open, Via::Quic, busy, Who::Both, 30)).await;
+    let sharing = ticks(&outs, window);
+    for e in 0..2 {
+        let who = ["A", "B"][e];
+        let s = summary(&outs[e], [A_AT, B_AT][e] as u32, 1280, window);
+        eprintln!(
+            "{who}: voice call {} | both sharing {} | {s}",
+            fmt_tick(Some(quiet[e])),
+            fmt_tick(Some(sharing[e]))
+        );
+        // (A share at the top rung, both ways, or this proves nothing.)
+        assert!(
+            s.made_fps >= 24.0 && s.fps >= 24.0,
+            "{who}: not a share at thirty frames a second: {s}"
+        );
+        let (_, p99, worst, over, restarts) = sharing[e];
+        assert!(
+            over < 0.01,
+            "{who}: {:.1} % of voice ticks more than 5 ms late (p99 {p99:.1}, worst {worst:.0} ms)",
+            over * 100.0
+        );
+        assert!(
+            p99 <= quiet[e].1 + 1.5,
+            "{who}: voice tick p99 {p99:.1} ms against {:.1} with nobody sharing",
+            quiet[e].1
+        );
+        assert_eq!(restarts, 0, "{who}: the voice cadence was given up");
+    }
 }

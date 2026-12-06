@@ -224,7 +224,10 @@ async fn no_call_starts_while_a_resume_joins() {
 }
 
 /// A group call, as Telecom's events see it.
-fn a_group_call(ring_handle: &str, engine: Arc<std::sync::atomic::AtomicBool>) -> GroupCallCtl {
+pub(crate) fn a_group_call(
+    ring_handle: &str,
+    engine: Arc<std::sync::atomic::AtomicBool>,
+) -> GroupCallCtl {
     GroupCallCtl {
         call_instance: client_core::callstate::random_call_id(),
         ring_id: client_core::callstate::random_call_id(),
@@ -250,11 +253,145 @@ fn a_group_call(ring_handle: &str, engine: Arc<std::sync::atomic::AtomicBool>) -
         used_call_ids: Default::default(),
         departed: Default::default(),
         reoffer_attempts: Default::default(),
+        held_reoffers: Default::default(),
+        recovering: Default::default(),
+        leg_rooms: Default::default(),
+        // Nothing comes back by itself in a test that does not ask for it.
+        recover_cadence: crate::call::group_recover::Cadence::STILL,
         answer_arbiters: Default::default(),
         connected: Default::default(),
         connected_at: Default::default(),
         leg_tx: tokio::sync::mpsc::unbounded_channel().0,
         stop: tokio::sync::watch::channel(false).0,
+    }
+}
+
+/// A group call being joined — its claim won, the call not installed yet (`group_join`) —
+/// is the call Telecom's events act on, as an answered 1:1 call joining its room is. A
+/// cellular call's hold silences it from its first frame, and the hold ending does not
+/// unmute a user who muted meanwhile; the system's End ends it there and then. Both used to
+/// find no group state at all in that window: the hold was lost (a live microphone during
+/// the cellular call) and the End ignored (the call came up anyway).
+#[tokio::test]
+async fn telecom_reaches_a_group_call_being_joined() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    eng().start_system_call(&ring, "G", false, true);
+    let mute =
+        crate::call::switches::Mute::new(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let engine = mute.engine_flag();
+    inner.lock().await.group_claiming = Some(a_won_group_claim(&ring, mute));
+    set_muted(&inner, &ring, true).await;
+    assert!(
+        engine.load(Relaxed),
+        "a hold did not reach the call being joined"
+    );
+    set_muted(&inner, &ring, false).await;
+    assert!(!engine.load(Relaxed));
+    // `group_call_set_muted`'s own step while it joins, then a hold that comes and goes.
+    inner
+        .lock()
+        .await
+        .group_claiming
+        .as_ref()
+        .and_then(|claim| claim.won.as_ref())
+        .unwrap()
+        .set_user(true);
+    set_muted(&inner, &ring, true).await;
+    set_muted(&inner, &ring, false).await;
+    assert!(engine.load(Relaxed), "unmuted by the hold ending");
+    disconnected(&inner, &ring).await;
+    assert!(inner.lock().await.group_claiming.is_none(), "End ignored");
+    assert!(!eng().system_calls().contains(&ring));
+    assert!(call_slot_free(&*inner.lock().await));
+}
+
+/// The system's End while this device is still starting a group call (offers out, the
+/// call not installed): it ends the start there — the system call down, the start gone, so
+/// the call is never installed after it. It used to find no group call, and be ignored.
+#[tokio::test]
+async fn telecom_ends_a_group_call_being_started() {
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    eng().start_system_call(&ring, "G", false, false);
+    crate::call::group_start::begin_start(
+        &mut *inner.lock().await,
+        "g",
+        &client_core::callstate::random_call_id(),
+        &client_core::callstate::random_call_id(),
+        &ring,
+        &GroupCoordinator {
+            username: "me".into(),
+            identity_key: "me-key".into(),
+            device_id: "0".into(),
+            reply_to_mailbox: "a".repeat(64),
+        },
+    );
+    disconnected(&inner, &ring).await;
+    assert!(inner.lock().await.group_starting.is_none(), "End ignored");
+    assert!(!eng().system_calls().contains(&ring));
+}
+
+/// A cellular call's hold taken while this device is still starting a group call (on
+/// Android: while the microphone prompt is up) is in force when the call comes up, and its
+/// end does not unmute a user who muted meanwhile — exactly as for a call being joined. It
+/// used to be lost: the start had no mute to hold, and the call came up with a fresh one,
+/// the microphone live during the cellular call.
+#[tokio::test]
+async fn a_hold_while_a_group_call_is_started_reaches_the_call() {
+    use crate::call::group_join::{starting_mute, GroupSetup};
+    let inner: Arc<Mutex<Session>> = Arc::default();
+    let ring = client_core::callstate::random_call_id();
+    let call_instance = client_core::callstate::random_call_id();
+    crate::call::group_start::begin_start(
+        &mut *inner.lock().await,
+        "g",
+        &call_instance,
+        &client_core::callstate::random_call_id(),
+        &ring,
+        &GroupCoordinator {
+            username: "me".into(),
+            identity_key: "me-key".into(),
+            device_id: "0".into(),
+            reply_to_mailbox: "a".repeat(64),
+        },
+    );
+    set_muted(&inner, &ring, true).await;
+    let engine = starting_mute(&*inner.lock().await, &call_instance, &GroupSetup::Start)
+        .unwrap()
+        .engine_flag();
+    assert!(engine.load(Relaxed), "the hold was lost: a live microphone");
+    set_muted(&inner, &ring, false).await;
+    assert!(!engine.load(Relaxed), "stuck muted after the hold");
+}
+
+/// A group claim that won, as the winner branch leaves it while the call is joined.
+fn a_won_group_claim(ring_handle: &str, mute: crate::call::switches::Mute) -> PendingGroupClaim {
+    PendingGroupClaim {
+        offer: PendingGroupOffer {
+            call_instance: client_core::callstate::random_call_id(),
+            ring_id: client_core::callstate::random_call_id(),
+            ring_handle: ring_handle.to_string(),
+            group_id: "g".into(),
+            group_name: "G".into(),
+            rang_by_username: "bob".into(),
+            coordinator: GroupCoordinator {
+                username: "bob".into(),
+                identity_key: "bob-key".into(),
+                device_id: "0".into(),
+                reply_to_mailbox: "b".repeat(64),
+            },
+            deadline: GroupRingDeadline {
+                created_at: 0,
+                ring_expires_at: 0,
+                expires_at: 0,
+            },
+            offers: Default::default(),
+        },
+        claim_nonce: client_core::callstate::random_call_id(),
+        answering_device_id: "0".into(),
+        won: Some(mute),
+        offers_out: false,
     }
 }
 

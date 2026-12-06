@@ -358,6 +358,24 @@ pub(super) fn speech(seed: u32, secs: f32, rms: f32) -> Vec<f32> {
 /// channel names every desktop ships (`/usr/share/sounds/freedesktop/stereo/audio-channel-*.oga`,
 /// decoded and joined) are a real voice, and nothing has to be downloaded.
 pub(super) fn recorded_voice(path: &Path, seed: u32, secs: f32, rms: f32) -> Option<Vec<f32>> {
+    said_over_and_over(path, seed, secs, rms, (0.5, 2.0))
+}
+
+/// Somebody talking almost without a break — a lecture, a video of a person speaking —
+/// as the programme being shared: a recording said over and over with a tenth to a third
+/// of a second between, both channels, at `rms` while talking (`SONA_TWOWAY_MINE=speech`).
+pub(super) fn recorded_programme(path: &Path, secs: f32, rms: f32) -> Option<Vec<[f32; 2]>> {
+    let mono = said_over_and_over(path, 11, secs, rms, (0.1, 0.3))?;
+    Some(mono.into_iter().map(|s| [s, s]).collect())
+}
+
+fn said_over_and_over(
+    path: &Path,
+    seed: u32,
+    secs: f32,
+    rms: f32,
+    (gap_lo, gap_hi): (f32, f32),
+) -> Option<Vec<f32>> {
     let bytes = std::fs::read(path).ok()?;
     let channels = u16::from_le_bytes(bytes.get(22..24)?.try_into().ok()?) as usize;
     let rate = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
@@ -379,7 +397,10 @@ pub(super) fn recorded_voice(path: &Path, seed: u32, secs: f32, rms: f32) -> Opt
     let mut rng = Rng(seed);
     while out.len() < n {
         out.extend_from_slice(&said);
-        out.resize(out.len() + (rng.range(0.5, 2.0) * SR as f32) as usize, 0.0);
+        out.resize(
+            out.len() + (rng.range(gap_lo, gap_hi) * SR as f32) as usize,
+            0.0,
+        );
     }
     out.truncate(n);
     // Level while talking: over the 20 ms stretches that are more than a whisper.

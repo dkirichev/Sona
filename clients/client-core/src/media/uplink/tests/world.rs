@@ -179,6 +179,8 @@ pub(super) struct World {
     pub(super) widths: Vec<(u64, u32)>,
     /// The far end shares too, and the reports come back behind its share (`wayback`).
     pub(super) way_back: Option<super::wayback::WayBack>,
+    /// Video waits in front of the link between these times; the voice passes (`unseen`).
+    pub(super) video_stall: Option<(u64, u64)>,
 }
 
 impl World {
@@ -258,6 +260,7 @@ impl World {
             qp_rng: 0x9e37_79b9,
             widths: Vec::new(),
             way_back: None,
+            video_stall: None,
         }
     }
 
@@ -585,12 +588,17 @@ impl World {
         if bps == 0 {
             self.bucket = 0.0;
         }
-        while let Some((packet, bytes)) = self.wire.front().copied() {
+        let stalled = self
+            .video_stall
+            .is_some_and(|(a, b)| (a..b).contains(&self.ms));
+        let next = |p: &(Packet, usize)| !stalled || !matches!(p.0, Packet::Cell { .. });
+        while let Some(i) = self.wire.iter().position(next) {
+            let (packet, bytes) = self.wire[i];
             if self.bucket < bytes as f64 {
                 break;
             }
             self.bucket -= bytes as f64;
-            self.wire.pop_front();
+            self.wire.remove(i);
             let wandering = self
                 .jitter_span
                 .is_none_or(|(from, to)| (from..to).contains(&self.ms));

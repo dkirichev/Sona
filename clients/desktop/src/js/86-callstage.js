@@ -48,8 +48,9 @@ const stageFocus = { pick: null, key: null };
 // the user had picked or expanded, and on resume the default order would apply and
 // fullscreen would be gone. So the choice is remembered across the drop and given back
 // when that same stream returns. Forgotten on hang-up, when the user chooses something
-// else meanwhile, or when the stream has not come back within the window.
-const RESUME_MS = 30000;
+// else meanwhile, or when the stream has not come back within the window: the backend's
+// resume window (two minutes from the drop) and a little more for the stream to restart.
+const RESUME_MS = 130000;
 let stageResume = null; // { pick, full, at } while a reconnect is pending
 let stageLost = null; // the last pick a stream's end took away: { pick, full, at }
 

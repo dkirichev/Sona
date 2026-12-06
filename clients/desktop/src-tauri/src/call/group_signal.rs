@@ -53,6 +53,25 @@ pub(super) async fn handle_group_answer_signal(
                         && call.coordinator.device_id == s.history.self_device_id()
                 })
             else {
+                // The call this claim answers may be one we are still starting: its offers
+                // are out, its arbiters not yet. Held for it, to be handled from the top
+                // once it is up (`group_start`).
+                let held = super::group_start::hold_early_claim(
+                    &mut s,
+                    InboundEvent::GroupCallAnswerClaimedV2 {
+                        sender_identity_key,
+                        group_id,
+                        call_instance_id,
+                        ring_id,
+                        claim_nonce,
+                        answering_device_id,
+                        reply_to_mailbox,
+                        expires_at,
+                    },
+                );
+                if held {
+                    crate::diag!("[call] group answer claim held: our call is still starting");
+                }
                 return;
             };
             if !ring_matches
@@ -128,6 +147,9 @@ pub(super) async fn handle_group_answer_signal(
             let origin = s
                 .group_claiming
                 .as_ref()
+                // A claim that already won is a call being joined: a repeated winner (they
+                // are delivered at least once) changes nothing.
+                .filter(|pending| pending.won.is_none())
                 .map(|pending| &pending.offer)
                 .or(s.group_incoming.as_ref())
                 .filter(|offer| {
@@ -149,42 +171,38 @@ pub(super) async fn handle_group_answer_signal(
                 return;
             }
             if winner_device_id == my_device_id {
-                let Some(pending) = s.group_claiming.take_if(|pending| {
-                    pending.offer.group_id == group_id
-                        && pending.offer.call_instance == call_instance_id
-                        && pending.offer.ring_id == ring_id
-                        && pending.claim_nonce == claim_nonce
-                        && pending.answering_device_id == winner_device_id
-                }) else {
-                    return;
-                };
-                let _ = s.calls().registry.transition(
+                // Won. Announcing ourselves to the mesh is roster + relay + audio work, with
+                // the lock released, and the claim stays where it is for all of it — marked
+                // won, holding the call's mute — until `spawn_group_call` installs the call by
+                // taking it (`group_join`). Meanwhile it is the account's call: another
+                // member's offer is collected for it instead of ringing again, and a hang-up,
+                // Telecom's End, a hold, the vault locking or the coordinator ending the call
+                // all find it, as they find a claim still waiting.
+                if super::group_join::mark_won(
+                    &mut s,
+                    &group_id,
                     &call_instance_id,
                     &ring_id,
-                    client_core::callstate::CallPhase::Winner,
-                    now_secs(),
-                );
-                // Announcing ourselves to the mesh is roster + relay + room-join work:
-                // release the lock for it.
-                //
-                // The claim is out of `s.group_claiming`, so this task is the only holder of
-                // the ring handle; a failure here is this device giving up, and the system
-                // call the ring created has to go with it — the group half of the same leak.
-                let ring_handle = pending.offer.ring_handle.clone();
+                    &claim_nonce,
+                    &winner_device_id,
+                )
+                .is_none()
+                {
+                    return;
+                }
                 drop(s);
-                if finish_group_call_accept(inner, client, pending.offer)
+                if finish_group_call_accept(inner, client, &call_instance_id, &claim_nonce)
                     .await
                     .is_err()
                 {
-                    let mut s = inner.lock().await;
-                    let _ = record_call_terminal(
-                        &mut s,
+                    // Ours to end unless something else already ended it (and dealt with
+                    // the system call and the page there).
+                    super::group_join::join_failed(
+                        client,
+                        &mut *inner.lock().await,
                         &call_instance_id,
-                        &ring_id,
-                        client_core::callstate::CallTerminalReason::TransportError,
+                        &claim_nonce,
                     );
-                    eng().end_system_call(&ring_handle, telecom::cause::ERROR);
-                    eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
                     return;
                 }
                 eng().emit("group_call", serde_json::json!({ "kind": "accepted" }));
@@ -200,7 +218,8 @@ pub(super) async fn handle_group_answer_signal(
                 // We answered and another of our devices won: the ring notification went
                 // with `accept_ring`, but the system call is ours to take down.
                 if let Some(pending) = s.group_claiming.take_if(|pending| {
-                    pending.offer.group_id == group_id
+                    pending.won.is_none()
+                        && pending.offer.group_id == group_id
                         && pending.offer.call_instance == call_instance_id
                         && pending.offer.ring_id == ring_id
                 }) {
@@ -237,7 +256,9 @@ pub(super) async fn handle_group_answer_signal(
             expires_at,
         } => {
             let mut s = inner.lock().await;
-            let Some(sender_username) = s.history.username_for_peer(&sender_identity_key) else {
+            let Some(sender_username) =
+                super::auth::member_username(&s.history, &sender_identity_key)
+            else {
                 return;
             };
             let Some(group) = s.history.group(&group_id) else {
@@ -299,6 +320,10 @@ pub(super) async fn handle_group_answer_signal(
                         && call.coordinator.identity_key == coordinator_identity_key
                         && call.coordinator.device_id == coordinator_device_id
                 }) {
+                    super::group_end::log_group_end(
+                        &call,
+                        &format!("the coordinator ended it ({reason:?})"),
+                    );
                     let _ = call.stop.send(true);
                     eng().end_system_call(&call.ring_handle, disconnect_cause(reason));
                     log_group_call_event(
@@ -322,6 +347,28 @@ pub(super) async fn handle_group_answer_signal(
                     && call.coordinator.device_id == coordinator_device_id
             }) {
                 call.legs_added.remove(&sender_identity_key);
+                // Left: no room of theirs is kept to rejoin (`group_legs`).
+                call.held_reoffers.remove(&sender_identity_key);
+                // Nor are they still joining, if it is the device that won their answer
+                // (or none did): the no-answer timeout stops waiting for an answer that is
+                // not coming. Another of their devices declining does not end the winner's
+                // join.
+                if !call
+                    .connected
+                    .lock()
+                    .unwrap()
+                    .contains_key(&sender_identity_key)
+                    && call
+                        .answer_arbiters
+                        .get(&sender_account)
+                        .is_some_and(|arbiter| {
+                            arbiter
+                                .winner()
+                                .is_none_or(|winner| winner.answering_device_id == actor_device_id)
+                        })
+                {
+                    call.answer_arbiters.remove(&sender_account);
+                }
                 if !sender_username.is_empty() {
                     call.departed.insert(sender_username.clone());
                 }

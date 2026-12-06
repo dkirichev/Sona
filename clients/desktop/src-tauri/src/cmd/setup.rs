@@ -469,6 +469,7 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     save_call_store(&mut s);
     s.call_bindings.clear();
     if let Some(gc) = s.group_call.take() {
+        crate::call::group_end::log_group_end(&gc, "the vault locked");
         let _ = gc.stop.send(true);
         eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     }
@@ -477,6 +478,9 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     }
     if let Some(pending) = s.group_claiming.take() {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
+    }
+    if let Some(start) = s.group_starting.take() {
+        eng().end_system_call(&start.ring_handle, telecom::cause::LOCAL);
     }
     if let Some(stop) = s.stop.take() {
         let _ = stop.send(true); // the live-delivery task exits promptly

@@ -166,13 +166,32 @@ pub(crate) fn quic_media_demoted() -> bool {
         .is_some_and(|at| at.elapsed() < DEMOTE_FOR)
 }
 
+/// How long a call's QUIC connection may receive nothing at all before it is dead.
+///
+/// It was quinn's default, 30 s: a network that died silently left the call on screen,
+/// frozen, for half a minute. QUIC takes the **smaller** of the two ends' values, so this
+/// also has the relay let go of a dead member's seat that soon and tell its peer
+/// `peer_left` — which is how a peer without [`crate::media::PEER_SILENCE_DROP`] (an
+/// older client, a group leg) learns of the drop. A relay that asks for longer (it asks
+/// for 30 s) changes nothing; nothing on the relay needs to change for it.
+///
+/// Not a threshold a bad link can reach: a call in progress receives a voice datagram
+/// every 20 ms, and an idle one (waiting alone in its room) the relay's answers to
+/// [`KEEP_ALIVE`]. Measured against 10 % loss with 300 ms stalls
+/// (`tests/call_liveness_lossy`).
+pub(crate) const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Ping when nothing else has been sent for this long — five to an idle timeout, so a few
+/// lost in a row cannot make a live connection look dead.
+const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Transport settings for a call: real-time media, not a bulk transfer.
 fn realtime_transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.datagram_send_buffer_size(DATAGRAM_QUEUE_BYTES);
-    // A call that has gone quiet on the wire is a call that is over; without this the
-    // connection would sit idle for quinn's default 30 s after the peer vanished.
-    t.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+    t.keep_alive_interval(Some(KEEP_ALIVE));
+    t.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(IDLE_TIMEOUT).expect("a ten-second idle timeout"),
+    ));
     t
 }
 
@@ -276,12 +295,42 @@ pub(crate) struct QuicMedia {
     /// Consecutive windows whose loss was over [`LOSS_DEMOTE_RATIO`].
     bad_windows: std::cell::Cell<u32>,
     events: tokio::sync::mpsc::UnboundedReceiver<CallWireEvent>,
-    /// Keeps the endpoint (and its UDP socket) alive for the call's lifetime.
-    _endpoint: quinn::Endpoint,
+    /// Keeps the endpoint (and its UDP socket) alive for the call's lifetime — and a moment
+    /// past it: see [`QuicMedia::close`].
+    endpoint: quinn::Endpoint,
     /// The relay's `joined`, read by the join itself and handed to the session on its first
     /// [`QuicMedia::next_event`] so nothing downstream can tell the difference.
     pending: Option<CallWireEvent>,
+    /// The RTT estimate as last looked at, when it last changed, and when to look next (see
+    /// [`UPLINK_DEAD`]).
+    acked: (
+        std::time::Duration,
+        tokio::time::Instant,
+        tokio::time::Instant,
+    ),
 }
+
+/// A leg whose packets have gone this long without one being acknowledged has a dead
+/// uplink, whatever it is still receiving. "Acknowledged" is read off the RTT estimate,
+/// which quinn moves on every acknowledgement of a newer packet and on nothing else (ACK
+/// frames themselves keep coming: the relay repeats its old ranges in everything it
+/// sends).
+///
+/// The case is one direction of a path dying: this end goes on hearing the peer for a few
+/// seconds — the relay keeps forwarding into this end's link until its congestion window
+/// toward us fills, since our acknowledgements no longer reach it — while the peer, which
+/// hears nothing from us, has already given up. The relay's `peer_left` cannot reach us
+/// either: quinn holds a close behind the congestion window while datagrams are still
+/// queued (quinn-proto 0.11, `poll_transmit`), and that window never reopens. Measured
+/// (`tests/call_liveness`): this end noticed 13 s after the cut, by its own silence
+/// watchdog, against the peer's 8 s; with this, 8 s.
+///
+/// The relay acknowledges within 25 ms, and something we send asks it to every 20 ms in a
+/// call (voice) and every [`KEEP_ALIVE`] when nothing else goes (a quiet room), so on a
+/// live path — lossy, stalling for seconds — acknowledgements never stop for this long.
+const UPLINK_DEAD: std::time::Duration = crate::media::PEER_SILENCE_DROP;
+/// How often the acknowledgements are looked at.
+const ACK_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl QuicMedia {
     /// Connect, join the room, and start the receive pumps. `access_token` rides after
@@ -459,8 +508,13 @@ impl QuicMedia {
             last_path: std::cell::Cell::new((0, 0)),
             bad_windows: std::cell::Cell::new(0),
             events,
-            _endpoint: endpoint,
+            endpoint,
             pending: None,
+            acked: (
+                std::time::Duration::ZERO,
+                tokio::time::Instant::now(),
+                tokio::time::Instant::now() + ACK_LOOK_EVERY,
+            ),
         };
         // Writing the join is not joining. `write_all` returns when the bytes are handed to
         // the stream, so this used to report success the instant the request left — and if
@@ -503,13 +557,13 @@ impl QuicMedia {
         let ack = match ack {
             Ok(Some(joined)) => joined,
             Ok(None) => {
-                media.conn.close(0u32.into(), b"join-not-confirmed");
+                media.close_with(b"join-not-confirmed");
                 return Err(err(
                     "the relay closed the call connection without admitting it".into(),
                 ));
             }
             Err(_) => {
-                media.conn.close(0u32.into(), b"join-timeout");
+                media.close_with(b"join-timeout");
                 return Err(err("the relay never confirmed the call room join".into()));
             }
         };
@@ -598,10 +652,43 @@ impl QuicMedia {
         if let Some(pending) = self.pending.take() {
             return pending;
         }
-        self.events.recv().await.unwrap_or(CallWireEvent::Closed)
+        loop {
+            // (The next look is kept in `self`, so a future dropped by the caller's `select!`
+            // loses nothing and postpones nothing.)
+            tokio::select! {
+                ev = self.events.recv() => return ev.unwrap_or(CallWireEvent::Closed),
+                _ = tokio::time::sleep_until(self.acked.2) => {
+                    let now = tokio::time::Instant::now();
+                    self.acked.2 = now + ACK_LOOK_EVERY;
+                    let rtt = self.conn.rtt();
+                    if rtt != self.acked.0 {
+                        self.acked = (rtt, now, self.acked.2);
+                    } else if now.duration_since(self.acked.1) >= UPLINK_DEAD {
+                        return CallWireEvent::Closed; // see [`UPLINK_DEAD`]
+                    }
+                }
+            }
+        }
     }
 
-    pub(crate) fn close(&self) {
-        self.conn.close(0u32.into(), b"bye");
+    /// Leave: close the connection, and keep the endpoint up for up to a second so that the
+    /// close is actually sent.
+    ///
+    /// It used to be dropped with the call, straight after `close()`: the CONNECTION_CLOSE
+    /// never left, and the relay learned of the leave only from its idle timeout — and
+    /// the peer, through it, only then. Measured with one direction of a path dead
+    /// (`tests/call_liveness`): the end that noticed first closed at 8 s, and the other end,
+    /// which could have been told at once, went on until its own watchdog, 14 s in.
+    pub(crate) fn close(self) {
+        self.close_with(b"bye");
+    }
+
+    fn close_with(self, reason: &[u8]) {
+        self.conn.close(0u32.into(), reason);
+        let endpoint = self.endpoint;
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.wait_idle()).await;
+        });
     }
 }

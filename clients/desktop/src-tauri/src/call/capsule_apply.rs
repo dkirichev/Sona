@@ -534,6 +534,7 @@ mod tests {
     /// and the cancel must name the id the ring was posted under.
     #[test]
     fn a_terminal_capsule_cancels_the_id_the_locked_ring_was_posted_under() {
+        let _device = crate::test_device::take_blocking();
         let mut s = Session::default();
         as_me(&mut s);
         let (call, offer) = (random_call_id(), random_call_id());

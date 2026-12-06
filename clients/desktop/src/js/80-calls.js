@@ -405,8 +405,8 @@ $('#call-gear').onclick = async () => {
     }[callUi.videoEncode] || 'software (CPU)';
     const via = callUi.transport === 'quic' ? 'QUIC'
       : callUi.transport === 'ws' ? 'WebSocket (fallback)' : null;
-    // And, while a share sends audio, which way that audio is taken: on Windows there
-    // are three, and only one of them leans on the echo canceller.
+    // And, while a share sends audio, which way that audio is taken (Windows and Linux):
+    // only the fallback, the output device, leans on the echo canceller.
     const route = {
       exclude: 'everything except Sona',
       byapp: 'everything except Sona, app by app',
@@ -627,7 +627,11 @@ function onCallEvent(ev) {
     case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
     // An answer is held over the keyguard and the OS can check nobody: ask for Sona's own.
     case 'unlock_credential': promptAnswerCredential(); break;
-    case 'ended': toast('Call ended'); hideCall(); break;
+    // Both ends say the same when a dropped call could not be got back in its window.
+    case 'ended':
+      toast(p.reason === 'connection_lost' ? 'Call ended — connection lost' : 'Call ended');
+      hideCall();
+      break;
   }
 }
 
@@ -648,9 +652,15 @@ async function resyncCall() {
       callUi.transport = st.active.transport || null;
       callUi.peerCam = !!st.active.peer_camera;
       callUi.peerScr = !!st.active.peer_screen;
-      showCall(st.active.connected ? 'connected' : 'outgoing', st.active.username);
+      showCall(st.active.connected ? 'connected' : st.active.reconnecting ? 'connecting' : 'outgoing',
+        st.active.username);
       applyCallSwitches(st.active);
       bindMediaChannel(); // frames resume painting after a reload
+      // A resume in its room, waiting for the other end to come back: still reconnecting.
+      if (st.active.reconnecting) {
+        callUi.reconnecting = true;
+        paintCallState('<span class="spinner-sm"></span> reconnecting…');
+      }
     } else if (st.incoming) {
       showCall('incoming', st.incoming.username);
     } else if (st.claiming) {

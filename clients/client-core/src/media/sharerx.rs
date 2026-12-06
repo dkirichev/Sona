@@ -89,10 +89,81 @@ impl ShareAudioRx {
     }
 }
 
+/// The peer's shared audio, decoded and not yet handed to the sink because the sink was
+/// busy — the decode thread holds it while the shell scales and hands over a frame, and
+/// the loop that receives this audio carries the voice tick, which must not wait for that.
+/// What is here goes with the next packet, 20 ms on.
+///
+/// Never for long, and never into another share: what has waited past [`Waiting::STALE`]
+/// is dropped rather than played late, and the peer's share audio switching off or on
+/// empties it ([`Waiting::clear`]) — kept, it would start the next share with up to
+/// [`Waiting::MAX`] frames of the last one's sound.
+pub(crate) struct Waiting {
+    frames: std::collections::VecDeque<(std::time::Instant, [i16; SCREEN_AUDIO_SAMPLES])>,
+}
+
+impl Waiting {
+    /// Frames held at most (160 ms); the oldest goes first.
+    pub(crate) const MAX: usize = 8;
+    /// The longest a frame may have waited and still be played.
+    pub(crate) const STALE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    pub(crate) fn new() -> Waiting {
+        Waiting {
+            frames: std::collections::VecDeque::with_capacity(Waiting::MAX),
+        }
+    }
+
+    pub(crate) fn push(&mut self, pcm: &[i16; SCREEN_AUDIO_SAMPLES], now: std::time::Instant) {
+        if self.frames.len() >= Waiting::MAX {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((now, *pcm));
+    }
+
+    /// Hand `play` every frame still fresh enough, in order; drop the rest.
+    pub(crate) fn drain(
+        &mut self,
+        now: std::time::Instant,
+        mut play: impl FnMut(&[i16; SCREEN_AUDIO_SAMPLES]),
+    ) {
+        for (at, pcm) in self.frames.drain(..) {
+            if now.saturating_duration_since(at) <= Waiting::STALE {
+                play(&pcm);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media::SCREEN_AUDIO_BITRATE;
+
+    #[test]
+    fn waiting_audio_is_bounded_and_never_played_stale() {
+        let t0 = std::time::Instant::now();
+        let frame = |n: i16| [n; SCREEN_AUDIO_SAMPLES];
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut w = Waiting::new();
+        for n in 0..10 {
+            w.push(&frame(n), ms(20 * n as u64));
+        }
+        // Eight at most, the newest kept (from 40 ms); at 200 ms those from 40, 60 and 80
+        // ms are past `STALE` and go unplayed.
+        let mut played = Vec::new();
+        w.drain(ms(200), |pcm| played.push(pcm[0]));
+        assert_eq!(played, vec![5, 6, 7, 8, 9]);
+        // Emptied by draining, and by `clear` (a share switching off or on).
+        w.drain(ms(200), |_| panic!("played twice"));
+        w.push(&frame(1), ms(300));
+        w.clear();
+        w.drain(ms(300), |_| panic!("a cleared frame played"));
+    }
 
     fn tone_frame(n: usize) -> [i16; SCREEN_AUDIO_SAMPLES] {
         let mut f = [0i16; SCREEN_AUDIO_SAMPLES];

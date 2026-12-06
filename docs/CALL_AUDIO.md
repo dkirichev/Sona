@@ -143,7 +143,7 @@ captures goes anywhere near `aec/`.
 
 | "Share system audio" | Platform | What is captured | Canceller |
 |---|---|---|---|
-| on | Linux | the monitor of the call's sink — **except while the far end's share audio is playing here**: then every other application stream on the call's sink, one by one | `aec/` for the monitor; none needed app by app |
+| on | Linux | **every other application stream on the call's sink, one by one** (one connection to the sound server); if the call's own playout cannot be found to leave out, the server refuses, or the captures deliver nothing: the monitor of the call's sink | none needed, until the monitor |
 | on | Windows 11 (22000+) | **everything except this process**, one capture (process loopback, exclude mode); if refused or deaf: app by app, as below; if that fails: the output device | none needed, until the output device |
 | on | Windows 10 2004+ (19041–21999) | **everything except this process, app by app**: one include-mode capture per application with an audio session, summed; if that fails: the output device | none needed, until the output device |
 | on | older Windows | the output device (endpoint loopback) | `aec/`, as above |
@@ -151,12 +151,15 @@ captures goes anywhere near `aec/`.
 
 The list is in the share picker and in the call settings, and can be changed mid-share.
 An app that exits is unticked. One that cannot be captured stays listed, greyed, with the
-reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old path;
-on Windows `SONA_SHARE_AUDIO=byapp` forces app by app (never the single exclude capture)
-and `SONA_SHARE_AUDIO=exclude` the single exclude capture, even below Windows 11, with the
-output device — not app by app — when it fails. Which way is in use is in the call
-settings line ("share audio: …", with the reason when it fell back) and, with `--debug`,
-one log line each time it changes.
+reason. Sona itself is never offered. `SONA_SHARE_AUDIO=endpoint` forces the old path on
+both platforms; `SONA_SHARE_AUDIO=byapp` forces app by app (on Windows never the single
+exclude capture; on Linux it is the default anyway) and `SONA_SHARE_AUDIO=exclude` the
+single exclude capture on Windows, even below Windows 11, with the output device — not
+app by app — when it fails. Linux has no single capture of "everything but one client",
+so there `exclude` means the same as `byapp`. Which way is in use is in the call settings
+line on Windows and Linux ("share audio: …", with the reason when it fell back; read from
+state already known, never by asking the sound server) and, with `--debug`, one log line
+each time it changes.
 
 **Linux** is one PulseAudio-protocol record stream per application stream
 (`direct_on_input`) — the mechanism a volume applet draws its per-app meters from — so it
@@ -164,14 +167,97 @@ reaches PipeWire (through `pipewire-pulse`) and real PulseAudio alike, with no n
 dependency. An *app* is a process: a browser with six tabs is one row, and a tab it opens
 a minute later is picked up when the server announces the stream.
 
-**Linux, both ends sharing.** While the far end's shared audio has been *played* here
-within the last ten seconds (stamped by the playout mixer as it plays each frame of
-theirs), "share system audio" is every application stream on the sink the call plays
-into, captured exactly as a ticked app is, ours left out. One-way shares are unchanged.
-Why: see "Both ends sharing" below — against loud music the canceller removes single
-digits of dB. The switch costs one ~100 ms hole when their share starts; switching back,
-ten seconds after it stops, restarts the monitor and its canceller (the usual second or
-so at −20 dB if they are talking).
+Each capture is a connection of its own, and **both servers accept 64 clients and refuse
+the next — anybody's**. A thirty-stream share beside thirty players ran into exactly that
+on the rig (its own last three captures refused; any other program opening a sound
+stream meanwhile would have been). One connection for all of a share's captures was
+tried and measured worse: on PipeWire 1.0.5 the third and later captures on a shared
+connection arrived in clumps up to 770 ms apart, and those applications' sound broke up
+in the share, where twenty separate connections delivered every 22–72 ms. So a share
+holds at most 24 captures and opens none that would take the server past 48 of its 64
+slots (counting only clients that hold one — on PipeWire those whose `client.api` is
+`pipewire-pulse`); a desktop has about a dozen (11 on the machine this was written on).
+
+**Linux, system audio.** "Share system audio" is every application stream on the sink the
+call plays into, each captured on its own, ours left out — a one-way share as much as a
+two-way one. The far end's voice (and their shared audio, when they share too) is not in
+what is captured, so there is nothing to cancel. Until this round that was used only while
+the far end's share was playing here, and a one-way share was the monitor and the
+canceller; measured on a private PipeWire with production code
+(`media_shell/twoway_test.rs`, 45 s scenes, a real voice at −22 dBFS while talking, my
+programme at −16 dBFS):
+
+| One-way share, my programme | output device + canceller: their voice removed / back vs my programme | app by app: what is left once my programme is taken out | the same with the far end silent (the floor) |
+|---|---|---|---|
+| loud music | 8.5 dB / −18.1 dB (replayed: locked 96 %, on the right delay 26 %, 6.1 dB) | −98.1 dBFS | −98.1 dBFS |
+| loud speech | 10.4 dB / −16.5 dB | −98.6 dBFS | −98.6 dBFS |
+| silence (an app playing zeros) | 18.2 dB (their voice back at −44 dBFS) | nothing at all (digital silence) | — |
+
+With both ends sharing (their music at the default 50 %, at 100 %, and their share alone)
+app by app also left −98.1 dBFS, the floor. The output device and its canceller are now
+the fallback only, used when app by app cannot be: the call's own playout is not on the
+server to be left out (waited out, see below), the server refuses every capture, or it
+accepts them and **not one packet** arrives while an application it captures is running
+(`linux.rs`, `Deafness`: four one-second checks; a route that has delivered anything is
+never given up for silence), or more application streams are on the call's sink than a
+share may hold captures for (a share with some applications missing is a broken share;
+the monitor carries them all — measured with thirty: each at its level). The refusals
+and deafness hold for the session, and a new or resumed call tries app by app again;
+the playout and the crowding are looked at again every two seconds. **One** application
+whose capture keeps failing (three attempts) is not the route failing: the share goes on
+app by app with the others, the call settings line names it ("Spotify could not be
+captured — tried again later"), and it is tried again after 10 s, then 20, 40 and every
+60 s at most, until it is captured. Switching between system audio and ticked
+applications starts every application afresh, so one that failed under system audio and
+is then ticked is tried, and greyed with its reason if it fails again.
+`SONA_SHARE_AUDIO=endpoint` forces the old path, which measures as it did (8.7–9.1 dB
+removed, back at −18.3 to −18.7 dB). On a plain PulseAudio 16.1 (the distro's daemon, run
+privately) the same: 8.4 dB / −18.0 dB on the output device, −98.1 dBFS — the floor —
+app by app.
+
+In the real app (two instances, each on its own private PipeWire as on two machines, the
+sharer playing loud music, the far end talking into its microphone; what the far end
+heard, recorded at its sink): on the output device the canceller logged `locked at 47 ms,
+removed 0.9–1.6 dB`, and the far end's own voice correlated with what they heard at 0.078
+against a chance level of 0.037; app by app, 0.038 against 0.039 — not there — with the
+music arriving at 0.977.
+
+What else differs from the output device, measured on the rig:
+
+- **An application that starts mid-share** is captured when the server announces its
+  stream (a spare connection is kept ready for it): the first sound reaches the share
+  about 80 ms after the player starts, and of its very beginning 0–11 ms is lost on
+  PipeWire (two runs, each with `paplay` at its default latency and at 10 ms and with
+  `pw-play`; up to 21 ms before the spare connection), 0.4–1 ms on PulseAudio. The output
+  device loses nothing.
+- **Latency**: app by app is 7–21 ms later than the output device on PipeWire (three
+  runs, a click every half second, phases read on the engine's clock) and 53 ms later on
+  PulseAudio — the mixer primes 60 ms, the canceller path has its own queues. Audio that
+  late against the picture is inside what is not noticed (audio behind video by less than
+  about 125 ms).
+- **Cost**: twenty streams on PipeWire, 6.6 % of a core in this process and 6.7 % in the
+  server, against 6.0 % and 4.6 % for the output device. On PulseAudio a capture gets
+  whatever slivers the sink renders, which on the rig (the call reaching it through cpal's
+  PulseAudio host, the sink configured at 0.5 ms) was 4 400 packets a second per capture:
+  about 1.7 % of a core per stream here and as much in the daemon.
+- **Sound that is not an application stream on the call's sink is not in it**: a JACK
+  client through pipewire-jack, a source wired into the sink by hand in a patchbay, an
+  application on another sink. And Sona's own sounds are left out with the call — its
+  webview's (a voice message played during the call, the notification ping), which the
+  monitor used to carry.
+- **A stream on the call's sink that re-plays the call** (an application recording the
+  monitor of that sink and playing it back into the same sink — OBS's audio monitoring of
+  "Desktop Audio" is one) brings the call back into the share, with no canceller behind
+  it. As with Windows' virtual mixers, only the output device and its canceller are not
+  fooled by that; `SONA_SHARE_AUDIO=endpoint` is the way to it.
+
+What "system audio" covers is **the call's sink** — what the monitor carried — and not
+every sink on the machine. Other sinks are left out on purpose: a stream that re-plays the
+call's sink somewhere else carries our own playout — a loopback, a combined sink's legs,
+an effects host or filter chain playing into the hardware — and the protocol does not say
+which streams those are. Measured: a loopback of the call's sink's monitor onto a second
+sink, carrying the far end's voice there, is not in the share (0.00), and neither is an
+application on that second sink.
 
 Leaving ourselves out has to be *positive*: a stream this very process plays must be on
 the server, or nothing is captured at all. Two traps measured on PipeWire 1.0.5:
@@ -365,10 +451,12 @@ same recording the canceller removes 38.6 dB; with white noise of the same level
 place, 19.3. Against loud *music* it removes single digits, and with music on both sides
 and nobody talking it spends half the time on a delay the echo is not at. That was
 already true of the far end's voice in a one-way share; two-way made it continuous.
-Hence the Linux row above. Live, app by app, their sound is gone: −55 dB in the first
-runs and −82 dB in the final ones, each the floor of its own measurement — there is
-nothing of theirs in the capture to find. Windows 10, and a Windows 11 exclude capture that failed, still
-use the endpoint loopback and the canceller.
+Hence app by app on Linux — first only while the far end's share played here, and since
+v0.1.69 for every system-audio share ("Linux, system audio" above: the one-way numbers).
+Live, app by app, their sound is gone: −55 dB in the first runs and −82 dB in the final
+ones, each the floor of its own measurement — there is nothing of theirs in the capture to
+find. Where app by app cannot be had (see the table) the endpoint loopback and the
+canceller still stand in, with exactly this weakness.
 
 **A capture that outlived the call.** If the call's playout stopped before the share
 capture did — hanging up while sharing — every captured frame waited 60 ms for reference

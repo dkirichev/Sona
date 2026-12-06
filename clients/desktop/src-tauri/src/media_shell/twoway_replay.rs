@@ -23,6 +23,15 @@ struct Offsets {
 }
 
 impl Offsets {
+    /// For a programme that is silence: nothing to find, nothing to take away, and every
+    /// second judged — all of what was captured is theirs.
+    fn none(samples: usize) -> Offsets {
+        let secs = samples / SR + 1;
+        Offsets {
+            at: vec![0; secs],
+            slipped: vec![false; secs],
+        }
+    }
     fn of(&self, t: usize) -> i64 {
         self.at[(t / SR).min(self.at.len() - 1)]
     }
@@ -32,10 +41,18 @@ impl Offsets {
 }
 
 fn track(stream: &[f32], mine: &[f32]) -> Option<Offsets> {
-    // Anchored somewhere it is plainly there: not in a gap, not across a slip.
+    if mine.iter().all(|s| *s == 0.0) {
+        eprintln!("my programme is silence: everything captured is counted as theirs");
+        return Some(Offsets::none(stream.len()));
+    }
+    // Anchored somewhere it is plainly there: not in a gap, not across a slip. And never
+    // before the capture began: the programme was already playing when it did, so it
+    // sits at or after its own start. (The drums and the bass repeat every few bars; a
+    // capture that is an exact copy, as one taken app by app is, matches an earlier bar
+    // as well as the right one.)
     let Some((at, k)) = [10, 20, 30].into_iter().find_map(|at| {
-        let (k, r) = locate(&stream[at * SR..(at + 2) * SR], mine);
-        (r >= 0.5).then_some((at, k))
+        let (k, r) = locate(&stream[at * SR..(at + 2) * SR], &mine[at * SR..]);
+        (r >= 0.5).then_some((at, k + at * SR))
     }) else {
         eprintln!("my programme is not in the stream");
         return None;
@@ -53,6 +70,10 @@ fn track(stream: &[f32], mine: &[f32]) -> Option<Offsets> {
         let (k, _) = locate(&stream[w * SR..(w + 1) * SR], &mine[from..to]);
         prev = (from + k) as i64 - (w * SR) as i64;
         at.push(prev);
+    }
+    if at.is_empty() {
+        eprintln!("my programme could not be followed through the stream");
+        return None;
     }
     let slipped: Vec<bool> = (0..at.len())
         .map(|w| (w > 0 && at[w] != at[w - 1]) || (w + 1 < at.len() && at[w] != at[w + 1]))
@@ -467,23 +488,20 @@ pub(super) fn measure_live(take: &Take) -> Option<Row> {
         }
         fits.push((om / mm.max(1e-12), mm));
     }
+    // A frame my programme says nothing in (a pause in speech; all of a silent one) has
+    // no level to read off.
+    let audible = |f: &(f64, f64)| f.0.is_finite() && f.1 > 1e-3;
     let mut level: Vec<f64> = fits[START..]
         .iter()
+        .filter(|f| audible(f))
         .map(|f| f.0)
-        .filter(|g| g.is_finite())
         .collect();
     level.sort_by(|a, b| a.total_cmp(b));
-    let g = level[level.len() / 2];
+    let g = level.get(level.len() / 2).copied().unwrap_or(1.0);
     // A second either side of a slip is not judged: counted as untouched.
     let frame_gain: Vec<f32> = fits
         .iter()
-        .map(|f| {
-            if f.0.is_finite() {
-                (f.0 / g) as f32
-            } else {
-                1.0
-            }
-        })
+        .map(|f| if audible(f) { (f.0 / g) as f32 } else { 1.0 })
         .collect();
     let mut row = Row::default();
     // Read off a fit, which whatever is left of their sound disturbs by a few per cent
@@ -525,22 +543,34 @@ pub(super) fn measure_live(take: &Take) -> Option<Row> {
     row.erle_sent = db(e_in / e_out);
     row.back_vs_mine = db(e_out / e_kept);
     row.echo_vs_mine = db(e_in / e_kept);
-    // Holes in what was sent: frames far quieter than my programme ever is, and the
-    // longest run of them. My programme never stops, so a quiet frame is a gap. Below
-    // −30 dB of its usual level, so that the floor's −20 dB is not counted as one.
+    let judged = 2.0 * FRAME as f64 * (START..n).filter(|i| fits[*i].0.is_finite()).count() as f64;
+    eprintln!(
+        "their sound as played {:.1} dBFS; left over once my programme is taken out of what was sent {:.1} dBFS",
+        db(e_in / judged.max(1.0)),
+        db(e_out / judged.max(1.0))
+    );
+    // Holes in what was sent: frames far quieter than my programme ever is while it is
+    // sounding, and the longest run of them. Below −30 dB of its usual level, so that
+    // the floor's −20 dB is not counted as one. Frames where my programme itself is
+    // silent (a pause in speech, a silent programme) are not judged.
     let mut level: Vec<f64> = take
         .frames
         .chunks_exact(SCREEN_AUDIO_SAMPLES)
         .map(|f| f.iter().map(|s| (*s as f64).powi(2)).sum::<f64>())
         .collect();
     let quiet = {
-        let mut sorted = level.clone();
+        let mut sorted: Vec<f64> = level
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| fits.get(*i).is_some_and(audible))
+            .map(|(_, e)| *e)
+            .collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
-        sorted[sorted.len() / 2] * 0.001
+        sorted.get(sorted.len() / 2).copied().unwrap_or(0.0) * 0.001
     };
-    level
-        .iter_mut()
-        .for_each(|e| *e = (*e < quiet) as u8 as f64);
+    for (i, e) in level.iter_mut().enumerate() {
+        *e = (*e < quiet && fits.get(i).is_some_and(audible)) as u8 as f64;
+    }
     let (mut holes, mut run, mut longest) = (0usize, 0usize, 0usize);
     for (i, hole) in level.iter().enumerate().skip(START) {
         if *hole > 0.0 {

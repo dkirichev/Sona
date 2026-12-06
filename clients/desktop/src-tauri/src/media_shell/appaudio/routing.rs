@@ -4,9 +4,9 @@
 //! There are two reasons, and they are not alike:
 //!
 //! * **Broken**: the platform refused it — Windows' process loopback would not activate
-//!   or captured nothing while others played, or the sound server refused every capture.
-//!   Trying again would only fail again, with a gap in the share each time, so it holds
-//!   for the rest of the session.
+//!   or captured nothing while others played, or the sound server refused every capture
+//!   or accepted them and never fed them. Trying again would only fail again, with a gap
+//!   in the share each time, so it holds for the rest of the session.
 //! * **Waiting**: it is not *safe* for the moment — the call's own playout cannot be
 //!   found on the sound server, so there is no telling it apart from anyone else's, or
 //!   the server stopped answering. That is a state to wait out: it is looked at again

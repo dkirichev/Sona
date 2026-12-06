@@ -79,7 +79,7 @@ pub(crate) fn private_rig() -> Result<String, String> {
 /// measured with a bare rectangular window reads about 3 % at 880 Hz — pure spectral
 /// leakage — which is the same size as the fault this test exists to catch. The first
 /// version of the assertion below fired on exactly that.
-fn tone_level(pcm: &[i16], freq: f64) -> f64 {
+pub(super) fn tone_level(pcm: &[i16], freq: f64) -> f64 {
     let n = pcm.len() / 2;
     let (mut re, mut im, mut gain) = (0.0, 0.0, 0.0);
     for (i, pair) in pcm.chunks_exact(2).enumerate() {
@@ -92,7 +92,7 @@ fn tone_level(pcm: &[i16], freq: f64) -> f64 {
     2.0 * (re * re + im * im).sqrt() / gain.max(1.0)
 }
 
-fn wav(freq: f64, secs: usize) -> std::path::PathBuf {
+pub(super) fn wav(freq: f64, secs: usize) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("sona-appaudio-{freq}.wav"));
     let n = 48_000 * secs;
     let mut f = std::fs::File::create(&path).unwrap();
@@ -121,10 +121,10 @@ fn wav(freq: f64, secs: usize) -> std::path::PathBuf {
 
 /// A tone player that is **not** a child of this process — a child's audio is ours as
 /// far as the list is concerned, and is rightly never offered.
-struct Player(u32);
+pub(super) struct Player(pub(super) u32);
 
 impl Player {
-    fn start(name: &str, freq: f64) -> Player {
+    pub(super) fn start(name: &str, freq: f64) -> Player {
         let out = Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -143,7 +143,7 @@ impl Player {
     }
 
     /// The same, playing into `sink` rather than the default one.
-    fn start_on(name: &str, freq: f64, sink: &str) -> Player {
+    pub(super) fn start_on(name: &str, freq: f64, sink: &str) -> Player {
         let out = Command::new("sh")
             .arg("-c")
             .arg(format!(
@@ -161,7 +161,7 @@ impl Player {
         )
     }
 
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         if self.0 != 0 {
             let _ = Command::new("kill").arg(self.0.to_string()).status();
             self.0 = 0;
@@ -176,7 +176,7 @@ impl Drop for Player {
 }
 
 /// Read the mix for `span` at the engine's cadence, returning everything it produced.
-fn listen(reader: &mut Reader, span: Duration) -> Vec<i16> {
+pub(super) fn listen(reader: &mut Reader, span: Duration) -> Vec<i16> {
     let mut all = Vec::new();
     let started = Instant::now();
     let mut tick = 0u32;
@@ -316,7 +316,7 @@ fn a_shared_application_is_all_that_is_shared_and_never_the_microphone() {
 
 /// Our own playout, through cpal's PulseAudio host: the call plays this way wherever
 /// ALSA's `default` does not reach the sound server. A tone, until dropped.
-fn pulse_host_tone(freq: f32) -> Option<cpal::Stream> {
+pub(super) fn pulse_host_tone(freq: f32) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::host_from_id(cpal::HostId::PulseAudio).ok()?;
     let device = host.default_output_device()?;
@@ -362,13 +362,14 @@ fn pulse_host_tone(freq: f32) -> Option<cpal::Stream> {
 
 /// The call, playing through production code: the far end's voice and their shared
 /// audio, each a tone, pushed at the engine's cadence until dropped.
-struct FarEnd {
+pub(super) struct FarEnd {
     stop: Arc<AtomicBool>,
     pusher: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FarEnd {
-    fn play(voice_hz: f64, share_hz: f64) -> FarEnd {
+    /// `share_hz` 0: they talk and do not share.
+    pub(super) fn play(voice_hz: f64, share_hz: f64) -> FarEnd {
         use client_core::call::{AudioIo, SAMPLES_PER_FRAME};
         let (mut audio, aux) = crate::audio::start().expect("no audio on the rig");
         let stop = Arc::new(AtomicBool::new(false));
@@ -385,7 +386,9 @@ impl FarEnd {
                     (share[2 * i], share[2 * i + 1]) = (s, s);
                 }
                 audio.write_frame(&voice);
-                aux.push(share);
+                if share_hz > 0.0 {
+                    aux.push(share);
+                }
                 k += 1;
                 let due = started + Duration::from_millis(20) * k as u32;
                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -408,11 +411,11 @@ impl Drop for FarEnd {
     }
 }
 
-/// Both ends sharing: while the far end's share plays here, system audio is every other
-/// application on the call's sink, captured one by one — and the far end's voice and
-/// share, which this process is playing, must never be in it. Not through the ALSA path
-/// the call normally takes, and not through cpal's PulseAudio host, whose streams the
-/// server labels with its own process id.
+/// Both ends sharing: system audio is every other application on the call's sink,
+/// captured one by one (as it is for a one-way share — see `live_system_test`) — and the
+/// far end's voice and share, which this process is playing, must never be in it. Not
+/// through the ALSA path the call normally takes, and not through cpal's PulseAudio
+/// host, whose streams the server labels with its own process id.
 #[test]
 #[ignore = "plays tones into the sound server; needs SONA_APPAUDIO_LIVE=1 and a private rig"]
 fn with_both_ends_sharing_the_call_itself_is_never_in_the_share() {
@@ -487,10 +490,10 @@ fn with_both_ends_sharing_the_call_itself_is_never_in_the_share() {
 }
 
 /// A second sink on the private server, for as long as this lives.
-struct Sink(String);
+pub(super) struct Sink(String);
 
 impl Sink {
-    fn add(name: &str) -> Sink {
+    pub(super) fn add(name: &str) -> Sink {
         let out = Command::new("pactl")
             .args([
                 "load-module",

@@ -827,7 +827,10 @@ impl Path {
                     .last_queued_at
                     .is_none_or(|at| now.saturating_duration_since(at) >= HEARTBEAT);
         }
-        if self.draining.is_some() || self.resting_until.is_some_and(|until| now < until) {
+        if self.draining.is_some()
+            || self.resting_until.is_some_and(|until| now < until)
+            || self.unseen(now)
+        {
             return false;
         }
         let pace = self.pace(now).max(1) as f64;
@@ -868,6 +871,7 @@ mod report;
 mod rungs;
 mod source;
 mod told;
+mod unseen;
 
 use ladder::{best_rung, typical_key_bytes, SIZES};
 pub use ladder::{Rung, CAMERA_LADDER, SCREEN_LADDER, SCREEN_UNSTEERED};

@@ -38,6 +38,24 @@ pub enum RosterUpdate {
 }
 
 impl History {
+    /// What a verified resolve of `username` ([`Client::fetch_account_devices`]) leaves
+    /// locally: its roster pinned, fail-closed on rollback ([`apply_roster_update`]
+    /// (Self::apply_roster_update)) — and, for an account with no roster, its single
+    /// KT-bound key remembered for attribution ([`History::remember_kt_binding`]). Only
+    /// once the pin has been settled: a rollback remembers nothing.
+    pub fn apply_resolved(
+        &mut self,
+        username: &str,
+        resolved: &ResolvedDevices,
+        update: &RosterUpdate,
+    ) -> std::result::Result<(), RosterRollback> {
+        self.apply_roster_update(username, update)?;
+        if resolved.roster_seq.is_none() {
+            self.remember_kt_binding(username, &resolved.primary_key);
+        }
+        Ok(())
+    }
+
     /// Apply a [`RosterUpdate`] to the local pin, fail-closed on rollback.
     pub fn apply_roster_update(
         &mut self,
