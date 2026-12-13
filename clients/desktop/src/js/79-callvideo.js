@@ -106,9 +106,24 @@ class YuvCanvas {
     this.canvas.height = 1;
     this.gl.viewport(0, 0, 1, 1);
   }
+  // The stream this painted has ended and its canvas is put aside for the next one (see
+  // the pool in 89-groupstage.js): the textures go too, not just the drawing buffer — a
+  // 1080p frame's planes are three megabytes of somebody's screen.
+  park() {
+    this.clear();
+    const gl = this.gl;
+    if (!gl || gl.isContextLost()) return;
+    const one = new Uint8Array(1);
+    this.tex.forEach((t, i) => {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 1, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, one);
+    });
+  }
 }
-// track id → YuvCanvas (1 = peer camera, 2 = peer screen, 101/102 = self). Filled on first
-// use by `tileFor` (86-callstage.js), which owns the canvases these paint into.
+// track id → YuvCanvas (1 = peer camera, 2 = peer screen, 101/102 = self, 3..16 a group
+// member's stream). Filled on first use by `tileFor` (86-callstage.js), which owns the
+// canvases these paint into.
 const yuvTiles = {};
 
 // Wipe every tile. Hiding one is not enough: a hidden canvas keeps the last frame it
@@ -139,17 +154,26 @@ const OFF_GUARD_MS = 1500;
 // pauses hid the picture, dropped the next second and a half of frames, and told the
 // rest of the UI the peer had stopped sharing while the backend still said they had not.
 const STALE_TILE_MS = 45000;
+// Keyed by channel id: the peer's 1 and 2, and a group member's 3..16 as they come.
 const trackOffAt = { 1: 0, 2: 0 };
 const lastFrameAt = { 1: 0, 2: 0 };
+
+// A group member's stream, as the media channel numbers it (the shell gives each member's
+// stream one of these for the call; 1/2 and 101/102 keep their 1:1 meaning).
+const isGroupId = (id) => id >= 3 && id <= 16;
 
 // Take down any tile that has stopped receiving. The off signals remain the fast path —
 // this only catches the case where one never arrives.
 function reapStaleTiles() {
   if (callUi.mode !== 'connected') return;
-  for (const track of [1, 2]) {
+  if (callUi.group) groupTick(); // members gone too long to keep waiting for (90)
+  for (const track of [1, 2, ...Object.keys(vtileOf).map(Number).filter(isGroupId)]) {
     if (!vtileOf[track].live) continue; // (not tileFor: that would make a painter for nothing)
     const last = lastFrameAt[track] || 0;
-    if (last && Date.now() - last > STALE_TILE_MS) trackWentOff(track);
+    if (!last || Date.now() - last <= STALE_TILE_MS) continue;
+    // A group member's silent stream hides but stays theirs: no event will name it again.
+    if (isGroupId(track)) groupStreamStale(track);
+    else trackWentOff(track);
   }
 }
 function offGuardActive(track) {
@@ -158,6 +182,8 @@ function offGuardActive(track) {
 }
 // `soon`: from the frame path, which must not lay the stage out itself (see onMediaFrame).
 function trackWentOff(track, soon) {
+  // A group member's stream goes the way their tile came: see 89-groupstage.js.
+  if (isGroupId(track)) { groupMarkerOff(track, soon); return; }
   trackOffAt[track] = Date.now();
   // Announced twice (see above), so the second time is usually a no-op for the stage.
   const changed = setTileLive(vtileOf[track], false);

@@ -4,6 +4,10 @@
 //! actually reach.
 
 use client_core::media::video;
+// The filtered scaler's last two steps, shared with client-core (a group share scales its
+// thumbnails with them): see `client_core::media::scale`.
+pub(super) use client_core::media::scale::scale_i420;
+use client_core::media::scale::{finish, mean2x2, width_scaled};
 
 /// Convert packed RGB-ish pixels to planar I420 with optional integer decimation.
 /// `ro/go/bo` are the channel offsets inside one `step`-byte pixel (so RGB, RGBA and
@@ -125,17 +129,6 @@ pub(crate) fn scaled_size(w: usize, h: usize, max: usize) -> (usize, usize) {
     width_scaled(w, h, max)
 }
 
-/// The size a `w`×`h` picture comes out at when `max_w` *wide* is asked for, whatever its
-/// shape: the display path's cap on a peer's frame ([`scale_i420`]), which is a bound on
-/// what that path has to move per row, not a screen's size.
-fn width_scaled(w: usize, h: usize, max_w: usize) -> (usize, usize) {
-    let ow = max_w.min(w) & !1;
-    if ow == w & !1 {
-        return (ow, h & !1);
-    }
-    (ow, (h * ow + w) / (2 * w) * 2)
-}
-
 /// A screen grab of 4-byte pixels to I420, its longer side at most `max` (see
 /// [`scaled_size`]), filtered. `None` for a buffer too short for `w`×`h` or a result
 /// under 16 pixels on either side (which the encoder would refuse).
@@ -178,57 +171,6 @@ pub(crate) fn screen_to_i420(
     Some(frame)
 }
 
-/// An I420 frame at most `max_w` wide, filtered the same way (steps 2 and 3 above);
-/// the frame itself if it is no wider than that. (Wide, not its longer side: this is the
-/// display path's cap — see [`width_scaled`].)
-pub(super) fn scale_i420(f: video::Frame, max_w: usize) -> video::Frame {
-    let (ow, oh) = width_scaled(f.width, f.height, max_w);
-    if ow >= f.width || ow < 16 || oh < 16 || !f.valid() {
-        return f;
-    }
-    let (w, h) = (f.width, f.height);
-    let (y, uv) = f.i420.split_at(w * h);
-    let (u, v) = uv.split_at(w * h / 4);
-    finish([y, u, v], (w, h), (ow, oh))
-}
-
-/// Steps 2 and 3: planes `pw`×`ph` (chroma half that each way) to an I420 frame
-/// `ow`×`oh`.
-fn finish(
-    planes: [&[u8]; 3],
-    (mut pw, mut ph): (usize, usize),
-    (ow, oh): (usize, usize),
-) -> video::Frame {
-    let mut halved: Option<[Vec<u8>; 3]> = None;
-    while pw >= 2 * ow {
-        let (nw, nh) = ((pw / 2) & !1, (ph / 2) & !1);
-        let [y, u, v] = halved
-            .as_ref()
-            .map_or(planes, |[y, u, v]| [&y[..], &u[..], &v[..]]);
-        let next = [
-            halve(y, pw, nw, nh),
-            halve(u, pw / 2, nw / 2, nh / 2),
-            halve(v, pw / 2, nw / 2, nh / 2),
-        ];
-        halved = Some(next);
-        (pw, ph) = (nw, nh);
-    }
-    let [y, u, v] = halved
-        .as_ref()
-        .map_or(planes, |[y, u, v]| [&y[..], &u[..], &v[..]]);
-    let mut i420 = vec![0u8; ow * oh * 3 / 2];
-    let (yo, uv) = i420.split_at_mut(ow * oh);
-    let (uo, vo) = uv.split_at_mut(ow * oh / 4);
-    bilinear(y, pw, ph, yo, ow, oh);
-    bilinear(u, pw / 2, ph / 2, uo, ow / 2, oh / 2);
-    bilinear(v, pw / 2, ph / 2, vo, ow / 2, oh / 2);
-    video::Frame {
-        width: ow,
-        height: oh,
-        i420,
-    }
-}
-
 thread_local! {
     /// [`screen_to_i420`]'s working planes, kept for the next frame.
     static WORK: std::cell::Cell<(Vec<u8>, Vec<u8>, Vec<u8>)> =
@@ -250,15 +192,6 @@ fn chroma16(r: i16, g: i16, b: i16) -> (u8, u8) {
         (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8,
         (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8,
     )
-}
-
-/// The mean of each 2×2 block of two rows, into a row half as wide.
-#[inline(always)]
-fn mean2x2(a: &[u8], b: &[u8], out: &mut [u8]) {
-    let (a, b) = (a.as_chunks::<2>().0, b.as_chunks::<2>().0);
-    for ((p, q), o) in a.iter().zip(b).zip(out.iter_mut()) {
-        *o = ((p[0] as u16 + p[1] as u16 + q[0] as u16 + q[1] as u16 + 2) >> 2) as u8;
-    }
 }
 
 type Planes<'a> = (&'a mut [u8], &'a mut [u8], &'a mut [u8]);
@@ -352,54 +285,6 @@ fn planar_half<const RO: usize, const GO: usize, const BO: usize>(
         }
         mean2x2(ua, ub, uo);
         mean2x2(va, vb, vo);
-    }
-}
-
-/// A plane `sw` wide at half its size (`nw`×`nh`, at most half of it each way), each
-/// pixel the mean of a 2×2 block.
-fn halve(src: &[u8], sw: usize, nw: usize, nh: usize) -> Vec<u8> {
-    let mut out = vec![0u8; nw * nh];
-    for (j, o) in out.chunks_exact_mut(nw).enumerate() {
-        mean2x2(
-            &src[2 * j * sw..][..2 * nw],
-            &src[(2 * j + 1) * sw..][..2 * nw],
-            o,
-        );
-    }
-    out
-}
-
-/// Bilinear resampling of a plane, pixel centres aligned. For reductions of less than
-/// two to one (see above); equal sizes are a copy.
-fn bilinear(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
-    if (sw, sh) == (dw, dh) {
-        dst.copy_from_slice(&src[..dw * dh]);
-        return;
-    }
-    // Where output pixel `d` of `dn` falls on a source of `sn`, in 256ths of a pixel:
-    // the source pixel at or before it, and the weight of the one after.
-    let at = |d: usize, sn: usize, dn: usize| -> (usize, u32) {
-        let pos = ((2 * d + 1) as u64 * sn as u64 * 128 / dn as u64) as usize;
-        let pos = pos.saturating_sub(128).min((sn - 1) * 256);
-        (pos >> 8, (pos & 255) as u32)
-    };
-    let (xs, fs): (Vec<usize>, Vec<u32>) = (0..dw).map(|x| at(x, sw, dw)).unzip();
-    // A row blended vertically, 8 fractional bits, with one more pixel than the source
-    // so that `x + 1` is always there (at the far edge its weight is 0).
-    let mut mid = vec![0u16; sw + 1];
-    for (y, out) in dst.chunks_exact_mut(dw).take(dh).enumerate() {
-        let (y0, fy) = at(y, sh, dh);
-        let a = &src[y0 * sw..][..sw];
-        let b = &src[(y0 + 1).min(sh - 1) * sw..][..sw];
-        let (wa, wb) = (256 - fy as u16, fy as u16);
-        for ((m, &p), &q) in mid.iter_mut().zip(a).zip(b) {
-            *m = p as u16 * wa + q as u16 * wb;
-        }
-        mid[sw] = mid[sw - 1];
-        for ((o, &x), &f) in out.iter_mut().zip(&xs).zip(&fs) {
-            let v = mid[x] as u32 * (256 - f) + mid[x + 1] as u32 * f;
-            *o = ((v + 32768) >> 16) as u8;
-        }
     }
 }
 

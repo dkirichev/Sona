@@ -163,6 +163,14 @@ pub(crate) async fn apply_answer_claim(
                 client_core::callstate::CallPhase::Winner,
                 now_secs(),
             );
+            // The winner's time to come into the room starts now (`call::ring_out`).
+            if let Some(call_id) = s.call.as_ref().map(|call| call.call_id.clone()) {
+                crate::call::ring_out::spawn_winner_join_timer(
+                    inner.clone(),
+                    client.clone(),
+                    call_id,
+                );
+            }
             winner.clone()
         }
         client_core::callstate::ClaimDecision::Duplicate(ref winner)

@@ -44,6 +44,17 @@ survive `down.sh`.
 
 No root needed for the library: `apt-get download libfaketime && dpkg-deb -x *.deb dir`.
 
+**Driving the page without coordinates.** WebKitGTK's remote inspector works on release
+builds: start the instance with `WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:<port>` (an extra
+`VAR=value` to `app.sh`) and `./wi.py <port> '<js>'` evaluates in the page and prints the
+result (promises awaited) — DOM state, `__TAURI_INTERNALS__.invoke('call_status')`, a
+button's `click()`. One port per instance.
+
+**Three or more instances against one relay.** Every instance reaches the relay from
+127.0.0.1 and, without the production proxy's `X-Real-IP`, all of them share the relay's
+one "unknown" rate-limit bucket: five instances warming rosters together get 429 on the
+KT reads (60/min). Give each instance's shaper its own `--real-ip 10.0.0.N`.
+
 **A drag source.** Any file manager started on the nested display works
 (`DISPLAY=:77 DBUS_SESSION_BUS_ADDRESS="$(cat $E2E_DIR/bus.addr)" nemo --no-desktop <dir>`).
 It must be on the rig's bus, not the session's — a file manager is single-instance, and on
@@ -64,6 +75,11 @@ Every line of this was a failure first.
   sound card and camera. The override must sort before the stock `90-enable-all.lua`
   (hence `51-`), and `up.sh` refuses to continue if the private instance can see an
   `alsa_` node.
+* **ALSA that knows one device.** The app's call audio is cpal's ALSA host, whose
+  `default` is the PipeWire plugin — the private instance here. But the same host
+  enumerates every card for the device picker, opening each PCM to probe it. `up.sh`
+  writes an `alsa.conf` defining only `default`, and `app.sh` points `ALSA_CONFIG_PATH`
+  at it: no `hw:` name exists in the process to open.
 * **A bus that activates nothing.** With service activation, the keyring and portal
   daemons the app asks for would be started against the real profile. Without a keyring
   the app runs with no device key — the vault is not device-bound and the call-control

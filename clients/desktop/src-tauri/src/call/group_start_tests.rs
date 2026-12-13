@@ -78,7 +78,7 @@ impl Trio {
     /// `spawn_group_call` installing Alice's call (the audio aside), and deciding what was
     /// held for it, as `group_call_start_inner` does next.
     async fn install(&self) -> Result<(), String> {
-        let mut call = a_group_call(&self.ring_handle, Default::default());
+        let mut call = a_group_call(&self.ring_handle, crate::call::switches::CallMedia::inert());
         call.call_instance = self.g.ring.call_instance.clone();
         call.ring_id = self.g.ring.ring_id.clone();
         call.group_id = self.g.group_id.clone();

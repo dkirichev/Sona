@@ -144,7 +144,12 @@
              the other person sends no video. MOVED (not duplicated) into the minimised
              bubble when the call is collapsed — the WebGL contexts painting it survive
              the reparent. -->
-        <div class="call-video" id="call-video" hidden></div>
+        <div class="call-video" id="call-video" hidden>
+          <!-- A group call's overflow: the streams the strip has no room for, one tap away
+               (89-groupstage.js). -->
+          <button class="vt-more" id="call-more" type="button" aria-haspopup="menu"
+                  aria-expanded="false" hidden></button>
+        </div>
         <div class="call-idle" id="call-idle">
           <div class="call-avwrap">
             <div class="avatar call-avatar" id="call-avatar">?</div>
@@ -152,6 +157,9 @@
                     aria-label="Voice options" aria-haspopup="menu"
                     aria-expanded="false" hidden></button>
           </div>
+          <!-- A group call that carries shares: everyone else in it, by name, and who is
+               sharing, reconnecting or on a version that cannot see shares (90-groupcall.js). -->
+          <ul class="call-members" id="call-members" aria-label="In this call" hidden></ul>
           <p class="call-hint">End-to-end encrypted · routed through your relay · no IP shared</p>
         </div>
       </div>
@@ -970,6 +978,8 @@
     <script src="js/86-callstage.js"></script>
     <script src="js/87-shareapps.js"></script>
     <script src="js/88-calltiles.js"></script>
+    <script src="js/89-groupstage.js"></script>
+    <script src="js/90-groupcall.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

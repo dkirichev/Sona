@@ -205,7 +205,7 @@ async fn set_muted(inner: &Arc<Mutex<Session>>, ring: &str, muted: bool) {
     {
         rc.media.mute.set_held(muted);
     } else if let Some(group) = s.group_call.as_ref().filter(|c| c.ring_handle == ring) {
-        group.mute.set_held(muted);
+        group.media.mute.set_held(muted);
     } else if let Some(joining) = s
         .group_claiming
         .as_ref()

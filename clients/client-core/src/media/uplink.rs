@@ -869,6 +869,7 @@ mod pacer;
 mod quant;
 mod report;
 mod rungs;
+mod seed;
 mod source;
 mod told;
 mod unseen;

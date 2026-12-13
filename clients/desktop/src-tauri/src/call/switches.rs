@@ -90,9 +90,10 @@ pub(crate) struct Capturing {
 ///
 /// **It can never stop a newer call's capture**, which matters because the capture it
 /// stops on Android is process-wide (one camera, one MediaProjection). Everything that
-/// holds a call's switches lives in the session — `call`, `reconnect`, `resuming` — and
-/// the account's one-call slot (`call::route::call_slot_free`) is busy while any of them
-/// is there; a new call's own switches are made only once it has the slot. So the last of
+/// holds a call's switches lives in the session — `call`, `reconnect`, `resuming`, and a
+/// group call's in `group_call` — and the account's one-call slot
+/// (`call::route::call_slot_free`) is busy while any of them is there; a new call's own
+/// switches are made only once it has the slot. So the last of
 /// a call's switches is let go under the session lock, in the step that frees the slot,
 /// before any newer call can exist — and nothing that could turn a capture on is held
 /// outside the session: a resuming session is handed toggles, never the guard. [`GUARDS`]
@@ -100,6 +101,20 @@ pub(crate) struct Capturing {
 struct CaptureGuard {
     toggles: MediaToggles,
     stop: fn(Capturing),
+    /// Ended ahead of the drop ([`CallMedia::end_capture`]): the drop stops nothing again.
+    ended: AtomicBool,
+}
+
+impl CaptureGuard {
+    /// What the call was capturing, switched off — from here on everything finds it off.
+    fn take(&self) -> Capturing {
+        let t = &self.toggles;
+        Capturing {
+            camera: t.camera_on.swap(false, Relaxed),
+            screen: t.screen_on.swap(false, Relaxed),
+            screen_audio: t.screen_audio_on.swap(false, Relaxed),
+        }
+    }
 }
 
 /// How many calls' capture guards exist. A new call's being made while another's still
@@ -111,15 +126,12 @@ static GUARDS: AtomicUsize = AtomicUsize::new(0);
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         GUARDS.fetch_sub(1, Relaxed);
-        let t = &self.toggles;
-        let was = Capturing {
-            camera: t.camera_on.swap(false, Relaxed),
-            screen: t.screen_on.swap(false, Relaxed),
-            screen_audio: t.screen_audio_on.swap(false, Relaxed),
-        };
+        let was = self.take();
         // Whatever of the call is still winding down sends silence and nothing else.
-        t.muted.store(true, Relaxed);
-        (self.stop)(was);
+        self.toggles.muted.store(true, Relaxed);
+        if !self.ended.load(Relaxed) {
+            (self.stop)(was);
+        }
     }
 }
 
@@ -152,8 +164,9 @@ fn stop_platform_capture(was: Capturing) {
     }
 }
 
-/// A 1:1 call's switches, kept for the whole call: the toggles the engine reads, the two
-/// halves of the mute, and the guard that ends the call's capture.
+/// A call's switches, kept for the whole call: the toggles the engine reads, the two
+/// halves of the mute, and the guard that ends the call's capture. A 1:1 call's, carried
+/// across its resumes; a group call's, for as long as `Session::group_call` holds it.
 #[derive(Clone)]
 pub(crate) struct CallMedia {
     /// What the engine reads — the live session's, and the same flags for the session
@@ -169,13 +182,53 @@ impl CallMedia {
         CallMedia::with_stop(stop_platform_capture)
     }
 
+    /// End the call's capture now rather than when the last holder lets go — for a call
+    /// that is over and about to tell the platform so. Once: the guard's own drop then
+    /// stops nothing again (it still leaves the microphone silent).
+    ///
+    /// Why it cannot wait for the drop: Android 16 stops a MediaProjection itself when the
+    /// call it was started in ends (`STOP_REASON_CALL_END`), and when the app's own stop
+    /// came half a second after that, SystemUI left a "Stop sharing screen?" dialog on the
+    /// screen with nothing being shared (seen on every hang-up of a group call while
+    /// sharing: the hang-up seals and posts its terminals to every member before the call
+    /// is dropped). Stopped first, the system has no share to ask about.
+    pub(crate) fn end_capture(&self) {
+        let guard = &self._capture;
+        if !guard.ended.swap(true, Relaxed) {
+            (guard.stop)(guard.take());
+        }
+    }
+
     /// For tests that build calls: ending them stops nothing of the process's.
     #[cfg(test)]
     pub(crate) fn inert() -> CallMedia {
         CallMedia::with_stop(|_| {})
     }
 
+    /// For tests that watch what a call's end stops.
+    #[cfg(test)]
+    pub(crate) fn stopping_with(stop: fn(Capturing)) -> CallMedia {
+        CallMedia::with_stop(stop)
+    }
+
+    /// A group call's: over the microphone mute it has held since before it was installed
+    /// (its start's, or its won claim's: `group_join::starting_mute`), so a mute pressed or
+    /// a hold taken meanwhile is what its engine reads; everything else off.
+    pub(crate) fn over_mute(mute: Mute) -> CallMedia {
+        CallMedia::with_stop_over(Some(mute), stop_platform_capture)
+    }
+
+    /// [`CallMedia::over_mute`] for tests that build calls: ending them stops nothing.
+    #[cfg(test)]
+    pub(crate) fn inert_over_mute(mute: Mute) -> CallMedia {
+        CallMedia::with_stop_over(Some(mute), |_| {})
+    }
+
     fn with_stop(stop: fn(Capturing)) -> CallMedia {
+        CallMedia::with_stop_over(None, stop)
+    }
+
+    fn with_stop_over(mute: Option<Mute>, stop: fn(Capturing)) -> CallMedia {
         let others = GUARDS.fetch_add(1, Relaxed);
         // (Tests make many side by side; a running app makes one per call.)
         if others > 0 && !cfg!(test) {
@@ -185,12 +238,19 @@ impl CallMedia {
         }
         // Outbound video adapts to the link always: `video_adaptive` is left at its
         // default (on) and there is no user switch for it.
-        let toggles = MediaToggles::default();
+        let toggles = match &mute {
+            Some(mute) => MediaToggles {
+                muted: mute.engine_flag(),
+                ..MediaToggles::default()
+            },
+            None => MediaToggles::default(),
+        };
         CallMedia {
-            mute: Mute::new(toggles.muted.clone()),
+            mute: mute.unwrap_or_else(|| Mute::new(toggles.muted.clone())),
             _capture: Arc::new(CaptureGuard {
                 toggles: toggles.clone(),
                 stop,
+                ended: AtomicBool::new(false),
             }),
             toggles,
         }

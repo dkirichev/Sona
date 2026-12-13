@@ -523,6 +523,11 @@ pub static FRAMES_RECOVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// The other end of the comparison: with both logs side by side, "we sent 250 and they
 /// decoded 230" is loss on the wire, and "we sent 230" is loss in here. Nothing before
 /// this could tell those apart, and a whole round was spent reasoning around the gap.
+///
+/// In a group call on the group media engine (`media::group`) this and the counts above
+/// are per leg: one frame sent to each member, one decoded from each — about 250 × the
+/// members heard or spoken to, every five seconds. (`run_group_call`, the engine with the
+/// group-share flag off, counts nothing here.)
 pub static FRAMES_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // These four are **monotonic for the life of the process** and must stay that way. The

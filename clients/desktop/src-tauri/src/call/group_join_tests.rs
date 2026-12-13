@@ -103,6 +103,19 @@ async fn members_joining_at_once_get_their_pair_leg_whoever_owns_it() {
         "Bob's offer not held for Carol's call"
     );
     join_held_offers(&carol.inner, &carol.client, &g.ring.call_instance, held);
+    // Every member who offered is known by what it advertised, whichever side of glare
+    // its ticket fell on and whichever step of the join it reached us in.
+    let mine = client_core::groupshare::local_group_caps();
+    for (d, of) in [
+        (&bob, vec![CAROL, DAVE, g.alice_key.as_str()]),
+        (&carol, vec![BOB, g.alice_key.as_str()]),
+    ] {
+        let s = d.inner.lock().await;
+        let caps = &s.group_call.as_ref().unwrap().peer_caps;
+        for key in of {
+            assert_eq!(caps.get(key).as_ref(), Some(&mine), "{key}");
+        }
+    }
 
     // The pair with Alice is in whichever room glare picks for it.
     let alice_room = |me: &str, mine: &HashMap<&str, Ticket>, alices: &Ticket| {

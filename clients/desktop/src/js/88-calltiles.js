@@ -7,11 +7,11 @@
 
 // Put a stream on the stage because the user asked for it. In fullscreen the pick takes
 // the fullscreen with it — switching streams there should not drop you out of it — except
-// onto the avatar card, which has no fullscreen.
+// onto the avatar card (or a group's card), which has no fullscreen.
 function pickTile(key) {
   stageFocus.pick = key;
   stageResume = null; // a choice made now outranks one remembered from before a reconnect
-  if (volState.fullscreen) volState.fullscreen = key === 'peer:avatar' ? null : key;
+  if (volState.fullscreen) volState.fullscreen = isCardKey(key) ? null : key;
   layoutStage(true);
 }
 
@@ -64,7 +64,7 @@ function tileOf(e) {
     // that is the one to expand — expanded, not toggled. One that began on the stage's own
     // tile toggles it.
     const key = tileGesturePick || hit;
-    if (key !== stageFocus.key || key === 'peer:avatar') return;
+    if (key !== stageFocus.key || isCardKey(key)) return;
     if (tileGesturePick) setFullscreen(key);
     else toggleFullscreen(key);
   });
@@ -85,7 +85,7 @@ function tileOf(e) {
     e.preventDefault();
     const key = e.target.dataset.key;
     if (key !== stageFocus.key) pickTile(key);
-    else if (key !== 'peer:avatar') toggleFullscreen(key);
+    else if (!isCardKey(key)) toggleFullscreen(key);
   });
   // Touch has no right-click: long-press opens the same menu. One listener per tile, as
   // `onHold` tracks a single element's touches. Neither path toggles — an Android WebView

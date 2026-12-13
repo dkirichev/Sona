@@ -299,30 +299,6 @@ fn what_cannot_be_converted_is_refused_not_guessed_at() {
     assert!(screen_to_i420(&thin, 400, 20, Order::Bgrx, 8).is_none());
 }
 
-#[test]
-fn a_peer_frame_is_scaled_to_the_display_cap_not_halved() {
-    let mut f = frame(1920, 1080);
-    let s = scale_i420(f.clone(), 1280);
-    assert_eq!((s.width, s.height), (1280, 720));
-    assert!(s.valid());
-    // Already small enough: the frame itself.
-    let small = frame(1280, 720);
-    let same = scale_i420(small.clone(), 1280);
-    assert!(same.i420 == small.i420 && same.width == 1280);
-    // Far over: halved first, then the rest.
-    let big = frame(4096, 2160);
-    let s = scale_i420(big, 1280);
-    assert_eq!((s.width, s.height), (1280, 676));
-    assert!(s.valid());
-    // A flat picture stays flat.
-    f.i420.fill(90);
-    assert!(scale_i420(f, 1280).i420.iter().all(|&b| b == 90));
-    // The cap is on the width: a portrait frame no wider than it is the frame itself.
-    let tall = frame(1080, 1920);
-    let same = scale_i420(tall.clone(), 1280);
-    assert!(same.i420 == tall.i420 && (same.width, same.height) == (1080, 1920));
-}
-
 /// `cargo test --release --lib -- --ignored --nocapture screen_conversion_cost` — the
 /// numbers in the notes at the top of the scaling code.
 #[test]

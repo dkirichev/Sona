@@ -289,6 +289,8 @@ pub(crate) struct GroupThreadView {
     pub(crate) more: bool,
     /// Every pinned message, oldest first, regardless of the window.
     pub(crate) pinned: Vec<GroupMsgView>,
+    /// A call of this group runs without us, as far as we know: the call button joins it.
+    pub(crate) call_running: bool,
 }
 
 /// Start index of a thread window: the newest `limit` messages, extended backwards so

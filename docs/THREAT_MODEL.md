@@ -259,7 +259,8 @@ on-path observer (vs. WebSocket blending into HTTPS TCP) — same endpoints, sam
 simply get the WebSocket path. The QUIC certificate is pinned by exact hash fetched
 over the trusted HTTPS channel, and media stays end-to-end encrypted above the
 transport either way. Video is bursty. Cells are padded to coarse (1 KiB)
-buckets and encoders are bitrate-capped with periodic-IDR-only keyframes, but the relay
+buckets and encoders are bitrate-capped, with keyframes only when a receiver asks for one
+(or every 15 s to a peer that does not report), but the relay
 can still distinguish "voice call" from "call with video-class bandwidth" and can see
 track on/off transitions as bandwidth changes. A cell's track byte is authenticated but
 not encrypted, so it can also tell a screen share from a camera, per direction — and,
@@ -267,6 +268,56 @@ since both people in a 1:1 call may now share at once, that both are sharing, an
 each started and stopped. Hiding that would cost constant
 multi-hundred-kb/s cover traffic for every voice call; we choose to state the leak
 instead. Voice frames remain perfectly uniform even during video.
+
+### Group calls & group screen share
+*Can:* the relay try to learn who is in a group call and who watches whose screen; a
+member learn more about the others than the call needs.
+*Defended:* a group call is a mesh of ordinary 1:1 call rooms, one per pair of members,
+each with its own key from inside that pair's ratchet — everything under "Voice calls"
+and "Video calls & screen share" holds per pair, and there is no group key. Capabilities
+travel inside the ratchet, in the group-call offer, never as a hello on the media path:
+while nobody shares, a group leg carries exactly what a 1:1 voice leg carries, and a leg
+to a member whose device cannot take part in group share never carries anything but
+voice frames. A share in a group call is stopped when the call ends, whichever way it
+ends, as in a 1:1 call. Group calls carry no camera.
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`); with it off a
+device runs voice-only group calls and advertises nothing.
+
+*Accepted (and documented):* watch-on-demand. In a group call each screen share is sent
+separately to every other member over that pair's own room, at one of two sizes: a full
+stream to members who have it on their stage, a small thumbnail stream (one picture about
+every second) to everyone else. The relay cannot read either, but it sees their bandwidth.
+So beyond what a 1:1 call shows it — that a screen is shared in a given direction, and
+when that starts and stops — it can tell, for each pair room, whether the receiving
+member has that share on their stage or as a thumbnail, and roughly when that changes
+(within a second or two when someone puts it on their stage, about twenty seconds after
+they take it off; the share's sound, sent only with the full stream, marks the same
+thing). "On their stage" is the member's pick, or the default (the first share started
+takes the stage), not their attention: the share on the stage keeps its full stream while
+the window is minimised or the call is folded into its corner bubble. A member whose link
+cannot carry the full stream is sent the thumbnail although they picked it, which looks
+the same. A thumbnail stream is also a shape a 1:1 call does not produce, so while a share
+runs the relay can likely tell those rooms belong to a group call. The relay does not know
+who is in a room, but all of a member's rooms come from the same network address at the
+same time, so an operator able to tie addresses to people can tell who is watching whose
+screen. It never learns what is on any screen. Hiding this would mean sending every share
+at full size to every member, which most home connections cannot carry for more than two
+or three people.
+
+*What members learn about each other.* Beyond what a voice-only group call tells them —
+nothing of this reaches anyone outside the call; it travels inside each pair's encrypted
+control track or offer:
+* Every member's client learns from the offers whether each other member's device can
+  take part in group share (which says something about the version it runs); with group
+  share on, the app marks those that cannot "can't see shares (update)".
+* While you share, your client learns from each viewer's request (`want`) whether that
+  member has your share on their stage or as a thumbnail, and when that changes, with the
+  same smoothing as above. The app shows you who can see your share ("Seen by …") and
+  whose device cannot, not who has it large, but your device holds that.
+* A viewer learns from the sharer's `serving` when it is sent the thumbnail although it
+  asked for the full stream: that the sharer's upload, or the link between them, is
+  constrained.
 
 ### Endpoint compromise (malware on a logged-in device)
 *Can:* read live plaintext and keys while unlocked.

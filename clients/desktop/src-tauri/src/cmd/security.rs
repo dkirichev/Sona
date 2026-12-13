@@ -678,6 +678,7 @@ fn wipe_local_account(s: &mut Session) {
     s.group_incoming = None;
     s.group_claiming = None;
     s.group_starting = None;
+    crate::call::group_seen::clear(s);
     s.pending_link = None;
     s.last_presence_ok = None;
 }

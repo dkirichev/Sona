@@ -406,7 +406,7 @@ pub struct End {
 }
 
 impl End {
-    fn start(media: CallMedia, key: &str, caller: bool, muted: bool) -> End {
+    pub fn start(media: CallMedia, key: &str, caller: bool, muted: bool) -> End {
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
         let toggles = MediaToggles::default();
@@ -458,7 +458,7 @@ impl End {
         end
     }
 
-    fn flowing(&self) -> bool {
+    pub fn flowing(&self) -> bool {
         self.events
             .lock()
             .unwrap()

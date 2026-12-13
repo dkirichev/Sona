@@ -335,7 +335,15 @@ converge instead of producing a second ring or extending a deadline.
 absolute deadline, and the envelope carries a call-scale TTL rather than the relay's
 generic 30-day default (45 s ring, 60 s signal TTL, one shared constant). A duplicate
 never extends the original deadline, and a peer cannot ring longer by claiming a
-far-future one.
+far-future one. The 45 s run from the offer's `created_at`, not from when a device starts
+ringing (a phone woken late rings for what is left), and the caller keeps to the same
+window: it waits in its room until `ring_expires_at` plus 3 s (an answer given at the last
+moment still has to reach it), takes any claim that arrives by then, and otherwise ends the
+call with an `expired` terminal to every device it rang — a device still ringing stops, as a
+missed call. A winner has 20 s from being named to come into the room. A media session that
+ends before its peer ever joined the room (the room gone with the network or the relay), and
+a caller whose winner did not come in time, tell the peer `transport_error`, so neither end
+is left ringing at, or waiting for, a call that cannot connect.
 
 **Deadlines cross the wire in the relay's time.** They are absolute, so they are only as
 good as the clocks they are compared on, and three machines are involved: the sender
@@ -536,26 +544,43 @@ sleeping phone can ring, stop ringing, and decline.
 ## Group calls (mesh of pair rooms)
 
 A group call is a **full mesh of the 1:1 rooms above** — nothing new exists on the
-relay, which cannot distinguish a group-call leg from an ordinary voice call. Voice-only
-(a mesh participant uploads one constant-rate stream per other member; clients cap
-groups at 8 for calls).
+relay, which cannot distinguish a group-call leg from an ordinary voice call while
+nobody on it shares a screen. Voice, plus screen shares between members whose clients
+support them ("Screen sharing in group calls" below); no camera. A mesh participant
+uploads one constant-rate voice stream per other member; clients cap groups at 8 for
+calls.
 
 Signaling, inside each pair's ratchet session:
 
 * `GroupCallOfferV2 { group_id, call_instance_id, ring_id, offer_id, call_id, key_b64,
   created_at, ring_expires_at, expires_at, from, caller_device_id, coordinator_*,
-  resume }` — one **pair leg's** ticket. `call_instance_id` names the call across all
-  participants; `ring_id` names one logical *ring* (every participant's offer for the
+  resume, caps? }` — one **pair leg's** ticket. `call_instance_id` names the call across
+  all participants; `ring_id` names one logical *ring* (every participant's offer for the
   same ring carries it, which is what makes one ring out of many offers);
   `call_id`/`key_b64` are a fresh 1:1-style room capability + key for this pair only.
   Receiving any offer for an instance also means *the sender is in that call*.
+  `caps` is what the sending device can do in the call: `gshare1` = screen sharing in
+  group calls. Absent or empty means voice only, and is left off the wire, so an offer
+  from a device that advertises nothing is byte for byte what clients through v0.1.69
+  send (they ignore the field and send none).
 * `GroupCallAnswerClaimV2` / `GroupCallWinnerV2` — the same arbitration as 1:1, with the
   **originating device as the stable coordinator**: each recipient account's devices
   claim, the coordinator names one winner per account, and only that device may emit or
   join pair legs. An answer on one phone therefore cannot leave a sibling in the mesh.
 * `GroupCallTerminalV2 { …, reason, actor_device_id, coordinator_* }` — decline / leave /
-  cancel. A **coordinator** terminal ends the logical call for everyone; anyone else's
-  removes only their own pair leg.
+  cancel. A **coordinator** terminal — from the coordinator's device, with reason
+  `caller_cancelled`, `expired` or `transport_error` — ends the logical call for everyone;
+  anyone else's, and the coordinator's own `declined_here`, removes only that member's
+  pair legs. The starter (the coordinator) sends the coordinator terminal only while
+  nobody else is in the call — nobody has joined yet, or everyone who did has left: then
+  every ringing device stops. Leaving a call others are in, it sends `declined_here` like
+  any member; the others go on, and the call ends when its last member leaves. Members
+  still ringing then go on ringing, and their answer claims still go to the starter's
+  device, which keeps naming winners until its ring expires. (Through v0.1.69 every
+  hang-up of the starter's was the coordinator terminal; v0.1.69 members read the
+  starter's `declined_here` as that member leaving.) A starter that never had a pair of
+  its own up gives up when the ring's signal expires, as a member does — with
+  `declined_here` while others are in the call, `expired` while nobody is.
 
 Deadlines, tombstones, idempotency, wake classes and TTLs are the 1:1 rules verbatim —
 initial offers from every participant reuse the starter's absolute deadline, so a slow
@@ -609,10 +634,96 @@ pair back after 10 s it sends the owner its own `resume`-flagged offer, which th
 takes as presence. Each side stops after 3 offers that reached the relay without the pair
 coming back — reset when the leg connects, and the owner's also when the member asks (so
 the member's asks bound both); offers that never got out are not counted, so a member
-offline for any length of time comes back while the call lasts. The non-owner takes the
+offline for any length of time comes back while the call lasts. Nor is an owner's offer
+of a room it could not get into itself (its own join failed): that room is offered and
+joined again on the same cadence. (Through v0.1.69 those counted, and an owner whose
+joins kept failing while its offers got out spent its budget, and the member's asks,
+within about a minute; the pair then stayed apart until one of them left the call.)
+The non-owner takes the
 owner's newest room by the owner's stamp (`created_at`): at once while the peer was never
 heard on its current room, otherwise when that leg ends; never an older one.
 Deliberate leavers are never re-offered; a leaver's own fresh offer marks a rejoin.
+
+**Getting (back) into a running call.** A member that is not in a call it knows is
+running — it left it, was rung and did not join, or its app restarted mid-call — gets in
+with nothing but the drop-recovery messages above (its group's call button does this
+instead of starting a second call). It sends every other member a `resume`-flagged
+`GroupCallOfferV2` for that call (its `call_instance_id`, `ring_id` and coordinator; fresh
+stamps; a fresh ticket per pair), which never rings; a member not in that call joins
+nothing and only notes that the sender is in it. A member in the call takes it as
+presence and no longer counts the sender as departed: for a pair it owns it offers a fresh room, exactly as for a dropped leg; for a
+pair the returning member owns, the ticket is the returning member's room and it joins it.
+The returning member sits in the rooms it offered for pairs it owns; for pairs it does not
+own it says it is there again 2.5 s later (an owner still holding the unused room it
+offered with the ring joins that room at the first word and offers it again at the
+second), then on the recovery cadence; and it joins any owner's room that reached it while
+it was out, until that offer expires. Clients from v0.1.70 also answer a returning member
+whose room they took with a `resume` offer of their own after 2.5 s unless the pair is
+heard by then (the returning member may not know which of their devices to sit in a room
+for). No pair heard and no member's offer within 8 s — unless a member's offer said the
+call was running within the last minute — means the call has ended unseen: the returning
+member sends every member its leave (`GroupCallTerminalV2`, `declined_here`; never the
+coordinator's terminal, even from the coordinator's own device) and starts a fresh call;
+members there but no pair up within 20 s: it sends the same leave and stops. What a device
+believes is running comes only from what was sent to it: its own leave, the offers of a
+ring it did not join, any offer for a call it is not in (each means the sender is in that
+call), minus members' leaves (the starter's leave included); the coordinator's terminal
+ends the call, and so does its own leave when everyone it had in the call has left. The
+starter gets back in this way too, and its ring's answer claims are decided in the call
+again. It is held in
+memory only and not acted on once nothing has refreshed it for 12 hours. A device that
+knows nothing of the call (restarted more than about a minute before, or offline
+throughout) starts a second call, which the members in the running one answer busy.
+Members on v0.1.69 take a returning member in exactly this way (their offer handling is
+the same); they only do not answer with their own offer.
+
+**Screen sharing in group calls (`gshare1`).**
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). A device with
+it off advertises no caps and runs the voice-only engine; its offers and legs carry
+exactly v0.1.69's bytes.
+
+*Capabilities are per device* — only the device that won its account's answer joins
+legs, and a member's devices may run different versions. A device learns another's from
+every offer of it that it accepts for the call, whichever side of glare its ticket falls
+on (an owner re-offering a dropped leg never hears from the other side again), except a
+stale one: stamped earlier than an offer already learnt from that device, or naming a
+room this call has already used. A later offer from the same device replaces what it
+said; a member who leaves starts afresh. A control cell from the peer that authenticates
+on the leg proves the capability too (a client without it has no control track in a
+group call). Unknown is voice only.
+
+*A leg carries nothing new until somebody on it shares.* A leg whose peer has not shown
+`gshare1` carries v1 voice frames only — what the voice-only engine sends, so it is
+indistinguishable from a voice leg; no control, video or screen-audio cell is ever sealed
+for it, and an older member's other pairs are untouched. A leg to a capable peer is the
+same while neither side shares: the capability is never announced on the media path.
+Anything beyond voice also needs the relay's media level ≥ 2, as in a 1:1 call.
+
+*Two layers on one track.* Each share is encoded once and a copy is sealed per pair with
+that pair's own Screen-track key, on track `2`, at one of two layers per pair, switching
+at a keyframe: the **full stream** (the 1:1 ladder) to members who ask for it, and a
+**thumbnail** to every other capable member — 480 px on its longer side, about one frame
+a second, every frame a keyframe that decodes alone (a slow viewer simply gets fewer; a
+new one has a picture from its first), without the capture-time SEI. Which layer a viewer
+gets is `want`/`serving` (below). The share's sound (track `3`) goes only with the full
+stream: the sharer turns it on and off per pair with `track_on`/`track_off` as the layer
+changes, and sheds it per pair by the 1:1 rule. Each pair's link is measured, paced and
+gated exactly as a 1:1 call's ("Keeping video inside the link" below); one encoder means
+one size for all, so the full stream runs at the least of what its viewers' links carry,
+a trial of the next step pads every copy together, and a viewer whose own link holds the
+rest down is moved to the thumbnail (its `serving` says so) and retried later; when the
+sharer's own uplink cannot carry the smallest step to all of them, every one is held on
+the thumbnail until a viewer leaves, or for up to eight minutes. Several
+members may share at once; each share is a Screen track in its own direction of each
+pair, as with two shares in a 1:1 call.
+
+*On every leg (re)start* — a first leg, or one recovered after a drop — the per-leg
+control sequences start again and each side says its state again, edge-triggered as a
+1:1 call does: the sharer its `track_on` (screen, and screen audio if that viewer is
+sent it) and its `serving`; the viewer, once it sees the `track_on`, its current `want`.
+What the sharer decided about a viewer's link (moved to the thumbnail, a retry pending)
+is kept 30 s across a drop; the link itself is learned afresh, as a resumed 1:1 call's
+is.
 
 ## Video calls & screen share (media v2)
 
@@ -662,7 +773,8 @@ decoder. The one-share-at-a-time rule clients through v0.1.66 enforced was a cli
 rule, never a wire one, and it is gone. Each end steers only its own uplink, from the
 reports the other end sends about what it receives (below); with both sharing, those
 reports travel the reverse direction beside the other share, and take their bytes out
-of that link like anything else on it. Group calls are still voice-only.
+of that link like anything else on it. Group calls carry screen shares (never a
+camera) on the same tracks, per pair: "Screen sharing in group calls" above.
 
 **Codecs.** Video is H.264 (OpenH264, built from source) in realtime mode, zero frame
 lag, no B-frames, ordinary bitrate rate control for the screen as for the camera — every
@@ -676,6 +788,23 @@ report (below) is sent one every 15 s by the session. Screen audio is Opus stere
 `track_off` / `keyframe_req` (a decoder that lost sync asks the sender to force an IDR,
 rate-limited to 1/s/track), plus the three below. A client drops any control message it
 does not recognise, which is what lets new ones be added without a version handshake.
+
+Group calls add two (capability `gshare1`, "Screen sharing in group calls" above), sent
+only on a leg whose peer has shown `gshare1` — in its group-call offer, or by a control
+cell of its own on the leg — so 1:1 calls and legs to older members never carry them:
+`want {k, l}` (viewer → sharer: send me layer `l` of track `k`) and
+`serving {k, l, r?}` (sharer → viewer: this is what you get; `r: true`, left out when
+false: the thumbnail although you asked for the full stream — the sharer's uplink or your
+link cannot carry it now). `l`: `0` nothing, `1` the thumbnail, `2` the full stream; a
+number a client does not know makes the message unreadable to it and it is dropped, as an
+older client drops `want` itself. Each is applied only if its control sequence is above
+the last one of its kind applied for that track on the leg; the sequences start again on
+a new leg. A viewer that has said nothing is sent the thumbnail. A viewer asks for the
+full stream once the share has been on its stage 0.5 s without a break and lets it go
+20 s after it left the stage (back within that, nothing is sent); at most one `want` per
+share every 0.5 s, and the current one again on every new leg. The sharer sends `serving`
+on every change and on every new leg. Like every control cell, both are padded to the
+same 128 bytes.
 
 **Keeping video inside the link (`probe` / `probe_ack` / `va`).** Video rides a reliable
 transport, so a link too small for it never *fails* — every byte it cannot carry is
@@ -798,6 +927,9 @@ are Screen tracks: that both are sharing, and when each started and stopped — 
 what. Two cameras at once already showed it that shape; what is new is only that both
 directions can say "screen". Hiding it would take the cover traffic the threat model
 already declines ([THREAT_MODEL.md](THREAT_MODEL.md), "Video calls & screen share").
+In a group call it sees the same per pair room, and from the two layers' bandwidth also
+whether the receiving member has that share on their stage ([THREAT_MODEL.md](THREAT_MODEL.md),
+"Group calls & group screen share").
 
 **Capture time, in-band.** Each encoded access unit is prefixed with an H.264 SEI
 (user-data-unregistered) carrying the capture time in milliseconds since the sender's
@@ -806,7 +938,9 @@ media session began; the receiver holds decoded frames in a small de-jitter buff
 48 MB of pictures) and shows them at the pace they were captured, skipping to the
 newest when several come due at once. Decoders ignore an SEI they do not recognise, so
 a client without this support decodes a stamped stream unchanged, and an unstamped
-stream is shown frame-by-frame on arrival as before.
+stream is shown frame-by-frame on arrival as before. A group share's thumbnails are
+unstamped: each is shown as it decodes, and the full stream that replaces one starts a
+timeline of its own.
 
 **Reliable groups, and their order.** On QUIC a reliable group is one unidirectional
 stream. A relay announcing `media >= 3` in `joined` forwards groups to every member in

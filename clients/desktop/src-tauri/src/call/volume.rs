@@ -205,10 +205,29 @@ pub async fn call_set_voice_muted(
     Ok(())
 }
 
-/// The peer's shared-audio level for this call.
+/// The stage whose sharers' levels a share-volume command naming `username` reaches: a
+/// group call's running the media engine. Without a name — a 1:1 call's page, which never
+/// sends one — or with no such call, the one level of a 1:1 call, as always.
+fn sharer_stage(
+    username: Option<String>,
+) -> Option<(crate::call::group_stage::GroupStage, String)> {
+    let username = username?;
+    crate::call::group_stage::live().map(|stage| (stage, username))
+}
+
+/// The peer's shared-audio level for this call — or, in a group call, `username`'s (each
+/// sharer has their own, per call; see `call::group_stage`).
 #[tauri::command]
-pub fn call_share_volume() -> ShareVolume {
+pub fn call_share_volume(username: Option<String>) -> ShareVolume {
     use std::sync::atomic::Ordering;
+    if let Some((stage, username)) = sharer_stage(username) {
+        let (gain, muted) = stage.share_volume(&username);
+        return ShareVolume {
+            gain,
+            muted,
+            max: GAIN_MAX,
+        };
+    }
     ShareVolume {
         gain: crate::audio::SHARE_AUDIO_GAIN.load(Ordering::Relaxed),
         muted: crate::audio::SHARE_AUDIO_MUTED.load(Ordering::Relaxed),
@@ -216,17 +235,25 @@ pub fn call_share_volume() -> ShareVolume {
     }
 }
 
-/// Set the shared-audio level. Per-call: it resets with the call.
+/// Set the shared-audio level (in a group call, `username`'s). Per-call: it resets with the
+/// call.
 #[tauri::command]
-pub fn call_set_share_gain(percent: u32) {
-    crate::audio::SHARE_AUDIO_GAIN
-        .store(percent.min(GAIN_MAX), std::sync::atomic::Ordering::Relaxed);
+pub fn call_set_share_gain(percent: u32, username: Option<String>) {
+    let percent = percent.min(GAIN_MAX);
+    match sharer_stage(username) {
+        Some((stage, username)) => stage.set_share_gain(&username, percent),
+        None => crate::audio::SHARE_AUDIO_GAIN.store(percent, std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
-/// Mute or un-mute the peer's shared audio without losing the slider position.
+/// Mute or un-mute the peer's shared audio (in a group call, `username`'s) without losing
+/// the slider position.
 #[tauri::command]
-pub fn call_set_share_muted(muted: bool) {
-    crate::audio::SHARE_AUDIO_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed);
+pub fn call_set_share_muted(muted: bool, username: Option<String>) {
+    match sharer_stage(username) {
+        Some((stage, username)) => stage.set_share_muted(&username, muted),
+        None => crate::audio::SHARE_AUDIO_MUTED.store(muted, std::sync::atomic::Ordering::Relaxed),
+    }
 }
 
 /// How deep the peer's shared audio is buffered before it is played, in milliseconds
@@ -303,7 +330,10 @@ mod tests {
                 .to_vec(),
             )
             .unwrap();
-        let call = crate::call::system::switches_tests::a_group_call("ring", Default::default());
+        let call = crate::call::system::switches_tests::a_group_call(
+            "ring",
+            crate::call::switches::CallMedia::inert(),
+        );
         // Carol answered on her desktop: that is the leg in the call.
         call.connected
             .lock()

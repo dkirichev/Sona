@@ -527,7 +527,13 @@ fn a_short_dip_does_not_pin_the_share_low_for_good() {
 mod compare;
 mod costs;
 mod events;
+mod fan;
+mod fan3;
+mod fan3gates;
+mod fangates;
 mod faster;
+mod mesh;
+mod room;
 mod sizing;
 mod sweeps;
 mod unseen;

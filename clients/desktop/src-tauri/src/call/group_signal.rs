@@ -52,6 +52,13 @@ pub(super) async fn handle_group_answer_signal(
                             .unwrap_or_default()
                         && call.coordinator.device_id == s.history.self_device_id()
                 })
+                // A call we started and left while others were in it, still ringing: a
+                // member answers the call that runs without us, and we still name winners
+                // (`group_leave`).
+                .or_else(|| {
+                    super::group_leave::arbitrating(&mut s, &group_id, &call_instance_id, &ring_id)
+                        .then_some(true)
+                })
             else {
                 // The call this claim answers may be one we are still starting: its offers
                 // are out, its arbiters not yet. Held for it, to be handled from the top
@@ -97,8 +104,29 @@ pub(super) async fn handle_group_answer_signal(
                 reply_to_mailbox,
             };
             let decision = {
-                let call = s.group_call.as_mut().expect("checked above");
-                call.answer_arbiters
+                let in_call = s.group_call.as_ref().is_some_and(|call| {
+                    call.group_id == group_id
+                        && call.call_instance == call_instance_id
+                        && call.ring_id == ring_id
+                });
+                let arbiters = if in_call {
+                    &mut s
+                        .group_call
+                        .as_mut()
+                        .expect("checked above")
+                        .answer_arbiters
+                } else {
+                    let Some(arbiters) = super::group_leave::arbiters(
+                        &mut s,
+                        &group_id,
+                        &call_instance_id,
+                        &ring_id,
+                    ) else {
+                        return;
+                    };
+                    arbiters
+                };
+                arbiters
                     .entry(sender_account)
                     .or_insert_with(|| {
                         client_core::callstate::AnswerArbiter::new(
@@ -213,6 +241,8 @@ pub(super) async fn handle_group_answer_signal(
                         && offer.call_instance == call_instance_id
                         && offer.ring_id == ring_id
                 }) {
+                    // In the call on another of our devices: joinable from here too.
+                    super::group_seen::ring_over(&mut s, &offer, true);
                     cancelled_ring = Some(offer.ring_handle);
                 }
                 // We answered and another of our devices won: the ring notification went
@@ -227,6 +257,7 @@ pub(super) async fn handle_group_answer_signal(
                         &pending.offer.ring_handle,
                         telecom::cause::ANSWERED_ELSEWHERE,
                     );
+                    super::group_seen::ring_over(&mut s, &pending.offer, true);
                 }
                 let _ = record_call_terminal(
                     &mut s,
@@ -312,6 +343,34 @@ pub(super) async fn handle_group_answer_signal(
             {
                 return;
             }
+            // What we know of calls we are not in (`group_seen`): the coordinator's terminal
+            // ends this one for everyone; a member's takes them out of it. (From 0.1.70 the
+            // starter sends the coordinator's terminal only while nobody else is in the call;
+            // leaving one that runs, it sends a member's leave — `group_leave`. A v0.1.69
+            // starter's hang-up is still honoured as the end: its v0.1.69 members all end.)
+            if coordinator_terminal {
+                super::group_seen::over(&mut s, &call_instance);
+            } else if s
+                .group_call
+                .as_ref()
+                .is_none_or(|call| call.call_instance != call_instance)
+            {
+                super::group_seen::terminal_seen(
+                    &mut s,
+                    &group_id,
+                    &call_instance,
+                    &sender_identity_key,
+                    &sender_username,
+                );
+                // A ring we started and left: a winner not coming frees its account's answer.
+                super::group_leave::withdrawn(
+                    &mut s,
+                    &call_instance,
+                    &ring_id,
+                    &sender_account,
+                    &actor_device_id,
+                );
+            }
             if coordinator_terminal {
                 if let Some(call) = s.group_call.take_if(|call| {
                     call.call_instance == call_instance
@@ -325,6 +384,7 @@ pub(super) async fn handle_group_answer_signal(
                         &format!("the coordinator ended it ({reason:?})"),
                     );
                     let _ = call.stop.send(true);
+                    call.media.end_capture(); // before the platform hears it is over
                     eng().end_system_call(&call.ring_handle, disconnect_cause(reason));
                     log_group_call_event(
                         &mut s,
@@ -372,6 +432,9 @@ pub(super) async fn handle_group_answer_signal(
                 if !sender_username.is_empty() {
                     call.departed.insert(sender_username.clone());
                 }
+                // A member who left gives its stream ids back (a dropped leg keeps them), and
+                // the page hears their streams ended — and that a drop was a leave.
+                super::group_pump::member_left(call, &sender_identity_key, &sender_username);
                 if !call
                     .connected
                     .lock()

@@ -71,17 +71,32 @@ pub(crate) fn read(access_unit: &[u8]) -> Option<u32> {
 
 /// Is this access unit a keyframe?
 ///
-/// A keyframe opens with parameter sets or an IDR slice; anything else opens with an
-/// ordinary slice. Looking at the first NAL unit is enough for every encoder this engine
-/// drives, and being wrong only makes the uplink's picture of "an ordinary frame" a
-/// little noisier.
+/// Read from the NAL units in front of its first slice: parameter sets or an IDR slice
+/// make it one, an ordinary slice (or a data partition) first makes it a delta frame.
+/// Anything else in front — an access-unit delimiter, SEI (our own stamp, or an
+/// encoder's), any unit that is not a slice — is passed over: hardware encoders (Media
+/// Foundation's commonly, some VA-API and NVENC set-ups) open every access unit with a
+/// delimiter and often SEI, and read by its first unit each of their keyframes was a
+/// delta frame. In a 1:1 call that only made the uplink's account of frames noisier; in a
+/// group share a viewer waiting for a keyframe is sent nothing until one comes
+/// (`media::fan::Fan::route`), so it never got a picture. Three- and four-byte start
+/// codes alike; only the unit headers up to the first slice are read.
 pub(crate) fn is_keyframe(access_unit: &[u8]) -> bool {
-    let nal = match access_unit {
-        [0, 0, 0, 1, nal, ..] | [0, 0, 1, nal, ..] => nal & 0x1f,
-        _ => return false,
-    };
-    // 5 = IDR slice, 7 = SPS, 8 = PPS.
-    matches!(nal, 5 | 7 | 8)
+    let mut rest = access_unit;
+    while let Some(header) = rest.windows(3).position(|w| w == [0, 0, 1]).map(|p| p + 3) {
+        let Some(nal) = rest.get(header).map(|b| b & 0x1f) else {
+            return false;
+        };
+        match nal {
+            // 5 = IDR slice, 7 = SPS, 8 = PPS.
+            5 | 7 | 8 => return true,
+            // 1 = non-IDR slice, 2..=4 = its data partitions.
+            1..=4 => return false,
+            // A delimiter (9), SEI (6), or anything else that is not a slice: the next.
+            _ => rest = &rest[header + 1..],
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -163,5 +178,123 @@ mod tests {
             }
         }
         assert!(shown >= 15, "only {shown} frames decoded");
+    }
+
+    /// One NAL unit behind a four-byte start code (`three`: a three-byte one).
+    fn nal(header: u8, body: &[u8], three: bool) -> Vec<u8> {
+        let mut v = if three {
+            vec![0, 0, 1]
+        } else {
+            vec![0, 0, 0, 1]
+        };
+        v.push(header);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn unit(nals: &[Vec<u8>]) -> Vec<u8> {
+        nals.concat()
+    }
+
+    /// Hardware encoders put an access-unit delimiter (9) and/or SEI (6) in front of a
+    /// keyframe's parameter sets or IDR slice. Read by the first NAL unit, every such
+    /// keyframe was a delta frame — and a group viewer waiting for a keyframe
+    /// (`media::fan::Fan::route`) was never sent a picture. The first *slice* decides, and
+    /// parameter sets in front of it make a keyframe as they always did.
+    #[test]
+    fn a_keyframe_is_read_past_delimiters_and_sei_to_its_first_slice() {
+        let aud = |three| nal(0x09, &[0xf0], three);
+        let sei = |three| nal(0x06, &[0x05, 0x04, 0x11, 0x22, 0x00, 0x33, 0x80], three);
+        let sps = nal(0x67, &[0x42, 0xc0, 0x1e, 0xda, 0x01, 0x40], false);
+        let pps = nal(0x68, &[0xce, 0x3c, 0x80], false);
+        let idr = |three| nal(0x65, &[0x88, 0x84, 0x00, 0x33, 0xff, 0x00, 0x02], three);
+        let delta = |three| nal(0x41, &[0x9a, 0x02, 0x00, 0x07, 0x10], three);
+        let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+            // What every encoder this engine drove so far writes.
+            (
+                "SPS+PPS+IDR",
+                unit(&[sps.clone(), pps.clone(), idr(false)]),
+                true,
+            ),
+            ("IDR", idr(false), true),
+            ("non-IDR", delta(false), false),
+            // Delimiters and SEI first.
+            (
+                "AUD+SPS+PPS+IDR",
+                unit(&[aud(false), sps.clone(), pps.clone(), idr(false)]),
+                true,
+            ),
+            (
+                "AUD+SEI+IDR",
+                unit(&[aud(false), sei(false), idr(false)]),
+                true,
+            ),
+            ("SEI+IDR", unit(&[sei(false), idr(false)]), true),
+            ("SEI+non-IDR", unit(&[sei(false), delta(false)]), false),
+            ("AUD+non-IDR", unit(&[aud(false), delta(false)]), false),
+            (
+                "AUD+SEI+non-IDR",
+                unit(&[aud(false), sei(false), delta(false)]),
+                false,
+            ),
+            // Three-byte start codes, mixed with four.
+            (
+                "AUD3+SEI3+IDR",
+                unit(&[aud(true), sei(true), idr(false)]),
+                true,
+            ),
+            ("AUD3+IDR3", unit(&[aud(true), idr(true)]), true),
+            ("AUD3+non-IDR3", unit(&[aud(true), delta(true)]), false),
+            // The first slice decides; what comes after it is not looked at.
+            (
+                "non-IDR then IDR",
+                unit(&[aud(false), delta(false), idr(false)]),
+                false,
+            ),
+            // No slice at all, or nothing.
+            ("AUD alone", aud(false), false),
+            ("AUD+SEI", unit(&[aud(false), sei(false)]), false),
+            ("empty", Vec::new(), false),
+            ("no start code", vec![0x65, 0x88, 0x84], false),
+            ("a start code and nothing", vec![0, 0, 0, 1], false),
+        ];
+        for (name, au, key) in &cases {
+            assert_eq!(is_keyframe(au), *key, "{name}");
+            // Our own stamp in front changes nothing (it is an SEI unit like any other).
+            assert_eq!(is_keyframe(&attach(1234, au)), *key, "{name}, stamped");
+        }
+    }
+
+    /// The real encoder's keyframe and delta frames, each behind a delimiter and an SEI as
+    /// a hardware encoder writes them: read as what they are. (OpenH264's own, without
+    /// them, are `a_decoder_that_knows_nothing_of_the_stamp_is_undisturbed_by_it`'s.)
+    #[test]
+    fn the_real_encoders_frames_behind_a_delimiter_are_read_as_what_they_are() {
+        let mut enc = video::Encoder::realtime(video::Content::Screen).unwrap();
+        let (w, h) = (320usize, 240usize);
+        let mut prefix = nal(0x09, &[0xf0], false);
+        prefix.extend(nal(0x06, &[0x05, 0x02, 0x11, 0x22, 0x80], true));
+        let mut seen = 0;
+        for i in 0..6u32 {
+            let mut i420 = vec![128u8; w * h * 3 / 2];
+            for (k, p) in i420.iter_mut().enumerate().take(w * h) {
+                *p = (k as u32 + i * 11) as u8;
+            }
+            let au = enc
+                .encode(&video::Frame {
+                    width: w,
+                    height: h,
+                    i420,
+                })
+                .unwrap();
+            if au.is_empty() {
+                continue;
+            }
+            let mut wrapped = prefix.clone();
+            wrapped.extend_from_slice(&au);
+            assert_eq!(is_keyframe(&wrapped), i == 0, "frame {i}");
+            seen += 1;
+        }
+        assert!(seen >= 4, "only {seen} frames came out");
     }
 }

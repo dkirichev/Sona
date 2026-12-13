@@ -811,3 +811,70 @@ fn a_page_that_takes_nothing_gets_a_trickle_until_it_does() {
         "{sent:?}"
     );
 }
+
+#[test]
+fn a_group_members_stream_takes_exactly_the_road_a_1_1_stream_takes() {
+    // A group call's members' streams (ids 3..=16) have what the 1:1 peer's two have: a
+    // credit, a governor and a thumbnail lane each, and the one webview's refusals counting
+    // against all of them. Two members' shares on 5 and 9 go exactly as the peer's screen
+    // and camera on 2 and 1 under the same page — large or as thumbnails, decision for
+    // decision; and the 1:1 ids, idle meanwhile, are left as they were.
+    let rooms = [FULLSCREEN, Some((900, 700)), Some((300, 170)), None];
+    let (mut raised, mut refused) = (0, 0);
+    for room in rooms {
+        for (name, cost, fps) in costs() {
+            let cost: std::rc::Rc<dyn Fn(usize) -> Duration> = cost.into();
+            for thumbs in [false, true] {
+                let run = |ids: (u8, u8)| {
+                    let c = cost.clone();
+                    let mut p = Page::new(Frames::new(), move |w| c(w))
+                        .stream(ids.0, (1920, 1080), fps)
+                        .stream(ids.1, (1280, 720), FPS30);
+                    p.streams.iter_mut().for_each(|s| s.room = room);
+                    if thumbs {
+                        p.tile(ids.1, (300, 170), true);
+                    }
+                    p.run(300);
+                    p
+                };
+                let (one, group) = (run((2, 1)), run((5, 9)));
+                let as_one =
+                    |(at, id, w): &(u64, u8, usize)| (*at, if *id == 5 { 2 } else { 1 }, *w);
+                let group_sent: Vec<(u64, u8, usize)> = group.sent.iter().map(as_one).collect();
+                assert!(group_sent == one.sent, "{name}, {room:?}, thumbs {thumbs}");
+                assert_eq!(one.dropped, group.dropped, "{name}, {room:?}, {thumbs}");
+                assert_eq!(one.rebinds, group.rebinds, "{name}, {room:?}, {thumbs}");
+                assert!(group.d.in_flight[1] == 0 && group.d.in_flight[2] == 0);
+                let w = group.widths(5);
+                raised += w.windows(2).filter(|p| p[1] > p[0]).count();
+                refused += group.dropped;
+            }
+        }
+    }
+    assert!(raised > 5 && refused > 100, "{raised} {refused}");
+}
+
+#[test]
+fn each_member_stream_has_its_own_credit_and_a_group_call_starts_clean() {
+    let mut f = Frames::new();
+    let t0 = Instant::now();
+    assert!(f.reserve(t0, 3, false) && f.reserve(t0, 3, false));
+    assert!(!f.reserve(t0 + MS, 3, false), "two in flight on 3");
+    assert!(f.reserve(t0 + MS, 4, false), "4 has its own");
+    assert!(f.reserve(t0 + MS, 2, false), "and the 1:1 screen its own");
+    // A thumbnail word for a member's stream routes it small, as for the peer's.
+    f.room(7, (300, 170), Some(true));
+    f.offered(t0, 7, 1920, 1080);
+    assert_eq!(f.route(t0, 7), Route::Thumb(320));
+    // A new group call: nothing of the members' ids is left; the 1:1 ones are untouched.
+    f.new_group_call();
+    assert!(f.reserve(t0 + 2 * MS, 3, false), "3's credit is back");
+    assert_eq!(f.in_flight[2], 1);
+    assert_eq!(
+        f.route(t0, 7),
+        Route::Governed,
+        "7's thumbnail word is gone"
+    );
+    // Ids that are no member's stream and no peer's share one slot, as before.
+    assert_eq!((slot(0), slot(17), slot(101), slot(255)), (0, 0, 0, 0));
+}

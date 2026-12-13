@@ -83,7 +83,10 @@ screen that collapses into a bubble; hardware H.264 encoding where the GPU has i
 can prove it works; video that follows what
 the link can carry — steered by how late the *voice* arrives, so a slow or hiccuping
 connection gets a smaller picture rather than a late one or broken speech; group calls
-as a mesh the relay can't tell from 1:1 calls. A **locked** Android phone still rings, answers and
+of up to 8 as a mesh the relay can't tell from 1:1 calls while nobody shares, with
+screen sharing — several shares at once, each sent in full only to whoever has it on
+their stage and as a small thumbnail to the rest, and "Join call" to get back into one
+that is running. A **locked** Android phone still rings, answers and
 declines — through a call-control layer with its own scoped identity, so a device can
 screen a call without ever opening the vault.
 **Multi-device** — Signal-style linking with QR + hardware attestation, KT-published
@@ -95,6 +98,9 @@ tells you honestly when a mode isn't actually available.
 **Hardening** — StrongBox keystore, ARM MTE, screen-capture blocking, reproducible
 builds, fuzzed parsers, relay access tiers up to a stealth mode that plays dead
 without a token.
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`) (see
+[GROUPS.md](docs/GROUPS.md#screen-sharing-in-group-calls)).
 
 ## Built on things already broken by experts
 

@@ -350,12 +350,17 @@ sona/                   # backend workspace (Cargo.toml: members = crates/*, exc
   QR linking, hardware attestation, primary transfer (`docs/MULTI_DEVICE.md`); voice,
   video, screen-share (with system audio; in a 1:1 call both people may share at once,
   on a stage of stream tiles), and mesh group calls over blind relay rooms
-  (WS + QUIC), with camera/microphone/share pickers and optional GPU H.264 encoding;
+  (WS + QUIC) — voice, and screen shares encoded once and sent per pair, in full to the
+  members who have one on their stage and as a thumbnail to the rest
+  (`docs/GROUPS.md`) — with camera/microphone/share pickers and optional GPU H.264
+  encoding;
   headless delivery engine, native ring, UnifiedPush/FCM wake-class push
   (`docs/NOTIFICATIONS.md`); message requests; disappearing messages; username rename +
   release/takeover; account deletion; relay access tiers (open/token/stealth);
   SOCKS5/Tor routing; GrapheneOS-grade Android hardening (StrongBox, MTE —
   `docs/ANDROID_HARDENING.md`).
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`).
 
 Test status: **544 tests green** — 244 backend (`cargo test`), 210 client SDK
 (`cd clients && cargo test`, which spins a real relay up in-process) and 90 in the app

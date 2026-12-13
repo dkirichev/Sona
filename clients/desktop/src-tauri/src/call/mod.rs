@@ -14,6 +14,9 @@ mod group_control;
 #[cfg(test)]
 mod group_call_age_tests;
 pub mod group_end;
+// One install of a group call is not the next install of the same call.
+#[cfg(test)]
+mod group_install_tests;
 // Joining a group call this device answered: the won claim until the call is installed.
 mod group_join;
 #[cfg(test)]
@@ -21,27 +24,59 @@ mod group_join_tests;
 // A join ended before our offers are out: the coordinator is told.
 #[cfg(test)]
 mod group_join_end_tests;
+// The starter leaving a group call others are in: a leave, not the end of the call.
+mod group_leave;
+#[cfg(test)]
+mod group_leave_tests;
 // A pair leg dropping and coming back.
 mod group_legs;
 #[cfg(test)]
 mod group_legs_tests;
+// Which engine runs a group call's media, and what it is started with.
+pub(crate) mod group_media;
+// The group media engine wired up in the shell, driven by a scripted engine.
+#[cfg(test)]
+mod group_media_tests;
 mod group_offer;
+// A group call's engine events, turned into the page's and the session's.
+pub(crate) mod group_pump;
+#[cfg(test)]
+mod group_pump_tests;
 // A dropped pair, brought back as persistently as a 1:1 call is resumed.
 pub(crate) mod group_recover;
 #[cfg(test)]
 mod group_recover_mesh;
 #[cfg(test)]
 mod group_recover_tests;
+// Getting (back) into a group call that runs without us, and what we know of such calls.
+pub(crate) mod group_rejoin;
+#[cfg(test)]
+mod group_rejoin_mesh;
+#[cfg(test)]
+mod group_rejoin_tests;
+pub(crate) mod group_seen;
+// Screen sharing in group calls (behind `SONA_GROUP_SHARE`): who can see a share, the
+// switches a share command reaches, and the members' stream ids.
+pub mod group_share;
+#[cfg(test)]
+mod group_share_tests;
 mod group_signal;
+// A group call's stage: members' streams by id, the page's focus, share volumes, reach.
+pub(crate) mod group_stage;
 // Starting a group call: from its offers going out to its call being installed.
 mod group_start;
 #[cfg(test)]
 mod group_start_tests;
 // A small group-call mesh the shell's group tests run against.
+pub mod group_streams;
 #[cfg(test)]
 pub(crate) mod group_test_mesh;
 pub mod identity;
 pub mod reconnect;
+// A call we placed, while it rings out: how long it waits for an answer, and its end.
+pub(crate) mod ring_out;
+#[cfg(test)]
+mod ring_out_tests;
 // The re-dialling end of a resume: offering it until the call is back or its window closes.
 #[cfg(test)]
 mod resume_hangup_tests;

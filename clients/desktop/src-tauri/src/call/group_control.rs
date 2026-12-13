@@ -273,19 +273,32 @@ pub(crate) async fn send_offers_for_group(
 /// state for a while. It used to look at the legs up *now*: a member whose network died in
 /// the first seconds of a call (since 0.1.69 the legs of a silent path drop within 8 s) was
 /// ended at the signal's expiry, silently, as an "Unanswered group call", and told everyone
-/// it had gone — the coordinator so ending the call for all.
+/// it had gone — the coordinator so ending the call for all. And the starter never ends it
+/// for members who are in it with each other: it leaves (`starter_gives_up`).
+///
+/// It is the timeout of the install it finds as it starts — it is armed right after that
+/// install. A return to the same call later
+/// (we left, and pressed "Join call") is another install, with no timeout of its own: this
+/// one used to find it by the call's identity and end it as "Unanswered" when the ring's
+/// deadlines passed before the return had anyone connected.
 pub(crate) fn spawn_group_no_answer_timeout(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
     call_instance: String,
 ) {
     eng().spawn(async move {
-        let Some((ring_expires_at, signal_expires_at)) = ({
+        let Some((ring_expires_at, signal_expires_at, install)) = ({
             let s = inner.lock().await;
             s.group_call
                 .as_ref()
                 .filter(|call| call.call_instance == call_instance)
-                .map(|call| (call.deadline.ring_expires_at, call.deadline.expires_at))
+                .map(|call| {
+                    (
+                        call.deadline.ring_expires_at,
+                        call.deadline.expires_at,
+                        call.install,
+                    )
+                })
         }) else {
             return;
         };
@@ -298,14 +311,16 @@ pub(crate) fn spawn_group_no_answer_timeout(
             let Some(call) = s
                 .group_call
                 .as_ref()
-                .filter(|call| call.call_instance == call_instance)
+                .filter(|call| call.is(&call_instance, install))
             else {
                 return;
             };
             if ever_connected(call) {
                 return;
             }
-            !local_group_coordinator(&s, &call.coordinator) || !call.answer_arbiters.is_empty()
+            !local_group_coordinator(&s, &call.coordinator)
+                || !call.answer_arbiters.is_empty()
+                || super::group_leave::others_in(&s.history, call)
         };
         if answered_or_joining {
             tokio::time::sleep(std::time::Duration::from_secs(
@@ -317,9 +332,17 @@ pub(crate) fn spawn_group_no_answer_timeout(
         let nobody = s
             .group_call
             .as_ref()
-            .is_some_and(|call| call.call_instance == call_instance && !ever_connected(call));
+            .is_some_and(|call| call.is(&call_instance, install) && !ever_connected(call));
         if nobody {
             if let Some(call) = s.group_call.take() {
+                // The starter with members in the call it never heard: it leaves, as a member
+                // who never got a pair up does — its terminal would end the call for them.
+                if local_group_coordinator(&s, &call.coordinator)
+                    && super::group_leave::others_in(&s.history, &call)
+                {
+                    starter_gives_up(&client, &mut s, call);
+                    return;
+                }
                 super::group_end::log_group_end(
                     &call,
                     "no pair ever connected before its ring and signal ran out",
@@ -352,6 +375,37 @@ pub(crate) fn spawn_group_no_answer_timeout(
 fn ever_connected(call: &GroupCallCtl) -> bool {
     call.connected_at.load(std::sync::atomic::Ordering::Relaxed) != 0
         || !call.connected.lock().unwrap().is_empty()
+}
+
+/// The starter's no-answer timeout found members in the call (`group_leave::others_in`)
+/// but no pair of its own ever up by the signal's expiry: it leaves — a leave, so the
+/// others go on (through v0.1.69 this was the coordinator's `Expired`, which ended the call
+/// for every member once it got out) — and the call stays joinable from here.
+fn starter_gives_up(client: &Arc<Client>, s: &mut Session, call: GroupCallCtl) {
+    super::group_end::log_group_end(
+        &call,
+        "no pair of ours ever connected while members were in it: we leave",
+    );
+    let _ = call.stop.send(true);
+    call.media.end_capture();
+    eng().end_system_call(&call.ring_handle, telecom::cause::ERROR);
+    let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+    let _ = record_call_terminal(s, &call.call_instance, &call.ring_id, reason);
+    send_group_call_terminal_everywhere(
+        client,
+        s,
+        &call.group_id,
+        &call.call_instance,
+        &call.ring_id,
+        &call.coordinator,
+        reason,
+    );
+    super::group_seen::left_call(s, &call);
+    log_group_call_event(s, &call.group_id, "📞 Group call");
+    eng().emit(
+        "group_call",
+        serde_json::json!({ "kind": "ended", "error": "Couldn't connect to the call" }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

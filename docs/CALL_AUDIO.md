@@ -510,6 +510,40 @@ to 300 ms, one minute of a 440 Hz share (`audio/aux_tests.rs`):
 A receive buffer was enough on that link. If it ever is not, the next lever is on the
 sending side (redundancy on the datagram path), and that has deliberately not been built.
 
+## Group calls
+
+Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). With it off, a
+group call is voice only and runs the voice-only engine
+(`client-core/src/groupcall.rs`), exactly as before; with it on, the group media engine
+(`client-core/src/media/group/`) carries the voices and the members' screen shares. Both play into the same mixer as a 1:1 call.
+
+- **One share heard at a time.** A sharer sends its share's sound only with the full
+  picture — to the members who have that share on their stage — and drops it for a viewer
+  whose link is too slow for it, by the 1:1 rule. The receiving side lets through only the
+  sound of the share on its own stage, into the one aux ring and its `AuxPlayout`, never
+  two mixed: a share still arriving in full during the twenty seconds after it left the
+  stage is not heard. Until the page has said which share is on the stage, whichever
+  sharer's sound came first plays while it keeps coming.
+- **The level is per sharer**, by member, for that call (50 % to start), not the one share
+  level of a 1:1 call; the mixer's share gain is the level of whoever's sound is passing.
+- **What a group share captures is the 1:1 share's source.** On Linux and Windows the
+  app-by-app selection is bound to the group call's share switch as to a 1:1 call's, so
+  whatever keeps the call's own playout out of a 1:1 share (above) keeps every member's
+  voice out of a group share; on Android, playback capture never sees the call's
+  `USAGE_VOICE_COMMUNICATION` stream. The sound is encoded once and sealed per viewer.
+- **Voice.** Each member's voice is decoded per leg and mixed as in the voice-only engine
+  (gain per member, then an `i32` sum, saturated), with one difference: a leg's jitter
+  queue that has stood at least four frames deep at every tick for 200 ms gives one frame
+  back, the two at the front played as one with a crossfade (never across a sudden change
+  in level). A queue that keeps running dry — a link that stalls again and again, as Wi-Fi
+  and mobile links do — keeps the depth its stalls need instead, until the link has been
+  steady for ten seconds. The voice-only engine's queue keeps whatever depth it settles at, and a
+  share makes bursts routine — every refused step up, keyframe or size change sends the
+  sharer's voice to its viewers in a clump — so without the drain every viewer heard the
+  sharer 120 ms later for the rest of the call. A member still on v0.1.69 has no drain,
+  and keeps such a clump's delay until it updates. Giving a frame back plays 40 ms of
+  audio in 20 ms: a brief speed-up.
+
 ## Listener-side volume
 
 Three controls, all local — none of it reaches the wire, so the other side never learns
@@ -518,7 +552,7 @@ they were turned down or muted.
 | Control | Range | Default | Lifetime | Applied |
 |---|---|---|---|---|
 | A person's voice | 0-200 % | 100 % | **saved per contact** | after decode, per leg |
-| A screen share's audio | 0-200 % | **50 %** | that call only | in the playout mixer, on the aux ring |
+| A screen share's audio | 0-200 % | **50 %** | that call only (per sharer in a group call) | in the playout mixer, on the aux ring |
 | Mute (either) | — | off | that call only | as gain 0 |
 
 **The percentage is not a multiplier.** `gain_factor` squares it, so the slider spreads
@@ -540,8 +574,8 @@ and shared audio cannot drift apart.
 Voice is the one that persists, in `ContactPin::voice_gain` inside the encrypted history:
 a voice that is too quiet is a property of somebody's microphone and room, not of one
 call, and being made to fix it again on every call is the actual complaint. It applies to
-group calls too — the group engine keys gains by identity key and seeds a member's saved
-level as their leg connects.
+group calls too — both group engines key gains by identity key, and the call seeds a
+member's saved level as their leg connects.
 
 Shared audio defaults to half deliberately. It is a whole desktop's output arriving next
 to one person talking, and at unity it buries them.
@@ -551,8 +585,8 @@ to wherever the slider was instead of to the default.
 
 Where each one is applied is not a free choice:
 
-- **Per-peer voice must be scaled before the mix.** `run_group_call` sums legs into an
-  `i32` and saturates; once summed there is no separating them again.
+- **Per-peer voice must be scaled before the mix.** Both group engines sum legs into an
+  `i32` and saturate; once summed there is no separating them again.
 - **Share audio is scaled in the playout mixer**, on the aux contribution only — the
   voice path is summed into the same frame and must not move when someone turns a screen
   share down.

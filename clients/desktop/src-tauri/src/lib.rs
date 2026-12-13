@@ -336,16 +336,16 @@ async fn attachment_ref(
 // Voice calls. V2 offer/claim/winner/terminal signaling rides the ratchet; media is the
 // client-core engine over the relay's blind rooms; audio is cpal (audio.rs). Design
 // rationale lives in client-core/src/call.rs and crates/server/src/call.rs.
+// How long an unanswered ring lasts: `client_core::callstate::CALL_RING_TIMEOUT_SECS`, from
+// the offer's own `ring_expires_at` on both ends (the caller's side: `call::ring_out`).
 // ---------------------------------------------------------------------------------------
-
-/// How long an unanswered ring lasts, both directions.
-const RING_TIMEOUT_SECS: u64 = client_core::callstate::CALL_RING_TIMEOUT_SECS;
 
 // ---------------------------------------------------------------------------------------
 // Group calls. A full mesh of the 1:1 blind pair rooms — one room + one fresh key per
 // participant pair, tickets only ever inside that pair's ratchet session. The relay is
-// untouched and cannot tell a group-call leg from a 1:1 voice call. Voice-only by
-// design (mesh upload scales with group size); rationale in client-core/src/groupcall.rs.
+// untouched and cannot tell a group-call leg from a 1:1 voice call while nobody shares.
+// Voice, plus screen shares with group sharing on (`call::group_media`); no camera (mesh
+// upload scales with group size); rationale in client-core/src/groupcall.rs.
 // ---------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------

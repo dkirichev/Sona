@@ -198,7 +198,17 @@ async fn offer_in_flight(fresh: bool) {
     let arrived = mesh.arrived();
     owner.dev.asked.let_posts_in();
     mesh.settled(&[(0, 2)]).await;
-    assert_eq!(mesh.arrived(), arrived + 1, "the offer in flight");
+    // The offer in flight — and, with group sharing on, the caps offer the member owes
+    // the owner once the pair is heard (`group_offer::tell_caps`), when it had not reached
+    // the relay before the count was taken.
+    let late = mesh.arrived() - arrived;
+    let caps = usize::from(client_core::groupshare::supports_group_share(
+        &client_core::groupshare::local_group_caps(),
+    ));
+    assert!(
+        (1..=1 + caps).contains(&late),
+        "the offer in flight: {late} arrived"
+    );
     assert_eq!(
         (
             owner.dev.asked.rooms.lock().unwrap().len(),
@@ -511,4 +521,60 @@ async fn a_member_who_is_not_a_contact_can_leave() {
             .contains(&leaver.name),
         "the leave of a member who is not a contact was ignored"
     );
+}
+
+/// The owner's own joins keep failing while its posts get out — for far longer than three
+/// rounds — and the member never asks. A round whose join failed offered a room nobody
+/// could meet it in, and spends nothing: the same room keeps going out on the cadence and
+/// being joined, and the pair is back as soon as a join goes through. (Counted, three such
+/// rounds spent the owner's budget; with the member's asks spent as well, the pair stayed
+/// apart until one of them left the call — internal/NOTES.md, "A dropped pair that never
+/// came back".)
+#[tokio::test]
+async fn an_owner_whose_joins_keep_failing_does_not_spend_its_budget() {
+    let mesh = mesh(Cadence {
+        again: Duration::from_millis(200),
+        retry: [Duration::from_millis(100); 3],
+        ..CADENCE
+    })
+    .await;
+    mesh.never_asks(2).await;
+    let owner = &mesh.nodes[0];
+    owner.dev.asked.refuse_joins();
+    mesh.drop_pairs(|i, j| (i, j) == (0, 2)).await;
+    let past_the_budget = MAX_LEG_REOFFERS as usize + 3;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let rounds = mesh
+            .engines
+            .lock()
+            .unwrap()
+            .sent
+            .get(&(0, 2))
+            .copied()
+            .unwrap_or(0);
+        if rounds >= past_the_budget {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the owner went quiet after {rounds} rounds"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let s = owner.dev.inner.lock().await;
+        let call = s.group_call.as_ref().unwrap();
+        assert_eq!(
+            call.reoffer_attempts
+                .get(&mesh.nodes[2].name)
+                .copied()
+                .unwrap_or(0),
+            0,
+            "spent on rounds it was not in the room for"
+        );
+    }
+    owner.dev.asked.admit_joins();
+    mesh.back(Duration::from_secs(15)).await;
+    mesh.settled(&[(0, 2)]).await;
 }

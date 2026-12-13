@@ -241,6 +241,10 @@ pub enum InboundEvent {
         coordinator_device_id: String,
         coordinator_reply_to_mailbox: String,
         resume: bool,
+        /// The sending device's caps for this call (`gshare1`, see
+        /// [`crate::groupshare`]); empty from a device that advertises none, which
+        /// includes every v0.1.68 client.
+        caps: Vec<String>,
     },
     /// One device claims its account's group-call answer.
     GroupCallAnswerClaimedV2 {

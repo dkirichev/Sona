@@ -141,6 +141,7 @@ pub(crate) fn owners_room(
 /// Join a pair room already taken for `peer_key` (`owners_room`, `leg_dropped`, or the
 /// owner path of `establish_group_leg`) and hand the leg to the engine — the network part,
 /// with the session lock released. `caller`: we minted the room (we own the pair).
+/// Whether our leg is in the room now (handed to the engine).
 pub(crate) async fn join_leg(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
@@ -149,29 +150,31 @@ pub(crate) async fn join_leg(
     call_id: String,
     key_b64: String,
     caller: bool,
-) {
-    let Some(leg_tx) = inner
+) -> bool {
+    // The install the room was taken for (it is spawned at once from there): the leg goes
+    // to its engine, and a join that fails is its to deal with — not a later install's.
+    let Some((leg_tx, install)) = inner
         .lock()
         .await
         .group_call
         .as_ref()
         .filter(|g| g.call_instance == call_instance)
-        .map(|g| g.leg_tx.clone())
+        .map(|g| (g.leg_tx.clone(), g.install))
     else {
-        return;
+        return false;
     };
     match tokio::time::timeout(JOIN_TIMEOUT, client.join_call(&call_id))
         .await
         .unwrap_or_else(|_| Err(client_core::ClientError::Ws("join: timed out".into())))
     {
-        Ok(media) => {
-            let _ = leg_tx.send(client_core::groupcall::GroupLeg {
+        Ok(media) => leg_tx
+            .send(client_core::groupcall::GroupLeg {
                 peer_key,
                 media,
                 key_b64,
                 caller,
-            });
-        }
+            })
+            .is_ok(),
         Err(_) => {
             // Network blip: un-mark the pair so a later offer retries the leg. The room id
             // is released too — its key was never derived, so a retry is its first (and
@@ -182,9 +185,9 @@ pub(crate) async fn join_leg(
                 let Some(gc) = s
                     .group_call
                     .as_mut()
-                    .filter(|g| g.call_instance == call_instance)
+                    .filter(|g| g.is(&call_instance, install))
                 else {
-                    return;
+                    return false;
                 };
                 gc.legs_added.remove(&peer_key);
                 gc.used_call_ids.remove(&call_id);
@@ -200,11 +203,13 @@ pub(crate) async fn join_leg(
                     inner,
                     client,
                     call_instance,
+                    install,
                     peer_key,
                     username,
                 };
                 super::group_recover::after_failed_join(pair, recovery, caller);
             }
+            false
         }
     }
 }

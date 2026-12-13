@@ -79,15 +79,25 @@ pub(crate) async fn mesh_full(
     strangers: bool,
     ring_left: u64,
 ) -> std::sync::Arc<Mesh> {
-    let mut accounts: Vec<_> = ["alice", "bob", "carol"]
-        .into_iter()
+    mesh_of(3, cadence, strangers, ring_left).await
+}
+
+/// [`mesh_full`] with `n` members (Alice, Bob, Carol, Dave, …; at most 4).
+pub(crate) async fn mesh_of(
+    n: usize,
+    cadence: Cadence,
+    strangers: bool,
+    ring_left: u64,
+) -> std::sync::Arc<Mesh> {
+    let mut accounts: Vec<_> = ["alice", "bob", "carol", "dave"][..n]
+        .iter()
         .map(|name| (name.to_string(), account(name)))
         .collect();
     accounts.sort_by_key(|(_, a)| a.ratchet_ref().identity_key());
     // Sessions both ways: the smaller key opens one, and its first message, opened, opens
     // the way back (`Node::hello`).
-    for i in 0..3 {
-        for j in (i + 1)..3 {
+    for i in 0..n {
+        for j in (i + 1)..n {
             let bundle = accounts[j].1.ratchet().create_bundle();
             accounts[i].1.ratchet().establish_outbound(&bundle).unwrap();
         }
@@ -113,7 +123,7 @@ pub(crate) async fn mesh_full(
         dev.asked.admit_joins();
         let (leg_tx, legs) = tokio::sync::mpsc::unbounded_channel();
         let (stop, _) = tokio::sync::watch::channel(false);
-        let mut call = a_group_call("ring", Default::default());
+        let mut call = a_group_call("ring", crate::call::switches::CallMedia::inert());
         call.call_instance = g.ring.call_instance.clone();
         call.ring_id = g.ring.ring_id.clone();
         call.group_id = g.group_id.clone();
@@ -131,8 +141,8 @@ pub(crate) async fn mesh_full(
             _stop: stop,
         });
     }
-    for i in 0..3 {
-        for j in (i + 1)..3 {
+    for i in 0..n {
+        for j in (i + 1)..n {
             nodes[i].hello(&nodes[j]).await;
         }
     }
@@ -140,19 +150,22 @@ pub(crate) async fn mesh_full(
         g,
         nodes,
         engines: StdMutex::new(Engines {
-            online: vec![true; 3],
+            online: vec![true; n],
             ..Default::default()
         }),
     };
     // Every pair in its first room, heard: the call before anything dropped.
-    for i in 0..3 {
-        for j in (i + 1)..3 {
+    for (i, j) in mesh.pairs() {
+        {
             let room = ticket();
             for (me, them) in [(i, j), (j, i)] {
                 let peer = mesh.nodes[them].dev.key.clone();
                 {
                     let mut s = mesh.nodes[me].dev.inner.lock().await;
                     let call = s.group_call.as_mut().unwrap();
+                    // What the ring's offers said, both ways (each member offers each other).
+                    call.peer_caps
+                        .learn(&peer, &client_core::groupshare::local_group_caps());
                     call.legs_added.insert(peer.clone());
                     call.used_call_ids.insert(room.0.clone());
                     if me == i {
@@ -223,6 +236,14 @@ impl Node {
 }
 
 impl Mesh {
+    /// Every pair of the call, by index (smaller first).
+    pub(crate) fn pairs(&self) -> Vec<(usize, usize)> {
+        let n = self.nodes.len();
+        (0..n)
+            .flat_map(|i| ((i + 1)..n).map(move |j| (i, j)))
+            .collect()
+    }
+
     /// One step of the engines and the mailboxes.
     pub(crate) async fn tick(&self) {
         // The legs each shell handed its engine.
@@ -248,7 +269,7 @@ impl Mesh {
         let mut now_heard = Vec::new();
         {
             let mut e = self.engines.lock().unwrap();
-            for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            for (i, j) in self.pairs() {
                 let (ki, kj) = (&self.nodes[i].dev.key, &self.nodes[j].dev.key);
                 let room = e.legs.get(&(i, kj.clone()));
                 let same = room.is_some() && room == e.legs.get(&(j, ki.clone()));
@@ -419,7 +440,7 @@ impl Mesh {
         let mut running = 0;
         for node in &self.nodes {
             let s = node.dev.inner.lock().await;
-            running += s.group_call.as_ref().unwrap().recovering.len();
+            running += s.group_call.as_ref().map_or(0, |c| c.recovering.len());
         }
         running
     }
@@ -505,7 +526,7 @@ impl Mesh {
     pub(crate) async fn back(&self, within: Duration) {
         let deadline = tokio::time::Instant::now() + within;
         loop {
-            let heard = self.engines.lock().unwrap().heard.len() == 3;
+            let heard = self.engines.lock().unwrap().heard.len() == self.pairs().len();
             let mut known = true;
             for (k, node) in self.nodes.iter().enumerate() {
                 let s = node.dev.inner.lock().await;
@@ -524,6 +545,41 @@ impl Mesh {
                 tokio::time::Instant::now() < deadline,
                 "the pairs never came back: heard {:?}",
                 self.engines.lock().unwrap().heard
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Every device in the call knows that every other one can see shares (`gshare1`), as
+    /// the ring left them (`mesh_full`) — after a recovery or a return too: a device that
+    /// does not know it sends that member nothing but voice, so its share reaches only some
+    /// (seen on real app instances). Waits for what is still on its way (bounded). With
+    /// group sharing off nobody advertises anything, and nothing is asserted.
+    pub(crate) async fn caps_both_ways(&self, within: Duration) {
+        use client_core::groupshare::{local_group_caps, supports_group_share};
+        if !supports_group_share(&local_group_caps()) {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let mut unknown = Vec::new();
+            for (i, node) in self.nodes.iter().enumerate() {
+                let s = node.dev.inner.lock().await;
+                let Some(call) = s.group_call.as_ref() else {
+                    continue;
+                };
+                for (j, other) in self.nodes.iter().enumerate() {
+                    if i != j && !call.peer_caps.group_share(&other.dev.key) {
+                        unknown.push((i, j));
+                    }
+                }
+            }
+            if unknown.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "caps not known (device, of whom): {unknown:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -559,22 +615,35 @@ impl Mesh {
         self.recoveries_over(Duration::from_secs(10)).await;
         self.handed_on(Duration::from_secs(10)).await;
         let late = self.arrived() - arrived;
+        // With group sharing on, the member who took an owner's room back owes it one more
+        // offer once the pair is heard: its caps (`group_offer::tell_caps`). That post can
+        // land after the pairs are back too — at most one per dropped pair.
+        let caps = if client_core::groupshare::supports_group_share(
+            &client_core::groupshare::local_group_caps(),
+        ) {
+            dropped.len()
+        } else {
+            0
+        };
         assert!(
-            late <= running,
+            late <= running + caps,
             "{late} offers reached a relay after the pairs were back, with {running} \
-             recoveries running then"
+             recoveries running then and {caps} caps offers owed"
         );
-        let e = self.engines.lock().unwrap();
-        for p in [(0, 1), (0, 2), (1, 2)] {
-            let once = u32::from(dropped.contains(&p));
-            assert_eq!(e.connects.get(&p).copied().unwrap_or(0), once, "{p:?}");
-            let (i, j) = p;
-            assert_eq!(
-                e.legs.get(&(i, self.nodes[j].dev.key.clone())),
-                e.legs.get(&(j, self.nodes[i].dev.key.clone())),
-                "{p:?} in two rooms"
-            );
+        {
+            let e = self.engines.lock().unwrap();
+            for p in self.pairs() {
+                let once = u32::from(dropped.contains(&p));
+                assert_eq!(e.connects.get(&p).copied().unwrap_or(0), once, "{p:?}");
+                let (i, j) = p;
+                assert_eq!(
+                    e.legs.get(&(i, self.nodes[j].dev.key.clone())),
+                    e.legs.get(&(j, self.nodes[i].dev.key.clone())),
+                    "{p:?} in two rooms"
+                );
+            }
         }
+        self.caps_both_ways(Duration::from_secs(5)).await;
     }
 }
 

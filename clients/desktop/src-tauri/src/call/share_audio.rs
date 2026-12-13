@@ -15,7 +15,7 @@ pub async fn call_set_screen_audio(
     let s = state.inner.lock().await;
     // Under the session lock to the end: the same one a lost share takes to switch its
     // sound off (`capture::lose_capture`).
-    switch_screen_audio(live_media(&s)?, on)
+    switch_screen_audio(super::group_share::share_switches(&s)?, on)
 }
 
 /// What the "share system audio" switch does to a call.
@@ -92,7 +92,7 @@ pub async fn call_set_share_apps(
         let s = state.inner.lock().await;
         // An app's sound rides a screen share; on its own it is not a thing, and a
         // tick must not be able to start sending audio with no share on screen.
-        if !live_media(&s)?
+        if !super::group_share::share_switches(&s)?
             .toggles
             .screen_on
             .load(std::sync::atomic::Ordering::Relaxed)

@@ -862,6 +862,7 @@ impl Client {
             coordinator_device_id: coordinator_device_id.to_string(),
             coordinator_reply_to_mailbox: coordinator_reply_to_mailbox.to_string(),
             resume,
+            caps: crate::groupshare::local_group_caps(),
         };
         self.extra_signal_envelopes(account, history, contact, payload)
     }

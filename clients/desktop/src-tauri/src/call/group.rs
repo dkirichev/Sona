@@ -98,6 +98,7 @@ pub(crate) async fn establish_group_leg(
             .contains(&peer_key)
             .then(|| gc.my_tickets.get(&username).cloned())
             .flatten();
+        let install = gc.install;
         let Some(recovery) = super::group_recover::register(gc, &peer_key) else {
             if asked {
                 if let Some(recovery) = gc.recovering.get(&peer_key) {
@@ -110,6 +111,7 @@ pub(crate) async fn establish_group_leg(
             inner: inner.clone(),
             client: client.clone(),
             call_instance,
+            install,
             peer_key,
             username,
         };
@@ -138,176 +140,73 @@ pub(crate) async fn spawn_group_call(
 ) -> Result<super::group_join::Installed, String> {
     // Before the microphone opens: a join whose call ended meanwhile stops here, and one
     // still going starts with the mute its claim has held since the win.
-    let mute = super::group_join::starting_mute(&*inner.lock().await, &call_instance, &setup)?;
+    // The caps its members' devices advertised are the ones its ring, claim and join
+    // collected (a call we ring starts knowing none).
+    let (mute, peer_caps) = {
+        let s = inner.lock().await;
+        let mute = super::group_join::starting_mute(&s, &call_instance, &setup)?;
+        (
+            mute,
+            super::group_join::starting_caps(&s, &call_instance, &setup),
+        )
+    };
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
-    let (audio, _aux_tx) = eng()
+    let (audio, aux_tx) = eng()
         .spawn_blocking(audio::start)
         .await
         .map_err(|e| e.to_string())??;
 
-    let muted = mute.engine_flag();
-    // Per-listener volumes, shared with the mixing engine. Seeded per member as their
-    // leg connects (below) — that is the first moment the peer key can be resolved to a
-    // username, and it lands with the first frames.
-    let gains = client_core::groupcall::PeerGains::default();
     // Mute and shared-audio level are per-call; the saved per-contact levels are not.
     crate::call::volume::reset_for_new_call();
-    let connected: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-    let connected_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let (leg_tx, leg_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
-
-    {
-        let muted = muted.clone();
-        let gains = gains.clone();
-        eng().spawn(async move {
-            let _ =
-                client_core::groupcall::run_group_call(leg_rx, audio, stop_rx, muted, gains, ev_tx)
-                    .await;
-        });
-    }
-
-    // Event pump: engine → UI; clears the session state when the engine ends.
-    {
-        use client_core::groupcall::GroupCallEvent;
-        let inner = inner.clone();
-        let client = client.clone();
-        let connected = connected.clone();
-        let call_instance = call_instance.clone();
-        let ring_id = ring_id.clone();
-        let gains = gains.clone();
-        eng().spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    GroupCallEvent::PeerConnected { peer_key } => {
-                        {
-                            let mut s = inner.lock().await;
-                            let transition = s.calls().registry.transition(
-                                &call_instance,
-                                &ring_id,
-                                client_core::callstate::CallPhase::Active,
-                                now_secs(),
-                            );
-                            if !matches!(
-                                transition,
-                                client_core::callstate::TransitionDecision::Applied
-                                    | client_core::callstate::TransitionDecision::Duplicate
-                            ) {
-                                if let Some(gc) =
-                                    s.group_call.take_if(|g| g.call_instance == call_instance)
-                                {
-                                    super::group_end::log_group_end(
-                                        &gc,
-                                        "its ring is no longer active here",
-                                    );
-                                    let _ = gc.stop.send(true);
-                                }
-                                let _ = record_call_terminal(
-                                    &mut s,
-                                    &call_instance,
-                                    &ring_id,
-                                    client_core::callstate::CallTerminalReason::TransportError,
-                                );
-                                eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
-                                break;
-                            }
-                        }
-                        // A working leg: the member's budget is whole again, any recovery
-                        // of the pair stops, and it counts as connected (the first one: the
-                        // call connected — `connected_at`).
-                        let username = super::group_recover::mark_heard(
-                            &mut *inner.lock().await,
-                            &call_instance,
-                            &peer_key,
-                        );
-                        // Apply this member's remembered volume now that the leg has a
-                        // name to look it up by. Until this point they play as sent,
-                        // which is a frame or two — the event lands with their audio.
-                        {
-                            let s = inner.lock().await;
-                            let gain = s.history.voice_gain(&username);
-                            if gain != client_core::call::GAIN_UNITY {
-                                gains.set(&peer_key, gain);
-                            }
-                        }
-                        eng().emit(
-                            "group_call",
-                            serde_json::json!({ "kind": "peer_connected", "username": username }),
-                        );
-                    }
-                    GroupCallEvent::PeerLeft { peer_key } => {
-                        let username = connected.lock().unwrap().remove(&peer_key);
-                        super::group_recover::peer_left(
-                            &inner,
-                            &client,
-                            &call_instance,
-                            &peer_key,
-                            username.clone(),
-                        )
-                        .await;
-                        eng().emit(
-                            "group_call",
-                            serde_json::json!({
-                                "kind": "peer_left",
-                                "username": username.unwrap_or_default(),
-                            }),
-                        );
-                    }
-                    GroupCallEvent::Ended => {
-                        let mut s = inner.lock().await;
-                        if let Some(gc) = s.group_call.take_if(|g| g.call_instance == call_instance)
-                        {
-                            super::group_end::log_group_end(&gc, "the media engine stopped");
-                            log_group_call_event(
-                                &mut s,
-                                &gc.group_id,
-                                &call_end_label(
-                                    "Group call",
-                                    true,
-                                    gc.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-                                ),
-                            );
-                            eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
-                        }
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
-    // The lock was released across audio start-up: a coordinator cancellation or our own
-    // hangup may have ended this call in the meantime — the install refuses then.
-    let call = GroupCallCtl {
+    let call = super::group_media::Setup {
+        group_id,
+        group_name,
         call_instance,
         ring_id,
         ring_handle,
-        group_id,
-        group_name,
         coordinator,
         deadline,
         my_key,
-        mute,
-        gains: gains.clone(),
-        legs_added: std::collections::HashSet::new(),
         my_tickets,
-        used_call_ids: std::collections::HashSet::new(),
-        departed: std::collections::HashSet::new(),
-        reoffer_attempts: std::collections::HashMap::new(),
-        held_reoffers: std::collections::HashMap::new(),
-        recovering: std::collections::HashMap::new(),
-        leg_rooms: std::collections::HashMap::new(),
-        recover_cadence: super::group_recover::CADENCE,
-        answer_arbiters: std::collections::HashMap::new(),
-        connected,
-        connected_at,
-        leg_tx,
-        stop: stop_tx,
+        // The call's switches, a 1:1 call's kind: the mute the engine reads (the one held
+        // since before the install), and the guard that ends whatever the call captures
+        // when the call ends, however it ends.
+        media: crate::call::switches::CallMedia::over_mute(mute),
+        peer_caps,
     };
-    super::group_join::install_group_call(&mut *inner.lock().await, client, call, &setup)
+    // The voice-only engine with group sharing off (or not built yet), exactly as before —
+    // its share-audio ring thrown away; the group media engine with it on.
+    let assembled = match super::group_media::engine() {
+        super::group_media::Engine::Voice => super::group_media::voice(inner, client, call, audio),
+        super::group_media::Engine::Media => {
+            let platform = super::group_media::platform(&call.media.toggles);
+            super::group_media::media(
+                inner,
+                client,
+                call,
+                audio,
+                aux_tx,
+                platform,
+                |legs, io, shared, stop, events| {
+                    client_core::groupshare::run::run_group_media(legs, io, shared, stop, events)
+                },
+            )
+        }
+    };
+    // The engine, and the pump that turns its events into the page's and clears the call
+    // when it ends. The lock was released across audio start-up: a coordinator
+    // cancellation or our own hangup may have ended this call in the meantime — the
+    // install refuses then.
+    super::group_media::launch(
+        &mut *inner.lock().await,
+        client,
+        assembled,
+        &setup,
+        |task| {
+            eng().spawn(task);
+        },
+    )
 }
 
 /// Start a group call: ring every member and wait in the (per-pair) rooms we own.
@@ -326,7 +225,29 @@ pub async fn group_call_start(
     started
 }
 
-async fn group_call_start_inner(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
+/// What the group's call button does: get into the group's running call when this device
+/// believes one runs (`group_rejoin`) — never a second call that rings everyone busy in
+/// the first — else start one. A call found over by then is started afresh.
+pub(crate) async fn group_call_start_inner(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+) -> Result<(), String> {
+    let seen = super::group_seen::running(&*inner.lock().await, group_id);
+    if let Some(seen) = seen {
+        match super::group_rejoin::rejoin_group_call(inner, seen).await {
+            Err(error) if error == super::group_rejoin::CALL_OVER => {}
+            joined => return joined,
+        }
+    }
+    start_fresh_group_call(inner, group_id).await
+}
+
+/// Ring every member: a new call of the group (`group_call_start_inner` once it found no
+/// running call to join; `group_rejoin` when the one it went back to had ended).
+pub(crate) async fn start_fresh_group_call(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+) -> Result<(), String> {
     let (client, me, my_key, group_name, others) = {
         let s = inner.lock().await;
         let client = s.client.clone().ok_or("not configured")?;

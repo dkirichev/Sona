@@ -282,6 +282,7 @@ pub async fn group_thread(
             .filter(|m| m.pinned && !m.system)
             .map(to_view)
             .collect(),
+        call_running: !g.left && crate::call::group_seen::running(s, &group_id).is_some(),
     })
 }
 

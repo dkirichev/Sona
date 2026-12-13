@@ -31,6 +31,8 @@ pub(crate) const START_ENDED: &str = "the group call ended while it was being st
 pub(crate) struct Installed {
     pub(crate) offers: HeldOffers,
     pub(crate) claims: Vec<client_core::InboundEvent>,
+    /// Which install of the call this is (`GroupCallCtl::install`).
+    pub(crate) install: u64,
 }
 
 /// How a group call being set up came to be — the group twin of the 1:1 [`Setup`].
@@ -41,6 +43,9 @@ pub(crate) enum GroupSetup {
     /// We answered and won: installed only by taking this won claim out of
     /// `group_claiming`.
     Join { claim_nonce: String },
+    /// We are getting back into a call that runs without us (`group_rejoin`): `CallSlot`
+    /// holds the account meanwhile. Installed unless the call is known to be over by then.
+    Rejoin,
 }
 
 /// The won claim a join is for, while it is still there.
@@ -75,6 +80,24 @@ pub(crate) fn starting_mute(
         GroupSetup::Join { claim_nonce } => won_claim(s, call_instance, claim_nonce)
             .and_then(|claim| claim.won.clone())
             .ok_or_else(|| JOIN_ENDED.to_string()),
+        GroupSetup::Rejoin => Ok(Mute::new(Arc::new(AtomicBool::new(false)))),
+    }
+}
+
+/// What the members' devices advertised for a group call (`gshare1`), as it starts: for one
+/// we joined, its won claim's — the very handle every offer that arrived while it rang, was
+/// claimed or is still being joined is learnt into (`group_offer.rs`), so an offer that lands
+/// after this, before the install, is not lost; for a call we ring, nothing yet.
+pub(crate) fn starting_caps(
+    s: &Session,
+    call_instance: &str,
+    setup: &GroupSetup,
+) -> client_core::groupshare::PeerCaps {
+    match setup {
+        GroupSetup::Start | GroupSetup::Rejoin => Default::default(),
+        GroupSetup::Join { claim_nonce } => won_claim(s, call_instance, claim_nonce)
+            .map(|claim| claim.offer.peer_caps.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -89,14 +112,25 @@ pub(crate) fn starting_mute(
 pub(crate) fn install_group_call(
     s: &mut Session,
     client: &Arc<Client>,
-    call: GroupCallCtl,
+    mut call: GroupCallCtl,
     setup: &GroupSetup,
 ) -> Result<Installed, String> {
     let refuse = |call: GroupCallCtl, error: String| {
         let _ = call.stop.send(true);
         Err(error)
     };
-    if let Err(error) = call_still_live(s, client, &call.call_instance) {
+    let live = match setup {
+        // Our ring of a call we come back to is over here (we declined it, missed it, left
+        // it) and stays so — that tombstone is not this call's word. Its coordinator's is.
+        GroupSetup::Rejoin if s.group_seen.is_over(&call.call_instance) => {
+            Err(super::group_rejoin::CALL_OVER.to_string())
+        }
+        GroupSetup::Rejoin if !is_current(s, client) => Err("not configured".to_string()),
+        GroupSetup::Rejoin if s.account.is_none() => Err("locked".to_string()),
+        GroupSetup::Rejoin => Ok(()),
+        _ => call_still_live(s, client, &call.call_instance),
+    };
+    if let Err(error) = live {
         return refuse(call, error);
     }
     // Never over a call that is there: one call at a time is what everything else leans on.
@@ -112,6 +146,7 @@ pub(crate) fn install_group_call(
             Some(start) => Installed {
                 offers: HeldOffers::new(),
                 claims: start.claims,
+                install: call.install,
             },
             None => return refuse(call, START_ENDED.into()),
         },
@@ -123,10 +158,24 @@ pub(crate) fn install_group_call(
             Some(claim) => Installed {
                 offers: claim.offer.offers,
                 claims: Vec::new(),
+                install: call.install,
             },
             None => return refuse(call, JOIN_ENDED.into()),
         },
+        GroupSetup::Rejoin => {
+            call.rejoin = Some(Default::default());
+            // Back in a call we started and left: its ring's answers are ours to decide
+            // again, as they were while we were out (`group_leave`).
+            call.answer_arbiters = super::group_leave::take_arbiters(s, &call.call_instance);
+            Installed {
+                offers: HeldOffers::new(),
+                claims: Vec::new(),
+                install: call.install,
+            }
+        }
     };
+    // In a call of this group now: nothing of it to join from outside (`group_seen`).
+    super::group_seen::forget(s, &call.group_id);
     s.group_call = Some(call);
     Ok(held)
 }
@@ -234,6 +283,7 @@ pub(crate) fn spawn_claim_timeout(
                 &pending.offer.ring_id,
                 client_core::callstate::CallTerminalReason::Expired,
             );
+            super::group_seen::ring_over(&mut s, &pending.offer, false);
             log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
         }
@@ -292,6 +342,7 @@ pub(crate) fn join_failed(
     let reason = client_core::callstate::CallTerminalReason::TransportError;
     tell_coordinator(client, s, &claim, reason);
     let _ = record_call_terminal(s, call_instance, &claim.offer.ring_id, reason);
+    super::group_seen::ring_over(s, &claim.offer, false);
     eng().end_system_call(&claim.offer.ring_handle, telecom::cause::ERROR);
     eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
     true

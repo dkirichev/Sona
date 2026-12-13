@@ -482,6 +482,8 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(start) = s.group_starting.take() {
         eng().end_system_call(&start.ring_handle, telecom::cause::LOCAL);
     }
+    // What we knew of calls running without us — and the rooms held for them — goes too.
+    crate::call::group_seen::clear(&mut s);
     if let Some(stop) = s.stop.take() {
         let _ = stop.send(true); // the live-delivery task exits promptly
     }

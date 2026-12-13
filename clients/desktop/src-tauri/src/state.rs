@@ -262,6 +262,8 @@ pub(crate) struct Session {
     /// once it won ([`PendingGroupClaim::won`]), the call being joined, until
     /// `spawn_group_call` installs `group_call` by taking it.
     pub(crate) group_claiming: Option<PendingGroupClaim>,
+    /// Group calls running without us, as far as we know: the call button joins them.
+    pub(crate) group_seen: crate::call::group_seen::SeenCalls,
     /// The relay advertises the multi-device surface (`/v1/capabilities`). Gates every
     /// multi-device code path — false ⇒ the exact single-device behavior.
     pub(crate) multi_device: bool,
@@ -583,6 +585,10 @@ pub(crate) const LEG_REOFFER_DELAY_MS: u64 = 2000;
 pub(crate) struct GroupCallCtl {
     /// The call's identity across all participants (random 32 hex, from the starter).
     pub(crate) call_instance: String,
+    /// This install of it on this device (`call::group_media::next_install`): the same call
+    /// is installed again by every return to it. What outlives an install — a timer, a
+    /// watch, a recovery round, the media pump — acts only while its own is the session's.
+    pub(crate) install: u64,
     pub(crate) ring_id: String,
     /// Presentation handle for this device's system call (see [`PendingOffer`]).
     pub(crate) ring_handle: String,
@@ -592,8 +598,15 @@ pub(crate) struct GroupCallCtl {
     pub(crate) deadline: GroupRingDeadline,
     /// Our own sending identity key — one side of every pair-ownership comparison.
     pub(crate) my_key: String,
-    /// The microphone mute: the user's button, and another call holding the audio.
-    pub(crate) mute: crate::call::switches::Mute,
+    /// The call's switches, as a 1:1 call has them: the microphone mute (the user's button,
+    /// and another call holding the audio), the share toggles, and the guard that stops
+    /// the call's capture — Android's MediaProjection included — when this is dropped,
+    /// which is the call being over by whichever path ended it (`call::switches`). Only
+    /// the mute is ever switched on unless the call runs the group media engine.
+    pub(crate) media: crate::call::switches::CallMedia,
+    /// The members' streams on the frame channel (ids 3..=16, kept for the call), the
+    /// page's focus, share volumes, our share's reach (`call::group_stage`).
+    pub(crate) stage: crate::call::group_stage::CallStage,
     /// Per-listener playout gain for each member, keyed by identity key. Shared with the
     /// group engine, which reads it while mixing. See `call::volume`.
     pub(crate) gains: client_core::groupcall::PeerGains,
@@ -634,6 +647,18 @@ pub(crate) struct GroupCallCtl {
     /// Coordinator-only, one first-answer arbiter per participant account key.
     pub(crate) answer_arbiters:
         std::collections::HashMap<String, client_core::callstate::AnswerArbiter>,
+    /// What each member device advertised in its offers (`gshare1`: it can see and send
+    /// group screen shares), by device key. Learnt from every offer, glare loser included,
+    /// and kept for the whole call — the owner of a pair never hears from the peer again
+    /// when it re-offers a dropped leg. See `client_core::groupshare`.
+    pub(crate) peer_caps: client_core::groupshare::PeerCaps,
+    /// The owner's stamp on the newest offer each device's caps were learnt from: an older
+    /// one, delayed, does not overwrite them (`call::group_offer`).
+    pub(crate) caps_seen: std::collections::HashMap<String, u64>,
+    /// Pair owners (device keys) whose `resume` room we took, both of us able to see shares:
+    /// told so once the pair is heard, since nothing else of ours may reach them
+    /// (`call::group_offer::tell_caps`).
+    pub(crate) caps_owed: std::collections::HashSet<String>,
     /// Peers with flowing audio (device key -> username) — for `call_status` reloads.
     pub(crate) connected: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Unix time the FIRST leg's audio connected (0 = never) — call-history duration.
@@ -641,6 +666,8 @@ pub(crate) struct GroupCallCtl {
     /// Feed of new pair legs into the running engine.
     pub(crate) leg_tx: tokio::sync::mpsc::UnboundedSender<client_core::groupcall::GroupLeg>,
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
+    /// We came back to this call after it began without us (`call::group_rejoin`).
+    pub(crate) rejoin: Option<crate::call::group_rejoin::Rejoin>,
 }
 
 /// A group call being started by this device, its coordinator (see `call::group_start`).
@@ -686,6 +713,10 @@ pub(crate) struct PendingGroupOffer {
     pub(crate) deadline: GroupRingDeadline,
     /// sender device key -> (username, call_id, key_b64).
     pub(crate) offers: std::collections::HashMap<String, (String, String, String)>,
+    /// The caps of every device whose offer arrived while ringing, claimed or being joined —
+    /// whichever side of glare its ticket falls on — shared with the call it becomes
+    /// ([`GroupCallCtl::peer_caps`], `call::group_join::starting_caps`).
+    pub(crate) peer_caps: client_core::groupshare::PeerCaps,
 }
 
 pub(crate) struct PendingGroupClaim {

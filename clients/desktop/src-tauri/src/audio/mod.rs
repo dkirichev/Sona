@@ -66,6 +66,9 @@ mod aux_share;
 mod jitter;
 pub mod probe;
 mod resample;
+// How loud the share sound plays: the 1:1 level, or a group sharer's own.
+mod share_level;
+pub use share_level::*;
 #[cfg(target_os = "windows")]
 mod timer_period;
 
@@ -131,40 +134,6 @@ pub static NOISE_SUPPRESSION: AtomicBool = AtomicBool::new(true);
 /// the capture callback, effective immediately mid-call. Android's canceller is the
 /// platform's own and is not optional.
 pub static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(true);
-
-/// How loud to play the **peer's shared system audio**, in percent, and whether the
-/// listener has muted it outright.
-///
-/// Not the same thing as the peer's voice, and not persisted: a share is a thing that
-/// happens during one call, so the control resets with it. The default is deliberately
-/// half — shared audio is a whole desktop's output arriving next to one person talking,
-/// and at unity it buries them. Mute is separate from the level so that un-muting
-/// returns to where the slider was rather than to the default.
-///
-/// Same 0-200 % range and the same curve as a voice
-/// ([`client_core::call::gain_factor`]): a share can be too quiet as easily as too
-/// loud, and one scale for both is one thing to learn.
-pub static SHARE_AUDIO_GAIN: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(SHARE_AUDIO_DEFAULT);
-pub static SHARE_AUDIO_MUTED: AtomicBool = AtomicBool::new(false);
-/// Half. See [`SHARE_AUDIO_GAIN`].
-pub const SHARE_AUDIO_DEFAULT: u32 = 50;
-
-/// The gain the mixer should actually apply to shared audio right now.
-pub fn share_audio_gain() -> u32 {
-    if SHARE_AUDIO_MUTED.load(Ordering::Relaxed) {
-        0
-    } else {
-        SHARE_AUDIO_GAIN.load(Ordering::Relaxed)
-    }
-}
-
-/// Reset the share controls to their defaults. Called when a call ends: these are
-/// per-call by design, and a level left over from the last call would be a surprise.
-pub fn reset_share_audio() {
-    SHARE_AUDIO_GAIN.store(SHARE_AUDIO_DEFAULT, Ordering::Relaxed);
-    SHARE_AUDIO_MUTED.store(false, Ordering::Relaxed);
-}
 
 /// Pinned capture/playout devices, as [`cpal::DeviceId`] strings (`"host:id"`, which is
 /// what `DeviceId`'s `Display` produces and what the UI round-trips). `None` — the

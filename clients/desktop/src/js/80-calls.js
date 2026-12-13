@@ -18,6 +18,8 @@ const callUi = {
   cancelled: false,
   // group call: same overlay, voice-only; `peers` = usernames with audio flowing
   group: false, peers: new Set(),
+  // group call: everyone heard in it since we joined, and whose leave was announced
+  everPeers: new Set(), leftSaid: new Set(),
   // 1:1 media leg dropped, backend resuming silently — freezes the timer text
   reconnecting: false,
   // Android: call audio routed to the loudspeaker (earpiece is the default).
@@ -81,8 +83,11 @@ async function bindMediaChannel() {
 
 function setCallButtons() {
   const inCall = callUi.mode === 'connected';
-  const vid = inCall && callUi.videoReady;
-  $('#call-cam').hidden = !vid;
+  // A group call offers sharing only once its own `video_ready` has come (89-groupstage.js):
+  // without it the shell answers every share command "no active call".
+  const vid = inCall && callUi.videoReady && (!callUi.group || groupShareReady());
+  // A group call shares screens only (its camera is not built yet).
+  $('#call-cam').hidden = !vid || callUi.group;
   $('#call-share').hidden = !vid;
   $('#call-cam').innerHTML = icon(callUi.cameraOn ? 'cam' : 'camoff');
   $('#call-cam').classList.toggle('on', callUi.cameraOn);
@@ -221,6 +226,7 @@ function hideCall() {
   callUi.mode = null; callUi.username = null; callUi.timer = null;
   callUi.muted = false;
   callUi.group = false; callUi.peers = new Set();
+  callUi.everPeers = new Set(); callUi.leftSaid = new Set();
   callUi.reconnecting = false;
   callUi.speakerOn = false; callUi.speakerArmed = false;
   callUi.routes = null; callUi.pendingRoute = null;
@@ -517,6 +523,16 @@ async function setScreenShare(on, source) {
   } catch (e) { toast(say(e), 'err'); }
 }
 
+// The window we were sharing was closed. The backend has already stopped sending it (and
+// will not substitute the desktop); take the track down like a manual stop. A `reason`
+// says when it was something else (e.g. Android's consent declined).
+function shareLost(p) {
+  if (!callUi.screenOn) return;
+  setScreenShare(false);
+  toast(p.reason === 'declined' ? 'Screen share was not allowed'
+    : p.reason ? 'Screen share ended' : 'Screen share ended — the shared window was closed');
+}
+
 // Group-call events drive the same overlay in voice-only mode. Connectivity is
 // per-peer: the first peer with flowing audio flips the overlay to "connected";
 // the call stays up (users can wait alone) until WE hang up or the backend ends it.
@@ -534,23 +550,40 @@ function onGroupCallEvent(ev) {
       break;
     case 'outgoing':
       callUi.group = true;
-      showCall('outgoing', p.name);
+      // Getting into the group's running call (90-groupcall.js): nobody is rung.
+      if (p.rejoin) groupJoining(p.name);
+      else showCall('outgoing', p.name);
       break;
+    case 'rejoin_over': groupRejoinOver(); break;
+    case 'running': groupRunning(p); break;
     case 'peer_connected':
       callUi.peers.add(p.username);
+      callUi.everPeers.add(p.username);
+      callUi.leftSaid.delete(p.username);
       if (callUi.mode !== 'connected') showCall('connected');
+      groupPeerChanged(p);
       break;
     case 'peer_left':
     case 'peer_declined':
       if (p.username) callUi.peers.delete(p.username);
-      if (p.kind === 'peer_declined' && callUi.mode) toast(`${p.username || 'Someone'} declined`);
+      sayLeftOrDeclined(p);
+      groupPeerChanged(p);
       break;
+    // Screen sharing in a group call (89-groupstage.js). A shell that never says
+    // `video_ready` leaves the call voice-only, exactly as before.
+    case 'video_ready':
+    case 'member_stream':
+    case 'share_reach':
+    case 'media_rebind':
+      if (callUi.group && callUi.mode) onGroupStageEvent(p);
+      break;
+    case 'share_lost': if (callUi.group) shareLost(p); break;
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
     case 'no_answer': toast('No one answered'); hideCall(); break;
     case 'missed': if (callUi.mode === 'incoming') { toast('Missed group call'); hideCall(); } break;
     case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
-    case 'ended': if (callUi.group) { toast('Call ended'); hideCall(); } break;
+    case 'ended': if (callUi.group) { toast(p.error ? String(p.error) : 'Call ended', p.error ? 'err' : undefined); hideCall(); } break;
   }
 }
 
@@ -600,16 +633,8 @@ function onCallEvent(ev) {
       }
       break;
     }
-    // The window we were sharing was closed. The backend has already stopped sending
-    // it (and will not substitute the desktop); take the track down like a manual stop.
-    // A `reason` says when it was something else (e.g. Android's consent declined).
-    case 'share_lost':
-      if (callUi.screenOn) {
-        setScreenShare(false);
-        toast(p.reason === 'declined' ? 'Screen share was not allowed'
-          : p.reason ? 'Screen share ended' : 'Screen share ended — the shared window was closed');
-      }
-      break;
+    // Our share stopped by itself (see shareLost).
+    case 'share_lost': shareLost(p); break;
     // The camera could not be opened (permission refused, the device busy or gone).
     case 'camera_lost':
       if (callUi.cameraOn) {
@@ -674,8 +699,11 @@ async function resyncCall() {
     } else if (st.group_active) {
       callUi.group = true;
       callUi.peers = new Set(st.group_active.peers || []);
-      showCall(callUi.peers.size ? 'connected' : 'outgoing', st.group_active.name);
+      callUi.everPeers = new Set(callUi.peers);
+      if (callUi.peers.size || !st.group_active.joining) showCall(callUi.peers.size ? 'connected' : 'outgoing', st.group_active.name);
+      else groupJoining(st.group_active.name);
       if (st.group_active.muted) paintMuted(true);
+      resyncGroupStage(st.group_active); // shares, if the call carries them
     } else if (st.group_incoming) {
       callUi.group = true;
       showCall('incoming', st.group_incoming.name);
@@ -715,12 +743,14 @@ async function resyncSwitches() {
 async function refreshScreenAudioAvail() {
   try {
     const st = await invoke('call_status');
-    callUi.screenAudioAvail = !!(st.active && st.active.screen_audio_available);
-    callUi.videoEncode = (st.active && st.active.video_encode) || 'idle';
-    callUi.videoEncodeWhy = (st.active && st.active.video_encode_why) || null;
-    callUi.shareAudioRoute = (st.active && st.active.share_audio_route) || 'off';
-    callUi.shareAudioWhy = (st.active && st.active.share_audio_why) || null;
-    callUi.transport = (st.active && st.active.transport) || null;
+    // A group call that carries shares answers the same questions about itself.
+    const a = st.active || (callUi.group ? st.group_active : null);
+    callUi.screenAudioAvail = !!(a && a.screen_audio_available);
+    callUi.videoEncode = (a && a.video_encode) || 'idle';
+    callUi.videoEncodeWhy = (a && a.video_encode_why) || null;
+    callUi.shareAudioRoute = (a && a.share_audio_route) || 'off';
+    callUi.shareAudioWhy = (a && a.share_audio_why) || null;
+    callUi.transport = (a && a.transport) || null;
   } catch (_) {}
   setCallButtons();
 }

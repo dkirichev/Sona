@@ -472,6 +472,10 @@ impl CallMedia {
     /// offer is through, and the other end may be on a network that is still down — it
     /// joins when it comes back, which may be most of the resume window later. The shell
     /// bounds that wait with the window itself.
+    ///
+    /// For a call **still ringing**: the caller joins its room as its offers go out, and the
+    /// callee may answer — and only then join — at any moment of its ring. The shell bounds
+    /// that wait with the ring.
     pub fn set_join_giveup(&mut self, d: std::time::Duration) {
         self.join_giveup = d.max(crate::media::PEER_JOIN_GIVEUP);
     }

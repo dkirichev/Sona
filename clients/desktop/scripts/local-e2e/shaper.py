@@ -2,47 +2,99 @@
 """A bad link for one test instance: point that instance at this instead of the relay.
 
   shaper.py --tcp 5073 --udp 4474 --relay 127.0.0.1:5072 --relay-quic 4473 \
-            --up 800000 [--down 0] [--delay 0] [--conf link.json]
+            --up 800000 [--down 0] [--delay 0] [--conf link.json] \
+            [--queue-ms N] [--loss-up P] [--loss-down P] [--down-split member|flow] \
+            [--plan "30=down:300000;60=down:0"] [--stats stats.jsonl] [--real-ip 10.0.0.1]
 
-Everything the instance sends to the relay — HTTP, the delivery socket, the call socket,
-and the QUIC media path — goes through one bucket of `--up` bits per second with an
+Everything the instance sends to the relay — HTTP, the delivery socket, every call socket,
+and every QUIC media connection — goes through ONE bucket of `--up` bits per second with an
 unbounded queue behind it (the honest model of a bufferbloated home uplink: nothing is
-dropped, everything is late). `--down` shapes the other direction the same way; 0 is
-unshaped. `--delay` adds that many milliseconds each way.
+dropped, everything is late). In a group call that is the member's shared uplink: all its
+pair legs queue in it, in the order they were handed over. `--down` shapes the other
+direction the same way, one bucket for the instance (`--down-split member`, the default) or
+one per connection (`--down-split flow`: each pair leg's path on its own); 0 is unshaped.
+`--delay` adds that many milliseconds each way.
+
+QUIC: every client address (each QUIC endpoint: a group call has one per pair leg) gets an
+upstream socket of its own, so the relay sees each leg as its own flow and answers reach the
+endpoint they belong to (a NAT-like mapping). The previous version remembered one client
+address and scrambled a group call's legs (member counts flapped, 7–13 s of audio lost per
+30 s in a five-instance run on 0.1.69). Mappings idle for two minutes are let go.
 
 The relay advertises its QUIC port in a JSON document fetched over HTTP, so the port in
 that document is rewritten on the way through to the one this listens on (same number of
 digits, so nothing else about the response changes).
 
-`--conf` names a JSON file re-read four times a second: {"up": bps, "down": bps,
-"delay_ms": n, "drop": bool}. A rate of -1 is an outage (everything waits); 0 is
-unshaped. With "drop": true an outage is a *dead* network instead of a stalled one:
-datagrams in that direction are dropped, not held; TCP connections already open still
-wait (as their retransmissions would carry them once the path is back), and ones opened
-during it go nowhere. Edit it while a call is running
-to make the link collapse and recover — {"up": -1, "down": -1, "drop": true} is a
-network gone silent both ways, {"up": -1, "drop": true} an uplink that died alone.
+`--queue-ms` bounds the queue (both directions) to that much time at the current rate: an
+ordinary router. Datagrams past it are tail-dropped; TCP is not read until there is room.
+`--loss-up` / `--loss-down` drop that share of datagrams (QUIC only; 0..1).
 
-Standard library only.
+`--conf` names a JSON file re-read four times a second: {"up": bps, "down": bps,
+"delay_ms": n, "drop": bool, "queue_ms": n, "loss_up": p, "loss_down": p}; keys left out
+keep their value. A rate of -1 is an outage (everything waits); 0 is unshaped. With
+"drop": true an outage is a *dead* network instead of a stalled one: datagrams in that
+direction are dropped, not held; TCP connections already open still wait (as their
+retransmissions would carry them once the path is back), and ones opened during it go
+nowhere. Edit it while a call is running to make the link collapse and recover —
+{"up": -1, "down": -1, "drop": true} is a network gone silent both ways, {"up": -1,
+"drop": true} an uplink that died alone.
+
+`--plan` does the same on a timetable, seconds after start: "30=down:300000" drops the
+downlink to 300 kb/s at 30 s; "30=down:300000;60=down:0,delay_ms:40" restores it at 60 s
+and adds latency. Keys as in `--conf`.
+
+`--stats` appends one JSON line a second: the queues (ms at the current rate) and, per
+flow, the bytes it put up and got down in that second.
+
+`--real-ip A.B.C.D` adds `X-Real-IP: A.B.C.D` to every HTTP request the instance sends (the
+header the production reverse proxy sets). The relay keys its per-client rate limits on
+it; without a proxy every local instance lands in one shared "unknown" bucket, and five
+instances warming rosters together trip the 60/min KT-read limit (429) — an artefact of
+running them all on one machine, not something one user on one address could do. Give
+each instance its own address.
+
+Standard library only. `shaper_test.py` beside it checks it with plain UDP.
 """
 import argparse
 import asyncio
 import json
 import os
+import random
 import time
+
+IDLE_FLOW_S = 120.0
 
 
 class Link:
     def __init__(self, args):
         self.rate = {"up": args.up, "down": args.down}
         self.delay = args.delay / 1000.0
+        self.queue_ms = args.queue_ms
+        self.loss = {"up": args.loss_up, "down": args.loss_down}
         self.conf = args.conf
-        self.queued = {"up": 0, "down": 0}
         self.drop = False
+        self.flows = {}  # name -> [up bytes, down bytes] this second
+        self.up = self.down = None
 
     def dead(self, direction):
         """Datagrams this way go nowhere: an outage on a network that drops, not queues."""
         return self.drop and self.rate[direction] < 0
+
+    def lose(self, direction):
+        return self.loss[direction] > 0 and random.random() < self.loss[direction]
+
+    def apply(self, conf, why):
+        self.rate["up"] = conf.get("up", self.rate["up"])
+        self.rate["down"] = conf.get("down", self.rate["down"])
+        self.delay = conf.get("delay_ms", self.delay * 1000.0) / 1000.0
+        self.drop = bool(conf.get("drop", self.drop if why == "plan" else False))
+        self.queue_ms = conf.get("queue_ms", self.queue_ms)
+        self.loss["up"] = conf.get("loss_up", self.loss["up"])
+        self.loss["down"] = conf.get("loss_down", self.loss["down"])
+        print(f"[{time.time():.3f}] link ({why}): {self.rate} delay {self.delay * 1000:.0f} ms"
+              f"{' drop' if self.drop else ''}"
+              f"{f' queue {self.queue_ms} ms' if self.queue_ms else ''}"
+              f"{f' loss {self.loss}' if any(self.loss.values()) else ''}", flush=True)
 
     async def watch(self):
         seen = None
@@ -57,14 +109,36 @@ class Link:
                 seen = stamp
                 with open(self.conf) as f:
                     conf = json.load(f)
-                self.rate["up"] = conf.get("up", self.rate["up"])
-                self.rate["down"] = conf.get("down", self.rate["down"])
-                self.delay = conf.get("delay_ms", self.delay * 1000.0) / 1000.0
-                self.drop = bool(conf.get("drop", False))
-                print(f"[{time.time():.3f}] link: {self.rate} delay {self.delay * 1000:.0f} ms"
-                      f"{' drop' if self.drop else ''}", flush=True)
+                self.apply(conf, "conf")
             except (OSError, ValueError):
                 pass
+
+    def count(self, flow, direction, n):
+        c = self.flows.setdefault(flow, [0, 0])
+        c[0 if direction == "up" else 1] += n
+
+
+def parse_plan(text):
+    """ "30=down:300000;60=down:0,delay_ms:40" -> [(30.0, {"down": 300000}), …] """
+    steps = []
+    for step in filter(None, (s.strip() for s in (text or "").split(";"))):
+        at, _, rest = step.partition("=")
+        conf = {}
+        for kv in filter(None, rest.split(",")):
+            k, _, v = kv.partition(":")
+            k, v = k.strip(), v.strip()
+            conf[k] = v.lower() in ("1", "true", "yes") if k == "drop" else float(v)
+            if k in ("up", "down", "queue_ms"):
+                conf[k] = int(conf[k])
+        steps.append((float(at), conf))
+    return sorted(steps, key=lambda s: s[0])
+
+
+async def run_plan(link, steps):
+    start = asyncio.get_event_loop().time()
+    for at, conf in steps:
+        await asyncio.sleep(max(0.0, start + at - asyncio.get_event_loop().time()))
+        link.apply(conf, "plan")
 
 
 class Pipe:
@@ -75,22 +149,43 @@ class Pipe:
     loop happens to wake. (Its sleeps wake on whole milliseconds; counted from the wake,
     every packet shorter than that lost the rest of one, and a nominal 8 Mbit/s carried
     about 5 of 1200-byte QUIC packets. Handed on at the wake, packets the loop was late
-    for would leave together, faster than the link.)"""
+    for would leave together, faster than the link.) Everything pushed into one pipe
+    queues in hand-over order, whichever connection it belongs to."""
 
     def __init__(self, link, direction):
         self.link, self.direction = link, direction
         self.queue = asyncio.Queue()
+        self.queued = 0
         self.task = asyncio.ensure_future(self.run())
 
-    def push(self, data, deliver):
-        self.link.queued[self.direction] += len(data)
-        self.queue.put_nowait((data, deliver, asyncio.get_event_loop().time()))
+    def queue_ms(self):
+        rate = self.link.rate[self.direction]
+        if rate == 0:
+            return 0.0
+        if rate < 0:
+            return float("inf") if self.queued else 0.0
+        return self.queued * 8000.0 / rate
+
+    def full(self):
+        rate = self.link.rate[self.direction]
+        limit = self.link.queue_ms
+        return bool(limit) and rate > 0 and self.queued * 8000 > rate * limit
+
+    def push(self, data, deliver, flow=None):
+        self.queued += len(data)
+        self.queue.put_nowait((data, deliver, asyncio.get_event_loop().time(), flow))
+
+    def push_datagram(self, data, deliver, flow=None):
+        if self.link.dead(self.direction) or self.link.lose(self.direction) or self.full():
+            return
+        self.push(data, deliver, flow)
 
     async def run(self):
         loop = asyncio.get_event_loop()
         free_at = loop.time()
+        last = loop.time()
         while True:
-            data, deliver, arrived = await self.queue.get()
+            data, deliver, arrived, flow = await self.queue.get()
             through = None
             while True:
                 rate = self.link.rate[self.direction]
@@ -108,23 +203,90 @@ class Pipe:
                     free_at = start + len(data) * 8.0 / rate
                     through = free_at
                 break
-            self.link.queued[self.direction] -= len(data)
-            at = (through if through is not None else loop.time()) + self.link.delay
+            self.queued -= len(data)
+            if flow:
+                self.link.count(flow, self.direction, len(data))
+            # Latency never lets a later packet out before an earlier one.
+            at = max((through if through is not None else loop.time()) + self.link.delay, last)
+            last = at
             if at > loop.time():
                 loop.call_at(at, deliver, data)
             else:
                 deliver(data)
 
 
-async def tcp_side(reader, writer, pipe, rewrite=None):
+class RealIp:
+    """Adds `X-Real-IP` to each HTTP/1.1 request head in a client→relay byte stream.
+    Request bodies (Content-Length or chunked) pass untouched; after an `Upgrade`
+    (the WebSocket) everything is raw."""
+
+    def __init__(self, ip):
+        self.line = f"X-Real-IP: {ip}\r\n".encode()
+        self.buf, self.mode, self.left = b"", "head", 0
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        while self.buf:
+            if self.mode == "raw":
+                out.append(self.buf)
+                self.buf = b""
+            elif self.mode == "body":
+                take = self.buf[: self.left]
+                out.append(take)
+                self.buf, self.left = self.buf[len(take):], self.left - len(take)
+                if not self.left:
+                    self.mode = "head"
+            elif self.mode == "chunked":
+                end = self.buf.find(b"\r\n")
+                if end < 0:
+                    break
+                size = int(self.buf[:end].split(b";")[0] or b"0", 16)
+                if size == 0:  # last chunk, then trailers up to an empty line
+                    stop = self.buf.find(b"\r\n\r\n")
+                    if stop < 0:
+                        break
+                    out.append(self.buf[: stop + 4])
+                    self.buf, self.mode = self.buf[stop + 4:], "head"
+                    continue
+                need = end + 2 + size + 2
+                if len(self.buf) < need:
+                    break
+                out.append(self.buf[:need])
+                self.buf = self.buf[need:]
+            else:
+                end = self.buf.find(b"\r\n\r\n")
+                if end < 0:
+                    break
+                head, self.buf = self.buf[: end + 2], self.buf[end + 4:]
+                out.append(head + self.line + b"\r\n")
+                low = head.lower()
+                if b"\r\nupgrade:" in low:
+                    self.mode = "raw"
+                elif b"transfer-encoding: chunked" in low:
+                    self.mode = "chunked"
+                elif b"\r\ncontent-length:" in low:
+                    n = int(low.split(b"\r\ncontent-length:")[1].split(b"\r\n")[0].strip())
+                    if n:
+                        self.mode, self.left = "body", n
+        return b"".join(out)
+
+
+async def tcp_side(reader, writer, pipe, flow, rewrite=None, inject=None):
     try:
         while True:
+            while pipe.full():
+                await asyncio.sleep(0.002)
             data = await reader.read(1200)
             if not data:
                 break
+            if inject:
+                data = inject.feed(data)
+                if not data:
+                    continue
             if rewrite:
                 data = data.replace(rewrite[0], rewrite[1])
-            pipe.push(data, lambda d: None if writer.is_closing() else writer.write(d))
+            pipe.push(data, lambda d: None if writer.is_closing() else writer.write(d), flow)
     except (ConnectionError, asyncio.CancelledError):
         pass
     finally:
@@ -141,7 +303,7 @@ async def tcp_side(reader, writer, pipe, rewrite=None):
         asyncio.ensure_future(close_later())
 
 
-def tcp_handler(link, relay, rewrite):
+def tcp_handler(link, relay, rewrite, split, real_ip=None):
     async def handle(client_reader, client_writer):
         # A connection opened into a dead network never reaches the far end: its SYN is
         # lost, and so are the retries. (The kernel here has already completed the
@@ -161,53 +323,103 @@ def tcp_handler(link, relay, rewrite):
         except OSError:
             client_writer.close()
             return
-        # One pipe per connection and direction, all drawing on the same link rate would
-        # each get the whole of it; share one bucket across everything instead.
-        await asyncio.gather(
-            tcp_side(client_reader, relay_writer, link.up),
-            tcp_side(relay_reader, client_writer, link.down, rewrite),
-        )
+        peer = client_writer.get_extra_info("peername")
+        flow = f"tcp:{peer[1] if peer else '?'}"
+        # One bucket for everything this instance sends (a pipe per connection, each
+        # drawing on the same rate, would each get the whole of it).
+        down = Pipe(link, "down") if split == "flow" else link.down
+        try:
+            await asyncio.gather(
+                tcp_side(client_reader, relay_writer, link.up, flow,
+                         inject=RealIp(real_ip) if real_ip else None),
+                tcp_side(relay_reader, client_writer, down, flow, rewrite),
+            )
+        finally:
+            if down is not link.down:
+                asyncio.get_event_loop().call_later(5, down.task.cancel)
 
     return handle
 
 
 class Front(asyncio.DatagramProtocol):
-    """The instance's QUIC socket talks to this; `Back` talks to the relay."""
+    """The instance's QUIC sockets talk to this. One `Back` per client address, each its
+    own upstream socket (see the module doc)."""
 
-    def __init__(self, link):
-        self.link, self.client, self.back, self.transport = link, None, None, None
+    def __init__(self, link, relay, split):
+        self.link, self.relay, self.split = link, relay, split
+        self.transport, self.backs = None, {}
 
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data, addr):
-        self.client = addr
-        if self.link.dead("up"):
-            return
-        if self.back and self.back.transport:
-            self.link.up.push(data, self.back.transport.sendto)
+        back = self.backs.get(addr)
+        if back is None:
+            back = Back(self, addr)
+            self.backs[addr] = back
+            loop = asyncio.get_event_loop()
+            loop.create_task(loop.create_datagram_endpoint(lambda: back, remote_addr=self.relay))
+        back.seen = time.monotonic()
+        if back.transport:
+            back.send_up(data)
+        else:
+            back.pending.append(data)
+
+    def reap(self):
+        """Let mappings idle for IDLE_FLOW_S go, as a NAT would."""
+        now = time.monotonic()
+        for addr, back in list(self.backs.items()):
+            if now - back.seen > IDLE_FLOW_S:
+                del self.backs[addr]
+                back.close()
 
 
 class Back(asyncio.DatagramProtocol):
-    def __init__(self, link, front):
-        self.link, self.front, self.transport = link, front, None
+    def __init__(self, front, client):
+        self.front, self.client, self.link = front, client, front.link
+        self.transport, self.pending, self.seen = None, [], time.monotonic()
+        self.flow = f"udp:{client[1]}"
+        self.down = Pipe(self.link, "down") if front.split == "flow" else self.link.down
 
     def connection_made(self, transport):
         self.transport = transport
+        for d in self.pending:
+            self.send_up(d)
+        self.pending = []
+
+    def send_up(self, data):
+        transport = self.transport
+        self.link.up.push_datagram(data, transport.sendto, self.flow)
 
     def datagram_received(self, data, _addr):
-        front = self.front
-        if self.link.dead("down"):
-            return
-        if front.client:
-            self.link.down.push(data, lambda d: front.transport.sendto(d, front.client))
+        self.seen = time.monotonic()
+        front, client = self.front, self.client
+        self.down.push_datagram(data, lambda d: front.transport.sendto(d, client), self.flow)
+
+    def close(self):
+        if self.transport:
+            self.transport.close()
+        if self.down is not self.link.down:
+            self.down.task.cancel()
 
 
-async def report(link):
+async def report(link, front, stats_path):
     while True:
-        await asyncio.sleep(5)
-        up = link.queued["up"]
-        if up > 2000:
+        await asyncio.sleep(1)
+        if front:
+            front.reap()
+        if stats_path:
+            line = {
+                "t": round(time.time(), 3),
+                "up_queue_ms": round(link.up.queue_ms(), 1),
+                "down_queue_ms": round(link.down.queue_ms(), 1),
+                "flows": link.flows,
+            }
+            with open(stats_path, "a") as f:
+                f.write(json.dumps(line) + "\n")
+        link.flows = {}
+        up = link.up.queued
+        if up > 2000 and int(time.time()) % 5 == 0:
             rate = link.rate["up"]
             wait = f", {up * 8.0 / rate:.1f} s behind" if rate > 0 else ""
             print(f"[{time.strftime('%H:%M:%S')}] uplink queue {up // 1000} kB{wait}", flush=True)
@@ -222,7 +434,15 @@ async def main():
     p.add_argument("--up", type=int, default=0, help="uplink bits per second (0 = unshaped)")
     p.add_argument("--down", type=int, default=0, help="downlink bits per second (0 = unshaped)")
     p.add_argument("--delay", type=float, default=0, help="one-way latency, ms")
+    p.add_argument("--queue-ms", type=int, default=0, help="queue limit, ms at the rate (0 = unbounded)")
+    p.add_argument("--loss-up", type=float, default=0.0, help="share of datagrams lost going up")
+    p.add_argument("--loss-down", type=float, default=0.0, help="share of datagrams lost coming down")
+    p.add_argument("--down-split", choices=("member", "flow"), default="member",
+                   help="one downlink for the instance, or a path per connection")
     p.add_argument("--conf", help="JSON file to re-read for live changes")
+    p.add_argument("--plan", help='timed changes, e.g. "30=down:300000;60=down:0"')
+    p.add_argument("--stats", help="append a JSON line a second: queues and bytes per flow")
+    p.add_argument("--real-ip", help="add X-Real-IP: <this> to every HTTP request (per-client rate limits)")
     args = p.parse_args()
 
     host, port = args.relay.rsplit(":", 1)
@@ -234,15 +454,15 @@ async def main():
         assert len(was) == len(now), "the two QUIC ports must have the same number of digits"
         rewrite = (b'"port":' + was, b'"port":' + now)
     loop = asyncio.get_event_loop()
-    await asyncio.start_server(tcp_handler(link, (host, int(port)), rewrite), "127.0.0.1", args.tcp)
+    await asyncio.start_server(tcp_handler(link, (host, int(port)), rewrite, args.down_split, args.real_ip),
+                               "127.0.0.1", args.tcp)
+    front = None
     if args.udp:
-        front = Front(link)
+        front = Front(link, (host, args.relay_quic), args.down_split)
         await loop.create_datagram_endpoint(lambda: front, local_addr=("127.0.0.1", args.udp))
-        back = Back(link, front)
-        await loop.create_datagram_endpoint(lambda: back, remote_addr=(host, args.relay_quic))
-        front.back = back
     print(f"shaper: http://127.0.0.1:{args.tcp} -> {args.relay}, up {args.up} bit/s", flush=True)
-    await asyncio.gather(link.watch(), report(link))
+    await asyncio.gather(link.watch(), report(link, front, args.stats),
+                         run_plan(link, parse_plan(args.plan)))
 
 
 if __name__ == "__main__":

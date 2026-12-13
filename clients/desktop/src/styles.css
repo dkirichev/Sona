@@ -157,6 +157,13 @@ textarea { line-height: 1.4; }
 }
 .icon-btn:hover { background: var(--panel-2); color: var(--text); }
 .icon-btn svg { width: 21px; height: 21px; }
+/* The group's call button while a call of the group runs without us: "Join call". */
+.icon-btn.join {
+  width: auto; padding: 0 12px 0 10px; display: inline-flex; align-items: center; gap: 6px;
+  border-radius: 999px; font-size: 13px; font-weight: 600; white-space: nowrap;
+  background: rgba(16,185,129,.12); color: var(--brand-2);
+}
+.icon-btn.join svg { width: 18px; height: 18px; }
 
 .bar-peer { flex: 1; display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: none; cursor: pointer; color: inherit; padding: 4px 6px; border-radius: 8px; }
 .bar-peer:hover { background: var(--panel-2); }
@@ -1129,6 +1136,77 @@ textarea { line-height: 1.4; }
 /* In the corner bubble a tile is just the picture. */
 .vt-bubble { border-radius: 0; box-shadow: none; cursor: inherit; }
 .vt-bubble .vt-tag, .vt-bubble .vt-ctls, .vt-bubble .vt-note { display: none; }
+/* Group calls (89-groupstage.js). "Preview" in the stage's tag while the sharer still sends
+   the thumbnail layer (the full stream follows a pick within a second or two). */
+.vt-q { flex: none; font-weight: 500; color: rgba(255, 255, 255, .72); }
+.vt-q::before { content: "· "; }
+/* Top-left notices, on the same glass as the tag, clear of the buttons top-right: our own
+   share's reach, and a member's share that this end's connection holds to a preview. */
+.vt-reach, .vt-flag {
+  position: absolute; left: 10px; top: 10px; max-width: calc(100% - 104px);
+  display: flex; flex-direction: column;
+  padding: 3px 8px; border-radius: 8px;
+  font-size: 12px; font-weight: 600; line-height: 16px; color: #fff;
+  background: rgba(12, 16, 20, .62);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.vt-reach > span, .vt-flag { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vt-flag { display: block; color: #fcd34d; }
+.vt-reach-lim { color: #fca5a5; }
+.vt-reach-short { display: none; }
+.vt-thumb .vt-reach {
+  left: 6px; top: 6px; max-width: calc(100% - 12px);
+  padding: 2px 6px; border-radius: 7px; font-size: 11px; line-height: 14px;
+}
+.vt-thumb .vt-reach-long { display: none; }
+.vt-thumb .vt-reach-short { display: inline; }
+.vt-tiny .vt-reach, .vt-bubble .vt-reach, .vt-thumb .vt-reach-why,
+.vt-thumb .vt-flag, .vt-bubble .vt-flag { display: none; }
+/* A member's leg dropped and is being brought back: their last picture, dimmed, under
+   "reconnecting…" — in the corner bubble too, where nothing else is said. */
+.vt-away .vt-pic { opacity: .4; }
+.vt-away .vt-live { display: none; }
+.vt-awaynote {
+  inset: auto; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  flex-direction: row; gap: 8px; padding: 6px 12px; border-radius: 10px; white-space: nowrap;
+  background: rgba(12, 16, 20, .8); color: #fff; font-size: 12.5px; font-weight: 600;
+}
+.vt-bubble .vt-awaynote { display: flex; }
+/* A group call's members, on the group's card (90-groupcall.js): a wrapping row of name
+   chips under the avatar, each with what is worth knowing about them. */
+.call-members {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
+  max-width: min(640px, 100%); margin: 0; padding: 0; list-style: none;
+}
+.cmem {
+  display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%;
+  padding: 4px 11px 4px 4px; border-radius: 999px;
+  background: var(--panel-2); box-shadow: 0 0 0 1px var(--line-2);
+  font-size: 13px; line-height: 18px;
+}
+.cmem-av { width: 24px; height: 24px; font-size: 11px; }
+.cmem-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.cmem-mark { display: flex; align-items: center; gap: 5px; flex: none; font-size: 12px; color: var(--muted); }
+.cmem.live .cmem-mark { color: var(--brand-2); }
+.cmem.old .cmem-mark { color: #fcd34d; }
+.cmem.away .cmem-av { opacity: .5; }
+.cmem .spinner-sm { width: 10px; height: 10px; }
+/* The "+N" chip: the streams the strip has no room for. Framed like a thumbnail, and a
+   button like one. */
+.vt-more {
+  position: absolute; left: 0; top: 0; z-index: 2; pointer-events: auto;
+  display: grid; place-items: center; padding: 0;
+  border: none; border-radius: 10px; cursor: pointer;
+  background: var(--panel-2); color: var(--text);
+  font-family: inherit; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1px var(--line-2), 0 4px 18px rgba(0, 0, 0, .45);
+  transition: box-shadow .16s ease; -webkit-tap-highlight-color: transparent;
+}
+.vt-more:hover, .vt-more[aria-expanded="true"] {
+  box-shadow: 0 0 0 2px var(--brand), 0 4px 18px rgba(0, 0, 0, .45);
+}
+.vt-more:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--brand-2), 0 4px 18px rgba(0, 0, 0, .45); }
 @media (prefers-reduced-motion: reduce) {
   .callui.has-tiles .call-idle { transition: none; }
   .vt { transition: none; }
@@ -1967,6 +2045,10 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   left: calc(16px + env(safe-area-inset-left, 0px));
   bottom: calc(16px + env(safe-area-inset-bottom, 0px));
 }
+.call-video.full .vt-main .vt-reach, .call-video.full .vt-main .vt-flag {
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  top: calc(16px + env(safe-area-inset-top, 0px));
+}
 
 /* The peer's avatar inside the control bar: the always-reachable home for the voice
    menu, since the big avatar on the idle card is hidden behind any video. */
@@ -2075,4 +2157,6 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 }
 /* Muted: the slider stays readable but stops claiming to be doing anything. */
 .volslider.off { opacity: .45; }
+/* A line that only informs (who can see our share in a group call). */
+.volnote { margin: 0; padding: 2px 10px 6px; font-size: 12.5px; line-height: 17px; color: var(--muted); }
 .volmenu hr { height: 1px; margin: 5px 8px; border: none; background: var(--line-2); }

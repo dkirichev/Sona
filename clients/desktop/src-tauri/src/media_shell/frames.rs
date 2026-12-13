@@ -37,8 +37,14 @@ const MAX_IN_FLIGHT: u32 = 2;
 /// never come back down and video would stop for the rest of the call.
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Indexed by [`super::Track`] id; only camera (1) and screen (2) are ever used.
-const TRACKS: usize = 4;
+/// Credit slots, indexed by channel id: 1 and 2 the 1:1 peer's camera and screen, 3..=16 a
+/// group call's members' streams (`call::group_streams`). Every other id shares slot 0 —
+/// the user's own previews are metered on their own road ([`Frames::preview_reserve`]),
+/// and an id the page made up has nothing to hold.
+const TRACKS: usize = 17;
+/// The peer streams that have a governor and a thumbnail lane: ids 1..=16. In a 1:1 call
+/// only 1 and 2 ever carry frames; in a group call only 3..=16 do.
+const PEERS: usize = 16;
 
 /// Which road a peer frame just offered takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,11 +73,11 @@ pub(super) struct Frames {
     in_flight: [u32; TRACKS],
     /// When the oldest unacknowledged send went, per track — or the last one came back.
     since: [Option<Instant>; TRACKS],
-    /// One display governor per peer track: camera (1) and screen (2). Nothing else is
+    /// One display governor per peer stream (ids 1..=16, see [`PEERS`]). Nothing else is
     /// governed — the self-view (101/102) never comes through here.
-    governors: [Governor; 2],
-    /// The thumbnail side of the same two tracks.
-    lanes: [Lane; 2],
+    governors: [Governor; PEERS],
+    /// The thumbnail side of the same streams.
+    lanes: [Lane; PEERS],
     /// The user's own previews: camera (101) and screen (102).
     previews: [Preview; 2],
     /// Whether the page has stopped taking frames altogether (see [`super::stall`]). One
@@ -82,16 +88,24 @@ pub(super) struct Frames {
 }
 
 fn slot(track: u8) -> usize {
-    (track as usize).min(TRACKS - 1)
+    match track {
+        1..=16 => track as usize,
+        _ => 0,
+    }
 }
 
 fn governed(track: u8) -> Option<usize> {
     match track {
-        1 => Some(0),
-        2 => Some(1),
+        1..=16 => Some(track as usize - 1),
         _ => None,
     }
 }
+
+/// The group members' stream ids, `call::group_streams`'s 3..=16.
+const GROUP_IDS: std::ops::RangeInclusive<u8> = 3..=16;
+
+const IDLE_GOVERNOR: Governor = Governor::new();
+const IDLE_LANE: Lane = Lane::new();
 
 fn preview(track: u8) -> Option<usize> {
     match track {
@@ -106,8 +120,8 @@ impl Frames {
         Frames {
             in_flight: [0; TRACKS],
             since: [None; TRACKS],
-            governors: [Governor::new(), Governor::new()],
-            lanes: [Lane::new(), Lane::new()],
+            governors: [IDLE_GOVERNOR; PEERS],
+            lanes: [IDLE_LANE; PEERS],
             previews: [Preview::new(), Preview::new()],
             stall: StallWatch::new(),
             notes: Vec::new(),
@@ -166,14 +180,15 @@ impl Frames {
         if self.in_flight[i] >= most {
             let waited = self.since[i].map_or(Duration::MAX, |t| now.saturating_duration_since(t));
             if waited < ACK_TIMEOUT {
-                // The webview is one thing: a frame it is too busy to take, on either
-                // track, counts against both tracks' larger sizes. A frame of the sizes
+                // The webview is one thing: a frame it is too busy to take, on any
+                // stream, counts against every stream's larger sizes. A frame of the sizes
                 // they govern, that is, held up by others of those sizes — a thumbnail
                 // (or the thumbnails still ahead of a stream just made large) is not
-                // evidence about them.
+                // evidence about them. (A governor with no stream on it has nothing to
+                // lower: a 1:1 call's two are exactly what they were.)
                 let lane = governed(track).map(|l| &self.lanes[l]);
                 if !thumb && !lane.is_some_and(Lane::only_thumbs_out) {
-                    for t in [1, 2] {
+                    for t in 1..=PEERS as u8 {
                         self.govern(t, |g| ((), g.refused(now)));
                     }
                 }
@@ -352,6 +367,19 @@ impl Frames {
         self.previews = [Preview::new(), Preview::new()];
     }
 
+    /// A group call whose members' streams come through here is starting: the previews as
+    /// for any new call, and nothing left over on the members' ids from the last one.
+    pub(super) fn new_group_call(&mut self) {
+        self.new_call();
+        for id in GROUP_IDS {
+            let (i, g) = (slot(id), id as usize - 1);
+            self.in_flight[i] = 0;
+            self.since[i] = None;
+            self.governors[g].reset();
+            self.lanes[g].reset();
+        }
+    }
+
     /// What happened worth a log line since last asked, and whether the page should be
     /// asked for a fresh channel.
     fn take(&mut self) -> (Vec<Note>, bool) {
@@ -382,7 +410,11 @@ fn with<T>(f: impl FnOnce(&mut Frames, Instant) -> T) -> T {
 }
 
 fn log(note: Note) {
-    let what = |track: u8| if track == 1 { "camera" } else { "screen" };
+    let what = |track: u8| match track {
+        1 => "camera".to_string(),
+        2 => "screen".to_string(),
+        id => format!("stream {id}"),
+    };
     match note {
         Note::Governor(track, Change::Raised(w)) => crate::diag!(
             "[video] peer {}: shown at {w} px wide (the page has been keeping up, and its \
@@ -503,6 +535,11 @@ pub(super) fn preview_width(track: u8, native: (usize, usize)) -> usize {
 /// A new call is starting (not a resumed one).
 pub fn new_call() {
     with(|f, _| f.new_call())
+}
+
+/// A group call whose members' streams come to the page is starting.
+pub fn new_group_call() {
+    with(|f, _| f.new_group_call())
 }
 
 #[cfg(test)]

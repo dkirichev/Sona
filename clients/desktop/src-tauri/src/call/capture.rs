@@ -18,7 +18,7 @@ use crate::*;
 #[tauri::command]
 pub async fn call_set_camera(state: tauri::State<'_, AppState>, on: bool) -> Result<(), String> {
     let s = state.inner.lock().await;
-    switch_camera(live_media(&s)?, on);
+    switch_camera(super::group_share::camera_switches(&s)?, on);
     Ok(())
 }
 
@@ -36,7 +36,8 @@ pub async fn call_set_screen(
     source: Option<ScreenSourcePick>,
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
-    let media = live_media(&s)?;
+    // The 1:1 call's switches — or a group call's, with group sharing on.
+    let media = super::group_share::share_switches(&s)?;
     // Both ends may share at once. Each direction's Screen track has its own key,
     // sequence, encoder and uplink budget (see `client_core::media`), and the stage
     // shows every stream as a tile the viewer picks from — so whether the peer is
@@ -120,7 +121,7 @@ pub(crate) fn capture_lost(what: Lost, reason: Option<&'static str>) {
 fn lose_capture(s: &Session, what: Lost, reason: Option<&str>) -> serde_json::Value {
     // With no call in progress (it ended while the capture was failing) there is no
     // switch left to turn off; the page is told all the same, and finds nothing on.
-    if let Ok(media) = live_media(s) {
+    if let Some(media) = super::group_share::capture_switches(s) {
         match what {
             Lost::Camera => switch_camera(media, false),
             Lost::Screen => switch_screen(media, false),

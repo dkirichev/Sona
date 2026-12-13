@@ -80,12 +80,15 @@ pub(crate) async fn group_call_decline_inner(inner: &Arc<Mutex<Session>>) -> Res
         &offer.ring_id,
         client_core::callstate::CallTerminalReason::DeclinedHere,
     );
+    // The call goes on without us: the group's call button joins it later (`group_seen`).
+    super::group_seen::ring_over(&mut s, &offer, false);
     log_group_call_event(&mut s, &offer.group_id, "📞 Declined group call");
     s.persist()
 }
 
-/// Leave the live group call. The stable coordinator ends the logical call globally;
-/// other participants leave only their own pair legs.
+/// Leave the live group call: our own pair legs end, and the others go on. The one case
+/// that ends it for everyone is the starter (its coordinator) hanging up while nobody else
+/// is in it — the cancel that stops every ring (`group_leave`).
 #[tauri::command]
 pub async fn group_call_hangup(state: tauri::State<'_, AppState>) -> Result<(), String> {
     group_call_hangup_inner(&state.inner).await
@@ -94,7 +97,7 @@ pub async fn group_call_hangup(state: tauri::State<'_, AppState>) -> Result<(), 
 /// See [`call_hangup_inner`] — group flavor, shared with the system-call path.
 pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(), String> {
     let mut s = inner.lock().await;
-    let Some(gc) = s.group_call.take() else {
+    let Some(mut gc) = s.group_call.take() else {
         // Waiting on the coordinator's winner, or won and joining: the same button ends it,
         // so the state has a user-visible exit and not only a timer (see
         // `spawn_claim_timeout`). A call being joined is not installed after this — it is
@@ -119,6 +122,7 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
                 &pending.offer.ring_id,
                 client_core::callstate::CallTerminalReason::DeclinedHere,
             );
+            super::group_seen::ring_over(&mut s, &pending.offer, false);
             log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
             return s.persist();
@@ -138,16 +142,33 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
         }
         return Ok(());
     };
-    log_group_end(&gc, "hung up");
+    // The starter's hang-up ends the call only while it is the only one in it: then it is the
+    // cancel every ringing device stops at. Otherwise it leaves, like anyone (`group_leave`).
+    let coordinator_here = local_group_coordinator(&s, &gc.coordinator);
+    let ends_call = coordinator_here && !super::group_leave::others_in(&s.history, &gc);
+    log_group_end(
+        &gc,
+        if ends_call {
+            "hung up, nobody else in it: the call ends"
+        } else {
+            "hung up"
+        },
+    );
     let _ = gc.stop.send(true);
+    // The share stops before the platform hears the call is over (`end_capture`), not when
+    // `gc` is dropped after the terminals below are sealed and posted.
+    gc.media.end_capture();
     eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     let client = s.client.clone().ok_or("not configured")?;
-    let coordinator_here = local_group_coordinator(&s, &gc.coordinator);
-    let reason = if coordinator_here {
+    let reason = if ends_call {
         client_core::callstate::CallTerminalReason::CallerCancelled
     } else {
         client_core::callstate::CallTerminalReason::DeclinedHere
     };
+    // Members still ringing may answer the call we leave running: their claims come to us.
+    if coordinator_here && !ends_call {
+        super::group_leave::keep_arbitrating(&mut s, &mut gc);
+    }
     send_group_call_terminal_everywhere(
         &client,
         &mut s,
@@ -160,12 +181,25 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     // A-23: through `record_call_terminal`, so the group hangup's tombstone lives as long as
     // the user asked rather than the anti-replay floor.
     let _ = record_call_terminal(&mut s, &gc.call_instance, &gc.ring_id, reason);
+    // What the group's call button offers from now (`group_seen`): nothing, when our hang-up
+    // ended the call for everyone; else the call goes on without us — joinable again. A
+    // return that never reached anyone leaves what we believed before it.
+    let never_heard = gc.connected_at.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && gc.connected.lock().unwrap().is_empty();
+    match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
+        _ if ends_call => super::group_seen::over(&mut s, &gc.call_instance),
+        Some(was) if never_heard => super::group_seen::restore(&mut s, was),
+        _ => super::group_seen::left_call(&mut s, &gc),
+    }
+    // The starter leaving a call others are in, before it heard any of them, left a call
+    // that was answered: "Group call", not "Unanswered group call".
+    let left_answered = coordinator_here && !ends_call;
     log_group_call_event(
         &mut s,
         &gc.group_id,
         &call_end_label(
             "Group call",
-            true,
+            !left_answered,
             gc.connected_at.load(std::sync::atomic::Ordering::Relaxed),
         ),
     );
@@ -185,7 +219,7 @@ pub async fn group_call_set_muted(
     let mute = s
         .group_call
         .as_ref()
-        .map(|gc| &gc.mute)
+        .map(|gc| &gc.media.mute)
         .or_else(|| s.group_claiming.as_ref().and_then(|c| c.won.as_ref()))
         .or_else(|| s.group_starting.as_ref().map(|start| &start.mute))
         .ok_or("no active group call")?;

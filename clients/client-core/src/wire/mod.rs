@@ -237,6 +237,13 @@ pub(crate) enum ChatPayload {
         /// Fresh pair capability for members already active in this logical group call.
         /// It is an urgent silent control and must never create a ring.
         resume: bool,
+        /// What the sending device can do in this call ([`crate::groupshare`]): `gshare1`
+        /// = group screen sharing. Learnt by the recipient whether or not this offer's
+        /// ticket wins glare. Empty is left off the wire, so a device advertising nothing
+        /// sends v0.1.68's exact bytes; a v0.1.68 recipient ignores it when present, and
+        /// its own offers read as empty (voice only).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caps: Vec<String>,
     },
     /// One device attempts to claim this account's group-call answer. The stable
     /// coordinator selects one winner before that account emits/join pair legs.
@@ -625,6 +632,7 @@ mod clock_tests {
                 coordinator_device_id: "0".into(),
                 coordinator_reply_to_mailbox: "a".repeat(64),
                 resume: false,
+                caps: crate::groupshare::caps_for(true),
             },
             ChatPayload::GroupCallAnswerClaimV2 {
                 group_id: "g".into(),
@@ -753,6 +761,8 @@ mod clock_tests {
     }
 }
 
+#[cfg(test)]
+mod compat_tests;
 mod decode;
 pub(crate) use decode::ack_frame;
 pub use decode::{decode_frame, Decoded};

@@ -54,6 +54,14 @@ fn screen_target() -> ScreenTarget {
     TARGET.lock().map(|t| *t).unwrap_or_default()
 }
 
+/// Is the target the one a capture loop read as `epoch`? A frame grabbed for a target
+/// replaced meanwhile is not published: a share started on the new one (another window,
+/// maybe, for other people) must not open with it.
+#[cfg(not(target_os = "android"))]
+fn still(epoch: u64) -> bool {
+    TARGET_EPOCH.load(Ordering::SeqCst) == epoch
+}
+
 /// The shared window has been closed: end the share rather than show something else.
 ///
 /// This used to fall back to the primary monitor, which is the one thing a person who
@@ -342,7 +350,9 @@ pub(super) fn capture_screen(
             Ok(data) => {
                 failures = 0;
                 if let Some(f) = screen_to_i420(data, w, h, Order::Bgrx, target_width(&width)) {
-                    shared.publish(f);
+                    if still(epoch) {
+                        shared.publish(f);
+                    }
                 }
             }
             Err(e) => {
@@ -539,7 +549,9 @@ pub(super) fn capture_screen(
             if let Some((f, at)) = kept.as_mut().filter(|(_, at)| *at != target) {
                 let (w, h) = (f.width as usize, f.height as usize);
                 if let Some(frame) = screen_to_i420(&f.raw, w, h, Order::Rgbx, target) {
-                    shared.publish(frame);
+                    if still(epoch) {
+                        shared.publish(frame);
+                    }
                 }
                 *at = target;
             }
@@ -561,7 +573,9 @@ pub(super) fn capture_screen(
                 if let Some(f) =
                     screen_to_i420(img.as_raw(), w, h, Order::Rgbx, target_width(&width))
                 {
-                    shared.publish(f);
+                    if still(epoch) {
+                        shared.publish(f);
+                    }
                 }
             }
             Err(e) => {

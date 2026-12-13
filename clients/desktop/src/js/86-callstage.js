@@ -31,6 +31,15 @@ const STAGE_STREAMS = [
 // it on the stage for anyone who wants to check what they are sending; the avatar then
 // becomes a thumbnail itself, so the way back is one click too.
 const FOCUS_ORDER = ['peer:screen', 'peer:camera', 'peer:avatar', 'self:screen', 'self:camera'];
+// A group call has its own order — its members' shares by when they started, then the
+// group's card, then ours (89-groupstage.js) — and the same rules otherwise.
+const focusOrder = () => (callUi.group ? groupFocusOrder() : FOCUS_ORDER);
+
+// The card that stands for whoever we are talking to: the person in a 1:1 call, the group
+// in a group call. A tile only while we send video and they send none; on the stage it is
+// the avatar card underneath, not a box of its own.
+const GROUP_CARD = 'group:card';
+const isCardKey = (key) => key === 'peer:avatar' || key === GROUP_CARD;
 
 const vtiles = new Map(); // key → tile
 // The floating self-view these tiles replaced kept the corner it was dragged to; nothing
@@ -112,7 +121,15 @@ function tileLive(key) {
     const selfVideo = vtiles.get('self:screen').live || vtiles.get('self:camera').live;
     return !callUi.group && !peerVideo && selfVideo;
   }
-  return vtiles.get(key).live;
+  if (key === GROUP_CARD) return groupCardLive();
+  const t = vtiles.get(key);
+  return !!t && t.live;
+}
+
+// A stream somebody else sends us — never ours, never a card.
+function isRemoteStream(key) {
+  const t = vtiles.get(key);
+  return !!t && !!t.track && t.owner !== 'self';
 }
 
 // A tile comes up or goes down. Going down drops its picture with it: a hidden canvas
@@ -217,9 +234,13 @@ function fitBox(a, x, y, w, h) {
   return { x: Math.round(x + (w - fw) / 2), y: Math.round(y + (h - fh) / 2), w: Math.floor(fw), h: Math.floor(fh) };
 }
 
-// A row of thumbnails `th` tall, shrunk as a whole when it would not fit `maxW`.
+// A row of thumbnails `th` tall, shrunk as a whole when it would not fit `maxW`. The "+N"
+// chip (MORE_KEY, a group call's overflow) rides in it at a fixed shape.
+const MORE_KEY = '+more';
+const MORE_ASPECT = 3 / 4;
 function thumbRow(keys, th, maxW) {
-  const as = keys.map((k) => clampN(aspectOf(vtiles.get(k)), THUMB_ASPECT[0], THUMB_ASPECT[1]));
+  const as = keys.map((k) => (k === MORE_KEY ? MORE_ASPECT
+    : clampN(aspectOf(vtiles.get(k)), THUMB_ASPECT[0], THUMB_ASPECT[1])));
   const gaps = STRIP_GAP * (keys.length - 1);
   const want = as.reduce((s, a) => s + a * th, 0);
   if (want + gaps > maxW && want > 0) th = Math.max(40, Math.floor((th * (maxW - gaps)) / want));
@@ -264,8 +285,14 @@ function setRoom(track, css, thumb) {
   const said = `${room[0]}x${room[1]}${thumb ? ' thumb' : ''}`;
   if (roomSent[track] === said) { roomDue.delete(track); return; }
   roomDue.set(track, { room, thumb, said });
-  if (!roomFrame) roomFrame = requestAnimationFrame(flushRooms);
+  if (groupHidden()) flushRooms(); // no animation frame comes (see groupHidden)
+  else if (!roomFrame) roomFrame = requestAnimationFrame(flushRooms);
 }
+// A group call whose window is hidden (minimised, the app in the background): no animation
+// frame runs until it is shown again, yet the share on the stage keeps its full stream and
+// its sound meanwhile (90's groupUnwatched) — so the stage is laid out, and the shell told,
+// at once. A 1:1 call waits for the frame, as it always has.
+const groupHidden = () => callUi.group && typeof groupUnwatched === 'function' && groupUnwatched();
 function flushRooms() {
   roomFrame = 0;
   for (const [track, { room: [tileW, tileH], thumb, said }] of roomDue) {
@@ -299,6 +326,8 @@ function cssRoom(w, h) {
 let stageDue = 0;
 let stageAnimate = false;
 function stageSoon(animate) {
+  // Hidden, there is no next frame: a share starting now would stay a silent thumbnail.
+  if (groupHidden()) { layoutStage(false); return; }
   stageAnimate = stageAnimate || animate;
   if (stageDue) return;
   stageDue = requestAnimationFrame(() => {
@@ -319,6 +348,9 @@ function stageSoon(animate) {
 function stageMode() {
   if (callUi.collapsed) return 'bubble';
   if (volState.fullscreen) return 'full';
+  // A group call on a phone held sideways too: a strip there leaves the stage a third of
+  // a short screen (89 caps the thumbnails at two either way).
+  if (callUi.group && window.matchMedia('(max-height: 500px)').matches) return 'compact';
   return window.matchMedia('(max-width: 700px)').matches ? 'compact' : 'strip';
 }
 
@@ -332,7 +364,7 @@ function layoutStage(animate) {
     && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const first = new Map();
   if (motion) for (const t of vtiles.values()) if (!t.el.hidden) first.set(t, t.el.getBoundingClientRect());
-  const live = FOCUS_ORDER.filter(tileLive);
+  const live = focusOrder().filter(tileLive);
   // A stream that ended cannot keep the stage, fullscreen or the user's pick (remembered
   // for a moment, in case a reconnect is what ended it — see stageReconnecting).
   const fullWas = volState.fullscreen;
@@ -341,19 +373,25 @@ function layoutStage(animate) {
     stageLost = { pick: stageFocus.pick, full: fullWas === stageFocus.pick ? fullWas : null, at: Date.now() };
     stageFocus.pick = null;
   }
-  const focus = volState.fullscreen || stageFocus.pick || live[0] || null;
+  // (A group call keeps a share that has the stage when another starts: see 89.)
+  const focus = volState.fullscreen || stageFocus.pick || (callUi.group ? groupDefaultFocus(live) : live[0]) || null;
   stageFocus.key = focus;
   const mode = stageMode();
-  const peerStreams = live.filter((k) => k === 'peer:screen' || k === 'peer:camera');
+  const peerStreams = live.filter(isRemoteStream);
   // The bubble shows the stream of theirs that has the stage, else their first one, else
   // their avatar — never our own preview, which would read as their picture at that size.
   const bubbleKey = peerStreams.includes(focus) ? focus : peerStreams[0] || null;
+  // A group call shows only so many thumbnails; the rest wait behind a "+N" chip (89).
+  const thumbs = live.filter((k) => k !== focus);
+  const cap = callUi.group ? groupThumbCap(mode) : Infinity;
+  const over = mode === 'bubble' ? [] : thumbs.slice(cap);
+  const strip = over.length ? [...thumbs.slice(0, cap), MORE_KEY] : thumbs;
   const shown = mode === 'bubble' ? (bubbleKey ? [bubbleKey] : []) : live;
 
   V.hidden = shown.length === 0;
   V.classList.toggle('full', mode === 'full');
   const ui = $('#callui');
-  const covered = !!focus && focus !== 'peer:avatar';
+  const covered = !!focus && !isCardKey(focus);
   // The avatar card coming back onto the stage from behind a stream fades in, as a tile
   // would; it does not when it was there all along (our first share only adds a strip).
   const cardBack = !covered && ui.classList.contains('has-video') && live.length > 0;
@@ -377,27 +415,26 @@ function layoutStage(animate) {
       boxes.set(bubbleKey, fitBox(aspectOf(t), pl, pt, W, H));
       rooms.set(bubbleKey, [W, H]);
     } else {
-      const thumbs = live.filter((k) => k !== focus);
       let main = { x: pl, y: pt, w: W, h: H };
-      if (thumbs.length && mode === 'strip') {
-        const row = thumbRow(thumbs, clampN(Math.round(H * 0.17), 72, 128), W);
+      if (strip.length && mode === 'strip') {
+        const row = thumbRow(strip, clampN(Math.round(H * 0.17), 72, 128), W);
         let x = pl + Math.round((W - row.total) / 2);
         const y = pt + H - row.th;
-        thumbs.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
+        strip.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
         stripRoom = row.th + STRIP_GAP;
         main = { x: pl, y: pt, w: W, h: H - stripRoom };
-      } else if (thumbs.length) {
+      } else if (strip.length) {
         // Over the bottom-right edge, clear of the system bars when the tile is the screen.
         const s = mode === 'full' ? safeInsets() : { right: 0, bottom: 0, left: 0 };
         const edge = mode === 'full' ? 18 : 0;
         const room = W - s.left - s.right - 2 * edge;
-        const row = thumbRow(thumbs, clampN(Math.round(Math.min(W, H) * (mode === 'full' ? 0.18 : 0.22)), 56, 150), room);
+        const row = thumbRow(strip, clampN(Math.round(Math.min(W, H) * (mode === 'full' ? 0.18 : 0.22)), 56, 150), room);
         let x = pl + W - s.right - edge - row.total;
         const y = pt + H - s.bottom - edge - row.th;
-        thumbs.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
+        strip.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
       }
-      for (const k of thumbs) rooms.set(k, [boxes.get(k).w, boxes.get(k).h]);
-      if (focus && focus !== 'peer:avatar') {
+      for (const k of strip) if (k !== MORE_KEY) rooms.set(k, [boxes.get(k).w, boxes.get(k).h]);
+      if (focus && !isCardKey(focus)) {
         const t = vtiles.get(focus);
         if (mode === 'full') {
           // The whole screen; the picture is letterboxed inside it (object-fit), so the
@@ -426,15 +463,22 @@ function layoutStage(animate) {
   if (volState.open && moved.has(vtiles.get(volState.open))) closeVolMenu();
 
   for (const t of vtiles.values()) {
-    if (!t.track || !t.live) continue;
+    // A group member's stream is reported whatever it is doing (89): for those ids `thumb`
+    // is what the sharer sends us, and an id not said to be one is sent full size.
+    if (!t.track || !t.live) { if (isGroupId(t.track)) setRoom(t.track, null, true); continue; }
     const r = rooms.get(t.key);
     // Everything but the focused tile is a thumbnail: the strip, anything parked, and the
     // bubble's stream (the bubble is a thumbnail of the call; expanding it makes the stream
-    // the focused tile again, and the backend's next frame of it is full size).
-    const thumb = mode === 'bubble' || t.key !== focus || !r;
+    // the focused tile again, and the backend's next frame of it is full size). Not for a
+    // group member's stream: there `thumb` is what the sharer sends, and the share that
+    // holds the stage keeps its full stream (and its sound) in the bubble and while the
+    // window is hidden, as a 1:1 call's share does (89).
+    const thumb = isGroupId(t.track) ? t.key !== focus || !r : mode === 'bubble' || t.key !== focus || !r;
     setRoom(t.track, r ? [r[0], r[1]] : null, thumb);
   }
   paintTileLabels(focus);
+  // A group call's "+N" chip, and its stage tile's name kept clear of the thumbnails (89).
+  if (callUi.group) groupAfterLayout(boxes, over, mode, focus);
   if (typeof syncCallMenus === 'function') syncCallMenus();
 }
 
@@ -502,9 +546,12 @@ function placeTiles(boxes, focus, mode, first) {
 
 // Names, the "Live" mark and what each tile's buttons say, written only when they change.
 function paintTileLabels(focus) {
-  const who = callUi.username || '';
   for (const t of vtiles.values()) {
     if (t.el.hidden) continue;
+    // The person (or group) a tile is: the one we call in a 1:1 call and the group's card
+    // are named by the call; a group member's stream by its owner (89-groupstage.js —
+    // `owner` stays a role there, as a member may well be called "self").
+    const who = t.owner === 'member' ? t.member : callUi.username || '';
     const name = t.owner === 'self' ? 'You' : who;
     if (t.name.textContent !== name) t.name.textContent = name;
     const what = t.kind === 'avatar' ? name
@@ -513,6 +560,7 @@ function paintTileLabels(focus) {
     if (t.el.getAttribute('aria-label') !== label) t.el.setAttribute('aria-label', label);
     const menuLabel = t.kind === 'avatar' ? 'Voice options' : `Options for ${what}`;
     if (t.menu.getAttribute('aria-label') !== menuLabel) t.menu.setAttribute('aria-label', menuLabel);
+    if (callUi.group) paintGroupLabels(t, focus);
     if (t.full) {
       const on = volState.fullscreen === t.key;
       if (t.full.dataset.on !== String(on)) {
@@ -551,6 +599,7 @@ function updateSelfStage() {
 // The call ended: every tile down, every picture dropped, no pick carried into the next
 // call, and every room forgotten so the next call reports its own from scratch.
 function resetStage() {
+  resetGroupStage(); // a group call's own tiles go first, canvases back to the pool
   for (const t of vtiles.values()) t.live = false;
   clearTiles();
   stageFocus.pick = null;
@@ -566,7 +615,8 @@ if (typeof ResizeObserver === 'function') new ResizeObserver(() => layoutStage(f
 
 // ── Frames ───────────────────────────────────────────────────────────────────────────
 // One frame from the backend: track(1) || w(2 BE) || h(2 BE) || I420. w=h=0 → off.
-// Tracks 1/2 are the peer; 101/102 are the local self-view preview.
+// Tracks 1/2 are the peer; 101/102 are the local self-view preview; 3..16 are group
+// members' streams (which member is said on the `group_call` event — 89-groupstage.js).
 function onMediaFrame(msg) {
   // Tauri's channel calls this *before* it moves on to the next message, so an exception
   // escaping it would park every later message for good: every track frozen, the page's
@@ -583,7 +633,17 @@ function onMediaFrame(msg) {
     if (bytes.length < 5) return;
     const track = bytes[0];
     const w = (bytes[1] << 8) | bytes[2], h = (bytes[3] << 8) | bytes[4];
-    if (!vtileOf[track]) return;
+    if (!vtileOf[track]) {
+      // A group member's stream the page has not been told about yet — the event saying
+      // whose it is travels apart from the frames. It holds a slot all the same: it is
+      // acknowledged (as parked, not watched), and the latest one kept to show once it is.
+      if (isGroupId(track) && w && h) {
+        owes = track;
+        tileThumbs[track] = true;
+        if (bytes.length >= 5 + (w * h * 3) / 2) holdUnbound(track, w, h, bytes.subarray(5));
+      }
+      return;
+    }
     const self = track === 101 || track === 102;
     // The track-off marker (w = h = 0) is NOT acknowledged: the backend sends it without
     // reserving, precisely because it must never be dropped, so acking it would release a
@@ -624,6 +684,7 @@ function onMediaFrame(msg) {
     // Painted before the tile comes up, so the layout (next frame) knows the picture's shape.
     painter.paint(w, h, bytes.subarray(5));
     if (setTileLive(tile, true)) stageSoon(true);
+    if (isGroupId(track)) groupFrameBack(track); // a member's stream back from reconnecting
   } catch (e) {
     console.error('media frame:', e);
   } finally {

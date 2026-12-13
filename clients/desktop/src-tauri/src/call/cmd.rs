@@ -221,12 +221,33 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
             }),
         group_active: s.group_call.as_ref().map(|g| {
             let peers: Vec<String> = g.connected.lock().unwrap().values().cloned().collect();
-            serde_json::json!({
+            let mut active = serde_json::json!({
                 "group_id": g.group_id,
                 "name": g.group_name,
-                "muted": g.mute.user(),
+                "muted": g.media.mute.user(),
                 "peers": peers,
-            })
+            });
+            // Getting back into a call that ran without us, nobody heard yet: "joining…"
+            // on a reloaded page, not "ringing…" (`group_rejoin`).
+            if g.rejoin.is_some() && g.connected.lock().unwrap().is_empty() {
+                active["joining"] = true.into();
+            }
+            // Group sharing on: which of them can see a share, and the stage (absent off).
+            if let Some(caps) = crate::call::group_share::member_caps_status(g) {
+                active["caps"] = caps;
+            }
+            if let Some(stage) = crate::call::group_share::stage_status(&s.history, g) {
+                let (encode, encode_why) = hw_encode_status();
+                let share_audio = share_audio_status();
+                active["video_encode"] = encode.into();
+                active["video_encode_why"] = encode_why.into();
+                active["share_audio_route"] = share_audio.0.into();
+                active["share_audio_why"] = share_audio.1.into();
+                if let Some(active) = active.as_object_mut() {
+                    active.extend(stage);
+                }
+            }
+            active
         }),
         group_incoming: s.group_incoming.as_ref().map(|o| {
             serde_json::json!({
@@ -432,7 +453,7 @@ async fn call_start_inner(inner: &Arc<Mutex<Session>>, username: &str) -> Result
         true,
         false, // callee caps unknown until the answer arrives
         ring_fanout,
-        Setup::Start,
+        Setup::Start { ring_expires_at },
     )
     .await;
     if let Err(error) = &started {
@@ -778,10 +799,19 @@ pub async fn call_media_channel(
 ///
 /// The page acknowledges its own previews (101, 102) the same way, which is what lets them
 /// be sent one at a time; a page that never does gets them as it always did.
+///
+/// For a group member's stream (3..=16, a group call running the media engine) `thumb` is
+/// also what the page shows of that share — the focus behind what its sharer sends us (see
+/// [`call_tile_room`]).
 #[tauri::command]
 pub fn call_frame_ack(track: u8, tile_w: Option<f64>, tile_h: Option<f64>, thumb: Option<bool>) {
     let room = tile_w.map(device_px).zip(tile_h.map(device_px));
     media_shell::frames::acked(track, room, thumb);
+    if crate::call::group_streams::is_group_stream(track) {
+        if let Some(stage) = crate::call::group_stage::live() {
+            stage.page_says(track, thumb);
+        }
+    }
 }
 
 /// A size from the page, in device pixels. Taken as a number and rounded here: an integer
@@ -807,6 +837,13 @@ fn device_px(v: f64) -> u32 {
 /// goes exactly as it always has, however small its tile (the share being watched in a
 /// narrow window). The user's own previews are sized by their room and take no notice of
 /// it (see `media_shell::frames`).
+///
+/// In a group call running the media engine, 3..=16 are its members' streams, and for those
+/// `thumb` decides more than the size: `false` (or absent) is "on the stage", and the
+/// sharer is asked for its full stream; `true` is anywhere else, and it sends the thumbnail
+/// layer. Said as the page has it, unsmoothed — the engine keeps the hysteresis
+/// (`call::group_stage::GroupStage::page_says`). A deliberate difference from a 1:1 call,
+/// where `thumb` is the display path's alone.
 #[tauri::command]
 pub fn call_tile_room(
     track: u8,
@@ -814,8 +851,14 @@ pub fn call_tile_room(
     tile_h: f64,
     thumb: Option<bool>,
 ) -> Result<(), String> {
+    let room = (device_px(tile_w), device_px(tile_h));
     if matches!(track, 1 | 2 | 101 | 102) {
-        media_shell::frames::room(track, (device_px(tile_w), device_px(tile_h)), thumb);
+        media_shell::frames::room(track, room, thumb);
+    } else if crate::call::group_streams::is_group_stream(track) {
+        if let Some(stage) = crate::call::group_stage::live() {
+            media_shell::frames::room(track, room, thumb);
+            stage.page_says(track, thumb);
+        }
     }
     Ok(())
 }

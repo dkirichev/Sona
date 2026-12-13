@@ -17,9 +17,10 @@
 //!   [`Cadence::again`], it says it is there — a resume-flagged offer, which the owner
 //!   takes as presence (`group_offer`) — and goes on saying so on the same terms.
 //!
-//! **What bounds it.** Only offers that reached the relay count: at most
-//! [`MAX_LEG_REOFFERS`] each way without the pair coming back, and then that side waits
-//! for the other to ask. A device whose network is gone keeps trying for as long as the
+//! **What bounds it.** Only offers that reached the relay count — the owner's only once its
+//! own leg is in the room offered (one whose join failed is offered, and joined, again on
+//! the same cadence): at most [`MAX_LEG_REOFFERS`] each way without the pair coming back,
+//! and then that side waits for the other to ask. A device whose network is gone keeps trying for as long as the
 //! call lasts without spending any of that, so whichever end comes back first finds the
 //! other still listening — or asks it, which starts its side again. A member gone for
 //! longer than an offer lives (a minute) comes back that way too, while the call lasts.
@@ -45,6 +46,11 @@ pub(crate) struct Cadence {
     /// One post may take this long: the HTTP client has no timeout of its own, and on a
     /// network that drops everything a post never returns.
     pub(crate) post: Duration,
+    /// A member coming back into the call (`group_rejoin`) whose pair we do not own: once we
+    /// have taken its room, we say we are here after this unless the pair is heard first —
+    /// in case it is not sitting in that room (it could not tell which of our devices is in
+    /// the call). `None`: never (what a 0.1.69 member does; tests play one with it).
+    pub(crate) rejoin_ask: Option<Duration>,
 }
 
 /// What a call runs with.
@@ -56,6 +62,7 @@ pub(crate) const CADENCE: Cadence = Cadence {
     ],
     again: Duration::from_secs(10),
     post: Duration::from_secs(8),
+    rejoin_ask: Some(super::group_rejoin::REASK),
 };
 
 impl Cadence {
@@ -65,6 +72,7 @@ impl Cadence {
         retry: [Duration::from_secs(3600); 3],
         again: Duration::from_secs(3600),
         post: Duration::from_secs(8),
+        rejoin_ask: None,
     };
 }
 
@@ -149,6 +157,7 @@ pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -
             recovery.heard();
         }
     }
+    super::group_offer::tell_caps(s, call_instance, peer_key, &name);
     name
 }
 
@@ -158,8 +167,20 @@ pub(crate) struct Pair {
     pub(crate) inner: Arc<Mutex<Session>>,
     pub(crate) client: Arc<Client>,
     pub(crate) call_instance: String,
+    /// The install of the call it is for (`GroupCallCtl::install`): a round still out when
+    /// that install ends does nothing to the next install of the same call.
+    pub(crate) install: u64,
     pub(crate) peer_key: String,
     pub(crate) username: String,
+}
+
+impl Pair {
+    /// Its install of the call, if this device is still in it.
+    fn live<'a>(&self, s: &'a mut Session) -> Option<&'a mut GroupCallCtl> {
+        s.group_call
+            .as_mut()
+            .filter(|g| g.is(&self.call_instance, self.install))
+    }
 }
 
 /// The room the owner is offering.
@@ -190,8 +211,10 @@ pub(crate) async fn peer_left(
     peer_key: &str,
     name: Option<String>,
 ) {
-    let (dropped, member_waits) = {
+    let (dropped, member_waits, install) = {
         let mut s = inner.lock().await;
+        // What follows is for this install of the call (0, never minted: none).
+        let install = live(&mut s, call_instance).map_or(0, |g| g.install);
         let dropped = super::group_legs::leg_dropped(&mut s, call_instance, peer_key, name.clone());
         // Not ours to offer, and nothing of the owner's held: wait for the owner's room,
         // and ask for one if it does not come.
@@ -204,7 +227,7 @@ pub(crate) async fn peer_left(
                     .flatten()
             })
             .flatten();
-        (dropped, member_waits)
+        (dropped, member_waits, install)
     };
     // The way back comes on the delivery socket: keep it proving itself meanwhile. (Not
     // in tests: it is process-wide, and would cut every other test's backoffs short.)
@@ -214,6 +237,7 @@ pub(crate) async fn peer_left(
         inner: inner.clone(),
         client: client.clone(),
         call_instance: call_instance.to_string(),
+        install,
         peer_key: peer_key.to_string(),
         username,
     };
@@ -236,7 +260,7 @@ pub(crate) async fn peer_left(
             tokio::time::sleep(Duration::from_millis(LEG_REOFFER_DELAY_MS)).await;
             let cancelled = {
                 let mut s = pair.inner.lock().await;
-                live(&mut s, &pair.call_instance)
+                pair.live(&mut s)
                     .is_none_or(|g| g.departed.contains(&pair.username))
             };
             if !cancelled {
@@ -354,7 +378,7 @@ impl Owner {
             if !is_current(&s, &p.client) {
                 return Round::Done;
             }
-            let Some(gc) = live(&mut s, &p.call_instance) else {
+            let Some(gc) = p.live(&mut s) else {
                 return Round::Done;
             };
             if gc.departed.contains(&p.username) || heard(gc, &p.peer_key) {
@@ -413,7 +437,7 @@ impl Owner {
         let room = self.room.as_mut().expect("minted above");
         let join = {
             let mut s = p.inner.lock().await;
-            let Some(gc) = live(&mut s, &p.call_instance) else {
+            let Some(gc) = p.live(&mut s) else {
                 return Round::Done;
             };
             // Heard while the offer was out — it was sealed under the same lock as the
@@ -423,7 +447,6 @@ impl Owner {
             if heard(gc, &p.peer_key) {
                 return Round::Done;
             }
-            *gc.reoffer_attempts.entry(p.username.clone()).or_insert(0) += 1;
             gc.my_tickets.insert(p.username.clone(), ticket.clone());
             self.recovery
                 .delivered_at
@@ -435,11 +458,14 @@ impl Owner {
             if join {
                 gc.legs_added.insert(p.peer_key.clone());
                 room.joined = true;
+            } else {
+                // Sitting in it already: a round the member could have answered.
+                *gc.reoffer_attempts.entry(p.username.clone()).or_insert(0) += 1;
             }
             join
         };
         if join {
-            super::group_legs::join_leg(
+            let in_room = super::group_legs::join_leg(
                 p.inner.clone(),
                 p.client.clone(),
                 p.call_instance.clone(),
@@ -449,6 +475,25 @@ impl Owner {
                 true,
             )
             .await;
+            // A round counts only once our own leg is in the room it offers: one whose
+            // join failed (our joins failing while our posts get out) offered a room
+            // nobody could meet us in. It spends nothing, and the same room goes out again
+            // on the usual cadence (the member may be waiting in it) and is joined again —
+            // its key was never derived (`join_leg`). Counted, three such rounds used to
+            // spend the budget, and with the member's asks spent too the pair stayed apart
+            // until one of them left the call (internal/NOTES.md, "A dropped pair that
+            // never came back").
+            if in_room {
+                // (Not once the pair is heard: that gave the budget back whole.)
+                if let Some(gc) = p
+                    .live(&mut *p.inner.lock().await)
+                    .filter(|gc| !heard(gc, &p.peer_key))
+                {
+                    *gc.reoffer_attempts.entry(p.username.clone()).or_insert(0) += 1;
+                }
+            } else {
+                room.joined = false;
+            }
         }
         Round::Out
     }
@@ -457,11 +502,19 @@ impl Owner {
 /// The member's side: wait for the owner's room; ask for one while none brings the pair
 /// back.
 pub(crate) async fn run_member(pair: Pair, recovery: Recovery) {
+    run_member_paced(pair, recovery, Vec::new()).await
+}
+
+/// [`run_member`], its first waits (before the first ask, and after each ask that got out)
+/// taken from `first` before the cadence's own: a member coming back into the call asks at
+/// once and again soon after (`group_rejoin`).
+pub(crate) async fn run_member_paced(pair: Pair, recovery: Recovery, first: Vec<Duration>) {
     let Some((cadence, mut stop)) = watch(&pair).await else {
         return finish(&pair, &recovery).await;
     };
+    let mut first = std::collections::VecDeque::from(first);
     let mut failed = 0usize;
-    let mut pause = cadence.again;
+    let mut pause = first.pop_front().unwrap_or(cadence.again);
     while wait(pause, &recovery, failed > 0, &mut stop).await {
         let began = Instant::now();
         let offers = {
@@ -469,7 +522,7 @@ pub(crate) async fn run_member(pair: Pair, recovery: Recovery) {
             if !is_current(&s, &pair.client) {
                 break;
             }
-            let Some(gc) = live(&mut s, &pair.call_instance) else {
+            let Some(gc) = pair.live(&mut s) else {
                 break;
             };
             if gc.departed.contains(&pair.username) || heard(gc, &pair.peer_key) {
@@ -511,12 +564,12 @@ pub(crate) async fn run_member(pair: Pair, recovery: Recovery) {
         };
         if posted(&pair.client, &offers, cadence.post).await {
             failed = 0;
-            if let Some(gc) = live(&mut *pair.inner.lock().await, &pair.call_instance) {
+            if let Some(gc) = pair.live(&mut *pair.inner.lock().await) {
                 *gc.reoffer_attempts
                     .entry(pair.username.clone())
                     .or_insert(0) += 1;
             }
-            pause = cadence.again;
+            pause = first.pop_front().unwrap_or(cadence.again);
         } else {
             failed += 1;
             pause = cadence.retry[(failed - 1).min(cadence.retry.len() - 1)]
@@ -530,7 +583,7 @@ pub(crate) async fn run_member(pair: Pair, recovery: Recovery) {
 /// The call's cadence, and its end.
 async fn watch(pair: &Pair) -> Option<(Cadence, tokio::sync::watch::Receiver<bool>)> {
     let mut s = pair.inner.lock().await;
-    let gc = live(&mut s, &pair.call_instance)?;
+    let gc = pair.live(&mut s)?;
     Some((gc.recover_cadence, gc.stop.subscribe()))
 }
 
@@ -561,7 +614,7 @@ async fn posted(client: &Client, offers: &[client_core::Envelope], within: Durat
 }
 
 async fn finish(pair: &Pair, recovery: &Recovery) {
-    if let Some(gc) = live(&mut *pair.inner.lock().await, &pair.call_instance) {
+    if let Some(gc) = pair.live(&mut *pair.inner.lock().await) {
         if gc
             .recovering
             .get(&pair.peer_key)
@@ -576,7 +629,7 @@ async fn finish(pair: &Pair, recovery: &Recovery) {
 /// multi-device account, its other devices), stamped now. `None` when the member is not
 /// reachable.
 #[allow(clippy::too_many_arguments)]
-fn seal_group_offer(
+pub(crate) fn seal_group_offer(
     client: &Arc<Client>,
     s: &mut Session,
     group_id: &str,

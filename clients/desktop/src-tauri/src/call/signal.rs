@@ -705,7 +705,16 @@ pub(crate) fn end_local_call_state(
     {
         let name = ring_title(s, &offer.username);
         eng().cancel_ring(&offer.ring_handle, &name);
-        if terminal == client_core::callstate::CallTerminalReason::CallerCancelled {
+        // The caller hung up, its ring ran out (`expired`: it reaches a device still ringing
+        // whose own timer is behind the caller's), or its call failed while it rang
+        // (`transport_error`) — each a ring nobody here answered, the same missed call this
+        // device's own ring timer records (and `cancel_ring` has just posted).
+        if matches!(
+            terminal,
+            client_core::callstate::CallTerminalReason::CallerCancelled
+                | client_core::callstate::CallTerminalReason::Expired
+                | client_core::callstate::CallTerminalReason::TransportError
+        ) {
             log_call_event(s, &offer.peer_key, "📞 Missed call");
             eng().emit("call", serde_json::json!({ "kind": "missed" }));
         } else {

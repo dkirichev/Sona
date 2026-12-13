@@ -15,9 +15,12 @@
 //! * **Latency: one relay hop**, identical to a 1:1 call. Audio is encoded **once** per
 //!   20 ms tick and sealed per leg (an XChaCha seal is ~µs; the Opus encode dominates).
 //! * **Cost is client upload**: N-1 constant-rate voice streams (~112 kb/s each with
-//!   padding). Fine for voice at the group sizes Sona targets; this is why group calls
-//!   are voice-only (video mesh would multiply megabit streams — if group video ever
-//!   lands it needs an SFU design, not this module).
+//!   padding). Fine for voice at the group sizes Sona targets. This module is the
+//!   voice-only engine (group screen sharing off, and the engine an older member runs);
+//!   screen shares in a group call are the group media engine's (`media::group`), still
+//!   over this mesh: each share encoded once, sent in full only to the members who have
+//!   it on their stage and as a ~1 fps thumbnail to the rest. No camera: a camera mesh
+//!   would multiply megabit streams by every member.
 //! * **Membership changes are free.** A joiner mints/receives fresh pair tickets; a
 //!   leaver's legs simply die. No shared group key to rotate, so there is nothing a
 //!   removed member can keep decrypting.
@@ -190,6 +193,8 @@ pub async fn run_group_call(
     // Absolute-deadline send clock, as in 1:1 — and it matters more here, not less: one
     // slipped cadence chops every leg of the mesh at once. See [`crate::call::VoicePacer`].
     let mut pacer = crate::call::VoicePacer::new();
+    // The last tick read the microphone (some leg's peer was here, and we were not muted).
+    let mut reading_mic = false;
 
     loop {
         tokio::select! {
@@ -281,15 +286,20 @@ pub async fn run_group_call(
                     }
                 }
                 // ── Capture → encode once → seal per live leg. ──
-                if legs.values().any(|l| l.peer_here) {
-                    // Queued from before the gap the resync just closed (the wait for the
-                    // first leg to answer, or a starved task): latency, not audio.
-                    if slot.resync {
+                let here = legs.values().any(|l| l.peer_here);
+                let is_muted = muted.load(std::sync::atomic::Ordering::Relaxed);
+                let was_reading = std::mem::replace(&mut reading_mic, here && !is_muted);
+                if here {
+                    // Queued from before the gap the resync just closed (a starved task), or
+                    // while the microphone was not read — nobody here (the ring before the
+                    // first answer; every leg dropped) or muted, while the shell's capture ran
+                    // on: latency, not audio. This loop ticks throughout (it mixes), so no
+                    // resync comes to trim it, and read a frame a tick the ring stays full
+                    // for the rest of the call (as in `media::group::engine`).
+                    if slot.resync || (!is_muted && !was_reading) {
                         audio.drop_stale_capture();
                     }
-                    if muted.load(std::sync::atomic::Ordering::Relaxed)
-                        || !audio.read_frame(&mut capture)
-                    {
+                    if is_muted || !audio.read_frame(&mut capture) {
                         capture = [0i16; SAMPLES_PER_FRAME];
                     }
                     let n = enc.encode(&capture, &mut opus_buf).map_err(ClientError::Crypto)?;

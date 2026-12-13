@@ -89,6 +89,14 @@ chmod +x "$E2E_AUD/start.sh"
 env -i PATH="$PATH" LANG=C.UTF-8 setsid nohup dbus-run-session \
   --config-file="$E2E_DIR/dbus.conf" -- "$E2E_AUD/start.sh" >"$E2E_AUD/session.log" 2>&1 &
 
+# The apps' ALSA: only `default`, which is the private PipeWire. Without this an app that
+# enumerates devices (cpal's ALSA host lists every card) opens the real sound card's PCMs
+# while probing them; with it, no `hw:`/`plughw:`/`front:` name exists to open.
+cat > "$E2E_DIR/alsa.conf" <<'CONF'
+pcm.!default { type pipewire playback_node "-1" capture_node "-1" }
+ctl.!default { type pipewire }
+CONF
+
 # ── relay ──
 if [ -z "$(e2e_pids server)" ]; then
   BIND="$E2E_RELAY_BIND" QUIC_PORT="$E2E_RELAY_QUIC" setsid nohup "$RELAY" >"$E2E_DIR/relay.log" 2>&1 &

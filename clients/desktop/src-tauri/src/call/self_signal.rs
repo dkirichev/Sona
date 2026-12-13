@@ -58,6 +58,8 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     {
         if let Some(offer) = s.group_incoming.take() {
             eng().cancel_ring(&offer.ring_handle, "");
+            // Handled on a sibling, the call goes on: joinable from here (`group_seen`).
+            crate::call::group_seen::ring_over(&mut s, &offer, answered_elsewhere(reason));
         }
         eng().emit("group_call", handled_event(reason));
     } else if let Some(pending) = s
@@ -67,6 +69,7 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         // Answered on a sibling while this device was waiting on the coordinator: its
         // system call has to come down with the claim.
         eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
+        crate::call::group_seen::ring_over(&mut s, &pending.offer, answered_elsewhere(reason));
         eng().emit("group_call", handled_event(reason));
     } else if let Some(pending) = s
         .claiming
@@ -75,6 +78,10 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
         eng().emit("call", handled_event(reason));
     }
+}
+
+fn answered_elsewhere(reason: client_core::callstate::CallTerminalReason) -> bool {
+    reason == client_core::callstate::CallTerminalReason::AnsweredElsewhere
 }
 
 /// Tell our own siblings an explicit final outcome.

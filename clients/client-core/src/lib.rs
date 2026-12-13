@@ -51,6 +51,7 @@ pub mod callstore;
 pub mod devicekey;
 mod events;
 pub mod groupcall;
+pub mod groupshare;
 pub mod history;
 pub mod media;
 pub mod multidevice;

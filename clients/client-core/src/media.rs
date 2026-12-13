@@ -50,13 +50,22 @@ use crate::call::{
 };
 use crate::{ClientError, Result};
 
+mod decode;
+mod encode;
+pub mod fan;
+pub mod group;
 mod offload;
 pub(crate) mod pad;
 pub(crate) mod playout;
 pub mod qp;
+pub mod scale;
+mod send;
 pub mod sharerx;
 pub(crate) mod stamp;
 pub mod uplink;
+
+use decode::DecodeMsg;
+use send::{Outbound, Pacing};
 
 /// Capability string advertised in v2 call offers/answer claims by clients that can
 /// run this module. Absent (old client) ⇒ the call runs voice-only, v1 wire format.
@@ -152,7 +161,10 @@ pub const VOICE_SILENCE_GIVEUP: std::time::Duration = std::time::Duration::from_
 /// with a minute between each, so not a teardown race.
 ///
 /// Bounded well inside the ring timeout, because by the time this expires the answer has
-/// already happened and the user is looking at a call that is going nowhere.
+/// already happened and the user is looking at a call that is going nowhere. That holds for
+/// a session started by an answer. A caller's starts as its offers go out, while the callee
+/// may answer for the whole ring: the shell gives that one the ring to wait in
+/// ([`CallMedia::set_join_giveup`]), as it gives a resume its window.
 pub const PEER_JOIN_GIVEUP: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How long a call that has been heard may then hear **nothing at all** from the peer
@@ -542,10 +554,41 @@ pub enum ControlMsg {
         #[serde(rename = "q", default, skip_serializing_if = "is_zero")]
         decode_queue: u32,
     },
+    /// Group calls only: what this viewer asks the sharer to send it of `track` — `l` is
+    /// [`Layer`](crate::groupshare::api::Layer) numbered 0 nothing, 1 the thumbnail, 2
+    /// the full stream (`group::control`). The sharer applies one only if its control
+    /// sequence is above the last `want` it applied for that track on this leg.
+    ///
+    /// Sent only through `group::control`, which refuses any peer that has not shown
+    /// `gshare1`: a 1:1 call and a group leg to an older member never carry one. An
+    /// older client cannot read it and drops it, as it drops any control message it
+    /// does not know; a 1:1 session ignores one.
+    Want {
+        #[serde(rename = "k")]
+        track: u8,
+        #[serde(rename = "l", with = "group::control::layer_wire")]
+        layer: crate::groupshare::api::Layer,
+    },
+    /// Group calls only: what the sharer is sending this viewer of `track` (`l` as in
+    /// [`ControlMsg::Want`]); `r`: the thumbnail although the viewer asked for the full
+    /// stream — the sharer's uplink holds it there. Applied in control-sequence order,
+    /// like `want`; sent through the same gate.
+    Serving {
+        #[serde(rename = "k")]
+        track: u8,
+        #[serde(rename = "l", with = "group::control::layer_wire")]
+        layer: crate::groupshare::api::Layer,
+        #[serde(rename = "r", default, skip_serializing_if = "is_false")]
+        reduced: bool,
+    },
 }
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl ControlMsg {
@@ -906,6 +949,12 @@ pub const SCREEN_AUDIO_BITRATE: i32 = 64_000;
 /// thread paces the frame rate, the engine just drains it.
 pub trait VideoSource: Send + 'static {
     fn frame(&mut self) -> Option<video::Frame>;
+    /// The track was switched on: a share (or the camera) begins. Nothing the source
+    /// captured before now, while the track was off, may be handed out from here on — a
+    /// capture that ran on after the last share stopped grabbed what was on the screen
+    /// *then*, and the next share may be of another window, to other people. The default
+    /// holds nothing.
+    fn begin(&mut self) {}
 }
 
 /// Screen-audio (system sound) source; same non-blocking contract as [`AudioIo`].
@@ -1135,31 +1184,6 @@ const PEER_TRACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4
 /// cells soon after.
 const PEER_OFF_GUARD: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Bytes of queued cells past which the decode task stops decoding and starts skipping,
-/// and the depth it skips down to.
-///
-/// In bytes, not cells: a cell is anything from 1 kB to 16 kB depending on what the
-/// sender chose (small ones on a shared byte stream, so voice can pass between them), so
-/// a count of them says nothing about how much video is waiting. Half a megabyte is over
-/// a second of the best rung — enough to absorb one slow decode or one clump from the
-/// network without letting a genuinely overloaded receiver build a queue it will never
-/// work off.
-const DECODE_BACKLOG_MAX: usize = 512 * 1024;
-const DECODE_BACKLOG_KEEP: usize = 160 * 1024;
-
-/// One encoded frame on its way to the wire.
-struct Outbound {
-    /// Which video track ([`peer_slot`]).
-    slot: usize,
-    /// Sequence of its first cell; the rest follow consecutively.
-    first: u64,
-    cells: Vec<Vec<u8>>,
-    /// [`Pacing::abandon`] as it stood when this was queued.
-    generation: u32,
-    /// [`Pacing::shares`] for its track, likewise.
-    share: u32,
-}
-
 /// What the session loop has heard from the peer about our outbound video, handed to
 /// the encode task that owns the [`uplink::Path`].
 #[derive(Default)]
@@ -1175,31 +1199,6 @@ struct Feedback {
     reports: Vec<(uplink::Report, std::time::Instant)>,
     /// Our voice cadence was restarted since the encode task last looked.
     voice_restarted: bool,
-}
-
-/// What the encode task (which decides) and the send task (which paces) share.
-#[derive(Default)]
-struct Pacing {
-    /// Bits per second video may leave at; 0 = no pacing.
-    pace: AtomicU32,
-    /// No new frame may be started (a queue is draining).
-    hold: AtomicBool,
-    /// Bytes of video handed to the send task and not yet on the wire.
-    backlog: std::sync::atomic::AtomicUsize,
-    /// Share of the last half second the send task spent waiting for the transport to
-    /// take a cell, in thousandths.
-    blocked: AtomicU32,
-    /// The relay keeps reliable groups in order, so a frame may be split across them.
-    split: AtomicBool,
-    /// Bumped to throw away everything queued so far (see
-    /// [`uplink::Path::should_abandon`]): a frame carries the value it was queued under
-    /// and is dropped, wherever it has got to, once this has moved on.
-    abandon: AtomicU32,
-    /// Per video track, bumped when the track is switched off: what is still queued
-    /// for it belongs to a share that is over. Sent anyway, it would arrive behind the
-    /// track-off, find a decoder that has been reset, and draw a keyframe request —
-    /// which the next share on this call would then pay for with a second keyframe.
-    shares: [AtomicU32; 2],
 }
 
 /// How often the far end is told what has arrived while one of our tracks is on.
@@ -1307,13 +1306,6 @@ pub fn take_video_stats() -> Vec<String> {
     VideoStats::default().take()
 }
 
-/// Cells from the socket to the decode task.
-enum DecodeMsg {
-    Cell(Vec<u8>),
-    /// Peer turned a track off: drop decoder state, tell the sink.
-    Reset(Track),
-}
-
 /// Run a full-duplex call with optional camera/screen/screen-audio tracks until
 /// hangup/peer-loss. Voice behaves exactly like [`crate::call::run_call`] (same keys,
 /// same wire); extra tracks activate only when negotiated (`peer_media2` from the
@@ -1390,130 +1382,20 @@ where
     let kf_screen = Arc::new(AtomicBool::new(false));
 
     // ── Reliable-send task: everything that must arrive intact (video cells, control
-    //    cells) goes out from here and nowhere else.
-    //
-    //    This is the one structural rule that keeps a screen share from wrecking the
-    //    call. A reliable send waits — for congestion control, for a retransmit, for a
-    //    free QUIC stream — and while the session loop below was the thing doing that
-    //    waiting, it was simultaneously failing to capture voice, send voice, and decode
-    //    the peer's voice, because a `select!` arm parked in an `await` blocks every other
-    //    arm. Voice, screen audio and video all went choppy together the moment anyone
-    //    shared a screen, and no amount of making the *encoder* faster could fix it: the
-    //    stall was on the wire, not in the codec. Here, that wait costs only video.
-    //
-    //    Control cells are polled ahead of video (`biased`): a keyframe request the peer
-    //    is waiting on must not sit behind a queued frame, and it is 1 KB against tens. ──
-    let (cells_tx, mut cells_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
-    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Vec<u8>>>();
-    // Each cell as it goes onto the wire: `(track, sequence, when)`. The controller
-    // times frames from when they actually left, not from when they were queued.
-    let (out_tx, mut out_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(usize, u64, std::time::Instant)>();
+    //    cells) goes out from there and nowhere else — see [`send`]. ──
+    let (cells_tx, cells_rx) = tokio::sync::mpsc::channel::<Outbound>(8);
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Vec<u8>>>();
+    // Each cell as it goes onto the wire (see [`send::Released`]).
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<send::Released>();
     let pacing = Arc::new(Pacing::default());
-    let send_task = {
-        let cells = media.cell_sender();
-        let mut stop = stop.clone();
-        let pacing = pacing.clone();
-        tokio::spawn(async move {
-            let mut pacer = uplink::Pacer::new(std::time::Instant::now());
-            // Time spent inside transport sends since `since`.
-            let mut blocked = (std::time::Instant::now(), std::time::Duration::ZERO);
-            'send: loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => break,
-                    Some(group) = ctrl_rx.recv() => {
-                        if cells.send_cells(group).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(out) = cells_rx.recv() => {
-                        // What the transport refused a while ago says nothing about
-                        // what it will take now: a figure left over from the last busy
-                        // stretch is not carried into this one.
-                        if blocked.0.elapsed() >= std::time::Duration::from_secs(1) {
-                            blocked = (std::time::Instant::now(), std::time::Duration::ZERO);
-                            pacing.blocked.store(0, Ordering::Relaxed);
-                        }
-                        // A hold applies between frames, never inside one: a frame
-                        // that has begun is finished, or the part that did leave could
-                        // never be shown — or, on a transport that delivers frames
-                        // whole, even acknowledged.
-                        while pacing.hold.load(Ordering::Relaxed) {
-                            tokio::select! {
-                                biased;
-                                _ = stop.changed() => break 'send,
-                                Some(group) = ctrl_rx.recv() => {
-                                    if cells.send_cells(group).await.is_err() {
-                                        break 'send;
-                                    }
-                                }
-                                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
-                            }
-                        }
-                        let mut group = cells.group(pacing.split.load(Ordering::Relaxed));
-                        let mut left: usize = out.cells.iter().map(Vec::len).sum();
-                        for (i, cell) in out.cells.into_iter().enumerate() {
-                            // Abandoned since it was queued, or its track switched off:
-                            // the rest of it is not sent. What already left is a frame
-                            // the far end will never complete, and it knows that from
-                            // the gap in the sequence.
-                            if pacing.abandon.load(Ordering::Relaxed) != out.generation
-                                || pacing.shares[out.slot].load(Ordering::Relaxed) != out.share
-                            {
-                                pacing.backlog.fetch_sub(left, Ordering::Relaxed);
-                                break;
-                            }
-                            // One cell, at the moment the pace allows it. Written all
-                            // at once a frame would sit in a buffer between here and
-                            // the far end as one block, and every voice frame due while
-                            // it drained would be behind the whole of it. This way what
-                            // waits, waits here — and control cells, which are polled
-                            // in the gaps, never wait behind a frame they are not part
-                            // of.
-                            let len = cell.len();
-                            let due = pacer.book(
-                                len,
-                                pacing.pace.load(Ordering::Relaxed),
-                                std::time::Instant::now(),
-                            );
-                            while std::time::Instant::now() < due {
-                                tokio::select! {
-                                    biased;
-                                    _ = stop.changed() => break 'send,
-                                    Some(group) = ctrl_rx.recv() => {
-                                        if cells.send_cells(group).await.is_err() {
-                                            break 'send;
-                                        }
-                                    }
-                                    _ = tokio::time::sleep_until(due.into()) => {}
-                                }
-                            }
-                            let began = std::time::Instant::now();
-                            if group.cell(cell).await.is_err() {
-                                break 'send; // connection gone; the session loop sees it too
-                            }
-                            let done = std::time::Instant::now();
-                            blocked.1 += done.duration_since(began);
-                            let window = done.duration_since(blocked.0);
-                            if window >= std::time::Duration::from_millis(500) {
-                                let share = blocked.1.as_secs_f32() / window.as_secs_f32();
-                                pacing
-                                    .blocked
-                                    .store((share.min(1.0) * 1000.0) as u32, Ordering::Relaxed);
-                                blocked = (done, std::time::Duration::ZERO);
-                            }
-                            pacing.backlog.fetch_sub(len, Ordering::Relaxed);
-                            left -= len;
-                            let _ = out_tx.send((out.slot, out.first + i as u64, done));
-                        }
-                        group.finish();
-                    }
-                    else => break,
-                }
-            }
-        })
-    };
+    let send_task = tokio::spawn(send::run(
+        media.cell_sender(),
+        stop.clone(),
+        pacing.clone(),
+        ctrl_rx,
+        cells_rx,
+        out_tx,
+    ));
 
     // What the peer tells us about our outbound video, shared with the encode task.
     let feedback = Arc::new(std::sync::Mutex::new(Feedback::default()));
@@ -1540,801 +1422,42 @@ where
         let audio_shed = audio_shed.clone();
         let mut stop = stop.clone();
         tokio::spawn(async move {
-            struct Leg<V: VideoSource> {
-                source: V,
-                seal: TrackSeal,
-                content: video::Content,
-                /// Index into the controller's tracks ([`peer_slot`]).
-                slot: usize,
-                on: Arc<AtomicBool>,
-                kf: Arc<AtomicBool>,
-                /// Destroyed on the codec thread, wherever it is let go (see [`offload::Owned`]).
-                enc: Option<offload::Owned<Box<dyn video::H264Encode>>>,
-                /// Where a replacement comes from; see [`EncoderFactory`].
-                make: EncoderFactory,
-                /// Size of the last frame the encoder was given. An encoder's first
-                /// frame at a size is its *opening* keyframe — coded at a fixed
-                /// quality, so its cost depends on the picture and not on the bitrate
-                /// — and that is the number the controller wants when it weighs a
-                /// change of resolution.
-                dims: Option<(usize, usize)>,
-                /// The bitrate and frame rate the live encoder was last told to aim for,
-                /// and — for an encoder that restarts to change rate — since when the
-                /// controller has wanted a different one of its few.
-                applied: Option<(u32, f32)>,
-                band_since: Option<std::time::Instant>,
-                /// The freshest captured frame not yet encoded. Capture is polled even
-                /// while nothing may be sent — that is what keeps the capture thread
-                /// (and the self-view) alive through a long hold — and when sending
-                /// resumes, this is the frame worth sending: the newest, not the one
-                /// that happened to be waiting.
-                latest: Option<video::Frame>,
-                /// Whether the track was on at the last look, and since when.
-                was_on: bool,
-                on_since: Option<std::time::Instant>,
-                /// Smoothed encode cost, seconds per frame.
-                cost: f32,
-                /// Whether that cost leaves room for the screen's rungs at thirty frames a
-                /// second (see [`Leg::govern`]).
-                keeps_up: bool,
-                /// Earliest the next frame may be encoded — the governor's throttle.
-                next_at: Option<std::time::Instant>,
-                /// Index into [`SCREEN_WIDTHS`] the CPU governor has settled on; when
-                /// it last moved, whether that was up, and how long it must now stay.
-                level: usize,
-                level_moved: Option<(std::time::Instant, bool)>,
-                level_rest: std::time::Duration,
-                /// Extra steps down that ladder forced by a frame too large to send.
-                shrink: usize,
-                width: Option<Arc<AtomicU32>>,
-                /// When the capture was last asked for a different width.
-                resized: Option<std::time::Instant>,
-                /// Frame interval this leg is nominally aiming for (the rung's).
-                interval: std::time::Duration,
-                /// Since when the next frame has been the source's to produce — the
-                /// last one sent, or the last time the controller would not have let
-                /// one go. What a frame on trial is padded over: see `pad`.
-                pad_from: Option<std::time::Instant>,
-                epoch: std::time::Instant,
-                last_key: Option<std::time::Instant>,
-                /// Since the last report: frames sent, bytes sent, frames held back, and new
-                /// frames the source handed over.
-                tally: (u32, u64, u32, u32),
-                /// The screen's quantiser, read from what its encoder writes (one reader
-                /// per encoder: the parameter sets are that encoder's), and what the last
-                /// frame sent was coded at. `None` for the camera, which is not sized.
-                quantiser: Option<qp::SliceQp>,
-                last_qp: Option<u8>,
-                /// The last screen frame sent, kept to be sent again while the picture
-                /// is not moving (see [`Leg::refine_due`]); when the source last handed
-                /// over a new one; how many times since then it has been sent again; and
-                /// whether the frame waiting to be encoded is one of those.
-                last_sent: Option<video::Frame>,
-                fresh_at: Option<std::time::Instant>,
-                refined: u32,
-                refining: bool,
-                /// How this share's size is being chosen, as last announced.
-                announced: Option<bool>,
-                /// Where this session's account is kept.
-                stats: VideoStats,
-            }
-
-            /// How long the governor leaves a resolution alone after giving it back.
-            const LEVEL_REST: std::time::Duration = std::time::Duration::from_secs(10);
-            /// How long the rung must stay in another band before an encoder that
-            /// restarts to change rate is restarted for it. See [`Leg::rate`].
-            const BAND_SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
-            /// A still picture is sent again (see [`Leg::refine_due`]) once the source has
-            /// handed over nothing new for this long, or three frame intervals if longer —
-            /// longer than a capture capped under the rung's frame rate leaves between
-            /// two frames (Android's, at about ten a second);
-            const REFINE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
-            /// ... until the last one sent was coded at this or finer ...
-            const REFINE_QP: u8 = 24;
-            /// ... or it has been sent again for this long, at the rung's frame rate: an
-            /// encoder whose quantiser never comes down is not given the same picture for
-            /// ever. Generous on purpose. A still game menu at 1920 wide takes about 60 kB in
-            /// all to reach the floor quantiser (measured), and the bottom rung gives a
-            /// frame 3.5 kB of it: seventeen frames, three seconds at six a second. This is
-            /// four — twenty-four frames there, eighty at twenty a second — and a capture
-            /// that grabs at a steady rate (X11) hands the encoder the same picture at the
-            /// rung's rate for as long as it stays still, so this is never more than that
-            /// has always carried.
-            const REFINE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
-            /// The encode task looks for work every 10 ms. A frame due within half of that
-            /// is taken at this look rather than the next: waited for, every frame would
-            /// lose a look's worth of its interval, and a 20 fps rung sends 16.7.
-            const EARLY: std::time::Duration = std::time::Duration::from_millis(5);
-            /// The capture is asked for the rung's frame rate, but never fewer than this a
-            /// second: grabbed at the bottom rung's six, a frame would be up to a sixth of
-            /// a second old before it was even encoded — on the link that is already the
-            /// slowest. Four grabs a second more is next to nothing.
-            const CAPTURE_LEAST: f32 = 10.0;
-
-            /// A frame's size as the capture is asked for it and the screen's sizing reckons
-            /// it: its longer side. (Its width, for a landscape screen; for a portrait one,
-            /// read as width, 540 asked 960 looks like a source that does not fill what is
-            /// allowed, and is never grown.)
-            fn long_side(frame: &video::Frame) -> u32 {
-                frame.width.max(frame.height) as u32
-            }
-
-            async fn pump<V: VideoSource>(
-                leg: &mut Leg<V>,
-                path: &mut uplink::Path,
-                pacing: &Pacing,
-                tx: &tokio::sync::mpsc::Sender<Outbound>,
-                undecided: bool,
-                codec: &offload::Offload,
-            ) {
-                let now = std::time::Instant::now();
-                let on = leg.on.load(Ordering::Relaxed);
-                if on != leg.was_on {
-                    leg.was_on = on;
-                    leg.on_since = on.then_some(now);
-                    // Off: whatever was in flight will never be shown, and whatever is
-                    // still waiting to leave is not sent. What was learned about the
-                    // link is kept, for the next share on this call.
-                    if !on {
-                        pacing.shares[leg.slot].fetch_add(1, Ordering::Relaxed);
-                    }
-                    path.track(leg.slot, on, now);
-                }
-                if !on {
-                    leg.enc = None; // off→on later restarts with a fresh keyframe
-                    leg.dims = None;
-                    leg.applied = None;
-                    leg.band_since = None;
-                    leg.latest = None;
-                    leg.next_at = None;
-                    leg.pad_from = None;
-                    leg.cost = 0.0;
-                    leg.keeps_up = true;
-                    leg.last_qp = None;
-                    leg.last_sent = None;
-                    leg.fresh_at = None;
-                    leg.refined = 0;
-                    leg.refining = false;
-                    leg.announced = None;
-                    return;
-                }
-                if let Some(frame) = leg.source.frame() {
-                    leg.latest = Some(frame);
-                    leg.fresh_at = Some(now);
-                    leg.refined = 0;
-                    leg.refining = false;
-                    leg.tally.3 += 1;
-                    path.fresh(leg.slot, now);
-                } else if leg.refine_due(path, now) {
-                    leg.latest = leg.last_sent.take();
-                    leg.refining = true;
-                }
-                leg.follow(path);
-
-                // Whether the peer reports is still being asked: wait a moment for the
-                // answer rather than open blind.
-                let asked = leg
-                    .on_since
-                    .is_some_and(|at| now.duration_since(at) < PROBE_HOLD);
-                if !path.steered() && undecided && asked {
-                    leg.pad_from = Some(now);
-                    return;
-                }
-                if tx.capacity() == 0 {
-                    leg.pad_from = Some(now);
-                    return; // the send task itself is behind: drop before encoding
-                }
-                if !path.may_send(leg.slot, pacing.backlog.load(Ordering::Relaxed), now) {
-                    leg.pad_from = Some(now);
-                    // Counted once per frame that was actually ready to go, not once
-                    // per 10 ms look.
-                    if leg.latest.is_some() && leg.next_at.is_none_or(|t| now >= t) {
-                        leg.tally.2 += 1;
-                        leg.next_at = Some(now + leg.interval);
-                    }
-                    return;
-                }
-                // A steered leg keeps the rung's frame rate: a frame is taken at the look
-                // it falls due in (`EARLY`), and the next is due an interval after this
-                // one was *due* — not after whenever it happened to be looked at and
-                // encoded, or the rate would be the rung's less the encode and a look's
-                // worth of rounding, every frame (measured: 16.7 a second at a 20 fps
-                // rung, 14 with a 1080p software encode). A frame later than an interval
-                // is not caught up on: the next is an interval from now.
-                //
-                // A leg nobody steers keeps the schedule it always had — the next frame an
-                // interval after this one was *encoded*, waited for to the look — and so
-                // sends what it always sent. The encoder budgets each frame at the
-                // bitrate over the frame rate, so frames a second are bits a second, and
-                // nothing paces or gates an unsteered leg: the 16.7 frames a second of
-                // that schedule are 2.4 Mb/s at the 3 Mb/s rung, the true 20 would be
-                // 3.0, poured into a link nobody is measuring.
-                let steered = path.steered();
-                let early = if steered {
-                    EARLY
-                } else {
-                    std::time::Duration::ZERO
-                };
-                if leg.next_at.is_some_and(|t| now + early < t) {
-                    return; // the frame rate, or the governor, is holding this leg back
-                }
-                let due = steered.then(|| {
-                    leg.next_at
-                        .filter(|t| now.saturating_duration_since(*t) < leg.interval)
-                        .unwrap_or(now)
-                });
-                // A frame captured before the capture was told its new, smaller size is
-                // not the frame to send: it would be encoded at the old size — a
-                // keyframe several times the one that was budgeted for. The capture
-                // follows within a frame or two; if it has not in half a second it is a
-                // source that does not resize, and gets sent as it is. (The size asked
-                // for bounds a screen's *longer* side — `media_shell::scaled_size` — so a
-                // portrait one is measured the same way.)
-                if leg.latest.as_ref().is_some_and(|frame| {
-                    leg.width.is_some()
-                        && long_side(frame) > leg.capture_width(path)
-                        && leg.resized.is_some_and(|at| {
-                            now.duration_since(at) < std::time::Duration::from_millis(500)
-                        })
-                }) {
-                    leg.latest = None;
-                    return;
-                }
-                let Some(frame) = leg.latest.take() else {
-                    return;
-                };
-                let fresh = leg.enc.is_none();
-                if fresh {
-                    // Opening one can take a hardware encoder a tenth of a second.
-                    let (make, content, home) = (leg.make.clone(), leg.content, codec.home());
-                    leg.enc = codec.run(move || make(content).map(|e| home.own(e))).await;
-                    leg.applied = None;
-                    if leg.width.is_some() {
-                        leg.quantiser = Some(qp::SliceQp::new());
-                    }
-                }
-                let coarse = leg.enc.as_ref().is_some_and(|e| e.rate_change_restarts());
-                let rate = leg.rate(path, coarse, now);
-                let Some(mut enc) = leg.enc.take() else {
-                    return;
-                };
-                let retargeted = leg.applied != Some(rate);
-                if retargeted {
-                    leg.applied = Some(rate);
-                }
-                let dims = (frame.width, frame.height);
-                let opening = fresh || leg.dims != Some(dims);
-                leg.dims = Some(dims);
-                // This frame is the first through an encoder that is starting up: new,
-                // or about to restart itself for a new size or a new rate.
-                let starting = opening || (retargeted && coarse);
-                // The peer asked; or the controller wrote off frames the peer's decoder
-                // may have needed; or nobody reports on this track and it is time. All
-                // are consumed, so `|` not `||`.
-                let blind = !path.steered()
-                    && leg
-                        .last_key
-                        .is_none_or(|at| now.duration_since(at) >= BLIND_KEYFRAME_EVERY);
-                let keyframe =
-                    leg.kf.swap(false, Ordering::Relaxed) | path.take_resync(leg.slot) | blind;
-                let captured = leg.epoch.elapsed().as_millis() as u32;
-                // The encoder's own work — the new rate (a restart, for a hardware one), the
-                // keyframe, the frame — on the codec thread, in the order it always had.
-                // What the governor is given is the encode, timed there.
-                let (enc, frame, encoded, took) = codec
-                    .run(move || {
-                        if retargeted {
-                            enc.set_rate(rate.0, rate.1);
-                        }
-                        if keyframe {
-                            enc.force_keyframe();
-                        }
-                        let started = std::time::Instant::now();
-                        let encoded = enc.encode(&frame);
-                        (enc, frame, encoded, started.elapsed())
-                    })
-                    .await;
-                leg.enc = Some(enc);
-                let encoded = match encoded {
-                    Ok(e) if !e.is_empty() => e,
-                    Ok(_) => return, // rate controller skipped the frame
-                    Err(_) => {
-                        leg.enc = None; // encoder wedged — rebuild on the next frame
-                        return;
-                    }
-                };
-                // (Unsteered: from now, after the encode, as it always was.)
-                let due = due.unwrap_or_else(std::time::Instant::now);
-                leg.govern(took, starting, path, due);
-                let mut stamped = stamp::attach(captured, &encoded);
-                // A rung on trial has to be *sent* to be tried, and a screen that is not
-                // moving sends next to nothing at any rung: see `pad`. Each frame is
-                // brought up to what the rung sends in the time the frame stands for:
-                // the rung's own interval — or, from a source that hands frames over
-                // more slowly than the rung would send them (a capture capped at ten a
-                // second under a rung of twenty; one that only produces a frame when
-                // something changed), however long it took over this one. Reckoned by
-                // the interval alone, such a source carries half the rung or less, and
-                // a trial of it can neither pass nor fail. (Up to four intervals: a
-                // frame a second is not a rung being sent, however large the frame.)
-                let trying = path.padding(leg.slot);
-                if trying > 0 {
-                    let stands_for = leg
-                        .pad_from
-                        .map_or(leg.interval, |at| now.duration_since(at))
-                        .clamp(leg.interval, leg.interval * 4);
-                    let frame = trying as f32 / 8.0 * stands_for.as_secs_f32();
-                    pad::pad(&mut stamped, (frame as usize).min(MAX_MEDIA_MESSAGE / 4));
-                }
-                leg.pad_from = Some(now);
-                if stamped.len() > MAX_MEDIA_MESSAGE {
-                    // Too large for the far end to accept, at any speed: a picture
-                    // this dense has to be a smaller picture. The frame is gone and
-                    // the encoder believes it was sent, so the encoder goes too.
-                    leg.shrink = (leg.shrink + 1).min(SCREEN_WIDTHS.len() - 1);
-                    leg.enc = None;
-                    leg.follow(path);
-                    return;
-                }
-                let key = stamp::is_keyframe(&encoded);
-                if key {
-                    leg.last_key = Some(now);
-                }
-                // On a steered track, cells the link takes about one voice interval to
-                // carry, so nothing waits long behind one; otherwise full-size, as ever.
-                let cell = match path.pace(now) {
-                    0 => MAX_CELL_PLAINTEXT,
-                    pace => ((pace as usize / 8 / 50 / CELL_QUANTUM).max(1) * CELL_QUANTUM)
-                        .min(MAX_CELL_PLAINTEXT),
-                };
-                let first = leg.seal.next_seq();
-                let Ok(cells) = leg.seal.seal_cells_sized(&stamped, cell) else {
-                    return;
-                };
-                let bytes: usize = cells.iter().map(Vec::len).sum();
-                let last = leg.seal.next_seq().saturating_sub(1);
-                pacing.backlog.fetch_add(bytes, Ordering::Relaxed);
-                let out = Outbound {
-                    slot: leg.slot,
-                    first,
-                    cells,
-                    generation: pacing.abandon.load(Ordering::Relaxed),
-                    share: pacing.shares[leg.slot].load(Ordering::Relaxed),
-                };
-                if tx.try_send(out).is_err() {
-                    // Sealed and not sent: the peer will see a gap in the sequence and
-                    // a frame that refers to one it never got.
-                    pacing.backlog.fetch_sub(bytes, Ordering::Relaxed);
-                    leg.kf.store(true, Ordering::Relaxed);
-                    return;
-                }
-                leg.tally.0 += 1;
-                leg.tally.1 += bytes as u64;
-                path.queued(
-                    leg.slot,
-                    (first, last),
-                    bytes as u32,
-                    (opening && key).then_some(long_side(&frame)),
-                    std::time::Instant::now(),
-                );
-                if let Some(reader) = leg.quantiser.as_mut() {
-                    let qp = reader.read(&encoded);
-                    path.coded(
-                        uplink::Coded {
-                            width: long_side(&frame),
-                            qp,
-                            key,
-                            opening: starting,
-                            refine: leg.refining,
-                        },
-                        std::time::Instant::now(),
-                    );
-                    leg.last_qp = qp;
-                    leg.refined += u32::from(std::mem::take(&mut leg.refining));
-                    leg.last_sent = Some(frame);
-                    leg.announce(path);
-                }
-            }
-
-            impl<V: VideoSource> Leg<V> {
-                /// Keep the encoder inside its share of the machine.
-                ///
-                /// Software H.264 on a full-resolution screen can cost more than the
-                /// frame interval it is trying to hit, and when it does, the thing that
-                /// breaks first is not the video — it is the 20 ms voice tick, which now
-                /// has to fight the encoder for a core. That is the "their voice broke up
-                /// while I was sharing" report, and it is a scheduling problem, not a
-                /// bandwidth one: the fix is to spend less CPU, not fewer bits.
-                ///
-                /// So measure what a frame actually costs and hold the leg to
-                /// [`ENCODE_BUDGET`] of one core, first by pacing frames further apart,
-                /// and — because cost is roughly linear in pixels — by stepping the
-                /// capture down through [`SCREEN_WIDTHS`] when pacing alone is not
-                /// enough. Both recover when the load does, but resolution only after
-                /// a rest: every change of size costs a keyframe, and a screen that
-                /// alternates between busy and still would otherwise pay one each way,
-                /// every few seconds, for as long as it did.
-                ///
-                /// The *network's* limit is a separate thing with a separate owner
-                /// ([`uplink`]); the two meet in [`Leg::capture_width`], which gives the
-                /// capture the smaller of what the CPU and the link will each stand.
-                ///
-                /// What is measured must be the machine, and two things that are not
-                /// look just like it. An encoder starting up — new, or restarted for a
-                /// new size or rate — takes a hundred milliseconds or more over its
-                /// first frame on a hardware backend whose every other frame takes
-                /// one: `starting` frames are not counted at all. And any single frame
-                /// can be slow for reasons that are nobody's fault (the scheduler, a
-                /// driver), so one sample moves the estimate only so far; a machine
-                /// that really is slow says so on every frame, and is believed within
-                /// half a dozen. Counted as they came, one restart read as a machine
-                /// three sizes too slow, and — the encoder being restarted for each
-                /// new size — went on reading that way.
-                fn govern(
-                    &mut self,
-                    took: std::time::Duration,
-                    starting: bool,
-                    path: &mut uplink::Path,
-                    due: std::time::Instant,
-                ) {
-                    let nominal = self.interval.as_secs_f32();
-                    let now = std::time::Instant::now();
-                    if starting {
-                        let paced = (self.cost / ENCODE_BUDGET).max(nominal);
-                        self.next_at = Some(due + std::time::Duration::from_secs_f32(paced));
-                        return;
-                    }
-                    let took = took.as_secs_f32().min(self.cost * 2.0 + 0.004);
-                    // Fast to rise, slow to fall: react to a machine getting busy within
-                    // a few frames, give back resolution only once it has really eased.
-                    self.cost = if took > self.cost {
-                        0.5 * self.cost + 0.5 * took
-                    } else {
-                        0.95 * self.cost + 0.05 * took
-                    };
-                    let paced = (self.cost / ENCODE_BUDGET).max(nominal);
-                    self.next_at = Some(due + std::time::Duration::from_secs_f32(paced));
-                    // The rungs at thirty frames a second are only for an encoder that can
-                    // take that many within its budget at this size — thirty a second to be
-                    // offered them, twenty to keep them: the gap is what keeps a machine
-                    // near the line from being offered them and losing them by turns (seen
-                    // at 24/20, 1440 wide, a second each way). One that cannot stays at the
-                    // rungs it always had, so that a rung at thirty — more bits a frame,
-                    // and more frames — is never what costs it a size.
-                    self.keeps_up =
-                        self.cost <= ENCODE_BUDGET / if self.keeps_up { 20.0 } else { 30.0 };
-                    path.encoder_keeps_up(self.slot, self.keeps_up);
-
-                    if self.width.is_none() {
-                        return; // camera: VGA-ish, never the problem — pacing is enough
-                    }
-                    let before = self.capture_width(path);
-                    let rested = self
-                        .level_moved
-                        .is_none_or(|(at, _)| now.duration_since(at) >= self.level_rest);
-                    // What the size is judged against: the rung's interval — but never one
-                    // shorter than twenty frames a second's. A rung at thirty is for motion,
-                    // and on a machine that cannot encode thirty of this size the frame rate
-                    // is what gives: it is paced down to twenty (above) before any size is
-                    // given up, and the size is given up — or taken back — exactly where a
-                    // twenty-frame rung would have it. The complaint was resolution; the
-                    // rungs at thirty cannot make a picture smaller than it was.
-                    let sizing = nominal.max(1.0 / video::SCREEN_MAX_FPS);
-                    // Pacing is already at half rate and still over budget: fewer pixels.
-                    if paced > sizing * 1.8 && self.level + 1 < SCREEN_WIDTHS.len() {
-                        // Straight back down from a size just given back: this machine
-                        // cannot hold it for now. Be slower to offer it again.
-                        self.level_rest = match self.level_moved {
-                            Some((at, true))
-                                if now.duration_since(at) < std::time::Duration::from_secs(5) =>
-                            {
-                                (self.level_rest * 2).min(LEVEL_REST * 8)
-                            }
-                            _ => self.level_rest,
-                        };
-                        self.level += 1;
-                        self.level_moved = Some((now, false));
-                    } else if paced < sizing * 1.05 && self.level > 0 && self.cost > 0.0 && rested {
-                        self.level -= 1;
-                        self.level_moved = Some((now, true));
-                    } else {
-                        return;
-                    }
-                    self.follow(path);
-                    // The next frame arrives at a new size; the encoder reinitialises
-                    // and emits a keyframe on its own, but drop it so the change is
-                    // clean — if the size the capture is asked for changed at all.
-                    if self.capture_width(path) != before {
-                        self.enc = None;
-                        self.applied = None;
-                    }
-                }
-
-                /// The bitrate and frame rate to ask of the encoder now.
-                ///
-                /// The rung's — for an encoder that can change its aim as it goes. One
-                /// that restarts to do it (`coarse`) pays a stall and a keyframe each
-                /// time, and a controller that finds its way by trying a rung and
-                /// stepping back would have it restarting every few seconds: a picture
-                /// that hitches at exactly the moments the link is being asked for
-                /// more. So such an encoder is given the *band* the rung is in — one of
-                /// three operating points ([`uplink::Path::band`]), each within half
-                /// again of every rung it stands for — and moved only when the rung has
-                /// stayed in another band for [`BAND_SETTLE`]. Between the two, the
-                /// pacer does what it does anyway: what the link will not take is not
-                /// encoded.
-                fn rate(
-                    &mut self,
-                    path: &uplink::Path,
-                    coarse: bool,
-                    now: std::time::Instant,
-                ) -> (u32, f32) {
-                    if !coarse {
-                        let rung = path.rung(self.slot);
-                        return (rung.bitrate, rung.fps);
-                    }
-                    let band = path.band(self.slot);
-                    let wanted = (band.bitrate, band.fps);
-                    match self.applied {
-                        Some(applied) if applied != wanted => {
-                            let since = *self.band_since.get_or_insert(now);
-                            if now.duration_since(since) < BAND_SETTLE {
-                                return applied;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.band_since = None;
-                    wanted
-                }
-
-                /// Should the last frame be sent again?
-                ///
-                /// A capture that hands over a frame only when something on the screen
-                /// changed (a Windows monitor; Android) hands over nothing once it stops
-                /// changing — and the last frame sent may have been coded coarse, the
-                /// moment of a window opening or a page turning, when the encoder had a
-                /// whole new picture to fit into one frame's bits. A capture that grabs
-                /// at a steady rate (X11) gives the encoder the same picture again and
-                /// again, and it refines it to sharp within a second; this one never
-                /// would, and the far end would look at the blur until the next change.
-                /// So the same picture is given to the encoder again, at the rung's frame
-                /// rate, through the same gate and pacer as any frame — never while the
-                /// link is held — until the encoder's quantiser says it is sharp
-                /// ([`REFINE_QP`]), and not once anything new comes in. And while the
-                /// size is waiting on the quantiser (`uplink::Why::Measuring`): a picture
-                /// that went sharp in three frames has not said enough for the size to be
-                /// chosen by (`uplink::quant` believes a size after eight), and without
-                /// those frames a still picture on this kind of capture could never earn a
-                /// larger one. Never for longer than [`REFINE_FOR`]. (Only on a steered
-                /// share whose quantiser can be read: one to a peer that does not report
-                /// goes out as it always did.)
-                fn refine_due(&self, path: &uplink::Path, now: std::time::Instant) -> bool {
-                    // Coarse by the last frame, or by the smoothed quantiser the size is
-                    // chosen by: an encoder that has just paid off a large keyframe codes a
-                    // few frames at 40 and more before one comes out sharp, and a picture
-                    // left there would be judged by those for good — no larger size is
-                    // ever earned by a smoothed 32 (measured, a page appearing on a 2
-                    // Mbit/s link).
-                    let coarse = self.last_qp.is_some_and(|qp| qp > REFINE_QP)
-                        || path.qp().is_some_and(|qp| qp > f64::from(REFINE_QP));
-                    let measuring =
-                        self.last_qp.is_some() && path.width_why() == uplink::Why::Measuring;
-                    let most = REFINE_FOR.as_secs_f32() * path.rung(self.slot).fps;
-                    self.quantiser.is_some()
-                        && path.steered()
-                        && self.latest.is_none()
-                        && self.last_sent.is_some()
-                        && self.enc.is_some()
-                        && (self.refined as f32) < most
-                        && (coarse || measuring)
-                        && self.fresh_at.is_some_and(|at| {
-                            now.duration_since(at) >= REFINE_AFTER.max(self.interval * 3)
-                        })
-                }
-
-                /// Say, once a share, how its size is being chosen: by the encoder's
-                /// quantiser, or — if what this encoder writes cannot be read — by the
-                /// link's rung, as before there was a quantiser to read.
-                fn announce(&mut self, path: &uplink::Path) {
-                    let Some(by_qp) = path.sized_by_qp() else {
-                        return;
-                    };
-                    if self.announced.replace(by_qp) == Some(by_qp) {
-                        return;
-                    }
-                    let note = if by_qp {
-                        "screen share: sized by the encoder's quantiser".to_string()
-                    } else {
-                        "screen share: the encoder's quantiser cannot be read from what it \
-                         writes — sized by the link's rung"
-                            .to_string()
-                    };
-                    self.stats.note(note);
-                }
-
-                /// The width the capture should produce: the narrowest of what the CPU
-                /// governor, the link, and the far end's frame-size limit each allow.
-                fn capture_width(&self, path: &uplink::Path) -> u32 {
-                    let cpu =
-                        SCREEN_WIDTHS[(self.level + self.shrink).min(SCREEN_WIDTHS.len() - 1)];
-                    match path.width() {
-                        0 => cpu,
-                        link => cpu.min(link),
-                    }
-                }
-
-                /// Take the controller's current rung as this leg's frame rate, and its
-                /// width — and the frame rate it wants handed over (`uplink::Path::cadence`)
-                /// — as the capture's. The bitrate is applied where the encoder is in hand.
-                fn follow(&mut self, path: &uplink::Path) {
-                    self.interval =
-                        std::time::Duration::from_secs_f32(1.0 / path.rung(self.slot).fps);
-                    if let Some(ask) = self.width.as_ref() {
-                        // No encoder reset here: a frame of the new size reaching the
-                        // encoder is what restarts it, and until one does there is
-                        // nothing to restart *for* — dropping the encoder now would
-                        // spend a keyframe on the old size and another on the new.
-                        let wanted = self.capture_width(path);
-                        let word = CaptureAsk {
-                            width: wanted,
-                            fps: path.cadence(self.slot).max(CAPTURE_LEAST).round() as u32,
-                        }
-                        .pack();
-                        let was = CaptureAsk::unpack(ask.swap(word, Ordering::Relaxed));
-                        if was.width != wanted {
-                            self.resized = Some(std::time::Instant::now());
-                        }
-                    }
-                }
-
-                /// This leg's one-line account since the last one.
-                fn account(&mut self, path: &uplink::Path, pacing: &Pacing, secs: f32) -> String {
-                    let now = std::time::Instant::now();
-                    let (frames, bytes, held, handed) = std::mem::take(&mut self.tally);
-                    let rung = path.rung(self.slot);
-                    // Every limit, so a small picture says whose doing it is — and the
-                    // encoder's quantiser, which is what decides it when it can be read.
-                    let size = match self.width {
-                        None => "source size".to_string(),
-                        Some(_) => {
-                            let machine = SCREEN_WIDTHS
-                                [(self.level + self.shrink).min(SCREEN_WIDTHS.len() - 1)];
-                            let why = if machine < path.width() {
-                                "this machine"
-                            } else {
-                                path.width_why().as_str()
-                            };
-                            format!(
-                                "{}px for {why} (allowed {}, this machine {}; encoder QP {}, {})",
-                                self.capture_width(path),
-                                path.width(),
-                                machine,
-                                path.qp()
-                                    .map_or("unread".to_string(), |qp| format!("{qp:.0}")),
-                                match path.sized_by_qp() {
-                                    Some(true) => "sized by QP",
-                                    Some(false) => "QP unreadable, sized by rung",
-                                    None => "no frame yet",
-                                },
-                            )
-                        }
-                    };
-                    let steering = if !path.steered() {
-                        "unsteered (adaptive video is off, or the peer does not report on video)"
-                            .to_string()
-                    } else {
-                        format!(
-                            "steered — link shown to carry {:.0} kbit/s{}, paced at {} kbit/s, \
-                             voice {} late (path's own {} ms){}",
-                            path.verified() / 1000.0,
-                            path.limit(now)
-                                .map_or(String::new(), |l| format!(" (ceiling {:.0})", l / 1000.0)),
-                            path.pace(now) / 1000,
-                            path.late(now).map_or("unreported".to_string(), |d| format!(
-                                "{} ms",
-                                d.as_millis()
-                            )),
-                            path.quiet().as_millis(),
-                            if path.holding() { ", holding" } else { "" },
-                        )
-                    };
-                    format!(
-                        "{} uplink: {steering}; rung {} ({} kbit/s, {size}, {:.0} fps); last \
-                         {secs:.1} s: {handed} new from the source (asked for {:.0}/s), {frames} \
-                         frames / {} kbit sent, {held} held back, {} kB waiting to leave, \
-                         transport busy {} %",
-                        match self.content {
-                            video::Content::Camera => "camera",
-                            video::Content::Screen => "screen",
-                        },
-                        path.rung_index(self.slot),
-                        rung.bitrate / 1000,
-                        rung.fps,
-                        path.cadence(self.slot).max(CAPTURE_LEAST),
-                        bytes * 8 / 1000,
-                        pacing.backlog.load(Ordering::Relaxed) / 1000,
-                        pacing.blocked.load(Ordering::Relaxed) / 10,
-                    )
-                }
-            }
-
             let secs = |fps: f32| std::time::Duration::from_secs_f32(1.0 / fps);
-            let mut cam = Leg {
-                source: camera,
-                seal: seal_cam,
-                content: video::Content::Camera,
-                slot: peer_slot(Track::Camera),
-                on: toggles.camera_on,
-                kf: kf_camera,
-                enc: None,
-                make: make.clone(),
-                dims: None,
-                applied: None,
-                band_since: None,
-                latest: None,
-                was_on: false,
-                on_since: None,
-                cost: 0.0,
-                keeps_up: true,
-                next_at: None,
-                level: 0,
-                level_moved: None,
-                level_rest: LEVEL_REST,
-                shrink: 0,
-                width: None,
-                resized: None,
-                interval: secs(video::CAMERA_MAX_FPS),
-                pad_from: None,
-                epoch: session_epoch,
-                last_key: None,
-                tally: (0, 0, 0, 0),
-                quantiser: None,
-                last_qp: None,
-                last_sent: None,
-                fresh_at: None,
-                refined: 0,
-                refining: false,
-                announced: None,
-                stats: toggles.video_stats.clone(),
-            };
-            let mut scr = Leg {
-                source: screen,
-                seal: seal_scr,
-                content: video::Content::Screen,
-                slot: peer_slot(Track::Screen),
-                on: toggles.screen_on,
-                kf: kf_screen,
-                enc: None,
+            let mut cam = encode::Leg::new(
+                camera,
+                video::Content::Camera,
+                peer_slot(Track::Camera),
+                toggles.camera_on,
+                kf_camera,
+                make.clone(),
+                None,
+                secs(video::CAMERA_MAX_FPS),
+                session_epoch,
+                toggles.video_stats.clone(),
+            );
+            let mut scr = encode::Leg::new(
+                screen,
+                video::Content::Screen,
+                peer_slot(Track::Screen),
+                toggles.screen_on,
+                kf_screen,
                 make,
-                dims: None,
-                applied: None,
-                band_since: None,
-                latest: None,
-                was_on: false,
-                on_since: None,
-                cost: 0.0,
-                keeps_up: true,
-                next_at: None,
-                level: 0,
-                level_moved: None,
-                level_rest: LEVEL_REST,
-                shrink: 0,
-                width: Some(toggles.screen_width.clone()),
-                resized: None,
-                interval: secs(video::SCREEN_MAX_FPS),
-                pad_from: None,
-                epoch: session_epoch,
-                last_key: None,
-                tally: (0, 0, 0, 0),
-                quantiser: None,
-                last_qp: None,
-                last_sent: None,
-                fresh_at: None,
-                refined: 0,
-                refining: false,
-                announced: None,
-                stats: toggles.video_stats.clone(),
+                Some(toggles.screen_width.clone()),
+                secs(video::SCREEN_MAX_FPS),
+                session_epoch,
+                toggles.video_stats.clone(),
+            );
+            // Where each track's frames go: sealed with its own key, onto the one send
+            // queue.
+            let mut cam_out = encode::one::OneQueue {
+                seal: seal_cam,
+                tx: cells_tx.clone(),
+                kf: cam.kf.clone(),
+            };
+            let mut scr_out = encode::one::OneQueue {
+                seal: seal_scr,
+                tx: cells_tx,
+                kf: scr.kf.clone(),
             };
             // One picture of the path for the whole call: the tracks share the link,
             // so they share what is known about it.
@@ -2421,17 +1544,29 @@ where
                 pacing.hold.store(path.holding(), Ordering::Relaxed);
                 audio_shed.store(path.shed_audio(), Ordering::Relaxed);
 
-                pump(&mut cam, &mut path, &pacing, &cells_tx, undecided, &codec).await;
-                pump(&mut scr, &mut path, &pacing, &cells_tx, undecided, &codec).await;
+                let mut link = encode::one::OnePath {
+                    path: &mut path,
+                    pacing: &pacing,
+                };
+                encode::pump(&mut cam, &mut link, &mut cam_out, undecided, &codec).await;
+                encode::pump(&mut scr, &mut link, &mut scr_out, undecided, &codec).await;
 
                 let since = now.duration_since(accounted);
                 if since >= std::time::Duration::from_secs(1) {
                     accounted = now;
+                    // What waits to leave, and how busy the transport is, as each line
+                    // is written.
+                    let waiting = || {
+                        (
+                            pacing.backlog.load(Ordering::Relaxed),
+                            pacing.blocked.load(Ordering::Relaxed),
+                        )
+                    };
                     let lines = [
                         cam.was_on
-                            .then(|| cam.account(&path, &pacing, since.as_secs_f32())),
+                            .then(|| cam.account(&link, waiting(), since.as_secs_f32())),
                         scr.was_on
-                            .then(|| scr.account(&path, &pacing, since.as_secs_f32())),
+                            .then(|| scr.account(&link, waiting(), since.as_secs_f32())),
                     ];
                     for (slot, line) in lines.into_iter().enumerate() {
                         if let Some(line) = line {
@@ -2443,204 +1578,26 @@ where
         })
     };
 
-    // ── Decode task: sealed video cells → frames → sink. Off the socket task so a
-    //    slow decode can't delay voice. Requests a keyframe (rate-limited) on errors,
-    //    acknowledges what it opens (so the sender knows what has arrived — see
-    //    [`uplink`]), and paces what it shows (see [`playout`]). ──
-    let (dec_tx, mut dec_rx) = tokio::sync::mpsc::unbounded_channel::<DecodeMsg>();
+    // ── Decode task: sealed video cells → frames → sink, off the socket task so a slow
+    //    decode can't delay voice — see [`decode`]. ──
+    let (dec_tx, dec_rx) = tokio::sync::mpsc::unbounded_channel::<DecodeMsg>();
     let (kfreq_tx, mut kfreq_rx) = tokio::sync::mpsc::unbounded_channel::<Track>();
-    // Every cell the decode task opens: `(track, sequence, when, completes a frame)`.
-    let (ack_tx, mut ack_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(Track, u64, std::time::Instant, bool)>();
-    // Bytes of cells queued for the decode task (see `DECODE_BACKLOG_MAX`).
+    // Every cell the decode task opens (see [`decode::Opened`]).
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::unbounded_channel::<decode::Opened>();
+    // Bytes of cells queued for the decode task (see `decode::DECODE_BACKLOG_MAX`).
     let dec_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let decode_task = {
-        let dec_queued = dec_queued.clone();
-        let mut open_cam = TrackOpen::derive(key_b64, caller, Track::Camera)?;
-        let mut open_scr = TrackOpen::derive(key_b64, caller, Track::Screen)?;
-        let sink = sink.clone();
-        tokio::spawn(async move {
-            // Destroyed on the codec thread, wherever they are let go (see `offload::Owned`).
-            let mut dec_cam: Option<offload::Owned<video::Decoder>> = None;
-            let mut dec_scr: Option<offload::Owned<video::Decoder>> = None;
-            let mut last_kfreq: [Option<std::time::Instant>; 2] = [None, None];
-            // Decoded frames waiting for their moment, per track ([`peer_slot`] order).
-            let mut held: [playout::Dejitter<video::Frame>; 2] =
-                [playout::Dejitter::new(), playout::Dejitter::new()];
-            const HELD_TRACKS: [Track; 2] = [Track::Camera, Track::Screen];
-            // Where the decoders run, and the shell scales and hands over what they made
-            // (see [`offload`]); the thread ends with this task.
-            let codec = offload::Offload::spawn("sona-decode");
-            loop {
-                // Show whatever has come due. First, every time round: cells can arrive
-                // faster than they are handled, and a frame whose moment has come must
-                // not wait behind a queue of cells for frames after it.
-                let now = std::time::Instant::now();
-                for (slot, track) in HELD_TRACKS.into_iter().enumerate() {
-                    if let Some(frame) = held[slot].pop_due(now) {
-                        let sink = sink.clone();
-                        codec
-                            .run(move || {
-                                if let Ok(mut s) = sink.lock() {
-                                    s.video(track, frame);
-                                }
-                            })
-                            .await;
-                    }
-                }
-                let due = held.iter().filter_map(|h| h.next_due()).min();
-                let msg = tokio::select! {
-                    msg = dec_rx.recv() => match msg {
-                        Some(msg) => msg,
-                        None => break,
-                    },
-                    _ = async {
-                        match due {
-                            Some(at) => tokio::time::sleep_until(at.into()).await,
-                            None => std::future::pending().await,
-                        }
-                    } => continue,
-                };
-                // Never decode a backlog. Video decoding is the slowest thing in a call —
-                // ~10 ms per 1080p frame in software, 20 of them a second — and this queue
-                // was unbounded, so a receiver that could not keep up did not drop frames,
-                // it *accumulated* them: every frame decoded was staler than the last and
-                // the delay grew without limit for the rest of the call. That is the "his
-                // screen is minutes behind and freezing while the audio is fine" report,
-                // and it only became visible once the sender got a hardware encoder and
-                // started delivering a genuine 20 fps instead of a governed trickle.
-                //
-                // A live frame is worth decoding and a stale one is worth skipping, so when
-                // the queue runs deep the oldest cells go and the newest are kept. Whole
-                // frames simply fail to reassemble and the next keyframe recovers the
-                // picture — the track's cell reassembler already treats an incomplete frame
-                // as nothing at all, so there is no corrupt output to guard against.
-                //
-                // Only a cell is ever skipped past. `msg` itself being a `Reset` means a
-                // track just went off, which is never stale and never dropped — it is the
-                // reason a tile hides, and losing it leaves the peer's last frame frozen on
-                // screen after they stopped sharing.
-                if let DecodeMsg::Cell(wire) = &msg {
-                    dec_queued.fetch_sub(wire.len(), Ordering::Relaxed);
-                }
-                let backlogged = matches!(msg, DecodeMsg::Cell(_))
-                    && dec_queued.load(Ordering::Relaxed) > DECODE_BACKLOG_MAX;
-                let msg = if backlogged {
-                    let mut newest = msg;
-                    while dec_queued.load(Ordering::Relaxed) > DECODE_BACKLOG_KEEP {
-                        let next = dec_rx.try_recv();
-                        if let Ok(DecodeMsg::Cell(wire)) = &next {
-                            dec_queued.fetch_sub(wire.len(), Ordering::Relaxed);
-                        }
-                        match next {
-                            // A track going off must not be skipped past: it is the reason
-                            // a tile hides, and dropping it leaves the last frame frozen
-                            // on screen after the peer stopped sending.
-                            Ok(DecodeMsg::Reset(t)) => {
-                                held[peer_slot(t)].reset();
-                                if let Ok(mut s) = sink.lock() {
-                                    s.video_off(t);
-                                }
-                                match t {
-                                    Track::Camera => dec_cam = None,
-                                    Track::Screen => dec_scr = None,
-                                    _ => {}
-                                }
-                            }
-                            Ok(other) => newest = other,
-                            Err(_) => break,
-                        }
-                    }
-                    newest
-                } else {
-                    msg
-                };
-                match msg {
-                    DecodeMsg::Reset(track) => {
-                        match track {
-                            Track::Camera => dec_cam = None,
-                            Track::Screen => dec_scr = None,
-                            _ => {}
-                        }
-                        // Frames still waiting for their moment belong to a track that
-                        // no longer exists; showing one after the tile hid would bring
-                        // it back.
-                        held[peer_slot(track)].reset();
-                        if let Ok(mut s) = sink.lock() {
-                            s.video_off(track);
-                        }
-                    }
-                    DecodeMsg::Cell(wire) => {
-                        let (track, open, dec) = match Track::from_byte(wire[0]) {
-                            Some(Track::Camera) => (Track::Camera, &mut open_cam, &mut dec_cam),
-                            Some(Track::Screen) => (Track::Screen, &mut open_scr, &mut dec_scr),
-                            _ => continue,
-                        };
-                        let slot = peer_slot(track);
-                        // Bad cells are dropped (untrusted relay), not fatal.
-                        let encoded = match open.open_cell(&wire) {
-                            Ok(Some(encoded)) => encoded,
-                            Ok(None) => {
-                                // Part of a frame. The session reports it as it comes:
-                                // on a slow link the whole of a keyframe is seconds
-                                // away, and the sender is waiting to learn how fast the
-                                // link is.
-                                if let Some(seq) = open.last_seq() {
-                                    let _ =
-                                        ack_tx.send((track, seq, std::time::Instant::now(), false));
-                                }
-                                continue;
-                            }
-                            Err(_) => continue,
-                        };
-                        // A whole frame has arrived and authenticated: tell the sender,
-                        // before spending the time to decode it. Arrival is what the
-                        // sender is timing; how long this machine takes to decode is not
-                        // the network's doing. (A decoder that cannot keep up still
-                        // shows in the timing, as it should — cells wait in the queue
-                        // above before they are opened.)
-                        if let Some(seq) = open.last_seq() {
-                            let _ = ack_tx.send((track, seq, std::time::Instant::now(), true));
-                        }
-                        let (fresh, home) = (dec.take(), codec.home());
-                        let (decoder, encoded, decoded) = codec
-                            .run(move || {
-                                let mut d = fresh
-                                    .or_else(|| video::Decoder::new().ok().map(|d| home.own(d)));
-                                let decoded = d.as_mut().map(|d| d.decode(&encoded));
-                                (d, encoded, decoded)
-                            })
-                            .await;
-                        *dec = decoder;
-                        let Some(decoded) = decoded else { continue };
-                        match decoded {
-                            Ok(Some(frame)) => {
-                                // At most 48 MB of pictures waiting for their moment,
-                                // whatever size the peer sends them at.
-                                held[slot].room((48 << 20) / frame.i420.len().max(1));
-                                held[slot].push(
-                                    stamp::read(&encoded),
-                                    frame,
-                                    std::time::Instant::now(),
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(_) => {
-                                // Lost sync — rebuild and ask for an IDR, ≤ 1/s/track.
-                                *dec = None;
-                                let now = std::time::Instant::now();
-                                let due = last_kfreq[slot]
-                                    .is_none_or(|t| now.duration_since(t).as_secs() >= 1);
-                                if due {
-                                    last_kfreq[slot] = Some(now);
-                                    let _ = kfreq_tx.send(track);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        })
+        let open_cam = TrackOpen::derive(key_b64, caller, Track::Camera)?;
+        let open_scr = TrackOpen::derive(key_b64, caller, Track::Screen)?;
+        tokio::spawn(decode::run(
+            dec_rx,
+            dec_queued.clone(),
+            open_cam,
+            open_scr,
+            sink.clone(),
+            ack_tx,
+            kfreq_tx,
+        ))
     };
 
     // ── Socket task state ──
@@ -2654,6 +1611,8 @@ where
     let mut connected_sent = false;
     // Has a single voice frame opened yet? (E-7)
     let mut voice_flowing_sent = false;
+    // The last voice tick read the microphone (there was one, and we were not muted).
+    let mut reading_mic = false;
     // When the peer joined the room, so a call that never produces audio can be given up on
     // instead of presenting as a healthy running call in silence.
     let mut peer_here_since: Option<std::time::Instant> = None;
@@ -2862,7 +1821,17 @@ where
                         )));
                     }
                     // Voice, exactly as v1: constant cadence, silence when muted.
-                    if toggles.muted.load(Ordering::Relaxed) || !audio.read_frame(&mut capture) {
+                    let muted = toggles.muted.load(Ordering::Relaxed);
+                    // The first read after ticks that read nothing — the session's first (the
+                    // microphone opened as the call was answered, and the room join outlasted
+                    // its ring) or the first after an unmute (a muted tick reads nothing; the
+                    // shell's capture runs on) — finds the ring full, and read a frame a tick
+                    // it stays full: latency for the rest of the call (`tests/call_capture.rs`).
+                    if !muted && !reading_mic {
+                        audio.drop_stale_capture();
+                    }
+                    reading_mic = !muted;
+                    if muted || !audio.read_frame(&mut capture) {
                         capture = [0i16; SAMPLES_PER_FRAME];
                     }
                     let wire = match voice_enc
@@ -3278,6 +2247,9 @@ where
                                             }
                                         }
                                     }
+                                    // Group calls' (never sent to a 1:1 peer): ignored,
+                                    // as v0.1.69 ignored them unread.
+                                    ControlMsg::Want { .. } | ControlMsg::Serving { .. } => {}
                                 }
                             }
                         }

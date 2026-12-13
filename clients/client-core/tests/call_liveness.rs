@@ -275,6 +275,71 @@ async fn a_member_alone_in_its_room_is_not_dropped_on_websocket() {
     alone_in_its_room(Via::Ws).await;
 }
 
+/// A call still ringing: its caller is in the room from the moment its offers go out, and the
+/// callee may answer at any moment of its 45 s ring. The shell gives that session the ring to
+/// wait in (`call/ring_out.rs`: until 3 s past the ring's end, then the ordinary wait for the
+/// winner) — before 0.1.70 it had the ordinary 20 s (`media::PEER_JOIN_GIVEUP`) from the room
+/// join, gave up ("the peer never joined the call room") 25 s before the callee stopped
+/// ringing, and a later answer met a call that was gone. A callee answering after those 20 s
+/// finds the caller waiting, and the call carries voice both ways.
+async fn answered_late(via: Via, after: Duration) {
+    let relay = Relay::start().await;
+    let ticket = CallTicket::mint();
+    let mut ringing = relay.join(&ticket.call_id, via, &Path::new()).await;
+    // What the shell gives a call it has just placed (`Setup::join_giveup`).
+    ringing.set_join_giveup(
+        Duration::from_secs(client_core::callstate::CALL_RING_TIMEOUT_SECS + 3)
+            + client_core::media::PEER_JOIN_GIVEUP,
+    );
+    let caller = End::start(ringing, &ticket.key_b64, true, false);
+    tokio::time::sleep(after).await;
+    assert!(
+        caller.running(),
+        "{via:?}: the ringing caller gave up within {after:?}: {}",
+        caller.how()
+    );
+    let answer = relay.join(&ticket.call_id, via, &Path::new()).await;
+    let callee = End::start(answer, &ticket.key_b64, false, false);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(caller.flowing() && callee.flowing()) {
+        assert!(
+            Instant::now() < deadline,
+            "{via:?}: voice never flowed both ways after a late answer (caller: {}, callee: {})",
+            caller.how(),
+            callee.how()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = [&caller, &callee].map(|e| e.audio.heard.load(Ordering::Relaxed));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let heard = [&caller, &callee].map(|e| e.audio.heard.load(Ordering::Relaxed));
+    eprintln!(
+        "answered after {after:?} ({via:?}): in the next 2 s the caller heard {} frames, the \
+         callee {}",
+        heard[0] - before[0],
+        heard[1] - before[1]
+    );
+    for (who, n) in ["caller", "callee"].iter().zip([0, 1]) {
+        assert!(
+            heard[n] - before[n] >= 80,
+            "{via:?}: the {who} heard {} frames in 2 s of a late-answered call",
+            heard[n] - before[n]
+        );
+    }
+    caller.hang_up();
+    callee.hang_up();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_callee_answering_after_twenty_seconds_finds_the_caller_waiting_on_quic() {
+    answered_late(Via::Quic, Duration::from_secs(22)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_callee_answering_at_thirty_seconds_finds_the_caller_waiting_on_websocket() {
+    answered_late(Via::Ws, Duration::from_secs(30)).await;
+}
+
 /// Both ends muted, nobody saying anything: the call goes on, and so does the voice on
 /// the wire — encoded silence, every 20 ms, each way.
 async fn quiet_call(via: [Via; 2], for_secs: u64) {

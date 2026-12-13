@@ -155,6 +155,8 @@ pub(crate) fn offer(
         coordinator_device_id: ring.coordinator.device_id.clone(),
         coordinator_reply_to_mailbox: ring.coordinator.reply_to_mailbox.clone(),
         resume: false,
+        // What every offer this device build sends says about it (`SONA_GROUP_SHARE`).
+        caps: client_core::groupshare::local_group_caps(),
     }
 }
 
@@ -309,8 +311,16 @@ impl Device {
         Result<HeldOffers, String>,
         tokio::sync::watch::Receiver<bool>,
     ) {
-        let mut call = a_group_call("ring", mute.engine_flag());
-        call.mute = mute;
+        let mut call = a_group_call(
+            "ring",
+            crate::call::switches::CallMedia::inert_over_mute(mute),
+        );
+        // As `spawn_group_call` takes them: what the ring, claim and join collected.
+        call.peer_caps = crate::call::group_join::starting_caps(
+            &*self.inner.lock().await,
+            &g.ring.call_instance,
+            &setup,
+        );
         call.call_instance = g.ring.call_instance.clone();
         call.ring_id = g.ring.ring_id.clone();
         call.group_id = g.group_id.clone();
@@ -370,7 +380,7 @@ pub(crate) fn nothing_rang() {
 impl Device {
     /// In the call of `ring`, as `spawn_group_call` leaves it.
     pub(crate) async fn in_call(&self, g: &Group, ring: &Ring) {
-        let mut call = a_group_call("ring", Default::default());
+        let mut call = a_group_call("ring", crate::call::switches::CallMedia::inert());
         call.call_instance = ring.call_instance.clone();
         call.ring_id = ring.ring_id.clone();
         call.group_id = g.group_id.clone();

@@ -659,9 +659,12 @@ mod tests {
             client_core::media::MediaToggles::default(),
             tokio::time::Instant::now(),
         );
-        assert!(!resume.rings_out(true));
-        assert!(Setup::Start.rings_out(true));
-        assert!(!Setup::Start.rings_out(false));
+        assert!(resume.ring_out(true).is_none());
+        let start = Setup::Start {
+            ring_expires_at: 1_000,
+        };
+        assert_eq!(start.ring_out(true), Some(1_000));
+        assert!(start.ring_out(false).is_none());
     }
 
     /// The window is the peer's as much as ours: two minutes with a peer that holds a

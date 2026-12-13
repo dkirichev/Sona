@@ -224,6 +224,7 @@ async function openGroup(groupId, name) {
   if (!gifOk) probeGif(); // unlock-time probe may have raced the network — retry
   $('#th-mic').hidden = false;
   $('#th-call').hidden = false; // group voice call (mesh; voice-only)
+  paintGroupCallBtn(false); // until the thread says a call of it runs
   cancelVoice();
   stopNowPlaying();
   restoreDraft();
@@ -259,6 +260,7 @@ async function renderGroupThread(groupId, anchor) {
   $('#th-form').style.display = cur.left ? 'none' : '';
   $('#th-mic').hidden = cur.left;
   $('#th-call').hidden = cur.left;
+  paintGroupCallBtn(!!t.call_running && !cur.left); // "Join call" (90-groupcall.js)
   // Group disappearing timer: badge over the avatar, chat-list style (no header chip).
   cur.timer = t.timer_secs ?? null;
   $('#th-timerchip').hidden = true;
@@ -360,6 +362,7 @@ async function openThread(username, knownPeer, display) {
   if (!gifOk) probeGif(); // unlock-time probe may have raced the network — retry
   $('#th-mic').hidden = false;
   $('#th-call').hidden = false;
+  paintGroupCallBtn(false);
   cancelVoice();
   stopNowPlaying();
   restoreDraft();

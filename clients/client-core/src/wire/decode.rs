@@ -333,6 +333,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     coordinator_device_id,
                     coordinator_reply_to_mailbox,
                     resume,
+                    caps,
                 }) => InboundEvent::GroupCallOfferedV2 {
                     sender_identity_key: sender,
                     sender_username: from,
@@ -351,6 +352,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     coordinator_device_id,
                     coordinator_reply_to_mailbox,
                     resume,
+                    caps,
                 },
                 Some(ChatPayload::GroupCallAnswerClaimV2 {
                     group_id,
@@ -687,6 +689,7 @@ mod wire_tests {
             coordinator_device_id: "0".into(),
             coordinator_reply_to_mailbox: "b".repeat(64),
             resume: false,
+            caps: Vec::new(),
         };
         assert_eq!(wake_class_for(&group_offer), WakeClass::Call);
         if let ChatPayload::GroupCallOfferV2 { resume, .. } = &mut group_offer {

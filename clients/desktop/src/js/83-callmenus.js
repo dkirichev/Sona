@@ -51,6 +51,12 @@ function openVolMenu(x, y, kind, items, anchor, above) {
       m.appendChild(h);
     } else if (it.kind === 'sep') {
       m.appendChild(document.createElement('hr'));
+    } else if (it.kind === 'note') {
+      // A line that only says something (who can see our share in a group call).
+      const p = document.createElement('p');
+      p.className = 'volnote';
+      p.textContent = it.label;
+      m.appendChild(p);
     } else if (it.kind === 'check') {
       const b = document.createElement('button');
       b.className = 'volrow';
@@ -71,6 +77,8 @@ function openVolMenu(x, y, kind, items, anchor, above) {
     } else if (it.kind === 'slider') {
       const wrap = document.createElement('div');
       wrap.className = 'volslider' + (it.disabled ? ' off' : '');
+      // Named when a menu has two, so a switch greys out its own (`#volmenu [data-id=…]`).
+      if (it.id) wrap.dataset.id = it.id;
       wrap.innerHTML =
         `<label>${escapeHtml(it.label)}<em>${it.value}%</em></label>` +
         '<div class="volrail"><span class="volrail-fill"></span><span class="volrail-knob"></span>' +
@@ -132,7 +140,7 @@ function openVolMenu(x, y, kind, items, anchor, above) {
 document.addEventListener('pointerdown', (e) => {
   if (!volState.open) return;
   if (e.target.closest('#volmenu')) return;
-  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav')) return;
+  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .vt-more')) return;
   closeVolMenu();
 }, true);
 document.addEventListener('keydown', (e) => {
@@ -272,6 +280,8 @@ async function voiceMenuItems() {
 // What a tile's menu holds. Their camera is them, so it carries their voice level; their
 // avatar tile is nothing but them.
 async function tileMenuItems(key) {
+  // A group call's tiles: its members' shares, ours with who can see it, the group's card.
+  if (callUi.group) return groupTileMenuItems(key);
   switch (key) {
     case 'peer:screen': return shareMenuItems();
     case 'self:screen': return selfShareMenuItems();
@@ -358,14 +368,17 @@ function syncCallMenus() {
   $('#call-voicemenu').hidden = !oneToOne;
   // In the bar only while a stream has the stage, covering the idle card's avatar —
   // otherwise the same control would be offered twice, a foot apart.
-  const covered = !!stageFocus.key && stageFocus.key !== 'peer:avatar' && !callUi.collapsed;
+  const covered = !!stageFocus.key && !isCardKey(stageFocus.key) && !callUi.collapsed;
   $('#call-barav').hidden = !(oneToOne && covered);
   // A menu about a stream that stopped cannot stay open, and nothing stays open over the
   // app once the call is folded into the bubble — the voice menu included, which used to
   // be left floating over the chats. Fullscreen is the stage's to drop — see layoutStage.
+  // The "+N" chip's list goes with the chip.
   if (volState.open) {
-    const t = volState.open === 'voice' ? null : vtiles.get(volState.open);
-    if (callUi.collapsed || (volState.open !== 'voice' && (!t || t.el.hidden))) closeVolMenu();
+    const solo = volState.open === 'voice' || volState.open === MORE_KEY;
+    const t = solo ? null : vtiles.get(volState.open);
+    const chipGone = volState.open === MORE_KEY && $('#call-more').hidden;
+    if (callUi.collapsed || chipGone || (!solo && (!t || t.el.hidden))) closeVolMenu();
   }
 }
 

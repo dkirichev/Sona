@@ -268,6 +268,18 @@ impl VideoSource for SlotSource {
         }
         frame
     }
+
+    /// A share (or the camera) begins: what waits in the slot was captured while the track
+    /// was off — the capture thread runs on for [`CAPTURE_LINGER`] after the last poll, and
+    /// its last frame stays here for as long as nothing polls — and is not this share's.
+    fn begin(&mut self) {
+        #[cfg(target_os = "android")]
+        let _ = crate::android_media::take_frame(matches!(self.kind, CaptureKind::Camera));
+        #[cfg(not(target_os = "android"))]
+        if let Ok(mut s) = self.shared.slot.lock() {
+            *s = None;
+        }
+    }
 }
 
 // ── Sink: decoded peer media → UI channel + speaker mixer ───────────────────────────
@@ -296,13 +308,16 @@ pub mod frames;
 /// is sent the zero-sized frame that takes its tile down. Also used when the media session
 /// carrying it has gone (see `call::engine`), which says nothing on its own.
 pub fn peer_track_off(ui: &UiChannel, track: Track) {
-    frames::off(track as u8);
+    stream_off(ui, track as u8);
+}
+
+/// The stream on channel id `id` has stopped (a 1:1 peer track, or a group member's
+/// stream): its display state is forgotten and the page is sent the off marker.
+pub fn stream_off(ui: &UiChannel, id: u8) {
+    frames::off(id);
     if let Ok(ch) = ui.lock() {
         if let Some(ch) = ch.as_ref() {
-            let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
-                track as u8,
-                None,
-            )));
+            let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(id, None)));
         }
     }
 }
@@ -317,92 +332,35 @@ pub struct ShellSink {
     pub aux: crate::audio::AuxSink,
 }
 
-impl ShellSink {
-    /// A frame of a stream shown as a thumbnail, at `width`: through the same credit as any
-    /// other (a page that has stopped taking frames must not be buried in small ones
-    /// either), scaled with the same filter — a 1920 share to 320 by decimation is mostly
-    /// aliasing — and recorded as a thumbnail's, so nothing about it reaches a governor.
-    fn thumbnail(&mut self, track: u8, frame: video::Frame, width: usize) {
-        if !frames::reserve_thumb(track) {
+// A group call's members' media, by member: their streams on the channel's ids 3..=16.
+mod group_sink;
+pub(crate) use group_sink::GroupShellSink;
+
+/// A frame of a stream shown as a thumbnail, at `width`: through the same credit as any
+/// other (a page that has stopped taking frames must not be buried in small ones either),
+/// scaled with the same filter — a 1920 share to 320 by decimation is mostly aliasing — and
+/// recorded as a thumbnail's, so nothing about it reaches a governor.
+fn thumbnail(ui: &UiChannel, track: u8, frame: video::Frame, width: usize) {
+    if !frames::reserve_thumb(track) {
+        return;
+    }
+    let frame = scale_i420(frame, width);
+    if let Ok(ch) = ui.lock() {
+        if let Some(ch) = ch.as_ref() {
+            frames::sent_thumb(track, frame.width);
+            let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
+                track,
+                Some(&frame),
+            )));
             return;
         }
-        let frame = scale_i420(frame, width);
-        if let Ok(ch) = self.ui.lock() {
-            if let Some(ch) = ch.as_ref() {
-                frames::sent_thumb(track, frame.width);
-                let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
-                    track,
-                    Some(&frame),
-                )));
-                return;
-            }
-        }
-        frames::release(track);
     }
+    frames::release(track);
 }
 
 impl MediaSink for ShellSink {
     fn video(&mut self, track: Track, frame: video::Frame) {
-        // Do not hand the webview a frame while it still owes us for the last ones.
-        //
-        // A 1080p I420 frame is 3.1 MB, and Tauri delivers a payload this size by parking
-        // it in a process-wide map and asking the webview to come and fetch it. That map
-        // is unbounded. Sending unconditionally at 20 fps therefore does not "run slowly"
-        // when the webview cannot keep up — it accumulates 62 MB a second of frames nobody
-        // has collected, until the UI stops responding and the process dies. Both ends of
-        // a call saw exactly that, and only once a hardware encoder started delivering a
-        // real 20 fps: the software encoder had been rate-limiting this path by accident.
-        //
-        // The self-view beside this has always been throttled and shrunk; peer frames were
-        // the one video path with no limit of any kind on them.
-        let track = track as u8;
-        frames::offered(track, frame.width, frame.height);
-        // A stream in a small tile — beside the one being watched, or with the stage down
-        // in the corner bubble — goes small and slow, and never past the governor below
-        // (see `frames::small`). Everything after this is a stream shown large.
-        match frames::route(track) {
-            frames::Route::Governed => {}
-            frames::Route::Thumb(width) => return self.thumbnail(track, frame, width),
-            frames::Route::Skip => return,
-        }
-        if !frames::reserve(track) {
-            return; // webview is behind — drop this frame, keep the newest
-        }
-        // Shrink before crossing to the webview. The credit above stops a slow webview
-        // from being buried, but dropping frames is how it pays for that, and the reported
-        // result was exactly what that trades for: no more freezing, plenty of choppiness.
-        // Every megabyte here costs the delivery path twice — once to hand over, once to
-        // fetch — so a 1080p frame at 3.1 MB is most of the reason the webview cannot keep
-        // up in the first place. At [`PEER_MAX_W`] it is 1.4 MB and the same webview paints
-        // more than twice as many of them.
-        //
-        // The cost is sharpness on a full-screen share of small text, which is real; the
-        // benefit is a share that moves. A frozen sharp frame is worth less than a soft
-        // moving one, and the encoder still sends full resolution — this is only what the
-        // *display* path carries.
-        //
-        // Scaled, not decimated. This used to be the thumbnail's whole-factor shrink,
-        // which takes a 1920-wide frame to 960×540 (every second pixel of every second
-        // row) rather than the 1280×720 this was meant to be: a full-size share arrived
-        // and was shown at half size, aliased, whatever the sender did.
-        //
-        // [`PEER_MAX_W`] is where this starts, not where it has to stay: a webview that
-        // keeps up and a tile with the pixels for it get the stream at up to its own size
-        // (see [`display`]), and go back to the cap the moment that stops being true.
-        let width = frames::width(track, frame.width);
-        let frame = scale_i420(frame, width);
-        if let Ok(ch) = self.ui.lock() {
-            if let Some(ch) = ch.as_ref() {
-                // Recorded before the send: the acknowledgement can come back first.
-                frames::sent(track, frame.width);
-                let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
-                    track,
-                    Some(&frame),
-                )));
-                return;
-            }
-        }
-        frames::release(track); // no channel bound; reservation unspent
+        peer_frame(&self.ui, track as u8, frame);
     }
     fn video_off(&mut self, track: Track) {
         peer_track_off(&self.ui, track);
@@ -410,6 +368,71 @@ impl MediaSink for ShellSink {
     fn screen_audio(&mut self, pcm: &[i16; SCREEN_AUDIO_SAMPLES]) {
         self.aux.push(*pcm); // mixer full → the oldest frame goes, not this one
     }
+}
+
+/// A decoded frame of the peer stream on channel id `track` (a 1:1 peer track, or a group
+/// member's stream), on its way to the webview: flow control, the road it takes (large or
+/// thumbnail), and the size it goes at.
+fn peer_frame(ui: &UiChannel, track: u8, frame: video::Frame) {
+    // Do not hand the webview a frame while it still owes us for the last ones.
+    //
+    // A 1080p I420 frame is 3.1 MB, and Tauri delivers a payload this size by parking
+    // it in a process-wide map and asking the webview to come and fetch it. That map
+    // is unbounded. Sending unconditionally at 20 fps therefore does not "run slowly"
+    // when the webview cannot keep up — it accumulates 62 MB a second of frames nobody
+    // has collected, until the UI stops responding and the process dies. Both ends of
+    // a call saw exactly that, and only once a hardware encoder started delivering a
+    // real 20 fps: the software encoder had been rate-limiting this path by accident.
+    //
+    // The self-view beside this has always been throttled and shrunk; peer frames were
+    // the one video path with no limit of any kind on them.
+    frames::offered(track, frame.width, frame.height);
+    // A stream in a small tile — beside the one being watched, or with the stage down
+    // in the corner bubble — goes small and slow, and never past the governor below
+    // (see `frames::small`). Everything after this is a stream shown large.
+    match frames::route(track) {
+        frames::Route::Governed => {}
+        frames::Route::Thumb(width) => return thumbnail(ui, track, frame, width),
+        frames::Route::Skip => return,
+    }
+    if !frames::reserve(track) {
+        return; // webview is behind — drop this frame, keep the newest
+    }
+    // Shrink before crossing to the webview. The credit above stops a slow webview
+    // from being buried, but dropping frames is how it pays for that, and the reported
+    // result was exactly what that trades for: no more freezing, plenty of choppiness.
+    // Every megabyte here costs the delivery path twice — once to hand over, once to
+    // fetch — so a 1080p frame at 3.1 MB is most of the reason the webview cannot keep
+    // up in the first place. At [`PEER_MAX_W`] it is 1.4 MB and the same webview paints
+    // more than twice as many of them.
+    //
+    // The cost is sharpness on a full-screen share of small text, which is real; the
+    // benefit is a share that moves. A frozen sharp frame is worth less than a soft
+    // moving one, and the encoder still sends full resolution — this is only what the
+    // *display* path carries.
+    //
+    // Scaled, not decimated. This used to be the thumbnail's whole-factor shrink,
+    // which takes a 1920-wide frame to 960×540 (every second pixel of every second
+    // row) rather than the 1280×720 this was meant to be: a full-size share arrived
+    // and was shown at half size, aliased, whatever the sender did.
+    //
+    // [`PEER_MAX_W`] is where this starts, not where it has to stay: a webview that
+    // keeps up and a tile with the pixels for it get the stream at up to its own size
+    // (see [`display`]), and go back to the cap the moment that stops being true.
+    let width = frames::width(track, frame.width);
+    let frame = scale_i420(frame, width);
+    if let Ok(ch) = ui.lock() {
+        if let Some(ch) = ch.as_ref() {
+            // Recorded before the send: the acknowledgement can come back first.
+            frames::sent(track, frame.width);
+            let _ = ch.send(tauri::ipc::InvokeResponseBody::Raw(ui_frame(
+                track,
+                Some(&frame),
+            )));
+            return;
+        }
+    }
+    frames::release(track); // no channel bound; reservation unspent
 }
 
 #[cfg(test)]
@@ -433,15 +456,53 @@ mod tests {
         assert_eq!(&off[1..5], &[0, 0, 0, 0]);
     }
 
+    /// A share that stops and starts again never opens with a frame its capture grabbed in
+    /// between. The capture thread runs on for [`CAPTURE_LINGER`] after the last poll and
+    /// its last frame stays in the slot — for hours, if nothing polls — and the next
+    /// share's first poll took it: whatever was on the screen after the last share
+    /// stopped, maybe another window, sent to whoever watches the next one.
+    #[test]
+    fn a_share_never_opens_with_a_frame_captured_while_it_was_off() {
+        let ui: UiChannel = Arc::new(Mutex::new(None));
+        let mut src = SlotSource::screen(ui, Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        // A capture thread is running (none is started here: it would grab the screen).
+        src.shared.running.store(true, Ordering::Relaxed);
+        let frame = |v: u8| video::Frame {
+            width: 16,
+            height: 16,
+            i420: vec![v; 16 * 16 * 3 / 2],
+        };
+        let first = |f: Option<video::Frame>| f.map(|f| f.i420[0]);
+        // Sharing: the newest frame captured is what the encoder gets.
+        src.begin();
+        src.shared.publish(frame(1));
+        src.shared.publish(frame(2));
+        assert_eq!(first(src.frame()), Some(2));
+        assert_eq!(first(src.frame()), None, "nothing new since");
+        src.shared.publish(frame(3));
+        assert_eq!(first(src.frame()), Some(3), "mid-share, as before");
+        // The share stops (no more polls); the capture grabs once more as it lingers.
+        src.shared.publish(frame(4));
+        // The next share begins: not with that.
+        src.begin();
+        assert_eq!(first(src.frame()), None, "a frame from between the shares");
+        src.shared.publish(frame(5));
+        assert_eq!(first(src.frame()), Some(5));
+    }
+
     #[test]
     fn only_the_peer_tracks_are_governed() {
         // The self-view (101/102) and anything unknown have no governor: the cap, as
         // before. (The self-view comes through `frames` only for its own one-at-a-time
         // credit, never `width`; this is the guarantee that it could not be raised if it
-        // did.)
+        // did.) "Unknown" was 7 here until a group call's members' streams took 3..=16
+        // (`call::group_streams`); those are peer streams with governors of their own, so
+        // the unknown ids are the ones either side of them.
         assert_eq!(frames::width(101, 480), 480);
         assert_eq!(frames::width(102, 1920), PEER_MAX_W);
-        assert_eq!(frames::width(7, 1920), PEER_MAX_W);
+        for unknown in [0, 17, 100, 255] {
+            assert_eq!(frames::width(unknown, 1920), PEER_MAX_W, "{unknown}");
+        }
         // The peer's camera arrives at 640×480 and goes on at that size.
         frames::offered(Track::Camera as u8, 640, 480);
         assert_eq!(frames::width(Track::Camera as u8, 640), 640);
