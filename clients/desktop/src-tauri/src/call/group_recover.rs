@@ -51,6 +51,11 @@ pub(crate) struct Cadence {
     /// in case it is not sitting in that room (it could not tell which of our devices is in
     /// the call). `None`: never (what a 0.1.69 member does; tests play one with it).
     pub(crate) rejoin_ask: Option<Duration>,
+    /// What 0.1.71 adds around a call of the group: a member ringing the group while it runs
+    /// is shown into it, and a ring of ours nobody is in yet moves into one that runs
+    /// (`group_redirect`); another of our devices in it hands it over (`group_takeover`).
+    /// `false` plays a 0.1.70 device in tests.
+    pub(crate) redirect: bool,
 }
 
 /// What a call runs with.
@@ -63,6 +68,7 @@ pub(crate) const CADENCE: Cadence = Cadence {
     again: Duration::from_secs(10),
     post: Duration::from_secs(8),
     rejoin_ask: Some(super::group_rejoin::REASK),
+    redirect: true,
 };
 
 impl Cadence {
@@ -73,6 +79,7 @@ impl Cadence {
         again: Duration::from_secs(3600),
         post: Duration::from_secs(8),
         rejoin_ask: None,
+        redirect: true,
     };
 }
 
@@ -90,6 +97,8 @@ pub(crate) struct Recovery {
     offline: Arc<AtomicBool>,
     /// Owner: when the room we are offering first reached the relay.
     delivered_at: Arc<StdMutex<Option<Instant>>>,
+    /// Another device of the member's is heard in the call now: nothing to bring back.
+    superseded: Arc<AtomicBool>,
 }
 
 impl Recovery {
@@ -115,6 +124,13 @@ impl Recovery {
         self.kick.notify_one();
     }
 
+    /// Another device of the member's is heard in the call (`mark_heard`): the call moved
+    /// there, and this pair is not brought back.
+    pub(crate) fn supersede(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
+        self.kick.notify_one();
+    }
+
     /// The last round did not get out.
     #[cfg(test)]
     pub(crate) fn is_offline(&self) -> bool {
@@ -137,6 +153,59 @@ fn heard(gc: &GroupCallCtl, peer_key: &str) -> bool {
     gc.connected.lock().unwrap().contains_key(peer_key)
 }
 
+/// Another device of `username`'s account is heard in the call: the account is in it, and
+/// the pair with its device `peer_key` has nothing to come back for — the member moved the
+/// call to that device (`group_takeover`), or is in it there anyway.
+pub(crate) fn sibling_heard(gc: &GroupCallCtl, peer_key: &str, username: &str) -> bool {
+    gc.connected
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(key, name)| key != peer_key && name == username)
+}
+
+/// The call moved from a member's device to another of theirs (`group_takeover`): the old
+/// one's legs ended — or were down already — as the new one came up (`Takeover::moved`),
+/// and the new one is heard. The old one is not brought back, nor taken back in on its own
+/// word: back from an outage longer than the word that told it to go, it would put the
+/// member in twice. Not a device that left with a leave (its return is deliberate), one
+/// whose leg merely blipped long after the other came (both in, one of them older than
+/// 0.1.71), nor one never heard here — a device coming in to take the call over is brought
+/// in while the one it takes over from is still heard.
+pub(crate) fn replaced(gc: &GroupCallCtl, peer_key: &str, username: &str) -> bool {
+    !heard(gc, peer_key)
+        && gc.takeover.moved.contains(peer_key)
+        && sibling_heard(gc, peer_key, username)
+}
+
+/// A leg ending this soon after another device of its member came up is the call moving.
+const MOVE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Another device of `username`'s, heard in the call, came up within [`MOVE_WINDOW`].
+fn sibling_just_came(gc: &GroupCallCtl, peer_key: &str, username: &str) -> bool {
+    let connected = gc.connected.lock().unwrap();
+    connected.iter().any(|(key, name)| {
+        key != peer_key
+            && name == username
+            && gc
+                .takeover
+                .heard
+                .get(key)
+                .is_some_and(|at| at.elapsed() < MOVE_WINDOW)
+    })
+}
+
+/// The pair needs no bringing back: heard, or its member's other device has the call
+/// ([`replaced`]; [`Recovery::supersede`] wakes a recovery to see it).
+fn back(gc: &GroupCallCtl, pair: &Pair, recovery: &Recovery) -> bool {
+    if gc.takeover.left.contains(&pair.peer_key) {
+        return true;
+    }
+    heard(gc, &pair.peer_key)
+        || recovery.superseded.load(Ordering::SeqCst)
+        || replaced(gc, &pair.peer_key, &pair.username)
+}
+
 /// A pair is heard again (the media pump's `PeerConnected`), under the session lock: its
 /// budget is whole again, and its recovery stops. The first pair heard is when the call
 /// connected for this device (`GroupCallCtl::connected_at`: the history chip's duration,
@@ -144,11 +213,42 @@ fn heard(gc: &GroupCallCtl, peer_key: &str) -> bool {
 pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -> String {
     let name = super::auth::member_username(&s.history, peer_key)
         .unwrap_or_else(|| peer_key.chars().take(8).collect());
+    // Another device of theirs that is down — being brought back, or about to be — has
+    // nothing to come back for now: the member moved the call to this one (`group_takeover`).
+    let siblings: Vec<String> = live(s, call_instance)
+        .map(|gc| {
+            let connected = gc.connected.lock().unwrap();
+            gc.recovering
+                .keys()
+                .chain(gc.takeover.heard.keys())
+                // (Not one that said it left: its return is deliberate.)
+                .filter(|key| !connected.contains_key(*key) && !gc.takeover.left.contains(*key))
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|key| {
+            key != peer_key
+                && super::auth::member_username(&s.history, key).as_deref() == Some(name.as_str())
+        })
+        .collect();
     if let Some(gc) = live(s, call_instance) {
+        for key in &siblings {
+            if let Some(recovery) = gc.recovering.get(key) {
+                recovery.supersede();
+            }
+            gc.takeover.moved.insert(key.clone());
+        }
         let _ =
             gc.connected_at
                 .compare_exchange(0, now_secs(), Ordering::Relaxed, Ordering::Relaxed);
         gc.reoffer_attempts.remove(&name);
+        gc.takeover
+            .heard
+            .insert(peer_key.to_string(), std::time::Instant::now());
+        gc.takeover.moved.remove(peer_key);
+        gc.takeover.left.remove(peer_key);
         gc.connected
             .lock()
             .unwrap()
@@ -215,6 +315,26 @@ pub(crate) async fn peer_left(
         let mut s = inner.lock().await;
         // What follows is for this install of the call (0, never minted: none).
         let install = live(&mut s, call_instance).map_or(0, |g| g.install);
+        // Its member is heard on another device that has just come: the call moved there,
+        // nothing comes back (and no room of theirs held for this device is joined). Nor
+        // for a device that said it left while the other was heard.
+        let member = name
+            .clone()
+            .or_else(|| super::auth::member_username(&s.history, peer_key))
+            .unwrap_or_default();
+        if let Some(gc) = live(&mut s, call_instance) {
+            let left = gc.takeover.left.contains(peer_key);
+            let moved = !left && sibling_just_came(gc, peer_key, &member);
+            if moved || left {
+                gc.legs_added.remove(peer_key);
+                gc.held_reoffers.remove(peer_key);
+                if moved {
+                    gc.takeover.moved.insert(peer_key.to_string());
+                    crate::diag!("[group] a member's device went as another of theirs came: moved");
+                }
+                return;
+            }
+        }
         let dropped = super::group_legs::leg_dropped(&mut s, call_instance, peer_key, name.clone());
         // Not ours to offer, and nothing of the owner's held: wait for the owner's room,
         // and ask for one if it does not come.
@@ -381,7 +501,7 @@ impl Owner {
             let Some(gc) = p.live(&mut s) else {
                 return Round::Done;
             };
-            if gc.departed.contains(&p.username) || heard(gc, &p.peer_key) {
+            if gc.departed.contains(&p.username) || back(gc, p, &self.recovery) {
                 return Round::Done;
             }
             if gc.reoffer_attempts.get(&p.username).copied().unwrap_or(0) >= MAX_LEG_REOFFERS {
@@ -444,7 +564,7 @@ impl Owner {
             // check and posted at once, but a post takes its time: nothing more, and no
             // room joined. What went out is inert at the member: a room it is in is refused
             // (a key is used once), a newer one is held behind a leg that is heard.
-            if heard(gc, &p.peer_key) {
+            if back(gc, p, &self.recovery) {
                 return Round::Done;
             }
             gc.my_tickets.insert(p.username.clone(), ticket.clone());
@@ -525,7 +645,7 @@ pub(crate) async fn run_member_paced(pair: Pair, recovery: Recovery, first: Vec<
             let Some(gc) = pair.live(&mut s) else {
                 break;
             };
-            if gc.departed.contains(&pair.username) || heard(gc, &pair.peer_key) {
+            if gc.departed.contains(&pair.username) || back(gc, &pair, &recovery) {
                 break;
             }
             if gc

@@ -212,8 +212,17 @@ function sayLeftOrDeclined(p) {
   const u = p.username || 'Someone';
   const wasIn = callUi.everPeers.has(u);
   if (p.kind === 'peer_left' && !(wasIn && p.reason === 'left')) return;
-  if (!wasIn) { toast(`${u} declined`); return; }
+  // Busy: in another call — perhaps this group's own, which we are about to be shown into.
+  if (!wasIn) { toast(p.busy ? `${u} is busy` : `${u} declined`); return; }
   if (callUi.leftSaid.has(u)) return;
   callUi.leftSaid.add(u);
   toast(`${u} left`);
+}
+
+// Another of our devices joined this call (the newer one has it): this one stepped out
+// quietly — nobody saw us leave — and the group's button offers to take it back.
+function groupMoved() {
+  if (!callUi.group || !callUi.mode) return;
+  toast('The call moved to your other device');
+  hideCall();
 }

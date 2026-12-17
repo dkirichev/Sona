@@ -668,6 +668,9 @@ pub(crate) struct GroupCallCtl {
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
     /// We came back to this call after it began without us (`call::group_rejoin`).
     pub(crate) rejoin: Option<crate::call::group_rejoin::Rejoin>,
+    /// One account on two devices in the call (`call::group_takeover`): when this install
+    /// told our other devices it has the call, and which member devices were ever heard.
+    pub(crate) takeover: crate::call::group_takeover::Takeover,
 }
 
 /// A group call being started by this device, its coordinator (see `call::group_start`).
@@ -854,12 +857,14 @@ impl Session {
 // READ-ONLY device-key fetch — never mints a key. Every unlock / re-seal / availability
 // path uses this: a locked or not-yet-ready keyring returns None (→ a recoverable failed
 // unlock) instead of regenerating the key and destroying the device-bound vault it protects.
+// Tests never touch the machine's own key store: a locked one would hold them on a prompt.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn device_key() -> Option<[u8; DEVICE_KEY_LEN]> {
-    client_core::devicekey::OsKeyring::default()
-        .get()
-        .ok()
-        .flatten()
+    if cfg!(test) {
+        return None;
+    }
+    let store = client_core::devicekey::OsKeyring::default();
+    store.get().ok().flatten()
 }
 
 #[cfg(target_os = "android")]
@@ -870,9 +875,11 @@ pub(crate) fn device_key() -> Option<[u8; DEVICE_KEY_LEN]> {
 // Mint-if-absent variant — ONLY for account creation / device linking, never on unlock.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn device_key_or_create() -> Option<[u8; DEVICE_KEY_LEN]> {
-    client_core::devicekey::OsKeyring::default()
-        .get_or_create()
-        .ok()
+    if cfg!(test) {
+        return None;
+    }
+    let store = client_core::devicekey::OsKeyring::default();
+    store.get_or_create().ok()
 }
 
 #[cfg(target_os = "android")]

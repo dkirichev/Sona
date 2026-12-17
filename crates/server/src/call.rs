@@ -300,7 +300,7 @@ fn release_room(
 /// the `joined` message to the newcomer. Returns the member id, or `None` when the
 /// join is refused (relay full / room full).
 pub fn join_room(state: &AppState, call_id: &str, member: Member, client: &str) -> Option<u64> {
-    let mut calls = state.calls.lock().unwrap();
+    let mut calls = state.lock_calls();
     let t = now();
     calls.gc(t);
     let is_new = !calls.rooms.contains_key(call_id);
@@ -386,7 +386,7 @@ pub fn join_room(state: &AppState, call_id: &str, member: Member, client: &str) 
 
 /// Find the *other* member of a room (the forward target).
 pub fn peer_of(state: &AppState, call_id: &str, my_id: u64) -> Option<Member> {
-    let calls = state.calls.lock().unwrap();
+    let calls = state.lock_calls();
     calls
         .rooms
         .get(call_id)
@@ -397,7 +397,7 @@ pub fn peer_of(state: &AppState, call_id: &str, my_id: u64) -> Option<Member> {
 /// or drops; there is no rejoin — a new call mints a new id + key).
 pub fn leave_room(state: &AppState, call_id: &str, my_id: u64) {
     let peer = {
-        let mut calls = state.calls.lock().unwrap();
+        let mut calls = state.lock_calls();
         let peer = calls
             .rooms
             .get(call_id)

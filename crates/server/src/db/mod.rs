@@ -98,9 +98,63 @@ pub struct Db {
     conn: Mutex<Connection>,
     cipher: XChaCha20Poly1305,
     index_key: [u8; 32],
+    /// `QUEUE_SYNC=normal`: message-queue writes commit without waiting for the disk
+    /// ([`Db::queue_write`]). Off (the default): every write waits, as through 0.1.70.
+    queue_normal: bool,
 }
 
 impl Db {
+    /// The connection, timed for the request log (`crate::reqlog`) when it is on.
+    fn conn(&self) -> crate::reqlog::Timed<'_, Connection> {
+        crate::reqlog::lock(&self.conn, crate::reqlog::Kind::Db)
+    }
+
+    /// A write to the message queue: as any other write by default; committed without
+    /// waiting for the disk when the operator chose `QUEUE_SYNC=normal`
+    /// ([`Db::with_queue_sync_normal`]).
+    ///
+    /// Every write is made under the relay's global state lock, so the time a commit takes
+    /// is time every other request waits. With SQLite's default (`synchronous=FULL`) each
+    /// commit waits for an fsync of the log; on a disk busy with something else one queued
+    /// message was measured taking 1.5 and 6.1 s, the whole relay standing still behind it —
+    /// and messages, call controls among them, are the relay's hottest writes. These
+    /// commit with `NORMAL` (SQLite's recommendation for WAL): written to the log, synced at
+    /// the next checkpoint or the next `FULL` commit. Never corrupt, durable across a crash
+    /// or restart of the relay; an OS crash or power cut can lose the queue writes since
+    /// the last sync (seconds of them) — messages their senders were told the relay had
+    /// (docs/DEPLOYMENT.md "Backups"). Every other write — the KT log above all, whose
+    /// served tree heads must never roll back, and the directory's one-time keys — keeps
+    /// `FULL`.
+    ///
+    /// Off by default: a message its sender was told the relay holds and that a power cut
+    /// then loses is lost silently (clients do not send it again), and a relay's disk is
+    /// usually idle. The request log (`REQ_LOG=1`, its `db=` times) says whether a relay
+    /// needs it.
+    fn queue_write<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let conn = self.conn();
+        if !self.queue_normal {
+            return f(&conn);
+        }
+        conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        let out = f(&conn);
+        // Back before anything else can use the connection: a failure here must not leave
+        // the KT log's writes unsynced.
+        let back = conn.execute_batch("PRAGMA synchronous=FULL;");
+        let out = out?;
+        back?;
+        Ok(out)
+    }
+
+    /// Commit message-queue writes without waiting for the disk (`QUEUE_SYNC=normal`; see
+    /// [`Db::queue_write`] for what it buys and what it costs).
+    pub fn with_queue_sync_normal(mut self, on: bool) -> Self {
+        self.queue_normal = on;
+        self
+    }
+
     /// Open (creating if absent) the database at `path`, using `storage_key` (32 bytes,
     /// held off-disk) to encrypt stored blobs and to key the blind index over every
     /// mailbox-hash column. An older, plaintext-hash database is migrated in place.
@@ -115,6 +169,7 @@ impl Db {
             conn: Mutex::new(conn),
             cipher: XChaCha20Poly1305::new(storage_key.into()),
             index_key,
+            queue_normal: false,
         };
         // Order matters: rewrite any legacy tables FIRST (they exist under the same names
         // with the old columns, so `CREATE TABLE IF NOT EXISTS` would silently leave them
@@ -138,7 +193,7 @@ impl Db {
     }
 
     fn create_schema(&self) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute_batch(&format!(
+        self.conn().execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS directory (
                  hash_idx TEXT PRIMARY KEY,
                  entry_blob BLOB NOT NULL
@@ -259,7 +314,7 @@ impl Db {
         // blind index: `kt_entries` publishes (username_hash, identity_key) pairs, so a
         // plaintext directory row could be matched to one on its keys and re-identified.
         let blob = self.seal_record(hash, &json);
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT INTO directory (hash_idx, entry_blob) VALUES (?1, ?2)
              ON CONFLICT(hash_idx) DO UPDATE SET entry_blob = excluded.entry_blob",
             params![self.blind(IDX_DIRECTORY, hash), blob],
@@ -269,7 +324,7 @@ impl Db {
 
     /// Remove a directory record (a device revoked from its account's roster).
     pub fn delete_directory(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM directory WHERE hash_idx = ?1",
             params![self.blind(IDX_DIRECTORY, hash)],
         )?;
@@ -277,7 +332,7 @@ impl Db {
     }
 
     pub fn load_directory(&self) -> rusqlite::Result<Vec<(String, DirectoryEntry)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT entry_blob FROM directory")?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
@@ -297,16 +352,18 @@ impl Db {
     pub fn insert_message(&self, env: &Envelope, expires_at: Option<u64>) -> rusqlite::Result<()> {
         let plain = serde_json::to_vec(env).expect("Envelope serializes");
         let blob = self.encrypt(&plain);
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO messages (msg_key, target_idx, blob, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                self.blind_row(env.to.as_str(), &env.msg_id),
-                self.blind(IDX_MESSAGE_TARGET, env.to.as_str()),
-                blob,
-                expires_at.map(|e| e as i64)
-            ],
-        )?;
+        self.queue_write(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO messages (msg_key, target_idx, blob, expires_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    self.blind_row(env.to.as_str(), &env.msg_id),
+                    self.blind(IDX_MESSAGE_TARGET, env.to.as_str()),
+                    blob,
+                    expires_at.map(|e| e as i64)
+                ],
+            )
+        })?;
         Ok(())
     }
 
@@ -321,16 +378,18 @@ impl Db {
     /// knows every id it sent — a way for any account to delete a message out of
     /// someone else's mailbox by acking that id on its own socket.
     pub fn delete_message(&self, target_hash: &str, msg_id: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM messages WHERE msg_key = ?1",
-            params![self.blind_row(target_hash, msg_id)],
-        )?;
+        self.queue_write(|conn| {
+            conn.execute(
+                "DELETE FROM messages WHERE msg_key = ?1",
+                params![self.blind_row(target_hash, msg_id)],
+            )
+        })?;
         Ok(())
     }
 
     /// Drop every queued message for one mailbox (account deletion).
     pub fn delete_messages_for(&self, target_hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM messages WHERE target_idx = ?1",
             params![self.blind(IDX_MESSAGE_TARGET, target_hash)],
         )?;
@@ -338,10 +397,12 @@ impl Db {
     }
 
     pub fn prune_expired(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now as i64],
-        )?;
+        self.queue_write(|conn| {
+            conn.execute(
+                "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now as i64],
+            )
+        })?;
         Ok(())
     }
 
@@ -349,17 +410,19 @@ impl Db {
     /// `ceiling`, so they too eventually prune. New inserts always carry a clamped expiry,
     /// so this only affects rows migrated from an older schema (M-3).
     pub fn clamp_null_expiry(&self, ceiling: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "UPDATE messages SET expires_at = ?1 WHERE expires_at IS NULL",
-            params![ceiling as i64],
-        )?;
+        self.queue_write(|conn| {
+            conn.execute(
+                "UPDATE messages SET expires_at = ?1 WHERE expires_at IS NULL",
+                params![ceiling as i64],
+            )
+        })?;
         Ok(())
     }
 
     /// Load all non-expired messages (decrypting each). Corrupt/undecryptable rows are
     /// skipped rather than aborting startup.
     pub fn load_messages(&self, now: u64) -> rusqlite::Result<Vec<Envelope>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt =
             conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1")?;
         let rows = stmt.query_map(params![now as i64], |r| r.get::<_, Vec<u8>>(0))?;
@@ -379,9 +442,7 @@ impl Db {
 
     pub fn append_kt_entry(&self, entry: &KtEntry) -> rusqlite::Result<()> {
         let json = serde_json::to_string(entry).expect("KtEntry serializes");
-        self.conn
-            .lock()
-            .unwrap()
+        self.conn()
             .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
         Ok(())
     }
@@ -392,9 +453,7 @@ impl Db {
     pub fn append_kt_roster(&self, roster: &KtRosterEntry) -> rusqlite::Result<()> {
         let json = serde_json::to_string(&serde_json::json!({ "roster": roster }))
             .expect("KtRosterEntry serializes");
-        self.conn
-            .lock()
-            .unwrap()
+        self.conn()
             .execute("INSERT INTO kt_entries (json) VALUES (?1)", params![json])?;
         Ok(())
     }
@@ -406,7 +465,7 @@ impl Db {
         struct RosterRow {
             roster: KtRosterEntry,
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -425,7 +484,7 @@ impl Db {
     //    secret on the client — the relay never holds either input) ────────────
 
     pub fn insert_sync(&self, id: &str, data: &[u8], expires_at: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT OR REPLACE INTO sync_blobs (sync_id, data, expires_at) VALUES (?1, ?2, ?3)",
             params![id, data, expires_at as i64],
         )?;
@@ -433,7 +492,7 @@ impl Db {
     }
 
     pub fn get_sync(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT data FROM sync_blobs WHERE sync_id = ?1 AND expires_at > ?2",
             params![id, now as i64],
@@ -447,7 +506,7 @@ impl Db {
     }
 
     pub fn prune_sync(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM sync_blobs WHERE expires_at <= ?1",
             params![now as i64],
         )?;
@@ -462,7 +521,7 @@ impl Db {
         data: &[u8],
         expires_at: Option<u64>,
     ) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT OR REPLACE INTO blobs (blob_id, data, expires_at) VALUES (?1, ?2, ?3)",
             params![id, data, expires_at.map(|e| e as i64)],
         )?;
@@ -471,7 +530,7 @@ impl Db {
 
     /// Fetch a blob if present and not expired.
     pub fn get_blob(&self, id: &str, now: u64) -> rusqlite::Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT data FROM blobs WHERE blob_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
             params![id, now as i64],
@@ -485,7 +544,7 @@ impl Db {
     }
 
     pub fn prune_blobs(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
             params![now as i64],
         )?;
@@ -498,7 +557,7 @@ impl Db {
 
     pub fn upsert_push(&self, hash: &str, endpoint: &str) -> rusqlite::Result<()> {
         let blob = self.seal_record(hash, endpoint);
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT INTO push (hash_idx, sub_blob) VALUES (?1, ?2)
              ON CONFLICT(hash_idx) DO UPDATE SET sub_blob = excluded.sub_blob",
             params![self.blind(IDX_PUSH, hash), blob],
@@ -507,7 +566,7 @@ impl Db {
     }
 
     pub fn delete_push(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM push WHERE hash_idx = ?1",
             params![self.blind(IDX_PUSH, hash)],
         )?;
@@ -519,7 +578,7 @@ impl Db {
     /// payload, and both tables are small (row counts bounded by the quota itself), so
     /// this is cheap enough per upload.
     pub fn storage_bytes(&self) -> rusqlite::Result<u64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         conn.query_row(
             "SELECT COALESCE((SELECT SUM(LENGTH(data)) FROM blobs), 0)
                   + COALESCE((SELECT SUM(LENGTH(data)) FROM sync_blobs), 0)",
@@ -536,7 +595,7 @@ impl Db {
 
     pub fn upsert_call_key(&self, hash: &str, binding_json: &str) -> rusqlite::Result<()> {
         let blob = self.seal_record(hash, binding_json);
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT INTO call_keys (hash_idx, binding_blob) VALUES (?1, ?2)
              ON CONFLICT(hash_idx) DO UPDATE SET binding_blob = excluded.binding_blob",
             params![self.blind(IDX_CALL_KEY, hash), blob],
@@ -545,7 +604,7 @@ impl Db {
     }
 
     pub fn delete_call_key(&self, hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "DELETE FROM call_keys WHERE hash_idx = ?1",
             params![self.blind(IDX_CALL_KEY, hash)],
         )?;
@@ -553,7 +612,7 @@ impl Db {
     }
 
     pub fn load_call_keys(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT binding_blob FROM call_keys")?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
@@ -569,7 +628,7 @@ impl Db {
 
     /// Mark an invite code (by digest) as consumed. Idempotent.
     pub fn consume_invite(&self, code_hash: &str) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
+        self.conn().execute(
             "INSERT OR IGNORE INTO used_invites (code_hash) VALUES (?1)",
             params![code_hash],
         )?;
@@ -578,13 +637,13 @@ impl Db {
 
     /// Has this invite code (by digest) already been consumed?
     pub fn invite_used(&self, code_hash: &str) -> rusqlite::Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT 1 FROM used_invites WHERE code_hash = ?1")?;
         stmt.exists(params![code_hash])
     }
 
     pub fn load_push(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT sub_blob FROM push")?;
         let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
@@ -597,7 +656,7 @@ impl Db {
     }
 
     pub fn load_kt_entries(&self) -> rusqlite::Result<Vec<KtEntry>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn();
         let mut stmt = conn.prepare("SELECT json FROM kt_entries ORDER BY idx ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();

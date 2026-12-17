@@ -70,6 +70,8 @@
 mod baseline;
 #[path = "group_share/capture.rs"]
 mod capture;
+#[path = "group_share/collapse.rs"]
+mod collapse;
 #[path = "group_share/controls.rs"]
 mod controls;
 #[path = "group_share/engine.rs"]

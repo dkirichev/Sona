@@ -74,7 +74,21 @@ running call without ringing anyone; if nobody is left in it, the old call is cl
 a new one rings the group. A member who leaves mid-call is announced as "X left" (only
 someone who never joined is "X declined"). A device that has heard nothing of the call —
 restarted more than about a minute before, or offline throughout — cannot tell a call is
-running, and starts a second one.
+running, and rings the group as for a new call; the members in the running call answer
+that ring by showing it in, and within moments the ring is called off and the device is in
+the running call ("joining the call…"). Members it rang in that moment stop ringing.
+
+**The same member on two devices.** Pressing "Join call" (or answering) on one of your
+devices while another of yours is in the call moves the call to the newer one: the other
+steps out quietly — "The call moved to your other device" — and its call button offers
+"Join call" to take it back the same way. The other members hear you from the new device;
+nobody sees you leave.
+
+**Locking the app leaves the call.** Locking Sona while in a call (a group call or a 1:1
+call, connected or reconnecting) hangs up as pressing the red button does: the others see
+you leave at once, and after the unlock no call is shown. With the network down at that
+moment the leave is sent when it is back; if it stays down for more than a minute nobody is
+told, and the others see you drop when their own wait for you runs out.
 
 ### Screen sharing in group calls
 
@@ -138,22 +152,43 @@ see "can't see shares (update)" on them.
   first half minute, while it finds its size). A member still on v0.1.69 can keep an
   early burst of extra voice delay for the rest of the call; updating cures it.
 * A sharer whose own upload suddenly falls far below what the share needs loses part of
-  their voice for the first few seconds, until the share has stepped down; if the upload
-  cannot carry the share at all, the share is refused ("Your connection can't carry your
-  share") and tried again later. On a network that blocks UDP (the call's legs run over
-  WebSocket) that spell is longer — most of the sharer's voice can be lost for up to
-  half a minute — because video already handed to TCP cannot be taken back.
-* A member who was rung and never answered can still be offered "Join call" after
-  everyone has left; pressing it finds nobody and starts a new call.
-* The same member on two devices in one call (joined on one while the other is still in
-  it) is heard twice; each device hangs up on its own.
+  their voice for the first few seconds, until the share has stepped down — on a home
+  router that holds half a second of traffic, three to five seconds, longer if the share
+  was running at a high quality; if the upload cannot carry the share at all, the share is
+  refused ("Your connection can't carry your share") and tried again later, and the try of
+  its smallest picture before that refusal costs the voice another moment. On a network
+  that blocks UDP (the call's legs run over WebSocket) this used to last much longer —
+  most of the voice lost for up to half a minute, behind video already handed to the
+  connection. Sona on Linux and Android now keeps that video out of the connection's
+  buffer: the spell is shorter and most of the voice gets through it (in our tests about
+  three quarters of it in the worst seconds, where a third did before), though it is
+  still rougher than on a network that lets UDP through; on Windows the longer spell may
+  remain (not yet changed or measured there).
+* A device that heard none of the leaves (offline while everyone left) can still be
+  offered "Join call" afterwards; pressing it finds nobody and starts a new call.
+* Moving a call between your own devices needs both on 0.1.71 or later. If the device
+  already in the call is older, you are heard twice until it leaves the call; if the device
+  joining is older, the same. A member on v0.1.70 who had come back to the call with "Join
+  call" may not connect to your new device at all (whether it does depends on your devices'
+  and their keys): you and they do not hear each other for the rest of that call.
+* Members still ringing for a call you moved to another device ring on until their ring
+  ends, even once everybody else has left it (they would stop at once otherwise).
+* A ring of a device that knew nothing of a running call is called off as soon as a member
+  in that call answers it, but the devices it reached meanwhile (members not in the call,
+  members' other devices) show a missed call. Someone who answers it in that second sees
+  the call end and is offered "Join call"; if they were already in it, the two calls go on
+  side by side. Members in the running call who are on v0.1.70 or older answer such a ring
+  busy, as before; a ringer on v0.1.70 keeps ringing, and is offered "Join call" once its
+  ring is over.
 * The member who started a call can leave it like anyone else: the others go on, and the
   call ends when its last member leaves. Only while nobody else is in it does the
   starter's hang-up end it for everyone (it stops the ring). Members still ringing when
-  the starter leaves can answer while the ring lasts, but only if the starter's device is
-  still running and unlocked (it decides who answered); otherwise their answer waits on
-  "connecting" until the ring's signal runs out, and "Join call" gets them in. A member on
-  v0.1.69 who starts a call still ends it for everyone when they hang up.
+  the starter leaves can answer while the ring lasts. The starter's device decides who
+  answered; when it is off, locked or out of network, the answer gets in by itself after a
+  few seconds, the way "Join call" does. When the last member leaves, the rings still
+  going stop within a few seconds and count as missed — on devices from v0.1.71; one on
+  v0.1.70 or older rings to the end, and if answered waits alone until it gives up. A
+  member on v0.1.69 who starts a call still ends it for everyone when they hang up.
 * A member removed by epoch keeps the history they already decrypted — deletion of the
   past is impossible in any E2E system; the epoch chain controls the *future*.
 * The relay still sees per-envelope timing and recipient hashes, the same irreducible

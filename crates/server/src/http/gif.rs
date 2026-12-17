@@ -172,7 +172,7 @@ pub(crate) async fn gif_trending(State(state): State<AppState>, headers: HeaderM
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&format!("gif:{key}"), now()) {
             return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         }
@@ -211,7 +211,7 @@ pub(crate) async fn gif_search(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&format!("gif:{key}"), now()) {
             return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         }
@@ -281,7 +281,7 @@ pub(crate) async fn gif_proxy(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&format!("gif:{key}"), now()) {
             return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         }

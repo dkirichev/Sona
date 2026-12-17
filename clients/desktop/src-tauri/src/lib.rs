@@ -55,8 +55,8 @@ mod delivery_service;
 mod diag;
 pub(crate) mod engine;
 mod hw_attest;
-// Hardware H.264 encoding, desktop only: Android already encodes on the device's media
-// block, through MediaCodec inside the Kotlin bridge.
+// Hardware H.264 encoding, desktop only. Android has none: its camera and screen frames
+// go to the engine's software encoder.
 #[cfg(not(target_os = "android"))]
 mod hwenc;
 #[cfg(target_os = "android")]
@@ -64,6 +64,7 @@ mod jni_entry;
 mod media_shell;
 mod notif;
 pub(crate) mod notifier;
+mod opened;
 mod outbox;
 mod privfile;
 mod push;

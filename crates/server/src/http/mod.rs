@@ -119,6 +119,9 @@ pub fn app(state: AppState) -> Router {
             state.clone(),
             crate::access::gate,
         ))
+        // Request timing (`REQ_LOG=1`, off by default): outside the gate so its time
+        // counts too; a single flag read per request when off.
+        .layer(axum::middleware::from_fn(crate::reqlog::layer))
         .with_state(state)
 }
 
@@ -161,7 +164,7 @@ fn metered(headers: &HeaderMap, state: &AppState, bucket: &str) -> Option<Respon
     let Some(key) = client_key(headers, state) else {
         return Some((StatusCode::FORBIDDEN, "no trusted client address").into_response());
     };
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("{bucket}:{key}"), now()) {
         return Some((StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response());
     }

@@ -27,6 +27,16 @@ digits, so nothing else about the response changes).
 
 `--queue-ms` bounds the queue (both directions) to that much time at the current rate: an
 ordinary router. Datagrams past it are tail-dropped; TCP is not read until there is room.
+
+`--tcp-window` (bytes, default 4096) is the receive buffer the instance's TCP connections are
+accepted with, and this end reads them no further ahead than that (key "tcp_window" in
+`--conf` sets it for connections accepted after the change; only `--tcp-window 0` gives the
+old model). What a connection has sent and the shaper not yet taken into its queue is then a
+few packets, as on a real path, where everything past a router's queue is dropped and the
+sender keeps it. With the kernel's default buffer (which grows itself while it is read
+quickly) and asyncio's, every connection carried a hidden buffer of its own beside the
+queue — a connection pushed for 2 s past a 1 Mb/s uplink left 3.5 MB in the shaper, ~8 kB
+with the default — in front of that leg's voice, where a real network holds none.
 `--loss-up` / `--loss-down` drop that share of datagrams (QUIC only; 0..1).
 
 `--conf` names a JSON file re-read four times a second: {"up": bps, "down": bps,
@@ -60,6 +70,7 @@ import asyncio
 import json
 import os
 import random
+import socket
 import time
 
 IDLE_FLOW_S = 120.0
@@ -72,6 +83,7 @@ class Link:
         self.queue_ms = args.queue_ms
         self.loss = {"up": args.loss_up, "down": args.loss_down}
         self.conf = args.conf
+        self.tcp_window = args.tcp_window
         self.drop = False
         self.flows = {}  # name -> [up bytes, down bytes] this second
         self.up = self.down = None
@@ -91,10 +103,12 @@ class Link:
         self.queue_ms = conf.get("queue_ms", self.queue_ms)
         self.loss["up"] = conf.get("loss_up", self.loss["up"])
         self.loss["down"] = conf.get("loss_down", self.loss["down"])
+        self.tcp_window = conf.get("tcp_window", self.tcp_window)
         print(f"[{time.time():.3f}] link ({why}): {self.rate} delay {self.delay * 1000:.0f} ms"
               f"{' drop' if self.drop else ''}"
               f"{f' queue {self.queue_ms} ms' if self.queue_ms else ''}"
-              f"{f' loss {self.loss}' if any(self.loss.values()) else ''}", flush=True)
+              f"{f' loss {self.loss}' if any(self.loss.values()) else ''}"
+              f" tcp window {self.tcp_window or 'default'}", flush=True)
 
     async def watch(self):
         seen = None
@@ -318,6 +332,11 @@ def tcp_handler(link, relay, rewrite, split, real_ip=None):
                 pass
             client_writer.close()
             return
+        # (Set again here, not only on the listening socket: a change in `--conf` applies
+        # from the next connection.)
+        sock = client_writer.get_extra_info("socket")
+        if sock is not None and link.tcp_window:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, link.tcp_window)
         try:
             relay_reader, relay_writer = await asyncio.open_connection(*relay)
         except OSError:
@@ -435,6 +454,8 @@ async def main():
     p.add_argument("--down", type=int, default=0, help="downlink bits per second (0 = unshaped)")
     p.add_argument("--delay", type=float, default=0, help="one-way latency, ms")
     p.add_argument("--queue-ms", type=int, default=0, help="queue limit, ms at the rate (0 = unbounded)")
+    p.add_argument("--tcp-window", type=int, default=4096,
+                   help="receive buffer of accepted TCP connections, bytes (0 = the kernel's)")
     p.add_argument("--loss-up", type=float, default=0.0, help="share of datagrams lost going up")
     p.add_argument("--loss-down", type=float, default=0.0, help="share of datagrams lost coming down")
     p.add_argument("--down-split", choices=("member", "flow"), default="member",
@@ -454,8 +475,17 @@ async def main():
         assert len(was) == len(now), "the two QUIC ports must have the same number of digits"
         rewrite = (b'"port":' + was, b'"port":' + now)
     loop = asyncio.get_event_loop()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if args.tcp_window:
+        # Before listen: the window an accepted connection starts with comes from here.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, args.tcp_window)
+    listener.bind(("127.0.0.1", args.tcp))
+    # `limit`: the readers of the instance's connections hold at most twice this before they
+    # stop reading (asyncio's default, 64 kB, holds 128 kB).
+    limit = max(1200, args.tcp_window) // 2 if args.tcp_window else 2 ** 16
     await asyncio.start_server(tcp_handler(link, (host, int(port)), rewrite, args.down_split, args.real_ip),
-                               "127.0.0.1", args.tcp)
+                               sock=listener, limit=limit)
     front = None
     if args.udp:
         front = Front(link, (host, args.relay_quic), args.down_split)

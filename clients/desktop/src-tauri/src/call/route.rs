@@ -308,6 +308,18 @@ impl CallSlot {
         })
     }
 
+    /// [`reserve`](Self::reserve), with the session already locked by the caller (`s` is
+    /// `inner`'s): `None` when the account is busy.
+    pub(crate) fn reserve_locked(inner: &Arc<Mutex<Session>>, s: &mut Session) -> Option<Self> {
+        if !call_slot_free(s) {
+            return None;
+        }
+        s.call_setup = true;
+        Some(CallSlot {
+            inner: inner.clone(),
+        })
+    }
+
     /// Release the reservation. Every exit path of a start must reach this — an
     /// async `Drop` cannot take the lock, so it is explicit.
     pub(crate) async fn release(self) {

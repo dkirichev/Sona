@@ -64,6 +64,9 @@ mod echo_live_test;
 // name on Windows, and a file called that cannot even be checked out there.)
 mod aux_share;
 mod jitter;
+// A device that stops calling back without an error, noticed and reopened.
+#[cfg(not(target_os = "android"))]
+mod liveness;
 pub mod probe;
 mod resample;
 // How loud the share sound plays: the 1:1 level, or a group sharer's own.
@@ -191,7 +194,10 @@ impl<T> FrameRing<T> {
     pub(crate) fn push(&self, frame: T) {
         if let Ok(mut q) = self.q.lock() {
             self.pushed.bump();
-            let counts = self.consuming.load(Ordering::Relaxed);
+            // A muted microphone's ring is not read (`probe::mic_muted`): what it evicts
+            // was never going to be sent.
+            let counts = self.consuming.load(Ordering::Relaxed)
+                && !(std::ptr::eq(self.dropped, &probe::CAP_DROP) && probe::mic_muted());
             while q.len() >= self.cap {
                 q.pop_front();
                 if counts {
@@ -439,22 +445,31 @@ fn audio_thread(
             return;
         }
     };
+    // A direction that stops calling back without an error is reopened (see `liveness`).
+    let mut alive = liveness::Liveness::new(std::time::Instant::now(), liveness::counts());
     while !stop.load(Ordering::Relaxed) {
         let now = DEVICE_EPOCH.load(Ordering::SeqCst);
         if now != epoch {
             epoch = now;
-            // Release the old devices FIRST: many backends refuse to open a device
-            // that is still held, and "pin the device I am already on" must not fail.
-            drop(streams.take());
-            // A rebuilt stream starts with an empty device buffer and no cushion.
-            starving.store(true, Ordering::Relaxed);
-            match open_streams(&cap, &play, &aux, &starving, &stop) {
-                Ok(s) => streams = Some(s),
-                // Nothing to fall back to that hasn't already been tried (the last
-                // attempt inside open_streams ignores the pin) — stay silent and retry
-                // on the next change rather than kill a live call.
-                Err(e) => crate::diag!("[call] audio device switch failed: {e}"),
+            // Nothing to fall back to that hasn't already been tried (the last attempt
+            // inside open_streams ignores the pin) — stay silent rather than kill a live
+            // call; the next change, or the watch below, tries again.
+            if let Err(e) = liveness::reopen(&mut streams, &cap, &play, &aux, &starving, &stop) {
+                crate::diag!("[call] audio device switch failed: {e}");
             }
+            alive.restart(std::time::Instant::now(), liveness::counts());
+        }
+        // Only where the fault it answers was seen (the ALSA plugin of Linux desktops).
+        let stall = cfg!(target_os = "linux")
+            .then(|| alive.check(std::time::Instant::now(), liveness::counts()))
+            .flatten();
+        if let Some(stall) = stall {
+            crate::diag!("[call] {stall}");
+            alive.reopening(std::time::Instant::now());
+            if let Err(e) = liveness::reopen(&mut streams, &cap, &play, &aux, &starving, &stop) {
+                crate::diag!("[call] reopening the sound devices failed: {e}");
+            }
+            alive.restart(std::time::Instant::now(), liveness::counts());
         }
         if last_health.elapsed() >= std::time::Duration::from_secs(5) {
             last_health = std::time::Instant::now();

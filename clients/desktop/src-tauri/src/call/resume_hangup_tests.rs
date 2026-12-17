@@ -334,3 +334,101 @@ async fn an_end_not_yet_out_is_told_afresh_until_it_is() {
         ends.len()
     );
 }
+
+/// The vault locks while the call says "reconnecting…": nothing could be sealed after the
+/// lock, so the end is sealed before it — and posted without the vault, whose outbox the
+/// lock drops. The peer's resume ends there instead of waiting out its window.
+#[tokio::test]
+async fn locking_while_reconnecting_ends_the_call_at_the_peer() {
+    let pair = real_pair();
+    let (theo, maya) = (&pair.owner, &pair.peer);
+    let call = Dropped::new();
+    call.hold(theo, maya, pair.peer_name, false).await;
+    call.hold(maya, theo, pair.owner_name, true).await;
+
+    crate::do_lock(&theo.inner).await;
+    assert!(theo.inner.lock().await.account.is_none(), "locked");
+    let terminal = terminal_arrives(theo, maya, Duration::from_secs(5))
+        .await
+        .expect("the lock told maya nothing");
+    handle_call_signal(&maya.inner, &maya.client, terminal).await;
+    let s = maya.inner.lock().await;
+    assert!(s.reconnect.is_none() && s.resuming.is_none() && s.call.is_none());
+}
+
+/// The same with theo's network gone when he locks — often why the call dropped: the end
+/// sealed before the lock gets out once the network is back, inside its lifetime.
+#[tokio::test]
+async fn locking_while_reconnecting_offline_tells_the_peer_once_back() {
+    let pair = real_pair();
+    let (theo, maya) = (&pair.owner, &pair.peer);
+    let call = Dropped::new();
+    call.hold(theo, maya, pair.peer_name, false).await;
+    theo.asked.set_net(Net::BlackHole);
+    crate::do_lock(&theo.inner).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    theo.asked.set_net(Net::Up);
+    let back = tokio::time::Instant::now();
+    terminal_arrives(theo, maya, Duration::from_secs(10))
+        .await
+        .expect("the end sealed before the lock never got out");
+    assert!(
+        back.elapsed() < Duration::from_secs(5),
+        "out {:?} after the network came back",
+        back.elapsed()
+    );
+}
+
+/// A lock posts what it hands over exactly once — also with a drain already pursuing it —
+/// and leaves none of it in the vault: the next unlock's drain posts nothing again. (A
+/// second copy reaching a receiver that already opened the first reads there as "a
+/// message that could not be decrypted".)
+#[tokio::test]
+async fn a_lock_posts_each_end_once_and_the_unlock_posts_nothing_again() {
+    let pair = real_pair();
+    let (theo, maya) = (&pair.owner, &pair.peer);
+    let call = Dropped::new();
+    call.hold(theo, maya, pair.peer_name, false).await;
+    let data_key = theo.inner.lock().await.account.as_ref().unwrap().data_key();
+    // Something already queued and being pursued when the lock comes.
+    {
+        let mut s = theo.inner.lock().await;
+        let rc = s.reconnect.as_ref().unwrap();
+        let ended = EndedCall::of_reconnect(rc);
+        tell_peer(
+            &theo.client,
+            &mut s,
+            &ended,
+            client_core::callstate::CallTerminalReason::DeclinedHere,
+        );
+    }
+    send_queued(theo);
+    crate::do_lock(&theo.inner).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    // "Unlock": the vault's history back, and its drain.
+    let history_path = theo.inner.lock().await.history_path();
+    let reopened = History::open(&data_key, &std::fs::read(history_path).unwrap());
+    assert!(
+        reopened.call_outbox_due(now_secs() + 3600).is_empty(),
+        "the vault still holds controls the lock handed over"
+    );
+    theo.inner.lock().await.history = reopened;
+    send_queued(theo);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let posted: Vec<serde_json::Value> = theo.asked.posted.lock().unwrap().clone();
+    let mut per_id = std::collections::HashMap::<String, usize>::new();
+    for value in &posted {
+        let id = value["msg_id"].as_str().unwrap_or_default().to_string();
+        *per_id.entry(id).or_default() += 1;
+    }
+    assert!(!per_id.is_empty(), "nothing was posted");
+    for (id, n) in &per_id {
+        assert_eq!(*n, 1, "{id} posted {n} times");
+    }
+    // And maya hears the end.
+    assert!(terminal_arrives(theo, maya, Duration::from_secs(1))
+        .await
+        .is_some());
+}

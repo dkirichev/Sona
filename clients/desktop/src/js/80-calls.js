@@ -584,6 +584,8 @@ function onGroupCallEvent(ev) {
     case 'missed': if (callUi.mode === 'incoming') { toast('Missed group call'); hideCall(); } break;
     case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
     case 'ended': if (callUi.group) { toast(p.error ? String(p.error) : 'Call ended', p.error ? 'err' : undefined); hideCall(); } break;
+    // Another of our devices joined the call: it has it now (90-groupcall.js).
+    case 'moved': groupMoved(); break;
   }
 }
 

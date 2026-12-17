@@ -361,6 +361,7 @@ pub(super) async fn handle_group_answer_signal(
                     &call_instance,
                     &sender_identity_key,
                     &sender_username,
+                    reason == client_core::callstate::CallTerminalReason::Busy,
                 );
                 // A ring we started and left: a winner not coming frees its account's answer.
                 super::group_leave::withdrawn(
@@ -429,23 +430,47 @@ pub(super) async fn handle_group_answer_signal(
                 {
                     call.answer_arbiters.remove(&sender_account);
                 }
-                if !sender_username.is_empty() {
+                // Another device of theirs is heard in the call (on an older version, which
+                // does not hand a call over): this device's leave is not the member's.
+                let still_in = super::group_recover::sibling_heard(
+                    call,
+                    &sender_identity_key,
+                    &sender_username,
+                );
+                if !sender_username.is_empty() && !still_in {
                     call.departed.insert(sender_username.clone());
+                }
+                // That device's own leave: it is neither brought back nor kept out — a word of
+                // it later is a deliberate return (`group_takeover`).
+                if still_in {
+                    call.takeover.left.insert(sender_identity_key.clone());
+                    call.takeover.moved.remove(&sender_identity_key);
+                    if let Some(recovery) = call.recovering.get(&sender_identity_key) {
+                        recovery.supersede();
+                    }
                 }
                 // A member who left gives its stream ids back (a dropped leg keeps them), and
                 // the page hears their streams ended — and that a drop was a leave.
-                super::group_pump::member_left(call, &sender_identity_key, &sender_username);
-                if !call
-                    .connected
-                    .lock()
-                    .unwrap()
-                    .contains_key(&sender_identity_key)
+                super::group_pump::member_left(
+                    call,
+                    &sender_identity_key,
+                    &sender_username,
+                    still_in,
+                );
+                if !still_in
+                    && !call
+                        .connected
+                        .lock()
+                        .unwrap()
+                        .contains_key(&sender_identity_key)
                 {
                     eng().emit(
                         "group_call",
                         serde_json::json!({
                             "kind": "peer_declined",
                             "username": sender_username,
+                            // In another call (perhaps the group's own: `group_redirect`).
+                            "busy": reason == client_core::callstate::CallTerminalReason::Busy,
                         }),
                     );
                 }
@@ -481,13 +506,23 @@ pub(super) async fn handle_group_answer_signal(
                     && pending.ring_id == ring_id
                     && pending.group_id == group_id
             }) {
-                pending.offers.remove(&sender_identity_key);
+                // The last one we knew in the call left: nobody to join (`group_nobody`).
+                if pending.offers.remove(&sender_identity_key).is_some()
+                    && pending.offers.is_empty()
+                {
+                    super::group_nobody::arm(inner, client, &call_instance, &ring_id);
+                }
             } else if let Some(pending) = s.group_claiming.as_mut().filter(|pending| {
                 pending.offer.call_instance == call_instance
                     && pending.offer.ring_id == ring_id
                     && pending.offer.group_id == group_id
             }) {
-                pending.offer.offers.remove(&sender_identity_key);
+                if pending.offer.offers.remove(&sender_identity_key).is_some()
+                    && pending.offer.offers.is_empty()
+                    && pending.won.is_none()
+                {
+                    super::group_nobody::arm(inner, client, &call_instance, &ring_id);
+                }
             }
         }
         _ => {}

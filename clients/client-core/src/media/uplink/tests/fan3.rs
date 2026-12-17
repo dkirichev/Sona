@@ -134,6 +134,11 @@ impl More {
                 pct: 15,
                 len: 40_000,
             },
+            // ... and to 7 % for a minute: refused, then back before the refusal's retry.
+            "drop7back" => More::Dip {
+                pct: 7,
+                len: 60_000,
+            },
             "outage2" => More::Dip { pct: 0, len: 2_000 },
             "outage6" => More::Dip { pct: 0, len: 6_000 },
             "loss2" => More::UpLoss(0.02),
@@ -457,10 +462,11 @@ fn survey() {
         .map_or(SEEDS[0], |i| SEEDS[i % SEEDS.len()]);
     for name in cases.split(',') {
         let case = More::by_name(name);
-        let secs = if matches!(case, More::Episodes { .. }) {
-            480
-        } else {
-            150
+        let secs = match case {
+            More::Episodes { .. } => 480,
+            // (Long enough for the refusal's retry after the uplink is back.)
+            More::Dip { len: 60_000, .. } => 240,
+            _ => 150,
         };
         eprintln!("── {} ──", case.name());
         for w in [2usize, 4, 7] {

@@ -422,6 +422,7 @@ pub(crate) fn spawn_delivery_loop(
                     };
                     match client_core::decode_frame(&text, account) {
                         client_core::Decoded::Event { event, ack_msg_id } => {
+                            crate::opened::note(&ack_msg_id);
                             // Blocked peer: drop silently (no record, no receipt) but ack
                             // so the relay doesn't keep redelivering it.
                             if s.history.peer_blocked(event.sender_identity_key()) {
@@ -718,7 +719,9 @@ pub(crate) fn spawn_delivery_loop(
                             // a message frame, not a malformed/irrelevant one; a non-prekey
                             // message carries no cleartext sender, so we can flag THAT it
                             // happened but never who from.
-                            if ack_msg_id.is_some() {
+                            if ack_msg_id.as_deref().is_some_and(crate::opened::seen) {
+                                crate::diag!("[delivery] a repeat of a message already opened: dropped");
+                            } else if ack_msg_id.is_some() {
                                 undecryptable = true;
                                 crate::diag!(
                                     "client: inbound message could not be decrypted — dropping it. \

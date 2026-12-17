@@ -247,6 +247,43 @@ fn thumbnails_are_spread_over_their_second_and_thin_out_while_every_voice_is_lat
     assert!(thinned <= 8, "{thinned} thumbnails while the uplink queued");
 }
 
+/// A viewer moved off the full stream and tried on it again opens on a share whose counted
+/// viewer's `Path` climbs meanwhile (a cold one, alone after a refusal): the share's rung does
+/// not rise until the retried viewer is counted, and then follows the `Path`s again
+/// ([`Rules::hold_for_retry`]).
+#[test]
+fn a_viewer_tried_again_is_not_left_behind_by_a_climbing_share() {
+    let t0 = Instant::now();
+    let mut fan = fan(2, Layer::Full, t0);
+    let rules = fan.rules();
+    fan.viewers.iter_mut().find(|v| v.id == 0).unwrap().opening = None;
+    fan.viewers
+        .iter_mut()
+        .find(|v| v.id == 1)
+        .unwrap()
+        .demote(&rules, t0);
+    tick(&mut fan, at(t0, 1_000));
+    let bottom = fan.rung_index();
+    let due = fan.viewer(1).unwrap().retry_at().unwrap();
+    tick(&mut fan, due);
+    assert!(fan.viewer(1).unwrap().opening(), "tried again");
+    // The counted viewer's link is shown to carry far more while the other opens.
+    let now = due + Duration::from_millis(500);
+    fan.path_mut(0).unwrap().seed(6_000_000.0, now);
+    assert!(fan.path_mut(0).unwrap().rung_index(SCREEN) < bottom);
+    tick(&mut fan, now);
+    assert_eq!(
+        fan.rung_index(),
+        bottom,
+        "not while the retried viewer opens"
+    );
+    // Counted: the share follows the `Path`s again.
+    fan.viewers.iter_mut().find(|v| v.id == 1).unwrap().opening = None;
+    fan.path_mut(1).unwrap().seed(6_000_000.0, now);
+    tick(&mut fan, now + Duration::from_millis(10));
+    assert!(fan.rung_index() < bottom, "r{}", fan.rung_index());
+}
+
 #[test]
 fn a_viewer_that_asks_for_the_full_stream_after_thumbnails_opens_cold() {
     let t0 = Instant::now();

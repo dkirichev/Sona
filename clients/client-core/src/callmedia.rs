@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::{Client, ClientError, Result};
@@ -128,8 +128,61 @@ enum MediaTransport {
         sink: WsSink,
         source: futures_util::stream::SplitStream<crate::WsStream>,
         alive: WsAlive,
+        sock: WsSock,
     },
     Quic(crate::quicmedia::QuicMedia),
+}
+
+/// The TCP socket under a WebSocket leg — a second handle on it, taken at the join (the
+/// stream is split and its halves handed out after that) — for what
+/// [`CellSender::bound_unsent`] sets on it, and the last value set. `None` for a stream
+/// that is not a plain or TLS TCP socket.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone)]
+struct WsSock(Option<Arc<(socket2::Socket, std::sync::atomic::AtomicU32)>>);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl WsSock {
+    fn of(ws: &crate::WsStream) -> WsSock {
+        use tokio_tungstenite::MaybeTlsStream;
+        let tcp = match ws.get_ref() {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            _ => return WsSock(None),
+        };
+        WsSock(
+            socket2::SockRef::from(tcp)
+                .try_clone()
+                .ok()
+                .map(|s| Arc::new((s, std::sync::atomic::AtomicU32::new(0)))),
+        )
+    }
+
+    /// `TCP_NOTSENT_LOWAT`: the kernel takes no more from us while this much of what we
+    /// wrote is still unsent (`u32::MAX`, its default: no such bound). Set only on change.
+    fn bound_unsent(&self, bytes: u32) {
+        use std::sync::atomic::Ordering;
+        let Some(sock) = &self.0 else { return };
+        if sock.1.swap(bytes, Ordering::Relaxed) != bytes
+            && sock.0.set_tcp_notsent_lowat(bytes).is_err()
+        {
+            sock.1.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Elsewhere there is no `TCP_NOTSENT_LOWAT`, and nothing is set.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[derive(Clone)]
+struct WsSock;
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl WsSock {
+    fn of(_ws: &crate::WsStream) -> WsSock {
+        WsSock
+    }
+
+    fn bound_unsent(&self, _bytes: u32) {}
 }
 
 /// Send-only handle for the **reliable** media path (video cells, control cells), cheap
@@ -150,7 +203,7 @@ pub struct CellSender {
 
 #[derive(Clone)]
 enum CellTransport {
-    Ws(WsSink),
+    Ws(WsSink, WsSock),
     Quic(crate::quicmedia::QuicCells),
 }
 
@@ -236,7 +289,7 @@ impl CellSender {
             // that comes due mid-frame gets the sink between two cells instead of waiting
             // for the whole group. Cells are individually addressed and reassembled by
             // the receiver, so interleaving costs nothing.
-            CellTransport::Ws(sink) => {
+            CellTransport::Ws(sink, _) => {
                 for cell in cells {
                     sink.lock()
                         .await
@@ -247,6 +300,26 @@ impl CellSender {
                 Ok(())
             }
             CellTransport::Quic(q) => q.send_cells(cells).await,
+        }
+    }
+
+    /// Let a WebSocket leg's kernel hold about `unsent` bytes of what we hand it and it has
+    /// not yet put on the wire, and no more: past that, a send waits until it has. `None`:
+    /// as much as the kernel takes (its own buffers, as ever).
+    ///
+    /// Voice and video of one pair leave through one TCP stream, and a sender's kernel
+    /// takes megabytes. Whatever video it holds unsent when the link falls is in front of
+    /// the voice until it has left — seconds, at the rate the link was left with. Bounded,
+    /// the rest waits in the pacer, where a hold keeps it and an abandon
+    /// (`uplink::Path::should_abandon`) throws it away.
+    ///
+    /// `TCP_NOTSENT_LOWAT`, on Linux and Android; elsewhere nothing is set. On QUIC nothing
+    /// either: voice is datagrams that quinn puts in each packet ahead of stream data, and
+    /// what quinn holds of the video measured no more than its congestion window lets it
+    /// send — the voice's wait there is the path's queue, not the transport's.
+    pub(crate) fn bound_unsent(&self, unsent: Option<u32>) {
+        if let CellTransport::Ws(_, sock) = &self.inner {
+            sock.bound_unsent(unsent.unwrap_or(u32::MAX));
         }
     }
 }
@@ -302,7 +375,7 @@ impl CellSender {
     pub fn group(&self, split: bool) -> GroupWriter {
         GroupWriter {
             inner: match &self.inner {
-                CellTransport::Ws(sink) => GroupInner::Ws(sink.clone()),
+                CellTransport::Ws(sink, _) => GroupInner::Ws(sink.clone()),
                 CellTransport::Quic(q) if split => GroupInner::QuicSplit(q.clone()),
                 CellTransport::Quic(q) => GroupInner::QuicWhole(q.group()),
             },
@@ -367,12 +440,14 @@ impl Client {
             .ws_connect(self.ws_request(&self.call_ws_url(call_id))?)
             .await
             .map_err(|e| ClientError::Ws(e.to_string()))?;
+        let sock = WsSock::of(&ws);
         let (sink, source) = ws.split();
         let mut media = CallMedia {
             inner: MediaTransport::Ws {
                 sink: Arc::new(tokio::sync::Mutex::new(sink)),
                 source,
                 alive: WsAlive::new(),
+                sock,
             },
             pending: None,
             join_giveup: crate::media::PEER_JOIN_GIVEUP,
@@ -554,7 +629,9 @@ impl CallMedia {
     pub fn cell_sender(&self) -> CellSender {
         CellSender {
             inner: match &self.inner {
-                MediaTransport::Ws { sink, .. } => CellTransport::Ws(sink.clone()),
+                MediaTransport::Ws { sink, sock, .. } => {
+                    CellTransport::Ws(sink.clone(), sock.clone())
+                }
                 MediaTransport::Quic(q) => CellTransport::Quic(q.cells()),
             },
         }
@@ -573,6 +650,7 @@ impl CallMedia {
                 sink,
                 source,
                 alive,
+                ..
             } => {
                 if !alive.read_yet {
                     *alive = WsAlive {
@@ -592,9 +670,11 @@ impl CallMedia {
                         _ = tokio::time::sleep_until(ping_at) => {
                             alive.pinged = tokio::time::Instant::now();
                             // Never waits for the sink: if something else is writing, the
-                            // ping goes at the next look.
+                            // ping goes at the next look; and if the socket will not take it
+                            // now (a group pair's bound on what it may hold unsent), it is
+                            // left queued in the sink and leaves with the next write.
                             if let Ok(mut sink) = sink.try_lock() {
-                                let _ = sink.send(WsMessage::Ping(Vec::new())).await;
+                                let _ = sink.send(WsMessage::Ping(Vec::new())).now_or_never();
                             }
                             continue;
                         }
@@ -626,9 +706,15 @@ impl CallMedia {
                                 _ => continue,
                             }
                         }
-                        WsMessage::Ping(p) => {
-                            let _ = sink.lock().await.send(WsMessage::Pong(p)).await;
-                        }
+                        // tungstenite answers a ping itself: it queues the pong as it reads
+                        // the ping and writes it at the next read or write, never waiting
+                        // for the socket. Sent from here, the reader would wait for the sink
+                        // — behind a video cell a group pair's bound keeps from the kernel
+                        // until the link has taken what is ahead of it, seconds on a
+                        // collapsed uplink — and hear nothing from the peer meanwhile. (The
+                        // relay pings every 30 s and needs no answer: it reads pongs and drops
+                        // them.)
+                        WsMessage::Ping(_) => continue,
                         WsMessage::Close(_) => return Ok(CallWireEvent::Closed),
                         _ => continue,
                     }
@@ -659,65 +745,5 @@ impl CallMedia {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The Tor invariant (`internal/CALL_PLAN.md` §10.3): with a SOCKS proxy set, the QUIC media
-    /// path is never even attempted. QUIC is UDP, which SOCKS5-over-TCP does not carry,
-    /// so a direct connect would bypass the proxy and leak the IP it exists to hide.
-    /// Asserted against a base URL that resolves to nothing — the only way this can
-    /// return `None` immediately is by refusing before the discovery request.
-    #[tokio::test]
-    async fn a_socks_proxy_disables_the_quic_media_path() {
-        let client = Client::new(
-            "http://invalid.invalid:1",
-            "ws://invalid.invalid:1",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        )
-        .with_proxy(Some("socks5://127.0.0.1:9050".into()));
-        assert!(client.proxy_active());
-        let started = std::time::Instant::now();
-        assert!(client.try_join_call_quic("callid").await.is_none());
-        assert!(
-            started.elapsed() < crate::quicmedia::CONNECT_TIMEOUT,
-            "the proxy check must short-circuit before the discovery timeout"
-        );
-    }
-
-    /// The escape hatch has to actually be reachable, and it has to be exact: a typo'd
-    /// or unset variable must leave the QUIC path alone rather than silently disabling
-    /// the low-latency transport for everyone.
-    #[test]
-    fn only_an_explicit_ws_pin_disables_the_quic_media_path() {
-        // Not a global mutation the rest of the suite can see — each case is set and
-        // cleared around its own assertion.
-        for (value, want) in [
-            (Some("ws"), true),
-            (Some("WS"), true),
-            (Some("quic"), false),
-            (Some(""), false),
-            (Some("websocket"), false),
-            (None, false),
-        ] {
-            match value {
-                Some(v) => std::env::set_var("SONA_CALL_TRANSPORT", v),
-                None => std::env::remove_var("SONA_CALL_TRANSPORT"),
-            }
-            assert_eq!(force_ws_media(), want, "SONA_CALL_TRANSPORT={value:?}");
-        }
-        std::env::remove_var("SONA_CALL_TRANSPORT");
-    }
-
-    /// `socks5://` is normalized to `socks5h://` — the relay hostname must be resolved
-    /// BY the proxy, or every connection leaks a DNS lookup for it.
-    #[test]
-    fn proxy_urls_resolve_through_the_proxy() {
-        for input in ["socks5://127.0.0.1:9050", "socks5h://127.0.0.1:9050"] {
-            assert_eq!(
-                crate::normalize_proxy(Some(input.into())).as_deref(),
-                Some("socks5h://127.0.0.1:9050")
-            );
-        }
-        assert_eq!(crate::normalize_proxy(Some("  ".into())), None);
-    }
-}
+#[path = "callmedia_tests.rs"]
+mod tests;

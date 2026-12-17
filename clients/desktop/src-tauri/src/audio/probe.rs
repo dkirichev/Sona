@@ -77,6 +77,22 @@ pub static AUX_CONCEALED: Counter = Counter::new("aux.concealed");
 pub static CAP_PUSH: Counter = Counter::new("cap.push");
 pub static CAP_DROP: Counter = Counter::new("cap.drop");
 
+/// The call's microphone is muted (the user's button or another call holding the audio).
+///
+/// A muted voice tick sends encoded silence and does not read the capture ring, which
+/// fills and evicts for as long as the mute lasts. Those evictions are not the send clock
+/// slipping — nothing is being sent from the ring at all — so they are not counted in
+/// [`CAP_DROP`] (see `FrameRing::push`). Written by the call's mute switch.
+static MIC_MUTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_mic_muted(muted: bool) {
+    MIC_MUTED.store(muted, Ordering::Relaxed);
+}
+
+pub(crate) fn mic_muted() -> bool {
+    MIC_MUTED.load(Ordering::Relaxed)
+}
+
 /// Playout callbacks served, and 48 kHz-domain samples the device asked for across them.
 pub static PLAYOUT_CB: Counter = Counter::new("playout.cb");
 pub static PLAYOUT_DEMAND: Counter = Counter::new("playout.demand");

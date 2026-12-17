@@ -122,17 +122,36 @@ pub fn call_tone(kind: String) -> Result<(), String> {
 /// when there is one. Surfaced so "the share is smooth now" can be checked rather than
 /// assumed, and so a backend that declined says *why* instead of hiding behind the word
 /// "software".
-fn hw_encode_status() -> (&'static str, Option<String>) {
+fn hw_encode_status(toggles: &client_core::media::MediaToggles) -> (&'static str, Option<String>) {
     #[cfg(not(target_os = "android"))]
     {
+        let _ = toggles;
         hwenc::status()
     }
-    // Android encodes on the device's media block via MediaCodec in the Kotlin bridge;
-    // there is no software path there to distinguish it from.
+    // Android has no hardware encoder: the Kotlin bridge hands raw camera and screen frames
+    // to the engine, whose software encoder encodes them (the call is set up with no
+    // encoder factory there). So it is "software" while this phone sends a camera or a
+    // share, and "idle" — nothing asked to encode — otherwise, as on a desktop.
     #[cfg(target_os = "android")]
     {
-        ("hardware", None)
+        android_encode_word(
+            toggles.camera_on.load(std::sync::atomic::Ordering::Relaxed)
+                || toggles.screen_on.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
+}
+
+/// Android's answer for [`hw_encode_status`]: the software encoder, or nothing yet.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn android_encode_word(sending_video: bool) -> (&'static str, Option<String>) {
+    (if sending_video { "software" } else { "idle" }, None)
+}
+
+#[cfg(test)]
+#[test]
+fn android_never_claims_a_hardware_encoder() {
+    assert_eq!(android_encode_word(true), ("software", None));
+    assert_eq!(android_encode_word(false), ("idle", None));
 }
 
 /// Which way a share's audio is being taken (see `appaudio::status`), and why when it
@@ -169,7 +188,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
     let s = state.inner.lock().await;
     Ok(CallStatusView {
         active: s.call.as_ref().map(|c| {
-            let (encode, encode_why) = hw_encode_status();
+            let (encode, encode_why) = hw_encode_status(&c.media.toggles);
             let share_audio = share_audio_status();
             serde_json::json!({
                 "username": c.peer_username,
@@ -237,7 +256,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 active["caps"] = caps;
             }
             if let Some(stage) = crate::call::group_share::stage_status(&s.history, g) {
-                let (encode, encode_why) = hw_encode_status();
+                let (encode, encode_why) = hw_encode_status(&g.media.toggles);
                 let share_audio = share_audio_status();
                 active["video_encode"] = encode.into();
                 active["video_encode_why"] = encode_why.into();

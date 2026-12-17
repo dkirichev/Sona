@@ -271,6 +271,7 @@ pub(crate) fn a_group_call(
         leg_tx: tokio::sync::mpsc::unbounded_channel().0,
         stop: tokio::sync::watch::channel(false).0,
         rejoin: None,
+        takeover: Default::default(),
     }
 }
 

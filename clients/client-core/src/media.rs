@@ -1277,10 +1277,11 @@ impl VideoStats {
         .unwrap_or_default()
     }
 
-    /// Say something once (see [`Accounts::notes`]); a few at most wait to be taken.
+    /// Say something once (see [`Accounts::notes`]); a bounded number wait to be taken
+    /// (the shell takes them every five seconds; a group share's state changes are notes).
     fn note(&self, note: String) {
         self.with(|record| {
-            if record.notes.len() < 16 {
+            if record.notes.len() < 64 {
                 record.notes.push(note);
             }
         });

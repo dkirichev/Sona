@@ -152,6 +152,16 @@ impl Link {
         self.tally.abandoned += 1;
     }
 
+    /// It was thrown away and its pacer has not got that far yet: it is still writing
+    /// what came before (a transport that holds little unsent makes a write wait on the
+    /// link), and what was thrown away is still in its backlog. Throwing it away again
+    /// would be the same event, once a tick until the pacer is through it.
+    pub(super) fn abandon_pending(&self) -> bool {
+        self.backlog() > 0
+            && self.pacing.taken.load(Ordering::Relaxed)
+                != self.pacing.abandon.load(Ordering::Relaxed)
+    }
+
     /// What its far end has said since the last look, and what its pacer let go, into
     /// `path`. `adaptive`: our video is steered at all (see `MediaToggles`); `steering`:
     /// it was at the last look. Returns whether the far end has yet to say whether it

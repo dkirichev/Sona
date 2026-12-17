@@ -13,7 +13,7 @@ pub(crate) async fn fetch_bundle(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("bundle:{key}"), t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
@@ -165,7 +165,7 @@ pub(crate) async fn upload_one_time_keys(
     if IdentityHash::from_hex(&req.identity_hash).is_none() {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Same bucket convention as the rest of the key surface (`bundle:{key}`).
     if !inner.rate.check(&format!("otk:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
@@ -227,7 +227,7 @@ pub(crate) async fn one_time_key_count(
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Shares the bundle-surface bucket: both are cheap directory reads by the same actors.
     if !inner.rate.check(&format!("bundle:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();

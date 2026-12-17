@@ -33,12 +33,26 @@ use crate::media::{
 };
 
 mod account;
+mod changes;
 mod fanout;
 pub(super) mod link;
 mod thumbs;
 
 use fanout::{FanEmit, FanSteer, Spread};
 pub(super) use link::{Link, LinkMsg, LinkShared};
+
+/// What a viewer's transport may hold of its copy unsent, as time at its pace
+/// (`send::Pacing::unsent_ms`): two cells (a cell is about 20 ms of the pace), so a link
+/// that takes the pace never makes a cell wait. On one that suddenly takes a tenth of it, a
+/// voice frame on that WebSocket leg has at most the bound and the rest of the cell being
+/// written in front of it — three cells, 60 ms of the old pace (48 kB at the most) — instead
+/// of everything the pacer let go before the first hold: it waits for the sink while that
+/// cell goes in, then behind what the kernel holds. (The leg's reader never waits for the
+/// sink.) Not while the viewer is opening: its pace is still climbing to the share's, it is
+/// behind by construction, and a transport that refused it on an uplink the others fill
+/// would read as a ceiling on its own link — its own-pace throw-aways (`Rules::own_pace`)
+/// would count as failed openings.
+const UNSENT_MS: u32 = 40;
 
 /// Run until `stop`: see the module docs. `msgs` says which pairs can carry the share.
 pub(super) async fn run<S: VideoSource>(
@@ -101,6 +115,8 @@ struct Share<S: VideoSource> {
     opened: Instant,
     spread: Spread,
     stats: VideoStats,
+    /// The Fan's state at the last look, for a log line when it changes.
+    changes: changes::Changes,
 }
 
 impl<S: VideoSource> Share<S> {
@@ -139,6 +155,7 @@ impl<S: VideoSource> Share<S> {
             accounted: Instant::now(),
             opened: Instant::now(),
             spread: Spread::default(),
+            changes: changes::Changes::default(),
         }
     }
 
@@ -252,6 +269,7 @@ impl<S: VideoSource> Share<S> {
         self.accounted = now;
         self.opened = now;
         self.spread = Spread::default();
+        self.changes.reset();
         self.stats.note(format!(
             "group share: started, {} member(s) able to see it",
             self.links.len()
@@ -317,7 +335,7 @@ impl<S: VideoSource> Share<S> {
         }
         for link in links.iter_mut() {
             let (backlog, oldest) = (link.backlog(), link.oldest());
-            if fan.should_abandon(link.fan_id, backlog, oldest, now) {
+            if !link.abandon_pending() && fan.should_abandon(link.fan_id, backlog, oldest, now) {
                 // A link that collapsed under what waits, or a copy nothing else bounds
                 // that has fallen two seconds behind: thrown away, a keyframe next.
                 if let Some(v) = fan.viewer(link.fan_id) {
@@ -345,6 +363,8 @@ impl<S: VideoSource> Share<S> {
                 continue;
             };
             link.pacing.pace.store(v.path.pace(now), Ordering::Relaxed);
+            let unsent = if v.opening() { 0 } else { UNSENT_MS };
+            link.pacing.unsent_ms.store(unsent, Ordering::Relaxed);
             let holding = v.path.holding();
             link.pacing.hold.store(holding, Ordering::Relaxed);
             if holding && !link.held && link.holds.len() < 32 {
@@ -378,6 +398,13 @@ impl<S: VideoSource> Share<S> {
             }
         }
         self.publish();
+        if let Some(line) = self
+            .fan
+            .as_ref()
+            .and_then(|fan| self.changes.look(fan, self.opened, now))
+        {
+            self.stats.note(line);
+        }
         if now.duration_since(self.accounted) >= Duration::from_secs(1) {
             self.account(now);
         }

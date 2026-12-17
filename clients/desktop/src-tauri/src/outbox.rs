@@ -39,6 +39,14 @@ fn pursued() -> &'static StdMutex<HashSet<(String, String)>> {
     PURSUED.get_or_init(Default::default)
 }
 
+/// Controls handed over at a lock ([`hand_over_at_lock`]): no longer the vault's, posted to the
+/// end by their pursuit without asking the history whether they are still due.
+fn handed_over() -> &'static StdMutex<HashSet<(String, String)>> {
+    static HANDED: std::sync::OnceLock<StdMutex<HashSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    HANDED.get_or_init(Default::default)
+}
+
 /// A queued control, by its msg id and recipient mailbox.
 pub(crate) fn control_key(envelope: &client_core::Envelope) -> (String, String) {
     (envelope.msg_id.clone(), envelope.to.as_str().to_string())
@@ -118,16 +126,27 @@ pub(crate) async fn drain_call_outbox(inner: &Arc<Mutex<Session>>, client: &Arc<
         s.history.call_outbox_due(now_secs())
     };
     for envelope in due {
-        let key = control_key(&envelope);
-        if !pursued().lock().unwrap().insert(key.clone()) {
-            continue;
-        }
-        let (inner, client) = (inner.clone(), client.clone());
-        eng().spawn(async move {
-            pursue(&inner, &client, &envelope).await;
-            pursued().lock().unwrap().remove(&key);
-        });
+        spawn_pursuit(inner, client, envelope);
     }
+}
+
+/// One pursuit per control: none if one is already running (it carries on, also through a
+/// lock that hands its control over).
+fn spawn_pursuit(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    envelope: client_core::Envelope,
+) {
+    let key = control_key(&envelope);
+    if !pursued().lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    let (inner, client) = (inner.clone(), client.clone());
+    eng().spawn(async move {
+        pursue(&inner, &client, &envelope).await;
+        pursued().lock().unwrap().remove(&key);
+        handed_over().lock().unwrap().remove(&key);
+    });
 }
 
 /// Post one control until the relay answers it, or it is no longer this outbox's to post.
@@ -136,10 +155,18 @@ async fn pursue(
     client: &Arc<Client>,
     envelope: &client_core::Envelope,
 ) {
+    let key = control_key(envelope);
+    let handed = || handed_over().lock().unwrap().contains(&key);
     let mut out = tokio::task::JoinSet::new();
     let mut last: Option<tokio::time::Instant> = None;
     loop {
-        if !still_due(inner, client, envelope).await {
+        // Asked again after the history said no: a lock hands its controls over in the same
+        // step that drops the history, so one gone from the history is either over or handed.
+        if handed() {
+            if envelope.expires_at.is_none_or(|at| at <= now_secs()) {
+                return;
+            }
+        } else if !still_due(inner, client, envelope).await && !handed() {
             return;
         }
         let ready = last.is_none_or(|at| at.elapsed() >= AGAIN_AFTER);
@@ -157,13 +184,54 @@ async fn pursue(
         tokio::select! {
             answer = out.join_next(), if !out.is_empty() => {
                 if let Some(Ok(Some(accepted))) = answer {
-                    settle(inner, client, envelope, accepted).await;
+                    // A handed-over control is no longer in any history to settle.
+                    if !handed() {
+                        settle(inner, client, envelope, accepted).await;
+                    }
                     return;
                 }
             }
             () = tokio::time::sleep_until(next) => {}
             () = eng().network_back() => last = None,
         }
+    }
+}
+
+/// The vault is locking: what the outbox still has to post goes out without it, and leaves
+/// the vault.
+///
+/// Every pursuit reads the queue from the vault's history, which the lock drops — so the
+/// controls a lock's own hang-up just queued (the terminal of a call that was resuming, a
+/// group call's leave) would go nowhere, and the other end would wait out its window. They
+/// are sealed already: posting them needs no keys. So the due ones are taken out of the
+/// history — **and the vault written**, under the lock the caller holds — and pursued to the
+/// end without it: until the relay answers or they expire, a pursuit already running for one
+/// carrying on instead of a second. Each is posted by one pursuit, and never again after the
+/// next unlock: a sealed control the receiver has already opened cannot be opened a second
+/// time, and a second copy reaching it after the first was taken reads there as "a message
+/// that could not be decrypted".
+///
+/// Called with the session lock held and the account still in place.
+pub(crate) fn hand_over_at_lock(inner: &Arc<Mutex<Session>>, s: &mut Session) {
+    let Some(client) = s.client.clone() else {
+        return;
+    };
+    let now = now_secs();
+    let due = s.history.call_outbox_due(now);
+    if due.is_empty() {
+        return;
+    }
+    let taken: Vec<_> = due.iter().map(|e| (e.clone(), true)).collect();
+    s.history.call_outbox_settle(&taken, now);
+    if let Err(error) = s.persist() {
+        crate::diag!(
+            "[call] lock: the vault kept {} control(s) it handed over: {error}",
+            due.len()
+        );
+    }
+    for envelope in due {
+        handed_over().lock().unwrap().insert(control_key(&envelope));
+        spawn_pursuit(inner, &client, envelope);
     }
 }
 

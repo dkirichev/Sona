@@ -553,11 +553,24 @@ impl Fan {
             // and the share makes room for it rather than leave it to fail its opening
             // behind the others' rate.
             let cap = self.fair_index().filter(|_| self.rules.fair_encoder);
-            self.rung = rung.max(cap.unwrap_or(0));
+            let mut rung = rung.max(cap.unwrap_or(0));
+            // ... and no higher than it is while a viewer moved off it is tried again
+            // ([`Rules::hold_for_retry`]).
+            if self.rules.hold_for_retry && self.retry_opening() {
+                rung = rung.max(self.rung);
+            }
+            self.rung = rung;
         }
         if let Some(width) = paths().map(|p| p.width()).min() {
             self.width = width;
         }
+    }
+
+    /// Is a viewer that was moved off the full stream opening on it again, on a share
+    /// others are counted on?
+    fn retry_opening(&self) -> bool {
+        let full = || self.viewers.iter().filter(|v| v.layer == Layer::Full);
+        full().any(|v| v.opening.is_none()) && full().any(|v| v.opening.is_some() && v.demoted > 0)
     }
 
     /// May the next frame of the full stream be encoded, with each viewer's pacer

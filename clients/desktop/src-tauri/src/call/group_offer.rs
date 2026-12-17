@@ -128,6 +128,8 @@ pub(crate) async fn handle_group_call_offer(
                         deadline: None,
                     },
                 );
+                // A ring of ours for this group, nobody in it yet, moves into that call.
+                super::group_redirect::follow_if_ringing(inner, client, &s, &group_id);
                 return;
             }
             // A group ring's registry record is keyed by `ring_id`, and so is the capsule
@@ -185,6 +187,7 @@ pub(crate) async fn handle_group_call_offer(
                                 }),
                             },
                         );
+                        super::group_redirect::follow_if_ringing(inner, client, &s, &group_id);
                         return;
                     }
                     client_core::callstate::OfferDecision::Expired
@@ -217,6 +220,14 @@ pub(crate) async fn handle_group_call_offer(
                             && g.deadline.ring_expires_at == ring_expires_at
                             && g.deadline.expires_at == expires_at))
             }) {
+                // A device of theirs the call moved away from, back on its own (an old device
+                // after a long outage): not taken back in while the other one is heard.
+                if super::group_recover::replaced(gc, &sender_identity_key, &username) {
+                    crate::diag!("[group] {username}: an old device of theirs is back; the call is on another: not taken in");
+                    return;
+                }
+                // A device that left beside another of its member's is back.
+                gc.takeover.left.remove(&sender_identity_key);
                 let was_departed = gc.departed.remove(&username);
                 // A member's word since we came back: the call runs (`group_rejoin`).
                 if let Some(rejoin) = gc.rejoin.as_mut() {
@@ -362,6 +373,21 @@ pub(crate) async fn handle_group_call_offer(
                 if let Some(envelope) = envelope {
                     let _ = post_call_controls(client, &mut s, &[envelope]);
                 }
+                // Busy in a call of the same group: the ringer is shown into it as well.
+                super::group_redirect::redirect(
+                    inner,
+                    client,
+                    &mut s,
+                    &super::group_redirect::Ring {
+                        group_id: &group_id,
+                        call_instance: &call_instance,
+                        sender_key: &sender_identity_key,
+                        sender_device: &caller_device_id,
+                        username: &username,
+                        coordinator_key: &coordinator_identity_key,
+                        coordinator_device: &coordinator_device_id,
+                    },
+                );
                 return;
             }
             // Fresh ring.

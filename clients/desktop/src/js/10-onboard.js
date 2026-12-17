@@ -454,6 +454,9 @@ setInterval(async () => {
 
 async function doLock(auto) {
   try { await invoke('lock'); } catch (e) { return toast(say(e), 'err'); }
+  // Locking ends any call (the shell hangs it up before the keys go): its overlay goes
+  // too, or the unlock finds a "connected" call with nobody in it.
+  if (callUi.mode) hideCall();
   closeModal(); hideCtx(); closeLightbox();
   // Locking drops the keys — drop the decrypted media this session cached too
   // (clear() runs each cache's onEvict: blob URLs revoked, audio released).

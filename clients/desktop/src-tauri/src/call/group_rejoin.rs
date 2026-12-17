@@ -55,6 +55,10 @@ pub(crate) struct Rejoin {
     pub(crate) evidence: bool,
     /// What we believed when we began: put back if we leave before anyone was heard.
     pub(crate) was: Option<SeenCall>,
+    /// What we believed of it at the moment it was installed — offers that came while the
+    /// button's way in warmed up and opened the audio included — for [`begin`], which was
+    /// handed what we believed when the button was pressed.
+    pub(crate) latest: Option<SeenCall>,
     pub(crate) probe: Duration,
     pub(crate) give_up: Duration,
 }
@@ -64,10 +68,46 @@ impl Default for Rejoin {
         Rejoin {
             evidence: false,
             was: None,
+            latest: None,
             probe: PROBE,
             give_up: GIVE_UP,
         }
     }
+}
+
+impl Rejoin {
+    /// For the call `call_instance` of `group_id`, being installed now.
+    pub(crate) fn installed(s: &Session, group_id: &str, call_instance: &str) -> Rejoin {
+        Rejoin {
+            latest: s
+                .group_seen
+                .get(group_id)
+                .filter(|seen| seen.call_instance == call_instance)
+                .cloned(),
+            ..Default::default()
+        }
+    }
+}
+
+/// What we believed when the button was pressed (`pressed`), brought up to what we believed
+/// when the call was installed (`latest`, the same belief with whatever came meanwhile: who
+/// said they are in it or left it, and owners' rooms — the newest of each owner's kept).
+fn merged(pressed: SeenCall, latest: Option<SeenCall>) -> SeenCall {
+    let Some(mut latest) = latest.filter(|l| l.call_instance == pressed.call_instance) else {
+        return pressed;
+    };
+    for (key, room) in pressed.rooms {
+        let newer = latest
+            .rooms
+            .get(&key)
+            .is_none_or(|held| room.offered_at > held.offered_at);
+        if newer {
+            latest.rooms.insert(key, room);
+        }
+    }
+    latest.heard_at = latest.heard_at.max(pressed.heard_at);
+    latest.elsewhere |= pressed.elsewhere;
+    latest
 }
 
 /// The ring's deadlines when we never saw them (we came back on a member's `resume` offer
@@ -221,6 +261,25 @@ pub(crate) async fn begin(
     call_instance: &str,
     seen: SeenCall,
 ) {
+    // Another of our devices may be in it: the call is this one's now (`group_takeover`).
+    // When we know it answered there, it is given a moment to leave before our legs come up,
+    // so a member's page sees it go before it sees us come (an older one would show us as
+    // reconnecting otherwise).
+    let told = {
+        let mut s = inner.lock().await;
+        super::group_takeover::tell_siblings(client, &mut s, call_instance, &seen.ring_id);
+        // What another of ours said of this call while we were on our way in, weighed now
+        // (two devices pressing at once): we may be the one that hands it over.
+        if super::group_takeover::weigh_kept(&mut s, call_instance) {
+            return;
+        }
+        s.group_call
+            .as_ref()
+            .is_some_and(|g| g.call_instance == call_instance && g.takeover.said_at != 0)
+    };
+    if told && seen.elsewhere {
+        tokio::time::sleep(super::group_takeover::HANDOVER).await;
+    }
     let mut joins = Vec::new();
     let mut pursue: Vec<(bool, Pair, Recovery)> = Vec::new();
     {
@@ -241,6 +300,13 @@ pub(crate) async fn begin(
         let Some((my_key, install)) = mine else {
             return;
         };
+        // What came while the way in warmed up and opened the audio (a member's room, say).
+        let latest = s
+            .group_call
+            .as_mut()
+            .and_then(|g| g.rejoin.as_mut())
+            .and_then(|r| r.latest.take());
+        let seen = merged(seen, latest);
         let members: Vec<client_core::GroupMember> = s
             .history
             .group(&seen.group_id)

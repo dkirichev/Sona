@@ -14,6 +14,10 @@ mod group_control;
 #[cfg(test)]
 mod group_call_age_tests;
 pub mod group_end;
+// An answer to a group ring whose winner never comes: in by itself, as "Join call" gets in.
+mod group_fallback;
+#[cfg(test)]
+mod group_fallback_tests;
 // One install of a group call is not the next install of the same call.
 #[cfg(test)]
 mod group_install_tests;
@@ -32,12 +36,26 @@ mod group_leave_tests;
 mod group_legs;
 #[cfg(test)]
 mod group_legs_tests;
+// A group ring with nobody left in the call to join: it stops.
+mod group_nobody;
+#[cfg(test)]
+mod group_nobody_tests;
 // Which engine runs a group call's media, and what it is started with.
 pub(crate) mod group_media;
 // The group media engine wired up in the shell, driven by a scripted engine.
 #[cfg(test)]
 mod group_media_tests;
 mod group_offer;
+// A member who rings the group while a call of it runs is shown into that call.
+mod group_redirect;
+#[cfg(test)]
+mod group_redirect_tests;
+// One account in a group call on two devices: the newer one takes it over.
+pub(crate) mod group_takeover;
+#[cfg(test)]
+mod group_takeover_seen_tests;
+#[cfg(test)]
+mod group_takeover_tests;
 // A group call's engine events, turned into the page's and the session's.
 pub(crate) mod group_pump;
 #[cfg(test)]
@@ -77,6 +95,9 @@ pub mod reconnect;
 pub(crate) mod ring_out;
 #[cfg(test)]
 mod ring_out_tests;
+// The vault locking during a group call: the others hear a leave.
+#[cfg(test)]
+mod group_lock_tests;
 // The re-dialling end of a resume: offering it until the call is back or its window closes.
 #[cfg(test)]
 mod resume_hangup_tests;

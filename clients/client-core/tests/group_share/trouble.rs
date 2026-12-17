@@ -27,7 +27,7 @@ use super::voice::percentile;
 /// then it drops.
 pub const ROUTER_MS: u64 = 500;
 /// When the uplink drops, and how long the call runs.
-const DROP_AT: u32 = 30_000;
+pub const DROP_AT: u32 = 30_000;
 const SECS: u64 = 75;
 
 /// One direction of one pair's voice, as a listener hears it: frames played against frames
@@ -51,18 +51,38 @@ impl Heard {
 
 /// `from`'s voice at `to` over `w` (what was sent in `w`, heard one path later).
 pub fn heard(out: &MeshOutcome, from: usize, to: usize, w: (u32, u32), grace: u32) -> Heard {
-    let v = out.voice(from, to, w);
+    heard_after(out, from, to, w, grace, None)
+}
+
+/// The pair's median click lateness over `w` (0 with no click heard): how long one path is.
+pub fn path_ms(out: &MeshOutcome, from: usize, to: usize, w: (u32, u32)) -> u32 {
     let mut late: Vec<u32> = out.members[to].rec.clicks.lock().unwrap()[from]
         .iter()
         .filter(|(at, _)| (w.0..w.1).contains(at))
         .map(|(_, l)| *l)
         .collect();
     late.sort_unstable();
-    let shift = if late.is_empty() {
+    if late.is_empty() {
         0
     } else {
         percentile(&late, 0.5)
-    };
+    }
+}
+
+/// As [`heard`], the window shifted by `shift` ms (one path) — by default the pair's median
+/// lateness inside the window itself, which for a window whose voice is seconds late counts
+/// what arrived seconds late as heard in time. A short window across trouble wants the
+/// path as it was before the trouble instead.
+pub fn heard_after(
+    out: &MeshOutcome,
+    from: usize,
+    to: usize,
+    w: (u32, u32),
+    grace: u32,
+    shift: Option<u32>,
+) -> Heard {
+    let v = out.voice(from, to, w);
+    let shift = shift.unwrap_or_else(|| path_ms(out, from, to, w));
     let (a, b) = (w.0 + shift, w.1 + shift);
     let mut at: Vec<u32> = out.members[to].rec.heard.lock().unwrap()[from]
         .iter()
@@ -140,10 +160,27 @@ pub fn starved_at(out: &MeshOutcome, sharer: usize, from: u32) -> Option<u32> {
 /// A sharer and `w` viewers on 10 Mb/s uplinks (the sharer's behind a 500 ms router buffer);
 /// the share at 2 s; the sharer's uplink to `to` at [`DROP_AT`].
 pub fn drop_call(via: Via, w: usize, to: u64, secs: u64) -> MeshSpec {
-    let engine = GroupMedia::new();
+    drop_call_with(GroupMedia::new(), via, w, to, secs)
+}
+
+/// [`drop_call`] with every member on `engine` (e.g. one whose encoder makes keyframes of
+/// one frame's worth, as a hardware encoder does).
+pub fn drop_call_with(engine: Arc<GroupMedia>, via: Via, w: usize, to: u64, secs: u64) -> MeshSpec {
+    drop_call_from(engine, via, w, 10_000_000, to, secs)
+}
+
+/// [`drop_call_with`] from uplinks of `from` bits a second.
+pub fn drop_call_from(
+    engine: Arc<GroupMedia>,
+    via: Via,
+    w: usize,
+    from: u64,
+    to: u64,
+    secs: u64,
+) -> MeshSpec {
     let members = (0..=w)
         .map(|i| {
-            let mut link = home(i, 10_000_000);
+            let mut link = home(i, from);
             if i == 0 {
                 link.up = link.up.queue(ROUTER_MS);
             }

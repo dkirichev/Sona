@@ -82,7 +82,7 @@ pub(crate) async fn call_upgrade(
     };
     {
         let key = format!("call:{client}");
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&key, now()) {
             return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         }
@@ -142,7 +142,7 @@ pub(crate) struct WsSlot {
 impl WsSlot {
     /// Claim a slot for `client`, or `None` if it is already at the cap.
     pub(crate) fn claim(state: &AppState, client: &str, kind: SocketKind) -> Option<Self> {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         let cap = match kind {
             SocketKind::Delivery => state.config.max_ws_per_client,
             SocketKind::Call => state.config.max_call_ws_per_client,
@@ -166,7 +166,7 @@ impl WsSlot {
 
 impl Drop for WsSlot {
     fn drop(&mut self) {
-        let mut inner = self.state.inner.lock().unwrap();
+        let mut inner = self.state.lock_inner();
         let counts = match self.kind {
             SocketKind::Delivery => &mut inner.ws_count,
             SocketKind::Call => &mut inner.call_ws_count,
@@ -222,7 +222,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
     // ── Step 2: register a live channel and flush anything queued. ──
     let (tx, mut rx) = unbounded_channel::<String>();
     {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         inner
             .live
             .entry(authed_hash.clone())
@@ -284,7 +284,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
             Message::Text(t) => {
                 if let Ok(ClientFrame::Ack { msg_id }) = serde_json::from_str(t.as_str()) {
                     if let Some(hash) = IdentityHash::from_hex(&authed_hash) {
-                        let mut inner = state.inner.lock().unwrap();
+                        let mut inner = state.lock_inner();
                         // Both deletes must hit the SAME row set: the in-memory ack is
                         // scoped to the authenticated mailbox, so the durable one must be
                         // too (SP-05). `msg_id` alone is a shared namespace across every
@@ -303,7 +303,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
 
     // ── Cleanup: stop forwarding and drop this connection's live channel. ──
     forward.abort();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if let Some(senders) = inner.live.get_mut(&authed_hash) {
         senders.retain(|s| !s.same_channel(&tx));
         if senders.is_empty() {
@@ -336,7 +336,7 @@ fn authenticate(state: &AppState, frame: &str) -> AuthOutcome {
     else {
         return AuthOutcome::Failed;
     };
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Consume the nonce first (single-use even on failure).
     if !inner.challenges.consume(&hash, &nonce, now()) {
         return AuthOutcome::Failed;

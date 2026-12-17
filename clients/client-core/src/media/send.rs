@@ -58,6 +58,36 @@ pub(crate) struct Pacing {
     /// track-off, find a decoder that has been reset, and draw a keyframe request —
     /// which the next share on this call would then pay for with a second keyframe.
     pub(crate) shares: [AtomicU32; 2],
+    /// How much video the transport may hold that it has not yet put on the wire, as
+    /// time at the pace, ms ([`UNSENT_MIN`]..=[`UNSENT_MAX`] bytes); 0: as much as it
+    /// takes. Set for a group call's pairs: when the sharer's uplink falls, what each of
+    /// its pacers had already handed to a WebSocket leg — a kernel buffer that takes
+    /// megabytes — was in front of that pair's voice until it had left, seconds at the
+    /// rate the link was left with. Bounded, it waits here instead, where a hold can keep
+    /// it and an abandon throw it away. See `CellSender::bound_unsent`.
+    pub(crate) unsent_ms: AtomicU32,
+    /// [`Pacing::abandon`] as it stood for the frame the send task took last. Behind
+    /// `abandon` while what was thrown away is still queued (or still being written).
+    pub(crate) taken: AtomicU32,
+}
+
+/// What a bounded transport may hold unsent ([`Pacing::unsent_ms`]): never less than this
+/// (a few packets; under it a slow pace would stall on every cell), and never more than two
+/// of the largest cells — what it holds when the link falls is in front of the voice at the
+/// rate the link is left with, and at a high pace forty milliseconds of it is a lot.
+pub(crate) const UNSENT_MIN: u32 = 4 * 1024;
+pub(crate) const UNSENT_MAX: u32 = 2 * super::MAX_WIRE_CELL as u32;
+
+/// [`Pacing::unsent_ms`] at `pace` bits a second, in bytes; `None` for no bound (not set,
+/// or nothing paced).
+fn unsent_bound(pacing: &Pacing) -> Option<u32> {
+    let ms = pacing.unsent_ms.load(Ordering::Relaxed);
+    let pace = pacing.pace.load(Ordering::Relaxed);
+    if ms == 0 || pace == 0 {
+        return None;
+    }
+    let bytes = u64::from(pace) * u64::from(ms) / 8_000;
+    Some(bytes.clamp(u64::from(UNSENT_MIN), u64::from(UNSENT_MAX)) as u32)
 }
 
 /// Each cell as it goes onto the wire: `(track, sequence, when)`. The controller times
@@ -79,6 +109,9 @@ pub(crate) async fn run(
     let mut pacer = uplink::Pacer::new(std::time::Instant::now());
     // Time spent inside transport sends since `since`.
     let mut blocked = (std::time::Instant::now(), std::time::Duration::ZERO);
+    // The transport has been told a bound: from then on it is told each time, also that
+    // there is none (nothing paced).
+    let mut bounded = false;
     'send: loop {
         tokio::select! {
             biased;
@@ -89,6 +122,7 @@ pub(crate) async fn run(
                 }
             }
             Some(out) = cells_rx.recv() => {
+                pacing.taken.store(out.generation, Ordering::Relaxed);
                 // What the transport refused a while ago says nothing about
                 // what it will take now: a figure left over from the last busy
                 // stretch is not carried into this one.
@@ -150,6 +184,11 @@ pub(crate) async fn run(
                             _ = tokio::time::sleep_until(due.into()) => {}
                         }
                     }
+                    let bound = unsent_bound(&pacing);
+                    if bound.is_some() || bounded {
+                        bounded = true;
+                        cells.bound_unsent(bound);
+                    }
                     let began = std::time::Instant::now();
                     if group.cell(cell).await.is_err() {
                         break 'send; // connection gone; the session loop sees it too
@@ -172,5 +211,33 @@ pub(crate) async fn run(
             }
             else => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bound(ms: u32, pace: u32) -> Option<u32> {
+        let pacing = Pacing::default();
+        pacing.unsent_ms.store(ms, Ordering::Relaxed);
+        pacing.pace.store(pace, Ordering::Relaxed);
+        unsent_bound(&pacing)
+    }
+
+    /// A 1:1 pair never sets the bound, and an unpaced pair has none: their transports
+    /// are left as they always were.
+    #[test]
+    fn only_a_set_bound_on_a_paced_pair_bounds_anything() {
+        assert_eq!(bound(0, 2_400_000), None);
+        assert_eq!(bound(40, 0), None);
+    }
+
+    /// Time at the pace, within its floor and ceiling.
+    #[test]
+    fn the_bound_is_time_at_the_pace() {
+        assert_eq!(bound(40, 2_400_000), Some(12_000));
+        assert_eq!(bound(40, 56_000), Some(UNSENT_MIN));
+        assert_eq!(bound(40, 50_000_000), Some(UNSENT_MAX));
     }
 }

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Check shaper.py with plain UDP — no app, no relay: a socket standing in for the relay's
-QUIC port counts (and echoes) what arrives.
+"""Check shaper.py with plain sockets — no app, no relay: a socket standing in for the
+relay's QUIC port counts (and echoes) what arrives, one for its TCP port reads and discards.
 
-  python3 shaper_test.py            # every check, ~25 s; exit status 0 = all passed
+  python3 shaper_test.py            # every check, ~30 s; exit status 0 = all passed
 
 Checks: the shared uplink carries its rate (within 3 %) for several client addresses at
 once; every client address gets its own upstream socket and its own answers back (a
 group call's legs are not scrambled); a `--plan` rate change and a `--conf` dead network
 take effect mid-flood; `--down-split flow` keeps one leg's flooded path off another's,
-`member` does not; `--real-ip` adds its header to request heads only. Standard library only.
+`member` does not; `--real-ip` adds its header to request heads only; a TCP connection
+pushed past the uplink leaves the shaper holding its queue and a few packets, not a
+buffer of its own. Standard library only.
 """
 import json
 import os
@@ -61,15 +63,16 @@ class FarEnd:
 
 
 class Shaper:
-    def __init__(self, far, *extra):
+    def __init__(self, far, *extra, relay="127.0.0.1:9"):
         udp = free_port(socket.SOCK_DGRAM)
         # The QUIC port rewrite wants the two ports the same length; ephemeral ones are.
         assert len(str(udp)) == len(str(far.port))
         self.udp = udp
+        self.tcp = free_port(socket.SOCK_STREAM)
         self.proc = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "shaper.py"), "--tcp",
-             str(free_port(socket.SOCK_STREAM)), "--udp", str(udp), "--relay",
-             "127.0.0.1:9", "--relay-quic", str(far.port), *map(str, extra)],
+             str(self.tcp), "--udp", str(udp), "--relay",
+             relay, "--relay-quic", str(far.port), *map(str, extra)],
             stdout=subprocess.PIPE, text=True)
         line = self.proc.stdout.readline()
         assert line.startswith("shaper:"), line
@@ -251,6 +254,58 @@ def ways_back_split_as_told():
             sh.stop()
 
 
+def tcp_holds_no_hidden_buffer():
+    """A TCP connection pushed harder than the uplink: what it has sent and the relay not yet
+    got is the uplink's queue and a few packets (`--tcp-window`), not a buffer of its own —
+    with `--tcp-window 0` (the kernel's and asyncio's defaults) about 200 kB."""
+    import fcntl
+    import struct
+    sink = socket.socket()
+    sink.bind(("127.0.0.1", 0))
+    sink.listen(4)
+    got = [0]
+
+    def drain():
+        while True:
+            try:
+                conn, _ = sink.accept()
+            except OSError:
+                return
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                got[0] += len(data)
+
+    threading.Thread(target=drain, daemon=True).start()
+    rate, queue_ms = 1_000_000, 500
+    queue = rate * queue_ms // 8000
+    for window, at_most, at_least in ((None, queue + 16_000, 0), (0, None, queue + 100_000)):
+        far = FarEnd()
+        extra = ["--up", rate, "--queue-ms", queue_ms]
+        if window is not None:
+            extra += ["--tcp-window", window]
+        sh = Shaper(far, *extra, relay=f"127.0.0.1:{sink.getsockname()[1]}")
+        try:
+            c = socket.create_connection(("127.0.0.1", sh.tcp))
+            c.setblocking(False)
+            start, pushed, before = time.monotonic(), 0, got[0]
+            while time.monotonic() - start < 2.0:
+                try:
+                    pushed += c.send(b"\x5a" * 1200)
+                except BlockingIOError:
+                    time.sleep(0.002)
+            outq = struct.unpack("i", fcntl.ioctl(c, 0x5411, b"\0\0\0\0"))[0]  # SIOCOUTQ
+            held = pushed - outq - (got[0] - before)
+            ok = (at_most is None or held <= at_most) and held >= at_least
+            check(ok, f"TCP, --tcp-window {'default' if window is None else window}: the shaper "
+                      f"held {held // 1000} kB of a connection (queue {queue // 1000} kB)")
+            c.close()
+        finally:
+            sh.stop()
+    sink.close()
+
+
 def real_ip_is_added():
     """--real-ip: every request head gets the header (bodies, chunked bodies and the
     WebSocket's frames after an Upgrade pass untouched), whatever the read boundaries."""
@@ -275,5 +330,6 @@ if __name__ == "__main__":
     legs_are_not_scrambled()
     rates_change_mid_flood()
     ways_back_split_as_told()
+    tcp_holds_no_hidden_buffer()
     print("all passed" if not FAILED else f"{len(FAILED)} FAILED", flush=True)
     sys.exit(1 if FAILED else 0)

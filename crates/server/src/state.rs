@@ -296,6 +296,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Take the global state lock; timed for the request log (`crate::reqlog`) when it
+    /// is on, a plain `lock().unwrap()` when it is off.
+    pub fn lock_inner(&self) -> crate::reqlog::Timed<'_, Inner> {
+        crate::reqlog::lock(&self.inner, crate::reqlog::Kind::State)
+    }
+
+    /// Take the call-room lock, timed like [`Self::lock_inner`].
+    pub fn lock_calls(&self) -> crate::reqlog::Timed<'_, crate::call::CallRooms> {
+        crate::reqlog::lock(&self.calls, crate::reqlog::Kind::Calls)
+    }
+
     /// Build state with a freshly generated Key Transparency key. Fine for tests and a
     /// first boot; production should persist and reload the key via [`Self::with_kt`].
     pub fn new(config: Config) -> Self {

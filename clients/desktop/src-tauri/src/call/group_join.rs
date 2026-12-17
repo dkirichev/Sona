@@ -163,7 +163,12 @@ pub(crate) fn install_group_call(
             None => return refuse(call, JOIN_ENDED.into()),
         },
         GroupSetup::Rejoin => {
-            call.rejoin = Some(Default::default());
+            // (What we believe of it now, for the way in: `group_rejoin::begin`.)
+            call.rejoin = Some(super::group_rejoin::Rejoin::installed(
+                s,
+                &call.group_id,
+                &call.call_instance,
+            ));
             // Back in a call we started and left: its ring's answers are ours to decide
             // again, as they were while we were out (`group_leave`).
             call.answer_arbiters = super::group_leave::take_arbiters(s, &call.call_instance);
@@ -174,8 +179,16 @@ pub(crate) fn install_group_call(
             }
         }
     };
-    // In a call of this group now: nothing of it to join from outside (`group_seen`).
-    super::group_seen::forget(s, &call.group_id);
+    // In a call of this group now: nothing of it to join from outside (`group_seen`) — but a
+    // ring of ours keeps word of another call of the group that came while it was being
+    // started: it moves into that one (`group_redirect`), once installed.
+    let told_of_another = matches!(setup, GroupSetup::Start)
+        && s.group_seen
+            .get(&call.group_id)
+            .is_some_and(|seen| seen.call_instance != call.call_instance);
+    if !told_of_another {
+        super::group_seen::forget(s, &call.group_id);
+    }
     s.group_call = Some(call);
     Ok(held)
 }

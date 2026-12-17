@@ -200,6 +200,7 @@ impl Parts {
             leg_tx: self.leg_tx,
             stop: self.stop,
             rejoin: None,
+            takeover: Default::default(),
         }
     }
 }

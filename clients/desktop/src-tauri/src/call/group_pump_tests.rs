@@ -26,7 +26,19 @@ pub(crate) async fn past_drop_grace() {
 const DROP_GRACE_TEST: Duration = Duration::from_millis(80);
 
 /// Bob in a call on the voice engine, its pump `on` (group sharing) or not, reading `events`.
-async fn voice_call(on: bool, window: Duration) -> (Device, mpsc::UnboundedSender<GroupCallEvent>) {
+pub(crate) async fn voice_call(
+    on: bool,
+    window: Duration,
+) -> (Device, mpsc::UnboundedSender<GroupCallEvent>) {
+    voice_call_with(on, window, DROP_GRACE_TEST).await
+}
+
+/// [`voice_call`] with the pump's grace on a dropped leg `drop_grace`.
+pub(crate) async fn voice_call_with(
+    on: bool,
+    window: Duration,
+    drop_grace: Duration,
+) -> (Device, mpsc::UnboundedSender<GroupCallEvent>) {
     crate::engine::observed::take();
     let g = group(CALL_RING_TIMEOUT_SECS);
     let dev = device(&g, "bob", BOB);
@@ -54,7 +66,7 @@ async fn voice_call(on: bool, window: Duration) -> (Device, mpsc::UnboundedSende
         ui: channel().0,
         on,
         window,
-        drop_grace: DROP_GRACE_TEST,
+        drop_grace,
     };
     {
         let mut s = dev.inner.lock().await;

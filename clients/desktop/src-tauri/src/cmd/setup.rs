@@ -334,6 +334,18 @@ pub(crate) async fn finish_unlock(
     Ok(id)
 }
 
+/// The longest one network step of an unlock may take (see [`install_unlocked_account`]).
+#[cfg(not(test))]
+pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn unlock_step_late(what: &str) {
+    crate::diag!(
+        "[unlock] the relay did not answer ({what}) within {UNLOCK_STEP:?}: left for later"
+    );
+}
+
 /// The delivery-agnostic half of an unlock: load + install history and the account,
 /// top up keys, persist. Shared by the interactive unlock paths (which then start the
 /// full subscriber) and the headless push drain (which starts a drain loop instead).
@@ -360,25 +372,43 @@ pub(crate) async fn install_unlocked_account(
     // Best-effort key top-up so peers can keep starting sessions with us, plus a
     // capability probe (multi-device gating). A linked device tops up its DEVICE mailbox.
     if let Some(client) = s.client.clone() {
-        s.multi_device = detect_capabilities(&client).await;
+        // Each step bounded: they run under the session lock, the HTTP client has no timeout
+        // of its own, and a request on a connection that died with the network (a pooled
+        // one, written into and never answered) does not return for many minutes — the
+        // unlock, and every command after it, waited that long. All of it is best effort and
+        // done again at the next unlock.
+        match tokio::time::timeout(UNLOCK_STEP, detect_capabilities(&client)).await {
+            Ok(multi) => s.multi_device = multi,
+            Err(_) => unlock_step_late("capabilities"),
+        }
         if history.is_primary_device() {
             // Self-heal a relay that lost our binding (e.g. a non-persistent relay
             // restarted): the vault outlives the relay's KT log, and without the
             // binding nobody can discover us and the self-audit reads "not
             // registered". register() is idempotent for a name we own (and reclaims
             // through a release), so this is safe to run opportunistically.
-            if matches!(
-                client.audit_own_key(&account, &history).await,
-                Ok(client_core::AuditOutcome::NotRegistered)
-            ) {
-                let _ = client.register(&mut account, 20).await;
+            match tokio::time::timeout(UNLOCK_STEP, client.audit_own_key(&account, &history)).await
+            {
+                Ok(Ok(client_core::AuditOutcome::NotRegistered)) => {
+                    let register = client.register(&mut account, 20);
+                    if tokio::time::timeout(UNLOCK_STEP, register).await.is_err() {
+                        unlock_step_late("registration");
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => unlock_step_late("self-audit"),
             }
-            let _ = client.replenish_own_keys(&mut account, 20).await;
+            let top_up = client.replenish_own_keys(&mut account, 20);
+            if tokio::time::timeout(UNLOCK_STEP, top_up).await.is_err() {
+                unlock_step_late("key top-up");
+            }
         } else {
             let username = account.account_id().to_string();
-            let _ = client
-                .replenish_device_keys(&mut account, &username, &history.self_device_id(), 20)
-                .await;
+            let device = history.self_device_id();
+            let top_up = client.replenish_device_keys(&mut account, &username, &device, 20);
+            if tokio::time::timeout(UNLOCK_STEP, top_up).await.is_err() {
+                unlock_step_late("key top-up");
+            }
         }
     }
     s.account = Some(account);
@@ -436,7 +466,17 @@ pub(crate) fn keep_hold_while_locked(prefs: &Prefs) -> bool {
 /// The lock itself — shared by the command and the engine's background auto-lock
 /// (the UI-side idle timer freezes when the webview is backgrounded; see §7.3).
 pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
+    // A call ends here as a hang-up ends it, while there is still a key to seal its end
+    // with. A connected 1:1 call was told anyway — its room closes with it — but one
+    // waiting on its resume ("reconnecting…") has no room, and a group call's members hear
+    // a closed leg as a drop: without a terminal each waited out its window, up to two
+    // minutes. Whichever is here; the rest of the lock then finds nothing of it.
+    let _ = call_hangup_inner(inner).await;
+    let _ = group_call_hangup_inner(inner).await;
     let mut s = inner.lock().await;
+    // What the outbox holds — those ends included — goes out without the vault, and leaves
+    // it: nothing of it is posted a second time at the next unlock.
+    crate::outbox::hand_over_at_lock(inner, &mut s);
     s.account = None;
     s.history = History::new();
     s.last_presence_ok = None;

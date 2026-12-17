@@ -581,6 +581,16 @@ Signaling, inside each pair's ratchet session:
   starter's `declined_here` as that member leaving.) A starter that never had a pair of
   its own up gives up when the ring's signal expires, as a member does — with
   `declined_here` while others are in the call, `expired` while nobody is.
+  Every leave goes to every member, ringing or not, and withdraws the sender's offer from
+  a ring. From v0.1.71 a device whose ring (or unanswered claim) holds no offer any more —
+  everyone it knew in the call has left — stops ringing by itself after a 5 s grace for an
+  offer still on its way, as a missed call (a waiting claim also tells the coordinator it
+  is not coming); and a claim that gets no winner within 6 s — 3 s once the starter's leave
+  has withdrawn her offer — is given up: the device tells its own other devices the call
+  was answered here (`answered_elsewhere`) and gets in as a returning member does (below),
+  with the tickets its ring collected. A winner that arrives after that is ignored. Neither
+  sends anything a v0.1.69 or v0.1.70 member does not already handle; those devices keep
+  ringing to the ring's end.
 
 Deadlines, tombstones, idempotency, wake classes and TTLs are the 1:1 rules verbatim —
 initial offers from every participant reuse the starter's absolute deadline, so a slow
@@ -666,16 +676,60 @@ member sends every member its leave (`GroupCallTerminalV2`, `declined_here`; nev
 coordinator's terminal, even from the coordinator's own device) and starts a fresh call;
 members there but no pair up within 20 s: it sends the same leave and stops. What a device
 believes is running comes only from what was sent to it: its own leave, the offers of a
-ring it did not join, any offer for a call it is not in (each means the sender is in that
+ring it did not join (none, when every one of them was withdrawn while it rang), any offer
+for a call it is not in (each means the sender is in that
 call), minus members' leaves (the starter's leave included); the coordinator's terminal
 ends the call, and so does its own leave when everyone it had in the call has left. The
 starter gets back in this way too, and its ring's answer claims are decided in the call
 again. It is held in
-memory only and not acted on once nothing has refreshed it for 12 hours. A device that
-knows nothing of the call (restarted more than about a minute before, or offline
-throughout) starts a second call, which the members in the running one answer busy.
-Members on v0.1.69 take a returning member in exactly this way (their offer handling is
-the same); they only do not answer with their own offer.
+memory only and not acted on once nothing has refreshed it for 12 hours. Members on
+v0.1.69 take a returning member in exactly this way (their offer handling is the same);
+they only do not answer with their own offer.
+
+**A ring of a device that knows nothing of the running call.** A device that knows nothing
+of the call (restarted more than about a minute before, or offline throughout) rings the
+group as for a new call. From v0.1.71 a member in the running call of that group — one
+that has a pair heard in it — answers the ring's initial offer from its coordinator `busy`
+as before, and also brings the ringer into the running call with the drop-recovery
+messages above: as the pair's owner, a fresh room offered `resume` (for the running call's
+instance, ring and coordinator) and sat in; otherwise its "I am here" `resume` offer. The
+ringer reads those as any device outside a call does (each says its sender is in that
+call). A ringer on v0.1.71 that is still ringing, as its coordinator, a call of that group
+nobody else is in yet (no member heard, no leg or offer of a member held, no pair being
+recovered) cancels it with the coordinator's terminal — every device it rang stops
+ringing, and a member that had answered is ended as by any cancel — and gets into the
+running call exactly as by "Join call". Only the ring's own coordinator is shown in, and
+only a ring nobody is in moves: two members ringing at the same moment with no call
+running ring as before, and a ring someone already joined stays. Members on v0.1.70 or
+older answer `busy` only; a ringer on v0.1.70 does not move, but is left knowing the call
+runs ("Join call" once its own ring is over).
+
+**One account on two devices in a call.** The device that gets in last has the call. Each
+device of an account that gets into a group call — by answering its ring, or by "Join call"
+— sends the account's other devices the self-sync terminal a ring's winner already sends,
+`answered_elsewhere` under the call's instance and ring id. A device of that account that
+is in that very call (instance and ring), on receiving it from a device of its own verified
+roster naming itself as the actor, leaves the call without a word to the members: its legs
+close (a screen share it shows is switched off first), its page says the call moved, and it
+keeps the call as one it can join. If it started the call, it goes on deciding the answer
+claims of members still ringing until the ring expires. A message stamped (by the relay's
+clock) more than 2 s before this device got into the call is a late copy and is ignored;
+two devices that both got in within 2 s of each other keep the one with the smaller device
+id. A member in the call treats a device's leg that ends while another device of the same
+account is heard in the call as nothing: no drop shown, no recovery (when the old device
+leaves first, as it does when the new one knows it answered — the new one waits 0.8 s
+before its legs come up — the member is shown reconnecting for that moment). Nor does it
+take back in, on that device's own word, a device the call moved away from — whose legs
+ended within 30 s of another device of its account coming up, or that was down when it came
+— while that one is heard: an old device coming back from a long outage, past the lifetime
+of the message that told it to go, would otherwise put the member in twice. (A device that
+sent a leave, or whose leg merely blipped long after the other came, is taken back as any
+member.) A device that gets the message while it is itself on its way into the call keeps it
+for a minute and weighs it once it is in; a device that keeps the call against the message
+(the same moment and the smaller id, or a late copy) sends its own again, once. A device on
+v0.1.70
+reads the message as it always did (it closes its ring's record and leaves the call
+silently at its next leg event), so until then the member is heard twice.
 
 **Screen sharing in group calls (`gshare1`).**
 Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). A device with

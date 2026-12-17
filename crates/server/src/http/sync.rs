@@ -29,7 +29,7 @@ pub(crate) async fn upload_sync_blob(
     let id = blobs::random_blob_id();
     let expires = t + SYNC_TTL_SECS;
 
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("sync:{key}"), t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
@@ -82,7 +82,7 @@ pub(crate) async fn put_sync_blob(
     }
     let t = now();
     let expires = t + SYNC_TTL_SECS;
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("syncput:{key}"), t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
@@ -131,7 +131,7 @@ pub(crate) async fn download_sync_blob(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("dl:{key}"), t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }

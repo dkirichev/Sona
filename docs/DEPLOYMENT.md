@@ -283,9 +283,17 @@ Back up continuously (see below) and treat KT-log restore as an incident, not ro
   pairing is exactly what the at-rest encryption exists to prevent.
 * A lost database loses queued (undelivered) messages and the KT log history; message
   history was never on the server to lose.
-* **A lost `STORAGE_KEY` is now equivalent to a lost database** (minus the KT log). It
-  keys the blind index over the mailbox-hash columns as well as the blobs, so a database
-  opened under a different key finds nothing at all.
+* **What a crash loses.** By default nothing that was acknowledged: every write, queued
+  messages included, waits for the disk before the relay answers. `QUEUE_SYNC=normal`
+  trades some of that for speed on a busy disk — queued messages (and their acks and
+  expiry) are committed without waiting for it (SQLite `synchronous=NORMAL` in WAL mode),
+  everything else (the KT log above all, keys, registrations) still waits. What it buys:
+  every message is written under the relay's global lock, so a slow fsync holds up every
+  request; with a disk kept busy by another writer a queued message was measured taking up
+  to 8 s (p99 6–8 s), and 25–62 ms (p99 20 ms) with the switch on. What it costs: an OS
+  crash or power cut — not a relay crash or restart — can lose the last seconds of queued
+  messages, which their senders were told the relay had and will not send again. Turn it
+  on only if `REQ_LOG=1` shows `db=` times in the hundreds of milliseconds.
 
 ## Upgrading past the at-rest blind index (one-time)
 
@@ -307,6 +315,30 @@ The relay itself logs no usernames, no message content, and **no IP addresses** 
 only place a client identifier is even touched is the in-memory rate limiter, which
 keys on a salted hash and forgets everything on restart. Nothing IP-shaped is ever
 written to the database or to stdout.
+
+Three debugging switches add lines to that output, each **off by default** and meant
+for a debugging window, not for good (set them in `/etc/sona/relay.env`, restart, and
+remove them afterwards):
+
+| Switch | One line per | What a line holds |
+|---|---|---|
+| `REQ_LOG=1` | HTTP request | UTC time, method, the route *template* (`/v1/kt/proof/{hash}` — never the path), status, time in the handler and how much of it went to reading the body, waiting for and holding the state lock, and the database; plus a line when the server's runtime stalls or a lock is held long outside a request |
+| `CALL_LOG=1` | call-room join/leave | the first 8 characters of the room id |
+| `WAKE_LOG=1` | push-wake decision | the first 8 characters of the recipient mailbox hash and the wake class |
+
+A `REQ_LOG` line's `db=` is the time the request held the database (and `lock_wait=` the time
+it queued behind others holding the state lock): long `db=` times on `POST /v1/messages` mean
+a slow disk is holding the whole relay up — see `QUEUE_SYNC` under "Backups".
+
+`REQ_LOG` is on for exactly `1`, `true` or `on` (any case); unset, empty, `0`, `false` and
+`off` leave it off, and any other value leaves it off with one warning line at startup.
+`CALL_LOG` and `WAKE_LOG` are on for any value other than empty and `0` — `CALL_LOG=off`
+switches it **on**; to turn them off, remove the line.
+
+None of them writes an address, an account, a token, a payload size or content. What
+`REQ_LOG` adds is "a request of this kind was served at this time" — the relay sees that
+anyway, but by default it does not write it down; `CALL_LOG` and `WAKE_LOG` carry short
+prefixes of identifiers and are the more sensitive two.
 
 **But your reverse proxy logs IPs by default.** nginx's default `access_log` and
 Caddy's default JSON logs record every client IP with a timestamp — including every

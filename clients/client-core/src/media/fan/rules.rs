@@ -210,6 +210,19 @@ pub struct Rules {
     /// dropped what was stranded; each answer was counted as a failed opening, and one event
     /// used up every reopening in ~50 ms and moved the opener (a focus switch, a joiner).
     pub stranded_once: bool,
+    /// While a viewer moved off the full stream is tried on it again, the share's rung does
+    /// not rise until it is counted: the retry asks whether its link carries the share as it
+    /// was when it was tried, not whether its cold `Path` keeps up with a share climbing away
+    /// from it. After a refusal the viewers are put back one at a time, and the first, counted
+    /// alone on a cold `Path` that has never met a ceiling, climbed a rung every ~0.8 s —
+    /// r10 to r0 in 11 s on a 10 Mbit/s uplink — while the next one opened: its own `Path`,
+    /// which had crossed its opening keyframe at the bottom rung, fell two seconds behind that
+    /// climb by construction, used up its own-pace throw-aways or its ten seconds, and was
+    /// moved again on a healthy link with its wait doubled to four minutes (seen on real app
+    /// instances, every leg on WebSocket: one or two of four viewers in each run). Rungs
+    /// down are taken as ever; once it is counted, its `Path` is one of those that set the
+    /// rung, and the viewers climb together.
+    pub hold_for_retry: bool,
 }
 
 impl Rules {
@@ -253,6 +266,7 @@ impl Rules {
             own_pace: false,
             forgive_sooner: false,
             stranded_once: false,
+            hold_for_retry: false,
         }
     }
 
@@ -301,6 +315,7 @@ impl Default for Rules {
             own_pace: true,
             forgive_sooner: true,
             stranded_once: true,
+            hold_for_retry: true,
             ..Rules::stage0()
         }
     }

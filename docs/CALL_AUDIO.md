@@ -628,6 +628,14 @@ exactly what is played, so the two stay consistent; see the invariant below.
   and the analysis/synthesis pair is COLA-exact, so "doing nothing" is the input back
   `LATENCY` samples later. There is no bypass switch to click on — which is precisely why
   a total failure is silent, and why the diagnostic line exists.
+- **A sound device that stops asking is reopened (Linux).** The ALSA plugin of a PipeWire
+  desktop can lose a wake-up and never call back again, with no error: playout and capture
+  both stop, and the call is deaf for the rest of its life (seen with pipewire-alsa 1.0.5,
+  the one Ubuntu 24.04 ships; fixed upstream in 1.2). A call whose playout has had no
+  callback, or whose microphone no frame, for 1.5 s reopens both streams — the same path a device
+  switch takes — and says so in the log (`the sound device has not asked for audio in … ms`).
+  A reopening that does not help is tried again after 2 s, doubling to 30 s, three times.
+  On a healthy call it never fires; on Windows, macOS and Android it is not armed.
 
 ## When the echo is further away than anyone looked
 

@@ -36,7 +36,10 @@ impl Mesh {
     /// `k`'s legs are gone at both ends; each other member's pump hears it (`PeerLeft`).
     pub(crate) async fn legs_gone(&self, k: usize) {
         let key_k = self.nodes[k].dev.key.clone();
-        let others: Vec<usize> = (0..self.nodes.len()).filter(|&j| j != k).collect();
+        // (Another device of `k`'s own account never had a leg with it.)
+        let others: Vec<usize> = (0..self.nodes.len())
+            .filter(|&j| j != k && self.nodes[j].name != self.nodes[k].name)
+            .collect();
         {
             let mut e = self.engines.lock().unwrap();
             for &j in &others {
@@ -110,7 +113,10 @@ impl Mesh {
             let node = &self.nodes[j];
             let room = ticket();
             let mut s = node.dev.inner.lock().await;
-            let call = s.group_call.as_mut().unwrap();
+            // (Another member that is not in the call either: nothing to tear down there.)
+            let Some(call) = s.group_call.as_mut() else {
+                continue;
+            };
             call.connected.lock().unwrap().remove(&key_k);
             call.legs_added.remove(&key_k);
             call.leg_rooms.remove(&key_k);
@@ -188,6 +194,9 @@ impl Mesh {
             let installed = install_group_call(&mut s, &node.dev.client, call, &GroupSetup::Rejoin)
                 .unwrap_or_else(|e| panic!("not installed: {e}"));
             let rejoin = s.group_call.as_mut().unwrap().rejoin.as_mut().unwrap();
+            // Pressed and installed in one step here: what it believed at the install is
+            // `seen`, which the tune may change.
+            rejoin.latest = None;
             tune(&mut seen, rejoin);
             installed.install
         };

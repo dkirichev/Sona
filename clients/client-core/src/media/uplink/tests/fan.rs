@@ -423,6 +423,7 @@ pub(super) fn rules_by_name(name: &str) -> Rules {
             "noownpace" => rules.own_pace = false,
             "noforgivesooner" => rules.forgive_sooner = false,
             "nostrandedonce" => rules.stranded_once = false,
+            "noretryhold" => rules.hold_for_retry = false,
             other => panic!("no such rules: {other}"),
         }
     }

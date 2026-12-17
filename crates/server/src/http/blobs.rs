@@ -94,7 +94,7 @@ pub(crate) async fn upload_blob(
     // attachments — see the Config field docs for why chat state can't drive it.
     let expires = Some(t + state.config.blob_ttl_secs);
 
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&key, t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
@@ -140,7 +140,7 @@ pub(crate) async fn download_blob(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let t = now();
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.rate.check(&format!("dl:{key}"), t) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }

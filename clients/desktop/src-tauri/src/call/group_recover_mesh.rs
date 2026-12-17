@@ -26,6 +26,8 @@ use client_core::groupcall::GroupLeg;
 
 pub(crate) struct Node {
     pub(crate) name: String,
+    /// Its device id in its account's roster ("0": the account's primary).
+    pub(crate) device_id: String,
     pub(crate) dev: Device,
     /// The engine's leg feed: what the shell hands it.
     pub(crate) legs: StdMutex<tokio::sync::mpsc::UnboundedReceiver<GroupLeg>>,
@@ -89,21 +91,39 @@ pub(crate) async fn mesh_of(
     strangers: bool,
     ring_left: u64,
 ) -> std::sync::Arc<Mesh> {
+    mesh_of_with(n, cadence, strangers, ring_left, None).await
+}
+
+/// [`mesh_of`]; `sibling`: that member's account has a second device — linked, the last
+/// node, not in the call — known to everyone through the account's verified roster (every
+/// device has a session with it, its own primary too), and every device on a multi-device
+/// relay.
+pub(crate) async fn mesh_of_with(
+    n: usize,
+    cadence: Cadence,
+    strangers: bool,
+    ring_left: u64,
+    sibling: Option<&str>,
+) -> std::sync::Arc<Mesh> {
     let mut accounts: Vec<_> = ["alice", "bob", "carol", "dave"][..n]
         .iter()
         .map(|name| (name.to_string(), account(name)))
         .collect();
     accounts.sort_by_key(|(_, a)| a.ratchet_ref().identity_key());
+    if let Some(name) = sibling {
+        accounts.push((name.to_string(), account(name)));
+    }
+    let all = accounts.len();
     // Sessions both ways: the smaller key opens one, and its first message, opened, opens
     // the way back (`Node::hello`).
-    for i in 0..n {
-        for j in (i + 1)..n {
+    for i in 0..all {
+        for j in (i + 1)..all {
             let bundle = accounts[j].1.ratchet().create_bundle();
             accounts[i].1.ratchet().establish_outbound(&bundle).unwrap();
         }
     }
     let alice = &accounts.iter().find(|(n, _)| n == "alice").unwrap().1;
-    let others: Vec<(String, String)> = accounts
+    let others: Vec<(String, String)> = accounts[..n]
         .iter()
         .filter(|(n, _)| n != "alice")
         .map(|(n, a)| (n.clone(), a.ratchet_ref().identity_key()))
@@ -113,16 +133,76 @@ pub(crate) async fn mesh_of(
         .map(|(n, k)| (n.as_str(), k.as_str()))
         .collect();
     let g = group_with(alice, &others, ring_left);
+    // The sibling's account: its primary (a member) and the linked device, by key.
+    let linked = sibling.map(|name| {
+        let primary = accounts[..n]
+            .iter()
+            .find(|(m, _)| m == name)
+            .expect("the sibling's account is a member")
+            .1
+            .ratchet_ref()
+            .identity_key();
+        let id = client_core::callstate::random_call_id();
+        (
+            name,
+            primary,
+            id,
+            accounts[n].1.ratchet_ref().identity_key(),
+        )
+    });
     let mut nodes = Vec::new();
-    for (name, account) in accounts {
+    for (index, (name, account)) in accounts.into_iter().enumerate() {
         let key = account.ratchet_ref().identity_key();
         let me = name.clone();
         let dev = device_knowing(&g, account, &key, |other| {
             !strangers || me == "alice" || other == "alice"
         });
         dev.asked.admit_joins();
+        let device_id = if index == n {
+            linked.as_ref().map(|l| l.2.clone()).unwrap_or_default()
+        } else {
+            client_core::PRIMARY_DEVICE_ID.to_string()
+        };
+        if let Some((owner, primary, id, second)) = &linked {
+            let roster = |id: &str, key: &str| client_core::history::RosterDevice {
+                device_id: id.into(),
+                identity_key: key.into(),
+                signing_key: String::new(),
+            };
+            let mut s = dev.inner.lock().await;
+            s.multi_device = true;
+            s.history
+                .pin_roster(
+                    owner,
+                    1,
+                    1,
+                    primary,
+                    vec![
+                        roster(client_core::PRIMARY_DEVICE_ID, primary),
+                        roster(id, second),
+                    ],
+                )
+                .unwrap();
+            if name == *owner {
+                s.history.set_self_primary_key(primary);
+                if index == n {
+                    s.history.set_self_device(id, false);
+                }
+            }
+        }
         let (leg_tx, legs) = tokio::sync::mpsc::unbounded_channel();
         let (stop, _) = tokio::sync::watch::channel(false);
+        if index == n {
+            // Not in the call.
+            nodes.push(Node {
+                name,
+                device_id,
+                dev,
+                legs: StdMutex::new(legs),
+                _stop: stop,
+            });
+            continue;
+        }
         let mut call = a_group_call("ring", crate::call::switches::CallMedia::inert());
         call.call_instance = g.ring.call_instance.clone();
         call.ring_id = g.ring.ring_id.clone();
@@ -136,13 +216,14 @@ pub(crate) async fn mesh_of(
         dev.inner.lock().await.group_call = Some(call);
         nodes.push(Node {
             name,
+            device_id,
             dev,
             legs: StdMutex::new(legs),
             _stop: stop,
         });
     }
-    for i in 0..n {
-        for j in (i + 1)..n {
+    for i in 0..all {
+        for j in (i + 1)..all {
             nodes[i].hello(&nodes[j]).await;
         }
     }
@@ -150,12 +231,12 @@ pub(crate) async fn mesh_of(
         g,
         nodes,
         engines: StdMutex::new(Engines {
-            online: vec![true; n],
+            online: vec![true; all],
             ..Default::default()
         }),
     };
     // Every pair in its first room, heard: the call before anything dropped.
-    for (i, j) in mesh.pairs() {
+    for (i, j) in mesh.pairs().into_iter().filter(|&(_, j)| j < n) {
         {
             let room = ticket();
             for (me, them) in [(i, j), (j, i)] {
@@ -220,15 +301,18 @@ impl Node {
 
     /// Whether this device reads the mailbox `to`.
     pub(crate) async fn reads(&self, to: &str) -> bool {
-        let mine = {
+        // A locked device reads nothing.
+        let Some(mine) = ({
             let s = self.dev.inner.lock().await;
-            s.account.as_ref().unwrap().identity_hash()
+            s.account.as_ref().map(|a| a.identity_hash())
+        }) else {
+            return false;
         };
         to == mine.as_str()
             || self
                 .dev
                 .client
-                .device_mailbox(&self.name, "0")
+                .device_mailbox(&self.name, &self.device_id)
                 .ok()
                 .as_deref()
                 == Some(to)
@@ -332,6 +416,9 @@ impl Mesh {
         }
         if matches!(event, InboundEvent::GroupCallOfferedV2 { .. }) {
             dev.deliver(event).await;
+        } else if matches!(event, InboundEvent::SelfCallTerminalV2 { .. }) {
+            // From another device of the account (`group_takeover`).
+            super::self_signal::handle_self_call_terminal(&dev.inner, event).await;
         } else {
             handle_group_answer_signal(&dev.inner, &dev.client, event).await;
         }

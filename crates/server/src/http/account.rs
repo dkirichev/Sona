@@ -41,7 +41,7 @@ pub(crate) async fn register(
         return (StatusCode::BAD_REQUEST, "entry timestamp in the future").into_response();
     }
 
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     if !inner.auth_rate.check(&format!("register:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
@@ -238,7 +238,7 @@ pub(crate) async fn delete_account(
     let msg =
         protocol_types::account_delete_signing_message(&req.hash, &req.alias_hashes, &req.nonce);
 
-    let mut inner = state.inner.lock().unwrap();
+    let mut inner = state.lock_inner();
     // Same strict budget as the other account-shaped endpoints.
     if !inner.auth_rate.check(&format!("delete:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
@@ -351,7 +351,7 @@ pub(crate) async fn challenge(
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let nonce = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         // Rate-limit challenge issuance per client so `/challenge` can't be used to grow
         // the nonce map (backstopped by expiry pruning + cap in `ChallengeStore`) (M-3).
         if !inner.auth_rate.check(&format!("challenge:{key}"), now()) {

@@ -268,7 +268,7 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
     );
     {
         let key = format!("call:{peer_key}");
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&key, crate::state::now()) {
             conn.close(3u32.into(), b"rate limited");
             return;

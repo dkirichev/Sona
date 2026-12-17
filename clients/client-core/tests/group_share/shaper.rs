@@ -471,8 +471,22 @@ impl Shaper {
 
     /// A TCP front door to `upstream`: every connection's bytes into the one uplink, each
     /// one's way back through the member's downlink or a bucket of its own.
+    ///
+    /// The member's connections are accepted with a receive buffer of [`tcp_window`]: what a
+    /// connection has sent and this end not yet taken into the uplink is then a few
+    /// packets, as on a real path, where everything past a router's queue is dropped and
+    /// the sender keeps it. With the kernel's default (128 kB to start, about 90 kB of it
+    /// taken from a sender this never reads, and growing while it is read quickly) each
+    /// connection carried a hidden buffer of its own beside the uplink's queue — seconds of
+    /// a 700 kbit/s uplink shared by four legs, in front of each leg's voice, where a real
+    /// network holds none.
     pub async fn tcp(self: &Arc<Self>, upstream: SocketAddr) -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(window) = tcp_window() {
+            socket.set_recv_buffer_size(window).unwrap();
+        }
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1024).unwrap();
         let addr = listener.local_addr().unwrap();
         let me = self.clone();
         tokio::spawn(async move {
@@ -505,6 +519,20 @@ impl Shaper {
             }
         });
         addr
+    }
+}
+
+/// The receive buffer a member's TCP connections are accepted with (see [`Shaper::tcp`]):
+/// 4 kB (the kernel doubles it), or `SHAPER_TCP_WINDOW` bytes — `0` for the kernel's
+/// default, as before 0.1.71.
+pub fn tcp_window() -> Option<u32> {
+    match std::env::var("SHAPER_TCP_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        Some(0) => None,
+        Some(bytes) => Some(bytes),
+        None => Some(4096),
     }
 }
 

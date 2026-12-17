@@ -43,6 +43,7 @@ impl Mute {
     /// Over the engine's flag, which starts as whatever it is (a new call's: off).
     pub(crate) fn new(engine: Arc<AtomicBool>) -> Mute {
         let user = engine.load(Relaxed);
+        crate::audio::probe::set_mic_muted(user);
         Mute {
             engine,
             why: Arc::new(Mutex::new((user, false))),
@@ -53,6 +54,8 @@ impl Mute {
         let mut why = self.why.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut why);
         self.engine.store(why.0 || why.1, Relaxed);
+        // The voice report's reading of the capture ring (`probe::set_mic_muted`).
+        crate::audio::probe::set_mic_muted(why.0 || why.1);
     }
 
     /// The user pressed mute (or unmute).

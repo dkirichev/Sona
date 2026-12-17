@@ -94,6 +94,7 @@ pub(crate) async fn send_message(
     headers: HeaderMap,
     Json(mut env): Json<Envelope>,
 ) -> Response {
+    crate::reqlog::entered();
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
@@ -110,7 +111,7 @@ pub(crate) async fn send_message(
     let wake_class = env.wake;
     let recipient = env.to.clone();
     let (live_senders, wake) = {
-        let mut inner = state.inner.lock().unwrap();
+        let mut inner = state.lock_inner();
         if !inner.rate.check(&key, t) {
             return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         }
@@ -311,7 +312,7 @@ pub(crate) fn fire_wake(
             // something it never received.
             log_wake_outcome(&recipient, class, outcome);
             if outcome == crate::push::WakeOutcome::DeadToken {
-                let mut inner = state.inner.lock().unwrap();
+                let mut inner = state.lock_inner();
                 // Remove only if the row still holds this exact token (the device may
                 // have re-registered a fresh one meanwhile).
                 let stale = inner

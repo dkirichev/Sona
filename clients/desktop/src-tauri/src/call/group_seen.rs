@@ -115,6 +115,9 @@ pub(crate) struct SeenCalls {
     /// Rings of calls we started and left while others were in them, still answering
     /// members' claims (`group_leave`). Kept here to go with the rest on a lock.
     pub(crate) left_rings: Vec<super::group_leave::LeftRing>,
+    /// What our other devices said of calls this one was not in yet when it came: applied
+    /// once this one is in (`group_takeover`).
+    pub(crate) sibling_words: Vec<super::group_takeover::Word>,
 }
 
 impl SeenCalls {
@@ -235,7 +238,9 @@ pub(crate) fn left_call(s: &mut Session, gc: &GroupCallCtl) {
         Some(was) => was.deadline,
         None => Some(gc.deadline),
     };
-    call.elsewhere = was.is_some_and(|w| w.elsewhere);
+    // Our account was in it on another of our devices — until we took the call over from it
+    // (`group_takeover`): leaving now, our account leaves.
+    call.elsewhere = was.is_some_and(|w| w.elsewhere) && gc.takeover.said_at == 0;
     let connected = gc.connected.lock().unwrap().clone();
     call.heard_at = if connected.is_empty() {
         was.map_or(0, |w| w.heard_at)
@@ -243,12 +248,19 @@ pub(crate) fn left_call(s: &mut Session, gc: &GroupCallCtl) {
         now_secs()
     };
     // Who we were hearing, and the pairs being brought back or sat in for (they were in it
-    // a moment ago, or are on their way) — not those who left.
+    // a moment ago, or are on their way) — not those who left. A way back in offers and
+    // pursues every member of the group: of those, only the ones we heard here or believed
+    // in the call when we came (one who left before we got in never tells us).
+    let believed = |k: &&String| {
+        gc.rejoin.is_none()
+            || gc.takeover.heard.contains_key(*k)
+            || was.is_some_and(|w| w.present.contains_key(*k))
+    };
     let keys = gc
         .legs_added
         .iter()
         .chain(gc.recovering.keys())
-        .filter(|k| !connected.contains_key(*k))
+        .filter(|k| !connected.contains_key(*k) && believed(k))
         .cloned()
         .collect::<Vec<_>>();
     for (key, name) in connected {
@@ -287,8 +299,29 @@ pub(crate) fn engine_stopped(s: &mut Session, gc: &GroupCallCtl) {
 /// nothing. Every member whose offer it held is in that call, and the rooms of the pairs
 /// they own are kept until their offers expire (not when our other device answered: it
 /// used them).
+///
+/// A ring whose every offer was withdrawn while it rang (each of those members left before
+/// it ended) leaves nobody this device knows of in the call: nothing to join — unless a
+/// member's word reached us outside the ring meanwhile (a `resume` offer: `offer_seen`). It
+/// used to be believed running all the same, with nobody in it, and since no leave was still
+/// to come, "Join call" stayed on the group for good.
 pub(crate) fn ring_over(s: &mut Session, offer: &PendingGroupOffer, elsewhere: bool) {
     if s.group_seen.is_over(&offer.call_instance) {
+        return;
+    }
+    if offer.offers.is_empty() && !elsewhere {
+        let seen = s
+            .group_seen
+            .calls
+            .get(&offer.group_id)
+            .filter(|c| c.call_instance == offer.call_instance)
+            .map(|c| c.present.is_empty());
+        match seen {
+            Some(true) => forget(s, &offer.group_id),
+            // Kept while we rang, when the button was not ours to show.
+            Some(false) => changed(s, &offer.group_id, false),
+            None => {}
+        }
         return;
     }
     let my_key = my_key(s);
@@ -378,12 +411,19 @@ pub(crate) fn offer_seen(s: &mut Session, o: OfferSeen<'_>) {
 }
 
 /// A member's terminal for a call of `group_id` this device is not in: they left it.
+///
+/// A leave is the member's, whichever of their devices sends it: one device of an account is
+/// in a call at a time, and the one that takes the call over from another leaves it later
+/// without the other having said a word (`group_takeover`) — the device we heard come in
+/// is not the one that leaves. Not a refusal as busy: that device was not in it, another of
+/// theirs may be.
 pub(crate) fn terminal_seen(
     s: &mut Session,
     group_id: &str,
     call_instance: &str,
     sender_key: &str,
     username: &str,
+    busy: bool,
 ) {
     let empty = {
         let Some(call) = s
@@ -394,17 +434,58 @@ pub(crate) fn terminal_seen(
         else {
             return;
         };
+        let before = call.present.len();
         call.present.remove(sender_key);
         call.rooms.remove(sender_key);
+        if !busy {
+            let theirs: Vec<String> = call
+                .present
+                .iter()
+                .filter(|(_, name)| *name == username)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in theirs {
+                call.present.remove(&key);
+                call.rooms.remove(&key);
+            }
+        }
         if !call.present.values().any(|name| name == username) {
             call.left.insert(username.to_string());
         }
-        call.present.is_empty() && !call.elsewhere
+        // Our account in it on another of our devices keeps it joinable from here — until
+        // the last member we knew in it with that device leaves: then there is nobody to
+        // join but our own device, and it is not told of its sibling's leave.
+        call.present.is_empty() && (!call.elsewhere || call.present.len() < before)
     };
     // Everybody we knew of has left: as far as this device can tell, it is over.
     if empty {
         forget(s, group_id);
     }
+}
+
+/// We handed `gc` over to another of our devices (`group_takeover`): as after our hang-up,
+/// and our account is in it there — joinable from here, to take it back.
+pub(crate) fn moved(s: &mut Session, gc: &GroupCallCtl) {
+    left_call(s, gc);
+    if s.group_seen.is_over(&gc.call_instance) {
+        return;
+    }
+    let mut call = match s.group_seen.calls.get(&gc.group_id) {
+        Some(c) if c.call_instance == gc.call_instance => c.clone(),
+        _ => {
+            let mut call = SeenCall::new(
+                &gc.group_id,
+                &gc.call_instance,
+                &gc.ring_id,
+                &gc.coordinator,
+            );
+            call.deadline = Some(gc.deadline);
+            call.heard_at = now_secs();
+            call
+        }
+    };
+    call.elsewhere = true;
+    put(s, call);
 }
 
 fn my_key(s: &Session) -> String {

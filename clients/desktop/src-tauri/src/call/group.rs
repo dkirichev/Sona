@@ -28,6 +28,10 @@ pub(crate) async fn establish_group_leg(
         else {
             return;
         };
+        // Their other device has the call now (`group_takeover`): this one is not brought back.
+        if super::group_recover::replaced(gc, &peer_key, &username) {
+            return;
+        }
         if gc.my_key.as_str() >= peer_key.as_str() {
             // They own the pair: the room is theirs, decided under this lock (held while
             // our leg to them is still up — `group_legs::owners_room`).
@@ -57,8 +61,13 @@ pub(crate) async fn establish_group_leg(
             return;
         }
         let asked = their_ticket.is_some();
-        if !gc.my_tickets.contains_key(&username) {
-            return; // not a member we rang — refuse quietly
+        // Not a member we rang, and they have not asked: nothing of ours to offer. One who
+        // asks — a member's offer for this very call — is brought in all the same: we may
+        // never have rung them (our ring's post to them failed, we came back to the call
+        // owning no room of theirs), or it is another device of theirs coming in to take the
+        // call over (`group_takeover`).
+        if !gc.my_tickets.contains_key(&username) && !asked {
+            return;
         }
         if !gc.legs_added.contains(&peer_key) {
             // The room we announced to them, if it is still unused: theirs to join, ours
@@ -414,6 +423,9 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         offers_out: false,
     });
     eng().emit("group_call", serde_json::json!({ "kind": "claiming" }));
+    // No winner within seconds (the starter's device off, locked, cut off): we get in by
+    // ourselves (`group_fallback`), long before the claim's own deadline.
+    super::group_fallback::arm(inner, &client, &call_instance, &claim_nonce);
     super::group_join::spawn_claim_timeout(inner, call_instance, claim_nonce, expires_at);
     Ok(())
 }
@@ -565,14 +577,28 @@ pub(crate) async fn finish_group_call_accept_within(
     };
     // Join everyone whose offer arrived while we rang, claimed or joined.
     super::group_join::join_held_offers(inner, client, call_instance, held);
-    // Redundant self-terminal survives a reordered or lost coordinator winner.
-    ring_terminal_selfsync(
-        client,
-        &mut *inner.lock().await,
-        call_instance,
-        &ring_id,
-        client_core::callstate::CallTerminalReason::AnsweredElsewhere,
-    );
+    // Redundant self-terminal survives a reordered or lost coordinator winner — and tells
+    // another of our devices that is in this call that we have it now (`group_takeover`).
+    // (Not if the call has already gone from here — handed over to another of our devices
+    // that joined at the same moment, say: then it is that one's to say.)
+    {
+        let mut s = inner.lock().await;
+        if s.group_call
+            .as_ref()
+            .is_some_and(|g| g.call_instance == call_instance)
+        {
+            let said_at = ring_terminal_selfsync(
+                client,
+                &mut s,
+                call_instance,
+                &ring_id,
+                client_core::callstate::CallTerminalReason::AnsweredElsewhere,
+            );
+            super::group_takeover::took_over(&mut s, call_instance, said_at);
+            // What another of ours said of this call while we were on our way in.
+            super::group_takeover::weigh_kept(&mut s, call_instance);
+        }
+    }
     // Bound connecting if everyone left between the ring and our accept.
     spawn_group_no_answer_timeout(inner.clone(), client.clone(), call_instance.to_string());
     Ok(())

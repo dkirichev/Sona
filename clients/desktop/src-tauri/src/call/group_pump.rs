@@ -276,6 +276,14 @@ impl Pump {
             username.clone(),
         )
         .await;
+        // Its member is still heard on another device (the call moved there): nobody left.
+        if username
+            .as_deref()
+            .is_some_and(|name| self.elsewhere(peer_key, name))
+        {
+            self.moved(peer_key).await;
+            return None;
+        }
         if !self.on {
             eng().emit(
                 "group_call",
@@ -356,12 +364,37 @@ impl Pump {
         {
             return;
         }
+        // Their other device came up meanwhile: the call moved, nobody is reconnecting.
+        if self.elsewhere(&peer_key, &username) {
+            self.moved(&peer_key).await;
+            return;
+        }
         self.ended_streams(self.stage.member_off(&peer_key, Ended::Dropped));
         self.stage.dropped(&peer_key, &username, at + self.window);
         eng().emit(
             "group_call",
             serde_json::json!({ "kind": "peer_left", "username": username, "reason": "dropped" }),
         );
+        self.reach_if_sharing().await;
+    }
+
+    /// Whether `username`'s account is heard in the call on a device other than `peer_key`.
+    fn elsewhere(&self, peer_key: &str, username: &str) -> bool {
+        self.connected
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, name)| key != peer_key && name == username)
+    }
+
+    /// A member's device whose leg ended while the member is heard on another of theirs (the
+    /// call moved there: `group_takeover`): what it was sharing ended, and that is all — no
+    /// leave, no drop, nothing for the page's member list. (With group sharing off, nothing.)
+    async fn moved(&self, peer_key: &str) {
+        if !self.on {
+            return;
+        }
+        self.ended_streams(self.stage.member_off(peer_key, Ended::Stopped));
         self.reach_if_sharing().await;
     }
 
@@ -510,9 +543,28 @@ fn now_ms() -> u64 {
 /// afresh), and — with group sharing on — the page hears that their streams ended
 /// ("left"), and, if their leg had already dropped, that they left (`peer_left` "left": a
 /// "dropped" it was told earlier was not a blip).
-pub(crate) fn member_left(call: &mut GroupCallCtl, member_key: &str, username: &str) {
+/// `device_only`: another device of the member's is in the call — only this device's streams
+/// end ("stopped"); the member did not leave.
+pub(crate) fn member_left(
+    call: &mut GroupCallCtl,
+    member_key: &str,
+    username: &str,
+    device_only: bool,
+) {
     // (A call on the group media engine is one the feature started.)
     let on = client_core::groupshare::enabled() || call.stage.media();
+    if device_only {
+        call.caps_seen.remove(member_key);
+        let mut ended = call.stage.member_off(member_key, Ended::Stopped);
+        ended.extend(call.stage.release_member(member_key));
+        if on {
+            for end in ended {
+                eng().emit("group_call", end.event);
+                media_shell::stream_off(&eng().media_ui, end.id);
+            }
+        }
+        return;
+    }
     member_left_in(call, member_key, username, on, &eng().media_ui)
 }
 
