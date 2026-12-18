@@ -208,7 +208,7 @@ fn back(gc: &GroupCallCtl, pair: &Pair, recovery: &Recovery) -> bool {
 
 /// A pair is heard again (the media pump's `PeerConnected`), under the session lock: its
 /// budget is whole again, and its recovery stops. The first pair heard is when the call
-/// connected for this device (`GroupCallCtl::connected_at`: the history chip's duration,
+/// connected for this device (`GroupCallCtl::clock`: the history chip's duration,
 /// and what tells the no-answer timeout this call was answered). Returns the member's name.
 pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -> String {
     let name = super::auth::member_username(&s.history, peer_key)
@@ -240,9 +240,7 @@ pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -
             }
             gc.takeover.moved.insert(key.clone());
         }
-        let _ =
-            gc.connected_at
-                .compare_exchange(0, now_secs(), Ordering::Relaxed, Ordering::Relaxed);
+        gc.clock.heard();
         gc.reoffer_attempts.remove(&name);
         gc.takeover
             .heard

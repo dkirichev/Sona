@@ -310,11 +310,10 @@ async fn the_starter_cancelling_before_anyone_answered_stops_every_ring() {
             drop(mesh.nodes[j].dev.inner.lock().await.group_call.take());
         }
         {
-            let s = mesh.nodes[a].dev.inner.lock().await;
-            let call = s.group_call.as_ref().unwrap();
+            let mut s = mesh.nodes[a].dev.inner.lock().await;
+            let call = s.group_call.as_mut().unwrap();
             call.connected.lock().unwrap().clear();
-            call.connected_at
-                .store(0, std::sync::atomic::Ordering::Relaxed);
+            call.clock = CallClock::new();
         }
         {
             let mut s = mesh.nodes[a].dev.inner.lock().await;
@@ -661,10 +660,8 @@ async fn a_starter_never_connected_leaves_the_others_in_the_call() {
     let a = mesh.alice();
     mesh.offline(a).await;
     {
-        let s = mesh.nodes[a].dev.inner.lock().await;
-        let call = s.group_call.as_ref().unwrap();
-        call.connected_at
-            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut s = mesh.nodes[a].dev.inner.lock().await;
+        s.group_call.as_mut().unwrap().clock = CallClock::new();
     }
     spawn_group_no_answer_timeout(
         mesh.nodes[a].dev.inner.clone(),

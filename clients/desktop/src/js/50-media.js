@@ -266,6 +266,28 @@ $('#th-form').onsubmit = async (e) => {
   await sendTextMessage(text, rt);
 };
 
+// Sends still on their way: a relay that asks us to wait can hold one for a minute, and
+// every arrival repaints the thread. Their "sending" bubbles are kept here (by origin chat)
+// and put back after each repaint, like the failed ones — a repaint never eats them.
+const pendingSends = new Map(); // draft key -> Set of bubble elements
+function notePendingSend(key, el) {
+  if (!key) return;
+  if (!pendingSends.has(key)) pendingSends.set(key, new Set());
+  pendingSends.get(key).add(el);
+}
+function dropPendingSend(key, el, keepUntilRepaint) {
+  const set = pendingSends.get(key);
+  if (set) {
+    set.delete(el);
+    if (!set.size) pendingSends.delete(key);
+  }
+  // Sent: the repaint that follows replaces the bubble in one step (no blink).
+  if (!keepUntilRepaint) el.remove();
+}
+function renderPendingSends(box) {
+  for (const el of pendingSends.get(draftKey()) || []) box.appendChild(el);
+}
+
 // The text send itself (composer submit + failed-bubble Retry share it). On failure the
 // message is parked as a red Retry/Discard bubble — a repaint can never eat it.
 async function sendTextMessage(text, rt) {
@@ -288,12 +310,15 @@ async function sendTextMessage(text, rt) {
     optimistic.innerHTML = `${escapeHtml(text)}<span class="t">${hhmm(Math.floor(Date.now() / 1000))}<i class="tick spin"></i></span>`;
     box.appendChild(optimistic);
     box.scrollTop = box.scrollHeight;
+    notePendingSend(sentFromKey, optimistic);
     try {
       await invoke('send_group_msg', { groupId: peer, text, replyTo: rt || null });
+      dropPendingSend(sentFromKey, optimistic, true);
       if (cur.peer === peer) await renderGroupThread(peer);
+      optimistic.remove();
       loadChats();
     } catch (err) {
-      optimistic.remove();
+      dropPendingSend(sentFromKey, optimistic);
       noteFailedSend({ kind: 'text', text, replyTo: rt || null }, sentFromKey);
       if (cur.peer === peer) await renderGroupThread(peer);
       toast('Send failed: ' + say(err), 'err');
@@ -307,12 +332,15 @@ async function sendTextMessage(text, rt) {
   }, true);
   box.appendChild(optimistic);
   box.scrollTop = box.scrollHeight;
+  notePendingSend(sentFromKey, optimistic);
   try {
     await invoke('send', { username: cur.username, text, replyTo: rt });
+    dropPendingSend(sentFromKey, optimistic, true);
     if (cur.peer === peer) await renderThread(peer); // replace optimistic with persisted (✓ sent)
+    optimistic.remove();
     loadChats();
   } catch (err) {
-    optimistic.remove();
+    dropPendingSend(sentFromKey, optimistic);
     if (say(err) === 'KEY_CHANGED') { input.value = text; return openThread(cur.username, cur.peer); }
     noteFailedSend({ kind: 'text', text, replyTo: rt || null }, sentFromKey);
     if (cur.peer === peer) await renderThread(peer);

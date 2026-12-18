@@ -144,6 +144,7 @@ async function retryFailedSend(entry) {
 }
 // Append the red failed bubbles for the open conversation (called after every repaint).
 function renderFailedSends(box) {
+  renderPendingSends(box); // still sending (50-media.js): above the failed ones
   const list = failedSends.get(draftKey());
   if (!list || !list.length) return;
   for (const e of list) {
@@ -443,7 +444,8 @@ function syncTimerUi() {
 const GROUP_WINDOW = 300;
 function sameCluster(a, b) {
   if (!a || !b || a.system || b.system) return false;
-  if (a.direction !== b.direction) return false;
+  if (a.direction !== b.direction || a.mine !== b.mine) return false;
+  if ((a.sender_name || '') !== (b.sender_name || '')) return false; // a group: one member's run
   if (relday(a.sent_at) !== relday(b.sent_at)) return false;
   return Math.abs((a.sent_at || 0) - (b.sent_at || 0)) <= GROUP_WINDOW;
 }
@@ -491,21 +493,21 @@ function reconcileThread(box, items) {
     box.insertBefore(el, ptr);
   }
 }
-// Build the reconciler's item list from a message window: day separators, the
-// unread divider, system chips, and bubbles — `mkBubble(m, grp)` supplies the
-// chat-flavor-specific bubble builder, `extraSig` folds surrounding state that
-// changes a bubble's rendering without appearing in the message itself (the group
-// roster, for mention highlighting).
+// Build the reconciler's item list from a message window (in the core's order): day
+// separators, the unread divider, system chips, and bubbles — `mkBubble(m, grp)` builds a
+// bubble, `extraSig` folds state that changes one without being in the message (the group
+// roster, for mentions). A slow sender clock prints an earlier time lower down, so the
+// day separators follow the latest time so far (never past now) and never go back.
 function threadItems(msgs, mkBubble, extraSig) {
   const items = [];
-  let lastDay = '';
+  let lastDay = '', dayTs = 0;
   const firstUnread = msgs.findIndex((m) => m.unread);
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
-    const day = relday(m.sent_at);
+    const day = relday(dayTs = Math.max(dayTs, Math.min(m.sent_at || 0, Date.now() / 1000)));
     if (day !== lastDay) {
       items.push({
-        key: 'd:' + day, sig: day,
+        key: 'd:' + new Date(dayTs * 1000).toDateString(), sig: day,
         build: () => {
           const sep = document.createElement('div');
           sep.className = 'daysep'; sep.dataset.day = day; sep.textContent = day;

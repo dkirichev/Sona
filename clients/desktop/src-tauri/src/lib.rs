@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use client_core::devicekey::DeviceKeyProvider;
 use client_core::multidevice::{
-    self, self_sync_jitter_secs, LinkRequest, RevocationCheck, RosterAudit,
+    self, self_sync_jitter_secs, FanRoutes, LinkRequest, RevocationCheck, RosterAudit,
 };
 use client_core::{
     contact_for, identity_hash_for, Client, Contact, ContactOutcome, DeliveryStatus, Direction,
@@ -47,6 +47,7 @@ mod attr_heal_tests;
 mod audio;
 mod bio;
 mod call;
+mod callwin;
 mod cmd;
 // Crash capture, kept on this machine (desktop; only `crumb!` and stubs on Android).
 mod crash;
@@ -57,6 +58,7 @@ pub(crate) mod engine;
 mod hw_attest;
 // Hardware H.264 encoding, desktop only. Android has none: its camera and screen frames
 // go to the engine's software encoder.
+mod chat_outbox;
 #[cfg(not(target_os = "android"))]
 mod hwenc;
 #[cfg(target_os = "android")]
@@ -81,6 +83,7 @@ pub(crate) use call::capsule::*;
 pub(crate) use call::capsule_apply::*;
 pub(crate) use call::capsule_send::*;
 pub(crate) use call::claim::*;
+pub(crate) use call::clock::{log_call_end, log_group_call_end, CallClock};
 pub(crate) use call::cmd::*;
 pub(crate) use call::engine::*;
 pub(crate) use call::group::*;
@@ -97,22 +100,24 @@ pub(crate) use call::store_locked::*;
 #[cfg_attr(not(target_os = "android"), allow(unused_imports))]
 pub(crate) use call::system::*;
 pub(crate) use call::unlock::*;
+pub(crate) use chat_outbox::*;
 pub(crate) use cmd::chat::*;
 pub(crate) use cmd::files::*;
 pub(crate) use cmd::groups::*;
 pub(crate) use cmd::security::*;
 pub(crate) use cmd::setup::*;
+pub(crate) use cmd::unlock_steps::detect_capabilities;
 pub(crate) use notif::*;
 pub(crate) use outbox::*;
 pub(crate) use push::*;
 pub(crate) use runtime::*;
 pub(crate) use state::{
-    detect_capabilities, device_key, device_key_or_create, eng, AppState, BufferedClaim,
-    CallBindings, CallCtl, GroupCallCtl, GroupCoordinator, GroupRingDeadline, OutgoingSetup,
-    PendingClaim, PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect,
-    PendingUnlock, Prefs, RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS,
-    MAX_BUFFERED_CLAIMS, MAX_GROUP_CALL_MEMBERS, MAX_LEG_REOFFERS, MAX_PIN_ATTEMPTS,
-    PRESENCE_WINDOW_SECS, RECONNECT_GRACE_MS, UNLOCK_TO_ANSWER_SECS,
+    device_key, device_key_or_create, eng, AppState, BufferedClaim, CallBindings, CallCtl,
+    GroupCallCtl, GroupCoordinator, GroupRingDeadline, OutgoingSetup, PendingClaim,
+    PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect, PendingUnlock, Prefs,
+    RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS, MAX_BUFFERED_CLAIMS,
+    MAX_GROUP_CALL_MEMBERS, MAX_LEG_REOFFERS, MAX_PIN_ATTEMPTS, PRESENCE_WINDOW_SECS,
+    RECONNECT_GRACE_MS, UNLOCK_TO_ANSWER_SECS,
 };
 pub(crate) use views::*;
 
@@ -508,11 +513,7 @@ pub fn run() {
     // app they already had open.
     #[cfg(not(target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        if let Some(w) = app.webview_windows().values().next() {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
+        callwin::show_main(app) // the main window, whatever else is open (a call's own)
     }));
     // The window only ever shows the app's own page (see `cmd::filedrop::is_app_url`):
     // a file or link dragged onto it must never be *loaded* in place of the app.
@@ -537,6 +538,11 @@ pub fn run() {
         .manage(AppState::default())
         .manage(cmd::filedrop::DropGrants::default())
         .on_window_event(|window, event| {
+            // A call's own window, and fullscreen (`callwin`): handled there first.
+            #[cfg(desktop)]
+            if callwin::on_window_event(window, event) {
+                return;
+            }
             match event {
                 // A file was dropped on the window. The toolkit — not the page — says
                 // which paths, and those are the only ones `dropped_file` will read.
@@ -600,15 +606,9 @@ pub fn run() {
             // Desktop tray: the way back in after close-to-tray, and the real quit.
             #[cfg(not(target_os = "android"))]
             {
+                use callwin::show_main;
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                fn show_main(app: &tauri::AppHandle) {
-                    if let Some(w) = app.webview_windows().values().next() {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                        let _ = w.set_focus();
-                    }
-                }
                 let open = MenuItem::with_id(app, "open", "Open Sona", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Sona", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -813,9 +813,16 @@ pub fn run() {
             call::volume::call_share_buffer,
             call::volume::call_set_share_buffer,
             call::volume::call_set_share_muted,
-            call::cmd::call_media_channel,
-            call::cmd::call_frame_ack,
-            call::cmd::call_tile_room,
+            call::frame_cmd::call_media_channel,
+            call::frame_cmd::call_frame_ack,
+            call::frame_cmd::call_tile_room,
+            callwin::call_popout,
+            callwin::call_popin,
+            callwin::call_window_state,
+            callwin::call_window_note,
+            callwin::call_window_ready,
+            callwin::call_window_fullscreen,
+            callwin::call_window_reset,
             call::group::group_call_start,
             call::group::group_call_accept,
             call::group_end::group_call_decline,

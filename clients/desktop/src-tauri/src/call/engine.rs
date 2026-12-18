@@ -25,21 +25,6 @@ pub(crate) fn log_group_call_event(s: &mut Session, group_id: &str, label: &str)
     eng().emit("sync", ());
 }
 
-/// Outcome label for a call WE were part of when it ended: connected calls show their
-/// duration; a caller-side call that never connected is "Unanswered" (no pickup or
-/// declined — outwardly the same); a callee-side one that never connected (accepted
-/// but the media leg never came up) is just "Call".
-pub(crate) fn call_end_label(kind: &str, caller: bool, connected_at: u64) -> String {
-    if connected_at > 0 {
-        let secs = now_secs().saturating_sub(connected_at);
-        format!("📞 {kind} · {}:{:02}", secs / 60, secs % 60)
-    } else if caller {
-        format!("📞 Unanswered {}", kind.to_lowercase())
-    } else {
-        format!("📞 {kind}")
-    }
-}
-
 /// How long call setup waits for the room join, and for the platform's audio devices,
 /// before giving up on the call.
 ///
@@ -90,7 +75,7 @@ pub(crate) async fn spawn_call(
     // failing forever silently. The user retries after granting.
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
-    let voice_gain = {
+    let (voice_gain, clock) = {
         let s = inner.lock().await;
         // A room this device has already run a session in is never joined again (a call key
         // is used once): see `claim_room`, which takes it as the session starts.
@@ -98,7 +83,10 @@ pub(crate) async fn spawn_call(
             crate::diag!("[call] media setup: this room was used once already — not joining it");
             return Err("this call room was already used".into());
         }
-        s.history.voice_gain(&peer_username)
+        (
+            s.history.voice_gain(&peer_username),
+            clock_for(&s, &setup, &call_id),
+        )
     };
     // Audio device init and the network join are independent — overlap them so call
     // setup takes max(mic init, join) instead of the sum.
@@ -206,7 +194,6 @@ pub(crate) async fn spawn_call(
     }
     let connected = Arc::new(AtomicBool::new(false));
     let voice = Arc::new(AtomicBool::new(false));
-    let connected_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let peer_media2 = Arc::new(AtomicBool::new(peer_media2_now));
     let video_ready = Arc::new(AtomicBool::new(false));
     let peer_camera = Arc::new(AtomicBool::new(false));
@@ -274,7 +261,7 @@ pub(crate) async fn spawn_call(
         let client = client.clone();
         let connected = connected.clone();
         let voice = voice.clone();
-        let connected_at = connected_at.clone();
+        let clock = clock.clone();
         let video_ready = video_ready.clone();
         let peer_camera = peer_camera.clone();
         let peer_screen = peer_screen.clone();
@@ -284,6 +271,7 @@ pub(crate) async fn spawn_call(
         let ring_for_events = ring_handle.clone();
         let stop_for_events = stop_tx.clone();
         eng().spawn(async move {
+            let mut ended = false;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     MediaEvent::Connected => {
@@ -338,14 +326,11 @@ pub(crate) async fn spawn_call(
                                         );
                                     }
                                 }
-                                log_call_event(
+                                log_call_end(
                                     &mut session,
                                     &call.peer_key,
-                                    &call_end_label(
-                                        "Call",
-                                        call.caller,
-                                        call.connected_at.load(Relaxed),
-                                    ),
+                                    call.caller,
+                                    &call.clock,
                                 );
                             }
                             drop(session);
@@ -374,9 +359,9 @@ pub(crate) async fn spawn_call(
                         voice.store(true, Relaxed);
                         // A resumed call is back: the delivery socket can rest again.
                         crate::delivery_link::call_resumed();
-                        // Keep the FIRST connect time — a resumed session (reconnect)
-                        // carries the original over; the chip must span the whole call.
-                        let _ = connected_at.compare_exchange(0, now_secs(), Relaxed, Relaxed);
+                        // The call is up (again): a resumed session runs on the dropped
+                        // call's clock, so the chip spans the whole call.
+                        clock.heard();
                         eng().emit("call", serde_json::json!({ "kind": "connected" }));
                     }
                     MediaEvent::VideoReady(ready) => {
@@ -405,6 +390,10 @@ pub(crate) async fn spawn_call(
                         );
                     }
                     MediaEvent::PeerLeft | MediaEvent::Ended => {
+                        // Whatever comes of it, the call's media stopped here: if it is not
+                        // resumed, its connected time ends now, not when its end is decided.
+                        clock.lost();
+                        ended = true;
                         let mut s = inner.lock().await;
                         if let Some(call) = s.call.take_if(|c| c.call_id == call_id) {
                             // A CONNECTED call losing its media leg is a network drop
@@ -468,21 +457,19 @@ pub(crate) async fn spawn_call(
                                     );
                                 }
                                 eng().end_system_call(&call.ring_handle, telecom::cause::REMOTE);
-                                log_call_event(
-                                    &mut s,
-                                    &call.peer_key.clone(),
-                                    &call_end_label(
-                                        "Call",
-                                        call.caller,
-                                        call.connected_at.load(Relaxed),
-                                    ),
-                                );
+                                log_call_end(&mut s, &call.peer_key, call.caller, &call.clock);
                                 eng().emit("call", serde_json::json!({ "kind": "ended" }));
                             }
                         }
                         break;
                     }
                 }
+            }
+            // The session went away without saying it ended (its task died): its media
+            // stopped all the same, and a call left up after it is not connected time.
+            if !ended {
+                crate::diag!("[call] media session gone without an end");
+                clock.lost();
             }
         });
     }
@@ -558,6 +545,11 @@ pub(crate) async fn spawn_call(
                 rooms.push(call_id.clone());
                 let rooms = rooms.split_off(rooms.len().saturating_sub(32));
                 let switches = r.rc.media.with_toggles(toggles);
+                // The session has run on the clock it took from this resume (`clock_for`):
+                // a room is joined once, so it cannot be another's. Said if it ever is.
+                if !r.rc.clock.same(&clock) {
+                    crate::diag!("[call] resumed session: not on the dropped call's clock");
+                }
                 (
                     switches,
                     r.rc.peer_device_key,
@@ -587,7 +579,7 @@ pub(crate) async fn spawn_call(
         caller,
         media: switches,
         connected,
-        connected_at,
+        clock,
         peer_media2,
         video_ready,
         peer_camera,
@@ -602,6 +594,22 @@ pub(crate) async fn spawn_call(
         rooms,
     });
     Ok(())
+}
+
+/// The clock (`call::clock`) of the session being set up in room `call_id`: a new call's
+/// own; a resumed session goes on with the dropped call's, from where it waits for this room
+/// — and never anything else's. (A resume nothing waits for any more is not installed: the
+/// clock it gets goes unused.)
+pub(crate) fn clock_for(s: &Session, setup: &Setup, call_id: &str) -> CallClock {
+    match setup {
+        Setup::Resume(..) => s
+            .resuming
+            .as_ref()
+            .filter(|r| r.call_id == call_id)
+            .map(|r| r.rc.clock.clone())
+            .unwrap_or_default(),
+        Setup::Start { .. } | Setup::Answer { .. } => CallClock::new(),
+    }
 }
 
 /// How a call being set up came to be — which decides whose switches it runs with and what

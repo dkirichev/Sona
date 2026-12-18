@@ -526,11 +526,11 @@ async fn members_shares_reach_the_page_on_their_own_ids() {
     assert!(since >= before && since <= crate::now_secs() * 1000 + 1000);
     rig.step(Step::Video(CAROL, Track::Screen, (64, 36))).await;
     assert_eq!(rig.sent(), vec![(3, 64, 36, 5 + 64 * 36 * 3 / 2)]);
-    crate::call::cmd::call_frame_ack(3, Some(320.0), Some(180.0), Some(false));
+    crate::call::frame_cmd::frame_ack(3, Some(320.0), Some(180.0), Some(false));
     // Dave's frame first, then his announcement: the same id.
     rig.step(Step::Video(DAVE, Track::Screen, (32, 18))).await;
     assert_eq!(rig.sent(), vec![(4, 32, 18, 5 + 32 * 18 * 3 / 2)]);
-    crate::call::cmd::call_frame_ack(4, None, None, Some(true));
+    crate::call::frame_cmd::frame_ack(4, None, None, Some(true));
     rig.track(DAVE, true).await;
     assert_eq!(stream(&page())[0]["id"], 4);
     // A camera (out of scope) and an unknown member's off: nothing.
@@ -594,14 +594,14 @@ async fn the_pages_word_is_the_focus_and_the_stage_is_what_is_heard() {
     rig.track(CAROL, true).await; // 3
     rig.track(DAVE, true).await; // 4
     assert_eq!(rig.focus(CAROL).await, Layer::Full, "nothing said: full");
-    use crate::call::cmd::{call_frame_ack, call_tile_room};
+    use crate::call::frame_cmd::{frame_ack as call_frame_ack, tile_room as call_tile_room};
     use crate::call::volume::{call_set_share_gain, call_set_share_muted, call_share_volume};
-    call_tile_room(3, 300.0, 170.0, Some(true)).unwrap();
+    call_tile_room(3, 300.0, 170.0, Some(true));
     call_frame_ack(4, Some(1600.0), Some(900.0), Some(false));
     assert_eq!(rig.focus(CAROL).await, Layer::Thumb);
     assert_eq!(rig.focus(DAVE).await, Layer::Full);
     // Another id (our own preview) says nothing about anyone's share.
-    call_tile_room(102, 300.0, 170.0, Some(true)).unwrap();
+    call_tile_room(102, 300.0, 170.0, Some(true));
     assert_eq!(rig.focus(DAVE).await, Layer::Full);
     // Only Dave's sound — the stage's — and at his level.
     rig.step(Step::Sound(CAROL, 7)).await;
@@ -618,8 +618,8 @@ async fn the_pages_word_is_the_focus_and_the_stage_is_what_is_heard() {
     assert_eq!(LEVEL.load(SeqCst), 80);
     assert_eq!(rig.aux.drain().len(), 1);
     // The viewer puts Carol on the stage: her sound (muted for this call), not his.
-    call_tile_room(3, 1600.0, 900.0, Some(false)).unwrap();
-    call_tile_room(4, 300.0, 170.0, Some(true)).unwrap();
+    call_tile_room(3, 1600.0, 900.0, Some(false));
+    call_tile_room(4, 300.0, 170.0, Some(true));
     rig.step(Step::Sound(DAVE, 5)).await;
     assert!(rig.aux.drain().is_empty());
     rig.step(Step::Sound(CAROL, 7)).await;
@@ -730,7 +730,7 @@ async fn a_drop_comes_back_and_a_leave_does_not() {
     rig.connected(DAVE).await;
     rig.track(CAROL, true).await;
     let since = page().last().unwrap()["since"].clone();
-    crate::call::cmd::call_tile_room(3, 1600.0, 900.0, Some(false)).unwrap();
+    crate::call::frame_cmd::tile_room(3, 1600.0, 900.0, Some(false));
     rig.sent();
     rig.event(GroupMediaEvent::PeerLeft {
         peer_key: CAROL.into(),

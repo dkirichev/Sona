@@ -83,8 +83,8 @@ async fn a_lock_with_the_network_gone_waits_on_nothing() {
 }
 
 /// An unlock with the network gone finishes: its relay steps (capabilities, self-audit, key
-/// top-up) run under the session lock and are each bounded, so neither the unlock nor any
-/// command after it waits on a request that is never answered.
+/// top-up) run beside it, off the session lock (`cmd::unlock_steps`), so neither the unlock
+/// nor any command after it waits on a request that is never answered.
 #[tokio::test]
 async fn an_unlock_with_the_network_gone_finishes() {
     // The unlock clears the device's locked-state generics: device state every test shares.
@@ -96,7 +96,7 @@ async fn an_unlock_with_the_network_gone_finishes() {
     let mut s = dev.inner.lock().await;
     let account = s.account.take().unwrap();
     let bound = crate::cmd::setup::UNLOCK_STEP * 4 + Duration::from_secs(2);
-    tokio::time::timeout(bound, install_unlocked_account(&mut s, account))
+    tokio::time::timeout(bound, install_unlocked_account(&dev.inner, &mut s, account))
         .await
         .expect("the unlock waited on the network")
         .expect("the unlock failed");

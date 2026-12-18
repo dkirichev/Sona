@@ -9,6 +9,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Sona</title>
     <link rel="stylesheet" href="styles.css" />
+    <!-- A call in a window of its own, and fullscreen (91-callwin.js). -->
+    <link rel="stylesheet" href="callwin.css" />
+    <!-- Before the first paint: is this a call's own window? (00-mode.js) -->
+    <script src="js/00-mode.js"></script>
   </head>
   <body>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -72,6 +76,10 @@
           <span class="call-topname" id="call-topname">—</span>
           <span class="call-topstate" id="call-topstate">calling…</span>
         </div>
+        <!-- The call in a window of its own (91-callwin.js): offered while any camera or
+             screen share is up, ours or theirs. -->
+        <button class="call-icon" id="call-popout" aria-label="Open the call in its own window"
+                title="Open the call in its own window" data-icon="popout" hidden></button>
         <!-- Call settings: gear top-right, small modal below it (audio prefs). -->
         <button class="call-icon" id="call-gear" aria-label="Call settings" data-icon="gear" hidden></button>
       </div>
@@ -202,9 +210,21 @@
       <div class="cm-stage" id="cm-stage">
         <div class="avatar cm-avatar" id="cm-avatar">?</div>
         <button class="cm-expand" id="cm-expand" aria-label="Back to call" data-icon="expand"></button>
+        <span class="cm-reconn"><span class="spinner-sm"></span>reconnecting…</span>
+      </div>
+      <!-- The call in its own window (91-callwin.js): no picture here, only who it is with. -->
+      <div class="cm-away" id="cm-away">
+        <span class="avatar cm-awayav" id="cm-awayav">?</span>
+        <span class="cm-awayid">
+          <span class="cm-awayname" id="cm-awayname">—</span>
+          <span class="cm-awaynote"><span class="cm-awayico" data-icon="popout"></span>In its own window</span>
+          <span class="cm-awayreconn"><span class="spinner-sm"></span>Reconnecting…</span>
+        </span>
       </div>
       <div class="cm-bar">
         <span class="cm-time" id="cm-time">0:00</span>
+        <button class="cm-btn cm-back" id="cm-back" aria-label="Bring the call back here"
+                title="Bring the call back here" data-icon="popin"></button>
         <button class="cm-btn" id="cm-mute" aria-label="Mute" data-icon="mic"></button>
         <button class="cm-btn danger" id="cm-hangup" aria-label="Hang up" data-icon="phonedown"></button>
       </div>
@@ -980,6 +1000,7 @@
     <script src="js/88-calltiles.js"></script>
     <script src="js/89-groupstage.js"></script>
     <script src="js/90-groupcall.js"></script>
+    <script src="js/91-callwin.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

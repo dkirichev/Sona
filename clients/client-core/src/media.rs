@@ -1307,6 +1307,12 @@ pub fn take_video_stats() -> Vec<String> {
     VideoStats::default().take()
 }
 
+/// Say something once in the process-wide record, which the shell prints with its call
+/// report: for what belongs to no one session (a transport leg's end).
+pub(crate) fn note_process_wide(note: String) {
+    VideoStats::default().note(note);
+}
+
 /// Run a full-duplex call with optional camera/screen/screen-audio tracks until
 /// hangup/peer-loss. Voice behaves exactly like [`crate::call::run_call`] (same keys,
 /// same wire); extra tracks activate only when negotiated (`peer_media2` from the

@@ -72,6 +72,9 @@ version = "0.13"
 # Device-bound vaults via the platform keyring; enabled by the Tauri shell.
 # (No-op on Android, where the Keystore backend below is compiled in instead.)
 os-keyring = ["dep:keyring"]
+# For a shell's own tests, never a build that ships: stand in for a KT-verified resolve that
+# their stand-in relay has no log to serve (`Client::keep_resolve_for_tests`).
+test-hooks = []
 
 # Optional: OS-keyring storage for the vault device key (Linux Secret Service /
 # Windows Credential Manager). Behind a feature so headless builds stay light; not

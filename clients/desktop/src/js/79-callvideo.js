@@ -165,7 +165,8 @@ const isGroupId = (id) => id >= 3 && id <= 16;
 // Take down any tile that has stopped receiving. The off signals remain the fast path —
 // this only catches the case where one never arrives.
 function reapStaleTiles() {
-  if (callUi.mode !== 'connected') return;
+  // With the call in its own window no frame comes here, and none is missed.
+  if (callUi.mode !== 'connected' || callUi.away) return;
   if (callUi.group) groupTick(); // members gone too long to keep waiting for (90)
   for (const track of [1, 2, ...Object.keys(vtileOf).map(Number).filter(isGroupId)]) {
     if (!vtileOf[track].live) continue; // (not tileFor: that would make a painter for nothing)

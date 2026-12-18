@@ -136,10 +136,7 @@ fn way_in(s: &Session, gc: &GroupCallCtl) -> Option<u64> {
     if local_group_coordinator(s, &gc.coordinator) {
         return Some(gc.deadline.created_at);
     }
-    match gc.connected_at.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        at => Some(at),
-    }
+    gc.clock.first_heard_wall()
 }
 
 /// A self-sync terminal from one of our own devices (`sender_key`, the caller has verified
@@ -332,15 +329,7 @@ fn hand_over(s: &mut Session) {
         CallTerminalReason::AnsweredElsewhere,
     );
     super::group_seen::moved(s, &gc);
-    log_group_call_event(
-        s,
-        &gc.group_id,
-        &call_end_label(
-            "Group call",
-            false,
-            gc.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-        ),
-    );
+    log_group_call_end(s, &gc.group_id, false, &gc.clock);
     let _ = s.persist();
     eng().emit("group_call", serde_json::json!({ "kind": "moved" }));
     // Not heard twice meanwhile.

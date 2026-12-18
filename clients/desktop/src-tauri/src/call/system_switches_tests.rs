@@ -267,7 +267,7 @@ pub(crate) fn a_group_call(
         caps_seen: Default::default(),
         caps_owed: Default::default(),
         connected: Default::default(),
-        connected_at: Default::default(),
+        clock: Default::default(),
         leg_tx: tokio::sync::mpsc::unbounded_channel().0,
         stop: tokio::sync::watch::channel(false).0,
         rejoin: None,

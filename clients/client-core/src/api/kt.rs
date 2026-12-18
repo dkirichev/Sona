@@ -24,6 +24,7 @@ impl Client {
         let v: Value = build_http(
             access_token.filter(|t| !t.trim().is_empty()),
             proxy.as_deref(),
+            crate::http::Traffic::Ordinary,
         )
         .get(format!("{base_url}/v1/kt/pubkey"))
         .send()
@@ -152,10 +153,28 @@ impl Client {
     /// (signed tree head + inclusion proof + username binding). Trusts nothing the
     /// server said that isn't proven.
     pub(crate) async fn fetch_verified_entry(&self, hash: &str) -> Result<KtEntry> {
+        self.fetch_verified_entry_with(hash, false).await
+    }
+
+    /// [`fetch_verified_entry`](Self::fetch_verified_entry); `patient` waits out the
+    /// relay's rate refusals (see `patience`).
+    pub(crate) async fn fetch_verified_entry_with(
+        &self,
+        hash: &str,
+        patient: bool,
+    ) -> Result<KtEntry> {
+        Ok(self.fetch_verified_entry_headed(hash, patient).await?.0)
+    }
+
+    /// [`fetch_verified_entry_with`](Self::fetch_verified_entry_with), with the verified tree
+    /// head it was proved against.
+    pub(crate) async fn fetch_verified_entry_headed(
+        &self,
+        hash: &str,
+        patient: bool,
+    ) -> Result<(KtEntry, SignedTreeHead)> {
         let resp = self
-            .http
-            .get(format!("{}/v1/kt/proof/{hash}", self.base_url))
-            .send()
+            .kt_get(&format!("{}/v1/kt/proof/{hash}", self.base_url), patient)
             .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(ClientError::UserNotFound);
@@ -170,7 +189,23 @@ impl Client {
         if proof.entry.username_hash != hash {
             return Err(ClientError::KtVerification(KtCheck::WrongUsername));
         }
-        Ok(proof.entry)
+        Ok((proof.entry, proof.sth))
+    }
+
+    /// Does the relay's log hold a binding for `hash` at all? `false` only when it answers
+    /// that it has none (404) — the one case an unlock acts on (re-registering a name a
+    /// relay lost). Verifies nothing: [`audit_own_key`](Self::audit_own_key) does that.
+    pub async fn binding_published(&self, hash: &str) -> Result<bool> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/kt/proof/{hash}", self.base_url))
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        resp.error_for_status()?;
+        Ok(true)
     }
 
     /// Audit our OWN identity in the Key Transparency log: confirm the log still binds our

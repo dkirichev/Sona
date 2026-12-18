@@ -85,7 +85,10 @@ collision is found by someone else.
 | PUT | `/sync/{id}` | raw ciphertext bytes | Store a provisioning/history blob at a caller-chosen 32-hex id (device linking); first-writer-wins |
 | GET | `/sync/{id}` | — | Fetch a history-sync/provisioning blob (opaque ciphertext) |
 
-Request bodies are capped at 64 KiB. `/messages` is rate-limited fail-closed.
+Request bodies are capped at 64 KiB. `/messages` is rate-limited fail-closed, per client
+address (envelopes and envelope bytes per minute; the KT reads have a budget of their own).
+Every rate refusal is `429` with `Retry-After` (seconds until the window opens); a client
+posts the same envelope again then — the relay treats a repeated `msg_id` as delivered.
 
 Every route sits behind the **access gate** (`ACCESS_MODE`: `open` / `token` / `stealth`,
 plus an optional IP allowlist) as the *outermost* layer — in token/stealth mode a request
@@ -124,6 +127,11 @@ sealed sender by re-identifying senders). See `DEPLOYMENT.md`.
 3. On success the server flushes queued messages as `{ "type":"message", "envelope": … }`,
    then `{ "type":"ready" }`, then streams live messages as they arrive.
 4. Client acks delivery with `{ "type":"ack", "msg_id": … }`; the server then drops it.
+   It keeps the **id** (never the message) in memory for up to an hour (at most the
+   message's own expiry, at most 512 per mailbox): a copy of the same message posted again
+   meanwhile — a sender's attempt on a connection that died, transmitted when the network
+   came back — is answered as the duplicate it is (success, nothing stored), instead of
+   reaching the recipient a second time as a message that can no longer be opened.
 5. When a roster removal revokes a device that is **currently connected**, the server
    pushes `{ "type":"revoked" }` on its socket and closes it — the zombie device is
    kicked immediately, not at its next reconnect.

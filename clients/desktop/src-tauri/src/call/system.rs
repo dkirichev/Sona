@@ -375,7 +375,7 @@ pub(crate) mod tests {
                 peer_reply_to_mailbox: "b".repeat(64),
                 caller: true,
                 peer_media2: true,
-                connected_at: now_secs() - 30,
+                clock: CallClock::connected_for(30),
                 media: crate::call::switches::CallMedia::inert(),
                 deadline: tokio::time::Instant::now(),
                 peer_resumes: true,
@@ -433,7 +433,7 @@ pub(crate) mod tests {
 
     /// A live 1:1 call, as the give-up paths see it.
     pub(crate) fn a_call(ring_handle: &str, call_id: &str) -> CallCtl {
-        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::atomic::AtomicBool;
         CallCtl {
             call_instance_id: client_core::callstate::random_call_id(),
             offer_id: client_core::callstate::random_call_id(),
@@ -446,7 +446,7 @@ pub(crate) mod tests {
             caller: true,
             media: crate::call::switches::CallMedia::inert(),
             connected: Arc::new(AtomicBool::new(false)),
-            connected_at: Arc::new(AtomicU64::new(0)),
+            clock: CallClock::new(),
             peer_media2: Arc::new(AtomicBool::new(true)),
             video_ready: Arc::new(AtomicBool::new(false)),
             peer_camera: Arc::new(AtomicBool::new(false)),
@@ -505,7 +505,7 @@ pub(crate) mod tests {
 
         answered(&inner, notifier::LOCKED_CALL_RING).await;
 
-        let s = inner.lock().await;
+        let mut s = inner.lock().await;
         let pending = s
             .pending_unlock
             .as_ref()
@@ -519,6 +519,10 @@ pub(crate) mod tests {
             !eng().ring_active(),
             "pressing Answer stops the ringtone, whatever happens next"
         );
+        // The answer's deadline was armed on the engine: let it find nothing to give up on
+        // when it fires, long after this test let go of the device (it would take the shared
+        // ring down from a thread that does not hold it, under another test).
+        s.pending_unlock = None;
     }
 
     /// An inbound 1:1 ring, as `answer_plan` sees it.

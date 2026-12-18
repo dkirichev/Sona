@@ -173,8 +173,8 @@ pub(crate) async fn gif_trending(State(state): State<AppState>, headers: HeaderM
     };
     {
         let mut inner = state.lock_inner();
-        if !inner.rate.check(&format!("gif:{key}"), now()) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        if let Err(wait) = inner.rate.admit(&format!("gif:{key}"), now()) {
+            return rate_limited(wait);
         }
     }
     // Single-flight refresh: the mutex is held across the provider fetch, so a stampede
@@ -212,8 +212,8 @@ pub(crate) async fn gif_search(
     };
     {
         let mut inner = state.lock_inner();
-        if !inner.rate.check(&format!("gif:{key}"), now()) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        if let Err(wait) = inner.rate.admit(&format!("gif:{key}"), now()) {
+            return rate_limited(wait);
         }
     }
     let q: String = p.q.trim().chars().take(GIF_QUERY_MAX).collect();
@@ -282,8 +282,8 @@ pub(crate) async fn gif_proxy(
     };
     {
         let mut inner = state.lock_inner();
-        if !inner.rate.check(&format!("gif:{key}"), now()) {
-            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        if let Err(wait) = inner.rate.admit(&format!("gif:{key}"), now()) {
+            return rate_limited(wait);
         }
     }
     // SSRF gate: https, allowlisted host, default port, no credentials in the URL.

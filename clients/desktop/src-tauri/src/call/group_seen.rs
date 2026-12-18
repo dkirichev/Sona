@@ -286,7 +286,7 @@ pub(crate) fn left_call(s: &mut Session, gc: &GroupCallCtl) {
 /// way back to us; a return that never heard anyone puts back what we believed before it.
 pub(crate) fn engine_stopped(s: &mut Session, gc: &GroupCallCtl) {
     let connected = !gc.connected.lock().unwrap().is_empty();
-    let heard = connected || gc.connected_at.load(std::sync::atomic::Ordering::Relaxed) != 0;
+    let heard = connected || gc.clock.ever_heard();
     match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
         Some(was) if !heard => restore(s, was),
         _ if !connected && gc.legs_added.is_empty() && gc.recovering.is_empty() => {}

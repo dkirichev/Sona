@@ -9,7 +9,10 @@
 //!   mark when they were entered — a slow upload is not a slow relay);
 //! * `lock_wait` — waiting for the global state lock;
 //! * `lock_held` — holding it (includes any database write done under it);
-//! * `db`        — holding the database connection.
+//! * `db`        — holding the database connection;
+//! * `commit`    — waiting, after the lock is released, for the message queue's writer to
+//!   commit what the request queued (a message's send, an attachment upload, an account
+//!   deletion).
 //!
 //! It records **no** client address, account, mailbox hash, token, payload size or
 //! content: what it adds to the relay's knowledge is "a request of this kind was served
@@ -78,6 +81,7 @@ struct Spent {
     lock_wait: Duration,
     lock_held: Duration,
     db: Duration,
+    commit: Duration,
 }
 
 tokio::task_local! {
@@ -189,6 +193,13 @@ pub fn lock<T>(m: &Mutex<T>, kind: Kind) -> Timed<'_, T> {
     }
 }
 
+/// Time a request spent waiting for the queue writer's commit (outside the lock).
+pub fn commit_waited(waited: Duration) {
+    if enabled() {
+        add(|s| s.commit += waited);
+    }
+}
+
 /// Called first thing in a handler whose extractors read the body: the time from the
 /// request reaching the router until here is the client's upload, not the relay.
 pub fn entered() {
@@ -234,13 +245,14 @@ pub async fn layer(req: Request, next: Next) -> Response {
         .map(|b| format!(" body={}", ms(b)))
         .unwrap_or_default();
     println!(
-        "[req] {} {method} {route} {} total={}{body} lock_wait={} lock_held={} db={}",
+        "[req] {} {method} {route} {} total={}{body} lock_wait={} lock_held={} db={} commit={}",
         clock(wall),
         resp.status().as_u16(),
         ms(total),
         ms(spent.lock_wait),
         ms(spent.lock_held),
         ms(spent.db),
+        ms(spent.commit),
     );
     resp
 }

@@ -43,7 +43,6 @@ struct Owner {
     peer_device_key: String,
     peer_reply_to_mailbox: String,
     peer_media2: bool,
-    connected_at: u64,
     deadline: tokio::time::Instant,
 }
 
@@ -85,7 +84,6 @@ pub(super) async fn reoffer(inner: Arc<Mutex<Session>>, client: Arc<Client>, old
             peer_device_key: rc.peer_device_key.clone(),
             peer_reply_to_mailbox: rc.peer_reply_to_mailbox.clone(),
             peer_media2: rc.peer_media2,
-            connected_at: rc.connected_at,
             deadline: rc.deadline,
         }
     };
@@ -301,7 +299,7 @@ async fn join(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, owner: &Owner, 
     let (peer_username, peer_key) = (owner.peer_username.clone(), owner.peer_key.clone());
     let peer_device_key = owner.peer_device_key.clone();
     let peer_reply_to_mailbox = owner.peer_reply_to_mailbox.clone();
-    let (peer_media2, connected_at) = (owner.peer_media2, owner.connected_at);
+    let peer_media2 = owner.peer_media2;
     eng().spawn(async move {
         let joined = spawn_call(
             &inner,
@@ -325,14 +323,11 @@ async fn join(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, owner: &Owner, 
             resume_did_not_join(&client, &mut s, &call_id);
             return;
         }
-        // Carry the ORIGINAL connect time into the resumed session — the history chip's
-        // duration must span the whole call, not the post-drop segment. The offer targets
-        // the exact device that owned the connected leg, while `peer_key` remains the
-        // conversation key.
+        // The resumed session runs on the dropped call's clock (`spawn_call`), so the chip
+        // spans the whole call. The offer targets the exact device that owned the connected
+        // leg, while `peer_key` remains the conversation key.
         if let Some(c) = s.call.as_mut().filter(|c| c.call_id == call_id) {
             c.peer_device_key = peer_device_key;
-            c.connected_at
-                .store(connected_at, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }

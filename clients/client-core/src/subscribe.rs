@@ -175,10 +175,13 @@ impl Client {
                     // Undecryptable forever — ack it out of the mailbox (see Decoded).
                     Decoded::Ignore {
                         ack_msg_id: Some(id),
+                        ..
                     } => {
                         let _ = ws.send(WsMessage::Text(ack_frame(&id))).await;
                     }
-                    Decoded::Ignore { ack_msg_id: None } => {}
+                    Decoded::Ignore {
+                        ack_msg_id: None, ..
+                    } => {}
                 },
                 WsMessage::Close(_) => break,
                 _ => {}
@@ -381,10 +384,13 @@ impl Subscription {
                 // mailbox (see decode_frame docs).
                 Decoded::Ignore {
                     ack_msg_id: Some(id),
+                    ..
                 } => {
                     let _ = self.ack(&id).await;
                 }
-                Decoded::Ignore { ack_msg_id: None } => continue,
+                Decoded::Ignore {
+                    ack_msg_id: None, ..
+                } => continue,
             }
         }
     }

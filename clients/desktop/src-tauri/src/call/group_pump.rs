@@ -231,8 +231,8 @@ impl Pump {
             }
         }
         // A working leg: the member's budget is whole again, any recovery of the pair
-        // stops, and it counts as connected (the first one: the call connected —
-        // `connected_at`).
+        // stops, and it counts as connected (the first one: the call connected — its
+        // `clock`).
         let username = super::group_recover::mark_heard(
             &mut *self.inner.lock().await,
             &self.call_instance,
@@ -267,7 +267,24 @@ impl Pump {
     /// A member's leg ended: a leave (their terminal is in) or a drop, which the pair's
     /// recovery brings back — announced after [`DROP_GRACE`] (the one returned).
     async fn left(&self, peer_key: &str) -> Option<PendingDrop> {
-        let username = self.connected.lock().unwrap().remove(peer_key);
+        let (username, nobody) = {
+            let mut connected = self.connected.lock().unwrap();
+            let username = connected.remove(peer_key);
+            (username, connected.is_empty())
+        };
+        // Nobody heard any more: unless a pair comes back, the call's connected time for
+        // this device stops here — time alone in it, or waiting for members who never
+        // return, is not.
+        if nobody {
+            let s = self.inner.lock().await;
+            if let Some(gc) = s
+                .group_call
+                .as_ref()
+                .filter(|g| g.is(&self.call_instance, self.install))
+            {
+                gc.clock.lost();
+            }
+        }
         super::group_recover::peer_left(
             &self.inner,
             &self.client,
@@ -406,15 +423,7 @@ impl Pump {
             .take_if(|g| g.is(&self.call_instance, self.install))
         {
             super::group_end::log_group_end(&gc, "the media engine stopped");
-            log_group_call_event(
-                &mut s,
-                &gc.group_id,
-                &call_end_label(
-                    "Group call",
-                    true,
-                    gc.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-                ),
-            );
+            log_group_call_end(&mut s, &gc.group_id, true, &gc.clock);
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
             // Nobody was told we left: the call goes on without us, joinable.
             super::group_seen::engine_stopped(&mut s, &gc);

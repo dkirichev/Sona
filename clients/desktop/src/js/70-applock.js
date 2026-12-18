@@ -189,7 +189,7 @@ $('#se-locktimer').onclick = () => {
   const opts = [['Off', null], ['1 minute', 60], ['5 minutes', 300], ['15 minutes', 900], ['1 hour', 3600]];
   const card = openModal(
     `<h3>Lock when idle</h3><p>After this long with no input, Sona locks itself and the
-       keys leave memory.</p>
+       keys leave memory. A call in progress is never cut off: the time counts from its end.</p>
      <div class="modal-list">${opts.map(([l], i) => `<button data-i="${i}">${icon('clock')}${l}</button>`).join('')}</div>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   card.querySelectorAll('[data-i]').forEach((b) => {

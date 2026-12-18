@@ -282,6 +282,11 @@ pub async fn run_group_call(
                     .collect();
                 for id in silent {
                     if let Some(leg) = legs.remove(&id) {
+                        crate::media::note_process_wide(format!(
+                            "group leg to {} let go: nothing heard from the peer for {} s",
+                            leg.peer_key.get(..8).unwrap_or(&leg.peer_key),
+                            crate::media::PEER_SILENCE_DROP.as_secs()
+                        ));
                         let _ = events.send(GroupCallEvent::PeerLeft { peer_key: leg.peer_key });
                     }
                 }

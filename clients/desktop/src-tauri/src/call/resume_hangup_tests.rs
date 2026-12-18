@@ -10,7 +10,6 @@
 //! relay (`test_relay`): a black hole while theo is offline — connections accepted and never
 //! answered, as over a path that died — and up again after.
 
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use super::group_test_mesh::{real_pair, Device};
@@ -47,7 +46,7 @@ impl Dropped {
             .device_mailbox(peer_name, client_core::PRIMARY_DEVICE_ID)
             .unwrap();
         call.caller = caller;
-        call.connected_at.store(now_secs() - 30, Relaxed);
+        call.clock = CallClock::connected_for(30);
         let mut s = at.inner.lock().await;
         // Each end recorded the call as it rang (the caller as it placed it).
         let now = now_secs();

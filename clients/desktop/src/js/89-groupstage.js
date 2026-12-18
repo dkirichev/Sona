@@ -83,10 +83,10 @@ function groupDefaultFocus(live) {
 }
 
 // Thumbnails the stage shows before the rest go behind the "+N" chip: five in a desktop
-// window's strip, two on a phone (either way up: 86's stageMode makes a short window
-// compact in a group call) and in fullscreen.
+// window's strip, four over the corner of a call's own window, two on a phone (either way
+// up: 86's stageMode makes a short window compact in a group call) and in fullscreen.
 function groupThumbCap(mode) {
-  return mode === 'strip' ? 5 : 2;
+  return mode === 'strip' ? 5 : mode === 'window' ? 4 : 2;
 }
 
 // ── Canvases ─────────────────────────────────────────────────────────────────────────
@@ -477,6 +477,7 @@ const people = (n) => `${n} ${n === 1 ? 'person' : 'people'}`;
 // The sharer hears once, as a notice, that their own upload is the limit — the line on
 // their tile stays while it lasts, but that tile is usually a thumbnail.
 function sayLimited() {
+  if (callUi.away) return; // said by the call's own window (91-callwin.js)
   const c = reachCounts();
   if (!callUi.screenOn || !c || !c.n) { if (!callUi.screenOn) gshare.limitedSaid = false; return; }
   if (gshare.limitedSaid) return;

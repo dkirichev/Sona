@@ -268,7 +268,7 @@ pub(crate) async fn send_offers_for_group(
 /// Bound the connecting state when no group pair leg ever starts flowing.
 ///
 /// Only that: a call this device has been connected in (a pair heard —
-/// `GroupCallCtl::connected_at`) is never ended here. With no leg up it is a call whose
+/// `GroupCallCtl::clock`) is never ended here. With no leg up it is a call whose
 /// pairs are being brought back (`group_recover`), which a dead network makes the normal
 /// state for a while. It used to look at the legs up *now*: a member whose network died in
 /// the first seconds of a call (since 0.1.69 the legs of a silent path drop within 8 s) was
@@ -364,7 +364,8 @@ pub(crate) fn spawn_group_no_answer_timeout(
                     &call.coordinator,
                     client_core::callstate::CallTerminalReason::Expired,
                 );
-                log_group_call_event(&mut s, &call.group_id, "📞 Unanswered group call");
+                // Never heard: "Unanswered group call".
+                log_group_call_end(&mut s, &call.group_id, true, &call.clock);
                 eng().emit("group_call", serde_json::json!({ "kind": "no_answer" }));
             }
         }
@@ -373,8 +374,7 @@ pub(crate) fn spawn_group_no_answer_timeout(
 
 /// Whether this device has been connected in the call: a pair heard, now or before.
 fn ever_connected(call: &GroupCallCtl) -> bool {
-    call.connected_at.load(std::sync::atomic::Ordering::Relaxed) != 0
-        || !call.connected.lock().unwrap().is_empty()
+    call.clock.ever_heard() || !call.connected.lock().unwrap().is_empty()
 }
 
 /// The starter's no-answer timeout found members in the call (`group_leave::others_in`)
@@ -401,7 +401,8 @@ fn starter_gives_up(client: &Arc<Client>, s: &mut Session, call: GroupCallCtl) {
         reason,
     );
     super::group_seen::left_call(s, &call);
-    log_group_call_event(s, &call.group_id, "📞 Group call");
+    // Never heard, and others answered: "Group call".
+    log_group_call_end(s, &call.group_id, false, &call.clock);
     eng().emit(
         "group_call",
         serde_json::json!({ "kind": "ended", "error": "Couldn't connect to the call" }),
@@ -444,30 +445,33 @@ pub(super) fn send_group_call_claim_to_coordinator(
         .unwrap_or_else(|| Err("group answer claim was not queued".into()))
 }
 
+/// Name the winner of a member's answer: to the device that claimed (`claimant_key`, on its
+/// own `claimant_mailbox` — a key and a mailbox of one device, or the copy cannot open where
+/// it lands), and on a multi-device relay to every other device of the account.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn send_group_call_winner_everywhere(
     client: &Arc<Client>,
     s: &mut Session,
     peer_username: &str,
-    peer_key: &str,
+    claimant_key: &str,
+    claimant_mailbox: &str,
     group_id: &str,
     call_instance_id: &str,
     ring_id: &str,
     claim_nonce: &str,
     winner_device_id: &str,
-    winner_reply_to_mailbox: &str,
 ) -> Result<(), String> {
     let multi = s.multi_device;
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let contact = contact_for(peer_username, peer_key);
+    let contact = contact_for(peer_username, claimant_key);
     let envelopes = {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
         let exact = client
             .prepare_group_call_winner_v2_to_mailbox(
                 account,
-                peer_key,
-                winner_reply_to_mailbox,
+                claimant_key,
+                claimant_mailbox,
                 group_id,
                 call_instance_id,
                 ring_id,

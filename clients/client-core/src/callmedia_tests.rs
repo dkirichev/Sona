@@ -68,7 +68,11 @@ async fn a_websocket_legs_unsent_bound_reaches_its_socket() {
     let sock = WsSock::of(&ws);
     let (sink, _source) = ws.split();
     let cells = CellSender {
-        inner: CellTransport::Ws(Arc::new(tokio::sync::Mutex::new(sink)), sock.clone()),
+        inner: CellTransport::Ws(
+            Arc::new(tokio::sync::Mutex::new(sink)),
+            sock.clone(),
+            Arc::new(WsWatch::new()),
+        ),
     };
     let lowat = || {
         sock.0
@@ -113,6 +117,7 @@ async fn a_ping_read_while_the_sink_is_busy_holds_up_nothing() {
             source,
             alive: WsAlive::new(),
             sock,
+            watch: Arc::new(WsWatch::new()),
         },
         pending: None,
         join_giveup: crate::media::PEER_JOIN_GIVEUP,

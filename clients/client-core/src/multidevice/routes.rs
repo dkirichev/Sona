@@ -100,12 +100,41 @@ impl Client {
     /// The network half of [`resolve_account_devices`](Client::resolve_account_devices):
     /// fetch and verify the binding and roster, and report what the local pin should
     /// become. Touches no local state, so a shell may call it with every lock released.
+    ///
+    /// Always a fresh fetch; what it finds also replaces the answer the message paths keep
+    /// for reuse (see [`crate::Reuse`]).
     pub async fn fetch_account_devices(
         &self,
         username: &str,
     ) -> Result<(ResolvedDevices, RosterUpdate)> {
+        let (fetched, head) = self.fetch_account_devices_headed(username, false).await?;
+        self.rate.remember_routes(username, &fetched, head);
+        Ok(fetched)
+    }
+
+    /// [`fetch_account_devices`](Self::fetch_account_devices), keeping nothing, with the
+    /// log's head the binding was proved against (the roster is read after it, so a log
+    /// still at that head has nothing newer than either); `patient` waits out the relay's
+    /// rate refusals (see `patience`).
+    pub(crate) async fn fetch_account_devices_headed(
+        &self,
+        username: &str,
+        patient: bool,
+    ) -> Result<((ResolvedDevices, RosterUpdate), crate::patience::LogHead)> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
-        let entry = self.fetch_verified_entry(&hash).await?;
+        let (entry, sth) = self.fetch_verified_entry_headed(&hash, patient).await?;
+        let head = crate::patience::LogHead::of(&sth);
+        let fetched = self.account_devices_for(&hash, entry, patient).await?;
+        Ok((fetched, head))
+    }
+
+    /// The roster half of a resolve, for the binding `entry` of `hash` just verified.
+    async fn account_devices_for(
+        &self,
+        hash: &str,
+        entry: KtEntry,
+        patient: bool,
+    ) -> Result<(ResolvedDevices, RosterUpdate)> {
         let primary_key = entry.identity_key.clone();
         let single = |primary_key: String, signing_key: String| ResolvedDevices {
             devices: vec![RosterDevice {
@@ -118,9 +147,7 @@ impl Client {
         };
 
         let resp = self
-            .http
-            .get(format!("{}/v1/kt/roster/{hash}", self.base_url))
-            .send()
+            .kt_get(&format!("{}/v1/kt/roster/{hash}", self.base_url), patient)
             .await?;
         if resp.status().as_u16() == 404 {
             return Ok((

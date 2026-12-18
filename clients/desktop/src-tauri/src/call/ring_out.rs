@@ -97,7 +97,7 @@ pub(crate) async fn ring_out_expired(
         &call.offer_id,
         CallTerminalReason::Expired,
     );
-    log_call_event(&mut s, &call.peer_key, &call_end_label("Call", true, 0));
+    log_call_end(&mut s, &call.peer_key, true, &call.clock);
     eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
     true
 }
@@ -138,7 +138,7 @@ pub(crate) async fn winner_never_joined(
     let _ = call.stop.send(true);
     tell_peer_never_joined(client, &mut s, &call);
     eng().end_system_call(&call.ring_handle, telecom::cause::REMOTE);
-    log_call_event(&mut s, &call.peer_key, &call_end_label("Call", true, 0));
+    log_call_end(&mut s, &call.peer_key, true, &call.clock);
     eng().emit("call", serde_json::json!({ "kind": "ended" }));
     true
 }

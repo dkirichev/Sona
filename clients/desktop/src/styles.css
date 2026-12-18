@@ -1252,6 +1252,22 @@ textarea { line-height: 1.4; }
 .cm-btn svg { width: 15px; height: 15px; }
 .cm-btn.on { background: var(--brand-dim); }
 .cm-btn.danger { background: var(--danger); color: #2b0707; }
+/* The call's leg is being resumed: said over the picture, and the time (which stands still
+   meanwhile) dimmed. */
+.cm-reconn { display: none; }
+.callmini.reconnecting .cm-reconn {
+  position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 2;
+  display: flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 3px 6px; border-radius: 8px; background: rgba(10, 14, 17, .78);
+  font-size: 10.5px; line-height: 14px; color: #fbbf24; white-space: nowrap;
+}
+.cm-reconn .spinner-sm { width: 9px; height: 9px; border-width: 1.6px; border-top-color: #fbbf24; }
+.callmini.reconnecting .cm-time { opacity: .45; }
+/* Room the open chat's thread keeps at one end for the bubble lying over it (81-callmini.js),
+   so its newest message scrolls clear of the bubble; the jump-to-latest button stays above. */
+.thread.cm-room-b::after { content: ""; flex: none; height: var(--cm-room-b, 0px); }
+.thread.cm-room-t::before { content: ""; flex: none; height: var(--cm-room-t, 0px); }
+.jump-fab { margin-bottom: var(--cm-fab-lift, 0px); }
 
 /* ── Desktop two-pane layout (≥900px): chats sidebar + main area ─── */
 .main-empty { display: none; }

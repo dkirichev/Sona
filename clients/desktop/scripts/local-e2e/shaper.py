@@ -63,10 +63,14 @@ instances warming rosters together trip the 60/min KT-read limit (429) — an ar
 running them all on one machine, not something one user on one address could do. Give
 each instance its own address.
 
+Bytes leave each direction in the order they were handed to it, whatever the host's load:
+a TCP connection's bytes overtaking one another would be a corrupt stream, not a bad link.
+
 Standard library only. `shaper_test.py` beside it checks it with plain UDP.
 """
 import argparse
 import asyncio
+import collections
 import json
 import os
 import random
@@ -170,6 +174,9 @@ class Pipe:
         self.link, self.direction = link, direction
         self.queue = asyncio.Queue()
         self.queued = 0
+        # Through the bucket and not yet handed on, oldest first: (when, deliver, data).
+        self.out = collections.deque()
+        self.timer = None
         self.task = asyncio.ensure_future(self.run())
 
     def queue_ms(self):
@@ -223,10 +230,30 @@ class Pipe:
             # Latency never lets a later packet out before an earlier one.
             at = max((through if through is not None else loop.time()) + self.link.delay, last)
             last = at
-            if at > loop.time():
-                loop.call_at(at, deliver, data)
-            else:
+            self.out.append((at, deliver, data))
+            if self.timer is None:
+                self.hand_on()
+
+    def hand_on(self):
+        """Hand on, in order, every packet whose time has come; wake for the next.
+
+        Only from the head of `out`. Each packet used to get a timer of its own, or be handed
+        on at once if its time had already passed — and when this process was paused for a
+        millisecond or two while the pipe had a backlog (a busy host), a packet whose time
+        had passed went out at once ahead of earlier ones whose timers had not yet run: one
+        TCP connection's bytes out of order, a corrupt stream (a WebSocket the relay closed
+        mid-call)."""
+        loop = asyncio.get_event_loop()
+        self.timer = None
+        now = loop.time()
+        while self.out and self.out[0][0] <= now:
+            _, deliver, data = self.out.popleft()
+            try:
                 deliver(data)
+            except Exception as e:  # one far end gone wrong must not stall the pipe
+                print(f"[{time.time():.3f}] hand-on failed: {e!r}", flush=True)
+        if self.out:
+            self.timer = loop.call_at(self.out[0][0], self.hand_on)
 
 
 class RealIp:
@@ -304,15 +331,18 @@ async def tcp_side(reader, writer, pipe, flow, rewrite=None, inject=None):
     except (ConnectionError, asyncio.CancelledError):
         pass
     finally:
-        # Let what is queued leave before closing the far side.
-        async def close_later():
-            await asyncio.sleep(0.2)
-            while pipe.queue.qsize():
-                await asyncio.sleep(0.1)
+        # Close the far side once this connection's last bytes have left: the close goes
+        # through the same pipe behind them (a pipe is shared by the instance's connections,
+        # so waiting for it to be empty could wait for as long as any other one is busy).
+        def close(_):
             try:
                 writer.close()
             except Exception:
                 pass
+
+        async def close_later():
+            await asyncio.sleep(0.2)
+            pipe.push(b"", close)
 
         asyncio.ensure_future(close_later())
 

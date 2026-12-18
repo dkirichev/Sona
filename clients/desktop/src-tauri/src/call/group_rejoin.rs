@@ -450,8 +450,7 @@ fn stands(s: &Session, call_instance: &str, install: u64) -> Stands {
     let Some(rejoin) = gc.rejoin.as_ref() else {
         return Stands::Gone;
     };
-    let heard = gc.connected_at.load(std::sync::atomic::Ordering::Relaxed) != 0
-        || !gc.connected.lock().unwrap().is_empty();
+    let heard = gc.clock.ever_heard() || !gc.connected.lock().unwrap().is_empty();
     if heard {
         return Stands::In;
     }

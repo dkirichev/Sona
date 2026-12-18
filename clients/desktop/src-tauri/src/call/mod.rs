@@ -6,8 +6,14 @@ pub mod capsule_apply;
 pub mod capsule_send;
 pub mod capture;
 pub mod claim;
+// How long a call was connected: what its history chip says.
+pub(crate) mod clock;
+#[cfg(test)]
+mod clock_tests;
 pub mod cmd;
+// The frame channel and what the page says about the frames it paints.
 pub mod engine;
+pub mod frame_cmd;
 pub mod group;
 mod group_control;
 // A network cut early in a group call, and its no-answer timeout.
@@ -56,6 +62,9 @@ pub(crate) mod group_takeover;
 mod group_takeover_seen_tests;
 #[cfg(test)]
 mod group_takeover_tests;
+// Two devices of one account answering in the same moment: every word opens where it lands.
+#[cfg(test)]
+mod group_winner_tests;
 // A group call's engine events, turned into the page's and the session's.
 pub(crate) mod group_pump;
 #[cfg(test)]

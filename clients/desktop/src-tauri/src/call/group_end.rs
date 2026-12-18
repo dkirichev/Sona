@@ -14,14 +14,14 @@ use crate::*;
 /// ends one locally does. A call that vanished without a word was itself the defect once
 /// (a member cut off early in a call was ended by its no-answer timeout, silently).
 pub(crate) fn log_group_end(gc: &GroupCallCtl, why: &str) {
-    let connected_at = gc.connected_at.load(std::sync::atomic::Ordering::Relaxed);
+    use crate::call::clock::Connected;
     crate::diag!(
         "[group] call {} ended here: {why} ({})",
         gc.call_instance.chars().take(8).collect::<String>(),
-        if connected_at == 0 {
-            "never connected".to_string()
-        } else {
-            format!("connected {} s", now_secs().saturating_sub(connected_at))
+        match gc.clock.connected() {
+            Connected::Never => "never connected".to_string(),
+            Connected::For(secs) => format!("connected {secs} s"),
+            Connected::Unknown => "connected, for as long as the clocks disagree".to_string(),
         }
     );
 }
@@ -184,8 +184,7 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     // What the group's call button offers from now (`group_seen`): nothing, when our hang-up
     // ended the call for everyone; else the call goes on without us — joinable again. A
     // return that never reached anyone leaves what we believed before it.
-    let never_heard = gc.connected_at.load(std::sync::atomic::Ordering::Relaxed) == 0
-        && gc.connected.lock().unwrap().is_empty();
+    let never_heard = !gc.clock.ever_heard() && gc.connected.lock().unwrap().is_empty();
     match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
         _ if ends_call => super::group_seen::over(&mut s, &gc.call_instance),
         Some(was) if never_heard => super::group_seen::restore(&mut s, was),
@@ -194,15 +193,7 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     // The starter leaving a call others are in, before it heard any of them, left a call
     // that was answered: "Group call", not "Unanswered group call".
     let left_answered = coordinator_here && !ends_call;
-    log_group_call_event(
-        &mut s,
-        &gc.group_id,
-        &call_end_label(
-            "Group call",
-            !left_answered,
-            gc.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-        ),
-    );
+    log_group_call_end(&mut s, &gc.group_id, !left_answered, &gc.clock);
     s.persist()?;
     Ok(())
 }
@@ -224,5 +215,6 @@ pub async fn group_call_set_muted(
         .or_else(|| s.group_starting.as_ref().map(|start| &start.mute))
         .ok_or("no active group call")?;
     mute.set_user(muted);
+    crate::callwin::muted(muted); // the call's other window shows it too
     Ok(())
 }

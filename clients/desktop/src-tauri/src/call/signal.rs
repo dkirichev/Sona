@@ -113,11 +113,10 @@ pub(crate) async fn handle_call_signal(
                 };
                 let peer_media2 = client_core::media::peer_supports_media2(&caps);
                 rc.peer_resumes |= client_core::media::peer_holds_resumes(&caps);
-                let (ring_handle, peer_username, peer_key, connected_at, deadline) = (
+                let (ring_handle, peer_username, peer_key, deadline) = (
                     rc.ring_handle.clone(),
                     rc.peer_username.clone(),
                     rc.peer_key.clone(),
-                    rc.connected_at,
                     rc.deadline,
                 );
                 // The dropped call's switches: the resumed session starts muted if the user
@@ -152,7 +151,8 @@ pub(crate) async fn handle_call_signal(
                     resume_did_not_join(client, &mut *inner.lock().await, &call_id);
                     return;
                 }
-                // Resumed session: keep the original connect time for the history chip.
+                // The resumed session runs on the dropped call's clock (`spawn_call`); it
+                // answers the device that offered it.
                 if let Some(c) = inner
                     .lock()
                     .await
@@ -160,8 +160,6 @@ pub(crate) async fn handle_call_signal(
                     .as_mut()
                     .filter(|c| c.call_id == call_id)
                 {
-                    c.connected_at
-                        .store(connected_at, std::sync::atomic::Ordering::Relaxed);
                     c.peer_device_key = sender_identity_key;
                 }
                 return;
@@ -565,7 +563,7 @@ pub(crate) async fn handle_call_signal(
                         &offer_id,
                         client_core::callstate::CallTerminalReason::Busy,
                     );
-                    log_call_event(&mut s, &call.peer_key, &call_end_label("Call", true, 0));
+                    log_call_end(&mut s, &call.peer_key, true, &call.clock);
                     eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
                 }
             }
@@ -689,15 +687,7 @@ pub(crate) fn end_local_call_state(
         // the platform's call log is user-visible, and "answered on another
         // device" is not "rejected here".
         eng().end_system_call(&call.ring_handle, disconnect_cause(terminal));
-        log_call_event(
-            s,
-            &call.peer_key,
-            &call_end_label(
-                "Call",
-                call.caller,
-                call.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-            ),
-        );
+        log_call_end(s, &call.peer_key, call.caller, &call.clock);
         eng().emit("call", ended_event(terminal == TransportError));
     } else if let Some(offer) = s
         .incoming
@@ -743,11 +733,7 @@ pub(crate) fn end_local_call_state(
         eng().end_system_call(&rc.ring_handle, disconnect_cause(terminal));
         // The drop was actually the peer hanging up — end, don't resume. (Or the peer gave
         // up on getting it back: "connection lost", as it says itself.)
-        log_call_event(
-            s,
-            &rc.peer_key,
-            &call_end_label("Call", true, rc.connected_at),
-        );
+        log_call_end(s, &rc.peer_key, rc.caller, &rc.clock);
         eng().emit("call", ended_event(terminal == TransportError));
     }
 }

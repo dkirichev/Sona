@@ -43,10 +43,11 @@
 //!   sealed-sender uploads mean the relay cannot tie a blob to a message, so the
 //!   schedule is the only deletion it can honestly perform.
 //! * `QUEUE_SYNC`       — `normal` = queued messages (and their acks/expiry) commit without
-//!   waiting for the disk: under disk load a queued message measured up to 8 s (the whole
-//!   relay waiting behind it) fell to 25–62 ms; an OS crash or power cut can then lose the
-//!   last seconds of queued messages. Default `full` (every write waits). `REQ_LOG`'s
-//!   `db=` times show whether a relay needs it.
+//!   waiting for the disk. The queue's commits are made by a writer of their own, off the
+//!   state lock, so a slow disk delays only the senders being committed; this shortens
+//!   their wait (seconds → tens of ms on a busy disk) at the cost that an OS crash or power
+//!   cut can lose the last seconds of queued messages. Default `full` (every write waits).
+//!   `REQ_LOG`'s `commit=` times show whether a relay needs it.
 //! * `REQ_LOG`          — `1`, `true` or `on` (any case) = one timing line per HTTP request (route template, status,
 //!   time in handler, lock and database time; no ids, addresses or sizes). Off by
 //!   default; for debugging windows. See `server::reqlog`.
@@ -439,16 +440,19 @@ async fn main() {
                     inner.store.prune(t);
                     inner.challenges.sweep(t);
                     inner.rate.sweep(t);
+                    inner.msg_rate.sweep(t);
+                    inner.msg_bytes.sweep(t);
+                    inner.kt_read_rate.sweep(t);
                     inner.auth_rate.sweep(t);
                     inner.otk_drain_rate.sweep(t);
                     inner.upload_bytes.sweep(t);
                     inner.download_bytes.sweep(t);
                     inner.sync_blobs.retain(|_, (_, exp)| *exp > t);
                     if let Some(db) = &inner.db {
-                        let _ = db.prune_expired(t);
+                        // The queue's sweep goes through its writer (`db::queue`).
+                        db.sweep_queue(t, t + server::store::MAX_MESSAGE_TTL_SECS);
                         let _ = db.prune_blobs(t);
                         let _ = db.prune_sync(t);
-                        let _ = db.clamp_null_expiry(t + server::store::MAX_MESSAGE_TTL_SECS);
                     }
                 }
                 state.lock_calls().gc(t);

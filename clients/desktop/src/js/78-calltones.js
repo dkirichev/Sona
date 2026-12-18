@@ -19,6 +19,7 @@ function toneBeep(freq, at, dur, gain = 0.12) {
   return g;
 }
 function startRingback() {
+  if (CALL_WINDOW) return; // the main window plays the call's tones, never both
   if (ringbackOn) return;
   ringbackOn = true;
   if (IS_ANDROID) { invoke('call_tone', { kind: 'ringback' }).catch(() => {}); return; }
@@ -38,6 +39,7 @@ function stopRingback() {
   if (ringNodes) { try { ringNodes.disconnect(); } catch (_) {} ringNodes = null; }
 }
 function endBeep() {
+  if (CALL_WINDOW) return; // the main window plays the call's tones, never both
   stopRingback();
   stopIncomingRing();
   if (IS_ANDROID) { invoke('call_tone', { kind: 'end' }).catch(() => {}); return; }
@@ -76,6 +78,7 @@ function ringNote(freq, at, dur, gain) {
 const RING_PHRASE = [[659.25, 0], [783.99, 1], [987.77, 2], [1318.5, 3], [987.77, 4.5], [1318.5, 5.5]];
 const RING_BEAT = 0.16, RING_CYCLE_MS = 3000;
 function startIncomingRing() {
+  if (CALL_WINDOW) return; // the main window plays the call's tones, never both
   if (inRingOn) return;
   inRingOn = true;
   if (IS_ANDROID) { invoke('call_tone', { kind: 'ring' }).catch(() => {}); return; }

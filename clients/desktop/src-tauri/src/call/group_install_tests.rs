@@ -133,7 +133,7 @@ async fn the_join_s_no_answer_timer_leaves_a_later_return_alone() {
     {
         let mut s = bob.inner.lock().await;
         let gc = s.group_call.take().unwrap();
-        gc.connected_at.store(now_secs(), Relaxed);
+        gc.clock.heard();
         let _ = gc.stop.send(true);
     }
     // Back in: a return, nobody heard yet.
@@ -281,7 +281,7 @@ async fn an_ended_install_s_pump_leaves_the_next_install_alone() {
     assert_eq!(gc.map(which), Some(installed), "the old pump ended it");
     let gc = gc.unwrap();
     assert!(
-        gc.connected_at.load(Relaxed) == 0 && gc.connected.lock().unwrap().is_empty(),
+        !gc.clock.ever_heard() && gc.connected.lock().unwrap().is_empty(),
         "the old pump's leg counted as heard in the new install"
     );
     drop(s);

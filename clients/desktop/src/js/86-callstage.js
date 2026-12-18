@@ -219,6 +219,10 @@ const PARKED_ROOM = [160, 90];
 const THUMB_ASPECT = [3 / 4, 16 / 9];
 const STRIP_GAP = 10;
 const SWAP_MS = 190;
+// In a call's own window the control bar floats over the bottom of the picture; the
+// thumbnails sit above the band it takes (its height and its gap to the edge).
+const CALLWIN_BAR_ROOM = 84;
+const CALLWIN_BAR_ROOM_SHORT = 60; // under 420 px of height (callwin.css)
 
 const clampN = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -281,6 +285,9 @@ let roomFrame = 0;
 function setRoom(track, css, thumb) {
   tileRooms[track] = css;
   tileThumbs[track] = thumb;
+  // The call is shown in its own window: that page says the rooms, and this one says them
+  // all again when the call comes back (resayRooms, after the channel is bound here).
+  if (callUi.away) { delete roomSent[track]; roomDue.delete(track); return; }
   const room = tileRoom(track);
   const said = `${room[0]}x${room[1]}${thumb ? ' thumb' : ''}`;
   if (roomSent[track] === said) { roomDue.delete(track); return; }
@@ -339,14 +346,19 @@ function stageSoon(animate) {
 }
 
 // ── Layout ───────────────────────────────────────────────────────────────────────────
-// Four arrangements, one tile model:
+// Five arrangements, one tile model:
 //   strip   — a desktop window: focused tile above, thumbnails in a row below it;
 //   compact — a phone-width window, and fullscreen: the focused tile has all the room and
 //             small thumbnails sit over its bottom-right edge, like the self-view always did;
+//   window  — the call in a window of its own (91-callwin.js): the focused tile edge to
+//             edge, thumbnails over its bottom-right edge above the control bar;
 //   bubble  — collapsed into the corner: one stream of the other person's, nothing of ours;
 // and no tiles at all, where the avatar card is the whole stage as before.
 function stageMode() {
   if (callUi.collapsed) return 'bubble';
+  // A call's own window is the stage already: its fullscreen is the window's (the system's),
+  // with the same layout, header and controls.
+  if (CALL_WINDOW) return 'window';
   if (volState.fullscreen) return 'full';
   // A group call on a phone held sideways too: a strip there leaves the stage a third of
   // a short screen (89 caps the thumbnails at two either way).
@@ -357,6 +369,12 @@ function stageMode() {
 let stageWasMode = '';
 function layoutStage(animate) {
   const V = $('#call-video');
+  // The call is shown in its own window: nothing of it is laid out, painted or said here.
+  if (callUi.away) {
+    V.hidden = true;
+    if (typeof callwinAfterLayout === 'function') callwinAfterLayout();
+    return;
+  }
   // Where every tile is on screen now, mid-swap included — measured before anything below
   // moves the stage itself (fullscreen takes it out of the call layout), or a zoom into
   // fullscreen would start from the wrong place.
@@ -424,23 +442,32 @@ function layoutStage(animate) {
         stripRoom = row.th + STRIP_GAP;
         main = { x: pl, y: pt, w: W, h: H - stripRoom };
       } else if (strip.length) {
-        // Over the bottom-right edge, clear of the system bars when the tile is the screen.
-        const s = mode === 'full' ? safeInsets() : { right: 0, bottom: 0, left: 0 };
-        const edge = mode === 'full' ? 18 : 0;
+        // Over the bottom-right edge, clear of the system bars when the tile is the screen
+        // — and, in a call's own window, of its control bar.
+        const wide = mode === 'full' || mode === 'window';
+        const s = wide ? safeInsets() : { right: 0, bottom: 0, left: 0 };
+        const edge = wide ? 18 : 0;
+        // A short window's bar is smaller, and so are the thumbnails over its picture.
+        const short = mode === 'window' && H < 420;
+        const lift = mode === 'window' ? (short ? CALLWIN_BAR_ROOM_SHORT : CALLWIN_BAR_ROOM) : 0;
         const room = W - s.left - s.right - 2 * edge;
-        const row = thumbRow(strip, clampN(Math.round(Math.min(W, H) * (mode === 'full' ? 0.18 : 0.22)), 56, 150), room);
+        const row = thumbRow(strip, clampN(Math.round(Math.min(W, H - lift) * (wide ? 0.18 : 0.22)), short ? 40 : 56, 150), room);
         let x = pl + W - s.right - edge - row.total;
-        const y = pt + H - s.bottom - edge - row.th;
+        const y = pt + H - s.bottom - edge - lift - row.th;
         strip.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
       }
       for (const k of strip) if (k !== MORE_KEY) rooms.set(k, [boxes.get(k).w, boxes.get(k).h]);
       if (focus && !isCardKey(focus)) {
         const t = vtiles.get(focus);
-        if (mode === 'full') {
-          // The whole screen; the picture is letterboxed inside it (object-fit), so the
-          // controls sit in the screen's corner rather than the picture's.
+        if (mode === 'full' || mode === 'window') {
+          // The whole screen (or window); the picture is letterboxed inside it
+          // (object-fit), so the controls sit in the screen's corner, not the picture's.
           boxes.set(focus, { x: 0, y: 0, w: W, h: H });
           rooms.set(focus, [W, H]);
+          // Where the picture lies in it, for what is placed on the picture (callwin.css).
+          const pic = fitBox(aspectOf(t), 0, 0, W, H);
+          t.el.style.setProperty('--pic-x', `${pic.x}px`);
+          t.el.style.setProperty('--pic-y', `${pic.y}px`);
         } else {
           const cap = t.kind === 'screen' ? SHARE_TILE_MAX_W : CAMERA_TILE_MAX_W;
           const rw = Math.min(main.w, cap);
@@ -480,6 +507,8 @@ function layoutStage(animate) {
   // A group call's "+N" chip, and its stage tile's name kept clear of the thumbnails (89).
   if (callUi.group) groupAfterLayout(boxes, over, mode, focus);
   if (typeof syncCallMenus === 'function') syncCallMenus();
+  // System fullscreen, the pop-out button, the stage's pick for the other window (91).
+  if (typeof callwinAfterLayout === 'function') callwinAfterLayout();
 }
 
 // Write the final boxes, then play each tile from where it was (`first`, or no motion when
@@ -626,6 +655,9 @@ function onMediaFrame(msg) {
   // out on the next animation frame.
   let owes = null;
   try {
+    // The call is shown in its own window: a frame still in this window's channel from
+    // before the hand-over is not painted here (the shell wrote off what it was owed).
+    if (callUi.away) return;
     let bytes;
     if (msg instanceof ArrayBuffer) bytes = new Uint8Array(msg);
     else if (ArrayBuffer.isView(msg)) bytes = new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength);

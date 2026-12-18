@@ -116,6 +116,10 @@ pub(crate) struct Prefs {
     /// relay-bridged WebSocket media.
     #[serde(default)]
     pub(crate) socks_proxy: Option<String>,
+    /// The relay's multi-device capability as it last answered (`None`: never asked, or a
+    /// relay configured since). Installed at the unlock, which then does not wait on it.
+    #[serde(default)]
+    pub(crate) relay_multi_device: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -150,6 +154,7 @@ impl Default for Prefs {
             require_unlock_to_answer: true,
             call_retention_secs: default_call_retention(),
             socks_proxy: None,
+            relay_multi_device: None,
         }
     }
 }
@@ -267,6 +272,8 @@ pub(crate) struct Session {
     /// The relay advertises the multi-device surface (`/v1/capabilities`). Gates every
     /// multi-device code path — false ⇒ the exact single-device behavior.
     pub(crate) multi_device: bool,
+    /// Counts the unlocks: the relay steps of one stop once the session is not it any more.
+    pub(crate) unlock_seq: u64,
     /// A device-linking ceremony in progress on THIS (new) device: the freshly created
     /// account + the link request it generated, held until the user completes linking.
     pub(crate) pending_link: Option<(Account, client_core::multidevice::LinkRequest)>,
@@ -347,9 +354,10 @@ pub(crate) struct CallCtl {
     /// call's, not this media session's: a resumed session is handed the same ones.
     pub(crate) media: crate::call::switches::CallMedia,
     pub(crate) connected: Arc<std::sync::atomic::AtomicBool>,
-    /// Unix time the media leg first connected (0 = never) — drives the call-history
-    /// chip's duration and the answered/unanswered outcome split.
-    pub(crate) connected_at: Arc<std::sync::atomic::AtomicU64>,
+    /// How long the call has been connected (`call::clock`): the call-history chip's
+    /// duration and the answered/unanswered split. The call's own — a resumed session runs
+    /// on the dropped one's.
+    pub(crate) clock: crate::call::clock::CallClock,
     /// Flipped when the peer's offer/answer caps advertise media v2.
     pub(crate) peer_media2: Arc<std::sync::atomic::AtomicBool>,
     /// Video negotiated end-to-end (peer caps + relay level) — gates the UI buttons.
@@ -434,9 +442,9 @@ pub(crate) struct PendingReconnect {
     pub(crate) caller: bool,
     /// Whether the peer had advertised media v2 — carried into the resumed session.
     pub(crate) peer_media2: bool,
-    /// When the dropped call originally connected — carried into the resumed session
-    /// so the history chip's duration spans the whole call, not the last segment.
-    pub(crate) connected_at: u64,
+    /// The dropped call's clock (`call::clock`), handed to the resumed session: the chip
+    /// spans the whole call, and a call that never comes back stops at its drop.
+    pub(crate) clock: crate::call::clock::CallClock,
     /// The user's switches — mute above all — carried into the resumed session, and with
     /// them the call's capture: dropping this without resuming ends it.
     pub(crate) media: crate::call::switches::CallMedia,
@@ -661,8 +669,9 @@ pub(crate) struct GroupCallCtl {
     pub(crate) caps_owed: std::collections::HashSet<String>,
     /// Peers with flowing audio (device key -> username) — for `call_status` reloads.
     pub(crate) connected: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
-    /// Unix time the FIRST leg's audio connected (0 = never) — call-history duration.
-    pub(crate) connected_at: Arc<std::sync::atomic::AtomicU64>,
+    /// How long this install has been connected — from the first member heard
+    /// (`call::clock`): the call-history chip's duration, and whether it ever connected.
+    pub(crate) clock: crate::call::clock::CallClock,
     /// Feed of new pair legs into the running engine.
     pub(crate) leg_tx: tokio::sync::mpsc::UnboundedSender<client_core::groupcall::GroupLeg>,
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
@@ -885,14 +894,4 @@ pub(crate) fn device_key_or_create() -> Option<[u8; DEVICE_KEY_LEN]> {
 #[cfg(target_os = "android")]
 pub(crate) fn device_key_or_create() -> Option<[u8; DEVICE_KEY_LEN]> {
     client_core::devicekey::AndroidKeystore.get_or_create().ok()
-}
-
-/// Ask the relay whether it supports multi-device (`/v1/capabilities`). Best-effort: an
-/// old relay 404s and we stay single-device. Sets `s.multi_device`.
-pub(crate) async fn detect_capabilities(client: &Client) -> bool {
-    client
-        .server_capabilities()
-        .await
-        .map(|caps| caps.iter().any(|c| c == multidevice::CAP_MULTI_DEVICE))
-        .unwrap_or(false)
 }

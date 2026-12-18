@@ -208,7 +208,8 @@ function groupRejoinOver() {
 // "X left" for a member we had in the call, "X declined" for one who never came — said
 // once per leave (the shell may say a leave twice: `peer_left` "left", `peer_declined`).
 function sayLeftOrDeclined(p) {
-  if (!callUi.mode) return;
+  // With the call in its own window, that window says it (91-callwin.js) — not both.
+  if (!callUi.mode || callUi.away) return;
   const u = p.username || 'Someone';
   const wasIn = callUi.everPeers.has(u);
   if (p.kind === 'peer_left' && !(wasIn && p.reason === 'left')) return;

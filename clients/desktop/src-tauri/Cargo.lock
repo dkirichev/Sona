@@ -5428,6 +5428,7 @@ dependencies = [
  "cpal",
  "crypto-core",
  "dirs",
+ "gtk",
  "hex",
  "jni 0.21.1",
  "libc",

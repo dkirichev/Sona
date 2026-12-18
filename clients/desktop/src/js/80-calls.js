@@ -29,6 +29,9 @@ const callUi = {
   speakerArmed: false,
   // Minimised into the corner bubble (the rest of the app is in use).
   collapsed: false,
+  // The call is shown in a window of its own (91-callwin.js): this window is the chat
+  // again, with the call as a small card, and paints none of its video.
+  away: false,
   // Android audio routes: {bt, bt_name, route} from the backend; null off-call.
   // pendingRoute = user's pick made before 'connected' (applied when audio starts).
   routes: null, pendingRoute: null,
@@ -66,6 +69,7 @@ async function refreshRoutes() {
 // (Re)bind the frame channel — called when a call starts, after webview reloads, and when
 // the backend finds the channel stuck (`media_rebind`).
 async function bindMediaChannel() {
+  if (callUi.away) return; // the call's own window has the frames
   try {
     const { Channel } = window.__TAURI__.core;
     const ch = new Channel();
@@ -116,7 +120,8 @@ function paintCallId() {
   const name = callUi.username || '—';
   $('#call-topname').textContent = name;
   $('#call-barname').textContent = name;
-  for (const id of ['#call-avatar', '#cm-avatar', '#call-baravatar']) {
+  $('#cm-awayname').textContent = name;
+  for (const id of ['#call-avatar', '#cm-avatar', '#call-baravatar', '#cm-awayav']) {
     const av = $(id);
     av.textContent = initial(name);
     av.style.setProperty('--av-h', hue(name));
@@ -129,6 +134,7 @@ function paintCallState(html) {
   if (html !== undefined) callStateHtml = html;
   $('#call-topstate').innerHTML = callStateHtml;
   $('#call-barstate').innerHTML = callStateHtml;
+  paintMiniState(); // and the corner bubble's (81-callmini.js)
 }
 
 function showCall(mode, username) {
@@ -140,7 +146,8 @@ function showCall(mode, username) {
   paintCallId();
   // The collapse control reads as "minimise" on a desktop window and as "back" on a
   // phone, matching where the identity sits in each layout.
-  $('#call-collapse').innerHTML = icon(window.innerWidth <= 700 ? 'back' : 'pip');
+  // (A call's own window has "back to the main window" there instead: 91-callwin.js.)
+  if (!CALL_WINDOW) $('#call-collapse').innerHTML = icon(window.innerWidth <= 700 ? 'back' : 'pip');
   $('#call-accept').hidden = mode !== 'incoming';
   $('#call-mute').hidden = mode !== 'connected';
   $('#cm-mute').hidden = mode !== 'connected';
@@ -189,8 +196,8 @@ function showCall(mode, username) {
     wasMode === 'connected' ? callStateHtml : '0:00');
   $('#callui').classList.toggle('ringing', mode !== 'connected');
   $('#callui').classList.toggle('incoming', mode === 'incoming');
-  $('#callui').hidden = callUi.collapsed;
-  $('#callmini').hidden = !callUi.collapsed;
+  $('#callui').hidden = callUi.collapsed || callUi.away;
+  $('#callmini').hidden = !(callUi.collapsed || callUi.away);
   // Caller-side ringback while the peer's phone rings; stops the moment audio flows.
   // Callee-side in-app ringtone while the overlay shows 'incoming'; any transition
   // away (accept → connecting, decline/handled → hideCall) silences it.
@@ -198,7 +205,8 @@ function showCall(mode, username) {
   if (mode === 'incoming') startIncomingRing(); else stopIncomingRing();
   setCallButtons();
   if (mode === 'connected' && !callUi.timer) {
-    callUi.startedAt = Date.now();
+    // A call's own window opened mid-call counts from when the call began (91-callwin.js).
+    callUi.startedAt = callUi.sinceHint || Date.now();
     callUi.timer = setInterval(() => {
       // A tile whose frames stopped arriving is a tile that should not still be up.
       //
@@ -210,11 +218,19 @@ function showCall(mode, username) {
       // long has stopped, whatever the control path said or failed to say.
       reapStaleTiles();
       if (callUi.reconnecting) return; // status line shows "reconnecting…"
-      const t = mss(Math.floor((Date.now() - callUi.startedAt) / 1000));
+      const t = callLength(Math.floor((Date.now() - callUi.startedAt) / 1000));
       paintCallState(callUi.group ? `${t} · ${callUi.peers.size + 1} in call` : t);
       $('#cm-time').textContent = t;
     }, 500);
   }
+}
+
+// The running call's length as its history chip will say it: m:ss, and h:mm:ss from an hour.
+function callLength(s) {
+  s = Math.max(0, s | 0);
+  if (s < 3600) return mss(s);
+  const m = Math.floor(s / 60) % 60;
+  return Math.floor(s / 3600) + ':' + String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
 }
 
 function hideCall() {
@@ -227,7 +243,7 @@ function hideCall() {
   callUi.muted = false;
   callUi.group = false; callUi.peers = new Set();
   callUi.everPeers = new Set(); callUi.leftSaid = new Set();
-  callUi.reconnecting = false;
+  callUi.reconnecting = false; callUi.sinceHint = null;
   callUi.speakerOn = false; callUi.speakerArmed = false;
   callUi.routes = null; callUi.pendingRoute = null;
   $('#call-speaker').classList.remove('on');
@@ -251,12 +267,18 @@ function hideCall() {
   setCollapsed(false);
   $('#callui').hidden = true;
   $('#callmini').hidden = true;
+  // No window stays fullscreen and no call window stays open after its call (91-callwin.js).
+  if (typeof callwinGone === 'function') callwinGone();
 }
 
 $('#th-call').onclick = async () => {
   // Already in a call: the call button is the way back to it (you got here by
   // minimising it), not a second dial.
-  if (callUi.mode) { setCollapsed(false); return; }
+  if (callUi.mode) {
+    if (callUi.away) showCallWindow(); // in its own window: that window, in front
+    else setCollapsed(false);
+    return;
+  }
   if (cur.keyChanged || !cur.peer) return;
   // Overlay comes up instantly — key exchange, mic init and the room join run behind
   // this state, and the backend's "outgoing" event flips it to "ringing…".
@@ -577,7 +599,7 @@ function onGroupCallEvent(ev) {
     case 'media_rebind':
       if (callUi.group && callUi.mode) onGroupStageEvent(p);
       break;
-    case 'share_lost': if (callUi.group) shareLost(p); break;
+    case 'share_lost': if (callUi.group && !callUi.away) shareLost(p); break;
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
     case 'no_answer': toast('No one answered'); hideCall(); break;
@@ -635,11 +657,12 @@ function onCallEvent(ev) {
       }
       break;
     }
-    // Our share stopped by itself (see shareLost).
-    case 'share_lost': shareLost(p); break;
+    // Our share stopped by itself (see shareLost). With the call in its own window, that
+    // window turns the button off and says so — not both.
+    case 'share_lost': if (!callUi.away) shareLost(p); break;
     // The camera could not be opened (permission refused, the device busy or gone).
     case 'camera_lost':
-      if (callUi.cameraOn) {
+      if (callUi.cameraOn && !callUi.away) {
         $('#call-cam').click();
         toast(p.reason === 'declined' ? 'Camera access was not allowed' : 'Camera stopped');
       }
@@ -719,6 +742,8 @@ async function resyncCall() {
     // usually sent before anything is listening — reading it here is what makes the request
     // survive a cold start.
     if (st.unlock_credential) promptAnswerCredential();
+    // A reload while the call is out in a window of its own: it stays there (91-callwin.js).
+    if (typeof callwinResync === 'function') callwinResync();
   } catch (_) {}
 }
 

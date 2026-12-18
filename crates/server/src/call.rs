@@ -268,6 +268,20 @@ impl CallRooms {
             let too_old = t.saturating_sub(r.created_at) > MAX_ROOM_AGE_SECS;
             let keep = !(lonely_expired || too_old);
             if !keep {
+                // Its members' sockets stay open and hear nothing more: say so, as a member
+                // leaving does (`CALL_LOG`).
+                if call_log_enabled() && !r.members.is_empty() {
+                    eprintln!(
+                        "[room] {} reaped with {} member(s) still in it ({})",
+                        room_tag(id),
+                        r.members.len(),
+                        if too_old {
+                            "past its age limit"
+                        } else {
+                            "nobody joined it in time"
+                        }
+                    );
+                }
                 release_room(owner, owned, id);
             }
             keep
@@ -453,6 +467,108 @@ impl RateBudget {
     }
 }
 
+/// The instants of one member's WebSocket that say how it ended (`CALL_LOG`): milliseconds
+/// since it joined, plus one, so that zero is "never". Shared by its reader and its writer.
+struct LegWatch {
+    opened: std::time::Instant,
+    in_at: AtomicU64,
+    out_at: AtomicU64,
+    /// A write that has started and not finished: since when.
+    out_since: AtomicU64,
+    pinged_at: AtomicU64,
+    ponged_at: AtomicU64,
+    frames_in: AtomicU64,
+    frames_out: AtomicU64,
+}
+
+impl LegWatch {
+    fn new() -> LegWatch {
+        LegWatch {
+            opened: std::time::Instant::now(),
+            in_at: AtomicU64::new(0),
+            out_at: AtomicU64::new(0),
+            out_since: AtomicU64::new(0),
+            pinged_at: AtomicU64::new(0),
+            ponged_at: AtomicU64::new(0),
+            frames_in: AtomicU64::new(0),
+            frames_out: AtomicU64::new(0),
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        self.opened.elapsed().as_millis() as u64 + 1
+    }
+
+    fn received(&self) {
+        self.in_at.store(self.stamp(), Ordering::Relaxed);
+        self.frames_in.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ponged(&self) {
+        self.ponged_at.store(self.stamp(), Ordering::Relaxed);
+    }
+
+    fn pinged(&self) {
+        self.pinged_at.store(self.stamp(), Ordering::Relaxed);
+    }
+
+    fn writing(&self) {
+        self.out_since.store(self.stamp(), Ordering::Relaxed);
+    }
+
+    fn wrote(&self, ok: bool) {
+        self.out_since.store(0, Ordering::Relaxed);
+        if ok {
+            self.out_at.store(self.stamp(), Ordering::Relaxed);
+            self.frames_out.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Where the socket stood: what it last read and wrote, whether a write is stuck,
+    /// whether our ping is unanswered, how much waits for it.
+    fn account(&self, queued: usize) -> String {
+        let now = self.stamp();
+        let ago = |at: u64| match at {
+            0 => "never".to_string(),
+            at => format!("{} ms ago", now.saturating_sub(at)),
+        };
+        let waiting = match self.out_since.load(Ordering::Relaxed) {
+            0 => "none".to_string(),
+            at => format!("{} ms", now.saturating_sub(at)),
+        };
+        let pinged = self.pinged_at.load(Ordering::Relaxed);
+        let ponged = self.ponged_at.load(Ordering::Relaxed);
+        let ping = match pinged {
+            0 => "not pinged yet".to_string(),
+            at if ponged < at => format!("our ping unanswered for {} ms", now.saturating_sub(at)),
+            _ => format!("our last ping answered {}", ago(ponged)),
+        };
+        format!(
+            "up {:.1} s; last frame in {}, last write out {} (a write waiting: {waiting}); {ping}; \
+             {} in, {} out, {} kB queued toward it",
+            now.saturating_sub(1) as f64 / 1000.0,
+            ago(self.in_at.load(Ordering::Relaxed)),
+            ago(self.out_at.load(Ordering::Relaxed)),
+            self.frames_in.load(Ordering::Relaxed),
+            self.frames_out.load(Ordering::Relaxed),
+            queued / 1024,
+        )
+    }
+}
+
+/// `HH:MM:SS.mmm` UTC — enough to line the relay's log up with a client's.
+fn clock(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = d.as_secs() % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        d.subsec_millis()
+    )
+}
+
 /// A syntactically valid call id: exactly 32 lowercase hex chars (128 bits).
 pub(crate) fn valid_call_id(id: &str) -> bool {
     id.len() == 32
@@ -489,6 +605,8 @@ pub async fn handle_call_socket(
     let (tx, mut rx) = unbounded_channel::<Message>();
     let member = Member::new(MemberTx::Ws(tx));
     let queued = member.queue();
+    let queued_now = queued.clone();
+    let watch = std::sync::Arc::new(LegWatch::new());
 
     // ── Join ──
     let Some(my_id) = join_room(&state, &call_id, member, &client) else {
@@ -503,10 +621,12 @@ pub async fn handle_call_socket(
     };
 
     // ── Pump outbound (peer → this member), with a keepalive ping. ──
+    let out = watch.clone();
+    let tag = room_tag(&call_id);
     let forward = tokio::spawn(async move {
         let mut ping = tokio::time::interval(std::time::Duration::from_secs(30));
         ping.tick().await;
-        loop {
+        let ended = loop {
             tokio::select! {
                 frame = rx.recv() => match frame {
                     Some(frame) => {
@@ -516,20 +636,36 @@ pub async fn handle_call_socket(
                             Message::Binary(b) => b.len(),
                             _ => 0,
                         };
+                        out.writing();
                         let sent = sink.send(frame).await;
+                        out.wrote(sent.is_ok());
                         queued.fetch_sub(media.min(queued.load(Ordering::Relaxed)), Ordering::Relaxed);
-                        if sent.is_err() {
-                            break;
+                        if let Err(e) = sent {
+                            break format!("writing to it failed: {e}");
                         }
                     }
-                    None => break,
+                    // The room let it go (its peer left): not news.
+                    None => return,
                 },
                 _ = ping.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
+                    out.pinged();
+                    out.writing();
+                    let sent = sink.send(Message::Ping(Vec::new().into())).await;
+                    out.wrote(sent.is_ok());
+                    if let Err(e) = sent {
+                        break format!("writing a ping to it failed: {e}");
                     }
                 }
             }
+        };
+        // The reader carries on (it is what leaves the room); this end of it is said here,
+        // where the reason is known.
+        if call_log_enabled() {
+            eprintln!(
+                "[room] {tag} member {my_id} (ws): its writer stopped at {}: {ended} — {}",
+                clock(std::time::SystemTime::now()),
+                out.account(queued.load(Ordering::Relaxed))
+            );
         }
     });
 
@@ -537,26 +673,50 @@ pub async fn handle_call_socket(
     // Byte-rate budget: refilled continuously, spent per frame. Overspending closes
     // the connection (legitimate clients sit far below the sustained rate).
     let mut budget = RateBudget::default();
-    while let Some(Ok(msg)) = stream.next().await {
+    let ended = loop {
+        let msg = match stream.next().await {
+            None => break "the connection ended without a Close frame".to_string(),
+            Some(Err(e)) => break format!("reading failed: {e}"),
+            Some(Ok(msg)) => msg,
+        };
+        watch.received();
         match msg {
             Message::Binary(b) => {
                 if b.len() > MAX_FRAME_BYTES {
-                    break; // protocol violation — drop the connection
+                    // protocol violation — drop the connection
+                    break format!("a {} byte frame, over the cap", b.len());
                 }
                 if !budget.spend(b.len()) {
-                    break; // over the media budget — this is not a bulk pipe
+                    // over the media budget — this is not a bulk pipe
+                    break "over its byte-rate budget".to_string();
                 }
                 if let Some(peer) = peer_of(&state, &call_id, my_id) {
                     peer.forward_frame(b.to_vec());
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(frame) => {
+                break match frame {
+                    Some(f) => format!("it closed (Close frame, code {})", f.code),
+                    None => "it closed (Close frame, no code)".to_string(),
+                }
+            }
+            Message::Pong(_) => watch.ponged(),
             _ => {} // text/pings from clients carry nothing here
         }
-    }
+    };
 
     // ── Leave: notify the peer and dissolve the room. ──
     forward.abort();
+    // Which end let go, and how: the one line that tells a member's own close from the path
+    // dying under it and from this relay's limits (`CALL_LOG` only, as the room's other lines).
+    if call_log_enabled() {
+        eprintln!(
+            "[room] {} member {my_id} (ws) gone at {}: {ended} — {}",
+            room_tag(&call_id),
+            clock(std::time::SystemTime::now()),
+            watch.account(queued_now.load(Ordering::Relaxed))
+        );
+    }
     leave_room(&state, &call_id, my_id);
 }
 

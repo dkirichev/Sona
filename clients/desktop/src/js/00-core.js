@@ -1,7 +1,20 @@
 // Sona desktop/mobile UI. All security logic is in the Rust `client-core` SDK; this file
 // only invokes Tauri commands, routes between screens, and renders results.
 const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+
+// The label of the window this page is in: `main`, or `call-<n>` for a call popped out into
+// a window of its own (91-callwin.js), which runs this same page in its call-only mode.
+const MY_LABEL = (() => {
+  try { return window.__TAURI__.window.getCurrentWindow().label || 'main'; } catch (_) { return 'main'; }
+})();
+const CALL_WINDOW = /^call-[1-9][0-9]*$/.test(MY_LABEL);
+// A call's own window hears the call and nothing else: no messages, no typing, no
+// navigation, no prompts meant for the app — the shell sends an event only to a page that
+// listens for it, so a listener never registered is an event that never arrives here.
+const CALL_WINDOW_EVENTS = ['call', 'group_call', 'audio_route', 'call_window', 'call_fullscreen', 'call_muted'];
+const listen = CALL_WINDOW
+  ? (name, fn) => (CALL_WINDOW_EVENTS.includes(name) ? window.__TAURI__.event.listen(name, fn) : Promise.resolve(() => {}))
+  : window.__TAURI__.event.listen;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -112,6 +125,10 @@ const ICONS = {
   expand:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
   // Collapse-the-call-into-a-bubble: a screen with a picture-in-picture tile.
   pip:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="2.5"/><rect x="11.5" y="11" width="8" height="6" rx="1.5" fill="currentColor" stroke="none"/></svg>',
+  // The call out into a window of its own, and back into this one: an arrow leaving the
+  // corner of a frame, and one coming back into it.
+  popout:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-8.5 8.5"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
+  popin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4l-8.5 8.5M11.5 7v5.5H17"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
   // Vertical ellipsis: "there is a menu here". Same glyph the message bubbles use.
   dots:  '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.9"/><circle cx="12" cy="12" r="1.9"/><circle cx="12" cy="19" r="1.9"/></svg>',
   // Fullscreen, and its inverse — arrows out of the corners, arrows back into them.

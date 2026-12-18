@@ -512,6 +512,10 @@ fn audio_thread(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    // What the call's end itself said (how its media legs closed), not left for the next.
+    for line in client_core::media::take_video_stats() {
+        crate::diag!("[call] {line}");
+    }
     drop(streams);
 }
 

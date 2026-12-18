@@ -142,17 +142,22 @@ pub(super) async fn handle_group_answer_signal(
                 | client_core::callstate::ClaimDecision::Lost(ref winner) => winner.clone(),
                 client_core::callstate::ClaimDecision::Invalid => return,
             };
+            // The word goes back to the device that claimed — sealed to its key, on its own
+            // mailbox — whichever device won; the account's other devices get it by the fan.
+            // (Paired with the winner's mailbox instead, the copy for a device that lost was
+            // posted where the winner reads, which cannot open it: "could not be decrypted"
+            // at the winner of every same-moment answer by two devices of one account.)
             let _ = send_group_call_winner_everywhere(
                 client,
                 &mut s,
                 &member.username,
                 &sender_identity_key,
+                &claim.reply_to_mailbox,
                 &group_id,
                 &call_instance_id,
                 &ring_id,
                 &winner.claim_nonce,
                 &winner.answering_device_id,
-                &winner.reply_to_mailbox,
             );
         }
         InboundEvent::GroupCallWinnerV2 {
@@ -387,15 +392,7 @@ pub(super) async fn handle_group_answer_signal(
                     let _ = call.stop.send(true);
                     call.media.end_capture(); // before the platform hears it is over
                     eng().end_system_call(&call.ring_handle, disconnect_cause(reason));
-                    log_group_call_event(
-                        &mut s,
-                        &call.group_id,
-                        &call_end_label(
-                            "Group call",
-                            false,
-                            call.connected_at.load(std::sync::atomic::Ordering::Relaxed),
-                        ),
-                    );
+                    log_group_call_end(&mut s, &call.group_id, false, &call.clock);
                     eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
                     return;
                 }

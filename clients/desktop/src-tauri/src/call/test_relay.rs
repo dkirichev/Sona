@@ -40,6 +40,22 @@ pub(crate) struct Asked {
     pub(crate) holding: Arc<std::sync::atomic::AtomicUsize>,
     net: Arc<AtomicU8>,
     admit: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the relay also answers an unlock's steps (see [`Asked::answer_unlocks`]).
+    unlocks: Arc<std::sync::atomic::AtomicBool>,
+    /// Capability probes answered, and one-time-key batches accepted.
+    pub(crate) capabilities: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) key_uploads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Push (un)registrations accepted.
+    pub(crate) push_posts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Posts still to refuse as over the rate budget (`429`, `Retry-After: 1`), and how
+    /// many were.
+    refuse: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) refused: Arc<std::sync::atomic::AtomicUsize>,
+    /// Posts still to drop unanswered (the connection closed: a transport error).
+    drop_posts: Arc<std::sync::atomic::AtomicUsize>,
+    /// The same for KT reads (`/v1/kt/*`).
+    refuse_kt: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) kt_refused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Asked {
@@ -57,9 +73,31 @@ impl Asked {
         self.admit.store(false, Ordering::SeqCst);
     }
 
+    /// Answer an unlock's relay steps as a multi-device relay that holds this account's
+    /// binding and is low on its one-time keys (otherwise they are 404s, as from an old
+    /// relay).
+    pub(crate) fn answer_unlocks(&self) {
+        self.unlocks.store(true, Ordering::SeqCst);
+    }
+
     /// Hold posts on their way in (see [`Asked::holding`]) until [`Asked::let_posts_in`].
     pub(crate) fn hold_posts(&self) {
         self.hold.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse the next `n` posts for rate, as the relay does when a client is over budget.
+    pub(crate) fn refuse_posts(&self, n: usize) {
+        self.refuse.store(n, Ordering::SeqCst);
+    }
+
+    /// Drop the next `n` posts: their connections closed with no answer.
+    pub(crate) fn drop_posts(&self, n: usize) {
+        self.drop_posts.store(n, Ordering::SeqCst);
+    }
+
+    /// Refuse the next `n` KT reads for rate, the same way.
+    pub(crate) fn refuse_kt_reads(&self, n: usize) {
+        self.refuse_kt.store(n, Ordering::SeqCst);
     }
 
     pub(crate) fn let_posts_in(&self) {
@@ -144,6 +182,22 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
             }
             seen.holding.fetch_sub(1, Ordering::SeqCst);
         }
+        let dropped = seen
+            .drop_posts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if dropped.is_ok() {
+            return; // closed unanswered
+        }
+        let refuse = seen
+            .refuse
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if refuse.is_ok() {
+            seen.refused.fetch_add(1, Ordering::SeqCst);
+            let _ = conn.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
         let body = &raw[head_end..(head_end + length).min(raw.len())];
         if let Ok(envelope) = serde_json::from_slice(body) {
             seen.posted.lock().unwrap().push(envelope);
@@ -152,6 +206,18 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
         let _ =
             conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
         return;
+    }
+    if method == "GET" && path.starts_with("/v1/kt/") {
+        let refuse = seen
+            .refuse_kt
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if refuse.is_ok() {
+            seen.kt_refused.fetch_add(1, Ordering::SeqCst);
+            let _ = conn.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
     }
     // The delivery socket's challenge, as the relay issues it.
     if method == "GET" && path.starts_with("/v1/challenge") {
@@ -165,6 +231,40 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
             .as_bytes(),
         );
         return;
+    }
+    if seen.unlocks.load(Ordering::SeqCst) {
+        let body = match (method, path) {
+            ("GET", "/v1/capabilities") => {
+                seen.capabilities.fetch_add(1, Ordering::SeqCst);
+                Some(format!(
+                    "{{\"capabilities\":[\"{}\"]}}",
+                    client_core::multidevice::CAP_MULTI_DEVICE
+                ))
+            }
+            ("GET", p) if p.starts_with("/v1/kt/proof/") => Some("{}".to_string()),
+            ("GET", p) if p.starts_with("/v1/keys/count/") => {
+                Some("{\"level\":\"low\",\"low_watermark\":10}".to_string())
+            }
+            ("POST", "/v1/push/register" | "/v1/push/unregister") => {
+                seen.push_posts.fetch_add(1, Ordering::SeqCst);
+                Some("{}".to_string())
+            }
+            ("POST", "/v1/onetimekeys") => {
+                seen.key_uploads.fetch_add(1, Ordering::SeqCst);
+                Some("{}".to_string())
+            }
+            _ => None,
+        };
+        if let Some(body) = body {
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            return;
+        }
     }
     if let Some(room) = path.strip_prefix("/v1/call/") {
         let room = room.split('?').next().unwrap_or_default();

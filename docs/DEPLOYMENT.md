@@ -284,16 +284,20 @@ Back up continuously (see below) and treat KT-log restore as an incident, not ro
 * A lost database loses queued (undelivered) messages and the KT log history; message
   history was never on the server to lose.
 * **What a crash loses.** By default nothing that was acknowledged: every write, queued
-  messages included, waits for the disk before the relay answers. `QUEUE_SYNC=normal`
-  trades some of that for speed on a busy disk — queued messages (and their acks and
-  expiry) are committed without waiting for it (SQLite `synchronous=NORMAL` in WAL mode),
-  everything else (the KT log above all, keys, registrations) still waits. What it buys:
-  every message is written under the relay's global lock, so a slow fsync holds up every
-  request; with a disk kept busy by another writer a queued message was measured taking up
-  to 8 s (p99 6–8 s), and 25–62 ms (p99 20 ms) with the switch on. What it costs: an OS
-  crash or power cut — not a relay crash or restart — can lose the last seconds of queued
-  messages, which their senders were told the relay had and will not send again. Turn it
-  on only if `REQ_LOG=1` shows `db=` times in the hundreds of milliseconds.
+  messages included, waits for the disk before the relay answers. A queued message waits
+  for its commit on its own: the message queue has a writer of its own (a second
+  connection to the same file, committing whatever arrived meanwhile in one transaction),
+  so a slow disk delays that message's sender — not every other request, as it did up to
+  0.1.71, when every message was written under the relay's global lock (with a disk kept
+  busy by another writer a queued message was measured taking up to 8 s, every request
+  waiting behind it). `QUEUE_SYNC=normal` makes those commits not wait for the disk
+  (SQLite `synchronous=NORMAL` in WAL mode); everything else (the KT log above all, keys,
+  registrations) still waits. What it buys now: a shorter wait for the senders themselves
+  on a busy disk (25–62 ms instead of seconds in the 0.1.71 measurement). What it costs:
+  an OS crash or power cut — not a relay crash or restart — can lose the last seconds of
+  queued messages, which their senders were told the relay had and will not send again.
+  Turn it on only if `REQ_LOG=1` shows `commit=` times in the hundreds of milliseconds on
+  `POST /v1/messages`.
 
 ## Upgrading past the at-rest blind index (one-time)
 
@@ -322,13 +326,17 @@ remove them afterwards):
 
 | Switch | One line per | What a line holds |
 |---|---|---|
-| `REQ_LOG=1` | HTTP request | UTC time, method, the route *template* (`/v1/kt/proof/{hash}` — never the path), status, time in the handler and how much of it went to reading the body, waiting for and holding the state lock, and the database; plus a line when the server's runtime stalls or a lock is held long outside a request |
+| `REQ_LOG=1` | HTTP request | UTC time, method, the route *template* (`/v1/kt/proof/{hash}` — never the path), status, time in the handler and how much of it went to reading the body, waiting for and holding the state lock, the database, and the message queue's commit; plus a line when the server's runtime stalls or a lock is held long outside a request |
 | `CALL_LOG=1` | call-room join/leave | the first 8 characters of the room id |
 | `WAKE_LOG=1` | push-wake decision | the first 8 characters of the recipient mailbox hash and the wake class |
 
-A `REQ_LOG` line's `db=` is the time the request held the database (and `lock_wait=` the time
-it queued behind others holding the state lock): long `db=` times on `POST /v1/messages` mean
-a slow disk is holding the whole relay up — see `QUEUE_SYNC` under "Backups".
+A `REQ_LOG` line's `db=` is the time the request held the database under the state lock
+(and `lock_wait=` the time it queued behind others holding that lock); `commit=` is the time
+it then waited, with the lock released, for the message queue's writer to commit what it
+queued (`POST /v1/messages`, attachment uploads, account deletion). Long `commit=` times mean a slow disk is
+delaying the senders — see `QUEUE_SYNC` under "Backups"; only they wait. Long `lock_wait=`
+times on cheap requests, or long `db=` times, are the writes still made under the lock
+(registrations, key uploads, device-linking blobs): those hold the whole relay up.
 
 `REQ_LOG` is on for exactly `1`, `true` or `on` (any case); unset, empty, `0`, `false` and
 `off` leave it off, and any other value leaves it off with one warning line at startup.

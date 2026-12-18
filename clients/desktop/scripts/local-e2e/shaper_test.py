@@ -10,7 +10,8 @@ group call's legs are not scrambled); a `--plan` rate change and a `--conf` dead
 take effect mid-flood; `--down-split flow` keeps one leg's flooded path off another's,
 `member` does not; `--real-ip` adds its header to request heads only; a TCP connection
 pushed past the uplink leaves the shaper holding its queue and a few packets, not a
-buffer of its own. Standard library only.
+buffer of its own; a shaped pipe paused mid-backlog still hands one connection's bytes on in
+order. Standard library only.
 """
 import json
 import os
@@ -324,7 +325,55 @@ def real_ip_is_added():
               f"--real-ip: header in each of 4 request heads, bodies intact (reads of {step} B)")
 
 
+def bytes_leave_in_order():
+    """A shaped pipe hands its bytes on in the order they were handed to it, also when this
+    process is paused for a moment — a busy host's scheduler, a garbage collection — while
+    the pipe has a backlog. A TCP connection's chunks overtaking one another is a corrupt
+    byte stream: on a WebSocket, frames the far end cannot parse, and the connection closed
+    (what dropped the sharer's WebSocket legs on the five-instance rig)."""
+    sys.path.insert(0, HERE)
+    sys.dont_write_bytecode = True
+    import argparse
+    import asyncio
+    from shaper import Link, Pipe
+
+    class Paused(asyncio.Queue):
+        """Taking a packet off the queue, now and then, while the scheduler has this process
+        off the CPU for a few milliseconds."""
+        n = 0
+
+        def get_nowait(self):
+            Paused.n += 1
+            if Paused.n % 7 == 0:
+                time.sleep(0.004)
+            return super().get_nowait()
+
+    async def run(rate, delay_ms):
+        args = argparse.Namespace(up=rate, down=0, delay=delay_ms, queue_ms=0, loss_up=0.0,
+                                  loss_down=0.0, conf=None, tcp_window=4096)
+        link = Link(args)
+        pipe = Pipe(link, "up")
+        pipe.queue = Paused()
+        got = []
+        for i in range(300):
+            pipe.push(i.to_bytes(4, "big") * 300, got.append, "tcp:1")
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            if len(got) == 300:
+                break
+        pipe.task.cancel()
+        return [int.from_bytes(d[:4], "big") for d in got]
+
+    for rate, delay_ms in ((10_000_000, 0), (10_000_000, 20), (0, 20)):
+        order = asyncio.run(run(rate, delay_ms))
+        swapped = sum(1 for a, b in zip(order, order[1:]) if b < a)
+        check(order == list(range(300)),
+              f"a paused shaper keeps one connection's bytes in order (up {rate} bit/s, delay "
+              f"{delay_ms} ms: {len(order)} of 300 handed on, {swapped} overtaken)")
+
+
 if __name__ == "__main__":
+    bytes_leave_in_order()
     real_ip_is_added()
     rate_is_carried()
     legs_are_not_scrambled()

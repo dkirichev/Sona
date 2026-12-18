@@ -38,6 +38,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::{Client, ClientError, Result};
 
+#[path = "callmedia_watch.rs"]
+mod watch;
+use watch::{close_code, WsEnd, WsWatch};
+
 /// What the relay room socket yields.
 #[derive(Debug)]
 pub enum CallWireEvent {
@@ -120,6 +124,25 @@ const JOIN_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 /// path. `tokio::sync::Mutex` rather than `std`: it is held across `await`s.
 type WsSink = Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<crate::WsStream, WsMessage>>>;
 
+/// One message onto a WebSocket leg: the sink's lock, then the write, watched (see
+/// [`WsWatch`]). A failure is the leg's end as `what` saw it.
+async fn ws_write(
+    sink: &WsSink,
+    watch: &WsWatch,
+    msg: WsMessage,
+    what: &'static str,
+) -> Result<()> {
+    let mut sink = sink.lock().await;
+    let writing = watch.writing();
+    let sent = sink.send(msg).await;
+    writing.done(sent.is_ok());
+    sent.map_err(|e| {
+        let e = e.to_string();
+        watch.ended(WsEnd::WriteFailed(what, e.clone()));
+        ClientError::Ws(e)
+    })
+}
+
 enum MediaTransport {
     /// Split, because the two halves belong to different tasks: the read half stays with
     /// the session loop, and the write half is shared with the reliable-send task through
@@ -129,6 +152,7 @@ enum MediaTransport {
         source: futures_util::stream::SplitStream<crate::WsStream>,
         alive: WsAlive,
         sock: WsSock,
+        watch: Arc<WsWatch>,
     },
     Quic(crate::quicmedia::QuicMedia),
 }
@@ -203,7 +227,7 @@ pub struct CellSender {
 
 #[derive(Clone)]
 enum CellTransport {
-    Ws(WsSink, WsSock),
+    Ws(WsSink, WsSock, Arc<WsWatch>),
     Quic(crate::quicmedia::QuicCells),
 }
 
@@ -289,13 +313,9 @@ impl CellSender {
             // that comes due mid-frame gets the sink between two cells instead of waiting
             // for the whole group. Cells are individually addressed and reassembled by
             // the receiver, so interleaving costs nothing.
-            CellTransport::Ws(sink, _) => {
+            CellTransport::Ws(sink, _, watch) => {
                 for cell in cells {
-                    sink.lock()
-                        .await
-                        .send(WsMessage::Binary(cell))
-                        .await
-                        .map_err(|e| ClientError::Ws(e.to_string()))?;
+                    ws_write(sink, watch, WsMessage::Binary(cell), "a reliable cell").await?;
                 }
                 Ok(())
             }
@@ -318,7 +338,7 @@ impl CellSender {
     /// what quinn holds of the video measured no more than its congestion window lets it
     /// send — the voice's wait there is the path's queue, not the transport's.
     pub(crate) fn bound_unsent(&self, unsent: Option<u32>) {
-        if let CellTransport::Ws(_, sock) = &self.inner {
+        if let CellTransport::Ws(_, sock, _) = &self.inner {
             sock.bound_unsent(unsent.unwrap_or(u32::MAX));
         }
     }
@@ -332,7 +352,7 @@ pub struct GroupWriter {
 
 enum GroupInner {
     /// Every cell is its own WebSocket message, as it always was.
-    Ws(WsSink),
+    Ws(WsSink, Arc<WsWatch>),
     /// Every cell is its own reliable group (a relay that keeps groups in order).
     QuicSplit(crate::quicmedia::QuicCells),
     /// All the cells are one reliable group, written as they are released.
@@ -344,12 +364,9 @@ impl GroupWriter {
     /// under back-pressure is how the caller finds out there is any.
     pub async fn cell(&mut self, cell: Vec<u8>) -> Result<()> {
         match &mut self.inner {
-            GroupInner::Ws(sink) => sink
-                .lock()
-                .await
-                .send(WsMessage::Binary(cell))
-                .await
-                .map_err(|e| ClientError::Ws(e.to_string())),
+            GroupInner::Ws(sink, watch) => {
+                ws_write(sink, watch, WsMessage::Binary(cell), "a video cell").await
+            }
             GroupInner::QuicSplit(q) => q.send_cells(vec![cell]).await,
             GroupInner::QuicWhole(group) => group.cell(cell).await,
         }
@@ -375,7 +392,7 @@ impl CellSender {
     pub fn group(&self, split: bool) -> GroupWriter {
         GroupWriter {
             inner: match &self.inner {
-                CellTransport::Ws(sink, _) => GroupInner::Ws(sink.clone()),
+                CellTransport::Ws(sink, _, watch) => GroupInner::Ws(sink.clone(), watch.clone()),
                 CellTransport::Quic(q) if split => GroupInner::QuicSplit(q.clone()),
                 CellTransport::Quic(q) => GroupInner::QuicWhole(q.group()),
             },
@@ -448,6 +465,7 @@ impl Client {
                 source,
                 alive: WsAlive::new(),
                 sock,
+                watch: Arc::new(WsWatch::new()),
             },
             pending: None,
             join_giveup: crate::media::PEER_JOIN_GIVEUP,
@@ -472,10 +490,18 @@ impl Client {
                 }
             }
         })
-        .await
-        .map_err(|_| {
-            ClientError::Protocol("the relay never confirmed the call room join".into())
-        })??;
+        .await;
+        let ack = match ack {
+            Ok(ack) => ack?,
+            Err(_) => {
+                if let MediaTransport::Ws { watch, .. } = &media.inner {
+                    watch.ended(WsEnd::Ours("the relay never confirmed the join"));
+                }
+                return Err(ClientError::Protocol(
+                    "the relay never confirmed the call room join".into(),
+                ));
+            }
+        };
         media.pending = Some(ack);
         Ok(media)
     }
@@ -572,12 +598,9 @@ impl CallMedia {
     /// stalls the stream. `Err` means the connection itself is gone.
     pub async fn send_lossy(&mut self, wire: Vec<u8>) -> Result<()> {
         match &mut self.inner {
-            MediaTransport::Ws { sink, .. } => sink
-                .lock()
-                .await
-                .send(WsMessage::Binary(wire))
-                .await
-                .map_err(|e| ClientError::Ws(e.to_string())),
+            MediaTransport::Ws { sink, watch, .. } => {
+                ws_write(sink, watch, WsMessage::Binary(wire), "voice").await
+            }
             MediaTransport::Quic(q) => q.send_lossy(wire),
         }
     }
@@ -605,13 +628,14 @@ impl CallMedia {
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let inner = match &self.inner {
             MediaTransport::Quic(q) => LossyPath::Quic(q.cells()),
-            MediaTransport::Ws { sink, .. } => {
+            MediaTransport::Ws { sink, watch, .. } => {
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOSSY_QUEUE);
                 let sink = sink.clone();
+                let watch = watch.clone();
                 let dead = dead.clone();
                 tokio::spawn(async move {
                     while let Some(wire) = rx.recv().await {
-                        let sent = sink.lock().await.send(WsMessage::Binary(wire)).await;
+                        let sent = ws_write(&sink, &watch, WsMessage::Binary(wire), "voice").await;
                         if sent.is_err() {
                             dead.store(true, std::sync::atomic::Ordering::Relaxed);
                             return;
@@ -629,9 +653,9 @@ impl CallMedia {
     pub fn cell_sender(&self) -> CellSender {
         CellSender {
             inner: match &self.inner {
-                MediaTransport::Ws { sink, sock, .. } => {
-                    CellTransport::Ws(sink.clone(), sock.clone())
-                }
+                MediaTransport::Ws {
+                    sink, sock, watch, ..
+                } => CellTransport::Ws(sink.clone(), sock.clone(), watch.clone()),
                 MediaTransport::Quic(q) => CellTransport::Quic(q.cells()),
             },
         }
@@ -650,6 +674,7 @@ impl CallMedia {
                 sink,
                 source,
                 alive,
+                watch,
                 ..
             } => {
                 if !alive.read_yet {
@@ -674,20 +699,31 @@ impl CallMedia {
                             // now (a group pair's bound on what it may hold unsent), it is
                             // left queued in the sink and leaves with the next write.
                             if let Ok(mut sink) = sink.try_lock() {
+                                watch.pinged();
                                 let _ = sink.send(WsMessage::Ping(Vec::new())).now_or_never();
                             }
                             continue;
                         }
                         _ = tokio::time::sleep_until(dead_at) => {
+                            watch.ended(WsEnd::Idle(WS_IDLE_TIMEOUT));
                             return Err(ClientError::Ws(format!(
                                 "call socket: nothing received for {} s",
                                 WS_IDLE_TIMEOUT.as_secs()
                             )));
                         }
                     };
-                    let Some(frame) = frame else { break };
+                    let Some(frame) = frame else {
+                        watch.ended(WsEnd::Ended);
+                        break;
+                    };
                     alive.heard = tokio::time::Instant::now();
-                    match frame.map_err(|e| ClientError::Ws(e.to_string()))? {
+                    let frame = frame.map_err(|e| {
+                        let e = e.to_string();
+                        watch.ended(WsEnd::ReadFailed(e.clone()));
+                        ClientError::Ws(e)
+                    })?;
+                    watch.received();
+                    match frame {
                         WsMessage::Binary(b) => return Ok(CallWireEvent::Frame(b.to_vec())),
                         WsMessage::Text(t) => {
                             let v: serde_json::Value = match serde_json::from_str(t.as_str()) {
@@ -702,7 +738,10 @@ impl CallMedia {
                                     })
                                 }
                                 Some("peer_joined") => return Ok(CallWireEvent::PeerJoined),
-                                Some("peer_left") => return Ok(CallWireEvent::PeerLeft),
+                                Some("peer_left") => {
+                                    watch.ended(WsEnd::PeerLeft);
+                                    return Ok(CallWireEvent::PeerLeft);
+                                }
                                 _ => continue,
                             }
                         }
@@ -714,8 +753,14 @@ impl CallMedia {
                         // collapsed uplink — and hear nothing from the peer meanwhile. (The
                         // relay pings every 30 s and needs no answer: it reads pongs and drops
                         // them.)
-                        WsMessage::Ping(_) => continue,
-                        WsMessage::Close(_) => return Ok(CallWireEvent::Closed),
+                        WsMessage::Ping(_) => {
+                            watch.relay_pinged();
+                            continue;
+                        }
+                        WsMessage::Close(frame) => {
+                            watch.ended(WsEnd::RelayClosed(close_code(frame.as_ref())));
+                            return Ok(CallWireEvent::Closed);
+                        }
                         _ => continue,
                     }
                 }
@@ -733,7 +778,8 @@ impl CallMedia {
             // that ends a call: hanging in it would leave the session task alive forever.
             // The relay treats the socket going away as leaving the room regardless, so
             // the frame is a courtesy and the timeout is the guarantee.
-            MediaTransport::Ws { sink, .. } => {
+            MediaTransport::Ws { sink, watch, .. } => {
+                watch.ended(WsEnd::Ours("the session let the leg go"));
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                     sink.lock().await.send(WsMessage::Close(None)).await
                 })

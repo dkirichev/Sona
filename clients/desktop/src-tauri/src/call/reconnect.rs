@@ -170,11 +170,7 @@ pub(crate) fn give_up_reconnect(s: &mut Session, old_call_id: &str, cause: i32) 
 /// The ending every give-up owes (A-17): the system call, the chip, the page.
 fn end_resume(s: &mut Session, rc: &PendingReconnect, cause: i32, lost: bool) {
     eng().end_system_call(&rc.ring_handle, cause);
-    log_call_event(
-        s,
-        &rc.peer_key,
-        &call_end_label("Call", rc.caller, rc.connected_at),
-    );
+    log_call_end(s, &rc.peer_key, rc.caller, &rc.clock);
     eng().emit("call", ended_event(lost));
 }
 

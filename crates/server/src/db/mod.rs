@@ -69,6 +69,10 @@ use crate::state::DirectoryEntry;
 /// Upgrade-only: rewrites a pre-blind-index database in place on first open. Everything
 /// it touches is the *old* schema, so it is kept out of this file.
 mod migrate;
+/// The message queue's writer: queue commits off the relay's global lock.
+pub(crate) mod queue;
+#[cfg(test)]
+mod queue_tests;
 #[cfg(test)]
 mod tests;
 
@@ -96,40 +100,50 @@ const IDX_CALL_KEY: &str = "call_keys";
 
 pub struct Db {
     conn: Mutex<Connection>,
-    cipher: XChaCha20Poly1305,
-    index_key: [u8; 32],
+    keys: Keys,
+    /// Where the file is, for the message-queue writer's own connection.
+    path: String,
     /// `QUEUE_SYNC=normal`: message-queue writes commit without waiting for the disk
     /// ([`Db::queue_write`]). Off (the default): every write waits, as through 0.1.70.
     queue_normal: bool,
+    /// The message queue's writer ([`queue`]): its own connection on its own thread, so a
+    /// queued message's commit is not made under the relay's global lock. `None` until
+    /// [`Db::start_queue_writer`] (tests that drive a bare `Db`, and a relay whose second
+    /// connection would not open): queue writes are then made inline, as through 0.1.71.
+    queue: Option<queue::Writer>,
+    /// Bytes of attachment uploads handed to the writer and not yet committed, counted
+    /// into [`Db::storage_bytes`] so the storage ceiling holds while they are in flight.
+    uploading: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The two secrets every sealed row and blind index is made with. Cloned into the queue
+/// writer's thread, which seals and indexes the rows it writes itself.
+#[derive(Clone)]
+pub(crate) struct Keys {
+    cipher: XChaCha20Poly1305,
+    index_key: [u8; 32],
 }
 
 impl Db {
     /// The connection, timed for the request log (`crate::reqlog`) when it is on.
-    fn conn(&self) -> crate::reqlog::Timed<'_, Connection> {
+    pub(crate) fn conn(&self) -> crate::reqlog::Timed<'_, Connection> {
         crate::reqlog::lock(&self.conn, crate::reqlog::Kind::Db)
     }
 
-    /// A write to the message queue: as any other write by default; committed without
-    /// waiting for the disk when the operator chose `QUEUE_SYNC=normal`
+    /// A message-queue write made on the main connection: as any other write by default;
+    /// committed without waiting for the disk when the operator chose `QUEUE_SYNC=normal`
     /// ([`Db::with_queue_sync_normal`]).
     ///
-    /// Every write is made under the relay's global state lock, so the time a commit takes
-    /// is time every other request waits. With SQLite's default (`synchronous=FULL`) each
-    /// commit waits for an fsync of the log; on a disk busy with something else one queued
-    /// message was measured taking 1.5 and 6.1 s, the whole relay standing still behind it —
-    /// and messages, call controls among them, are the relay's hottest writes. These
-    /// commit with `NORMAL` (SQLite's recommendation for WAL): written to the log, synced at
-    /// the next checkpoint or the next `FULL` commit. Never corrupt, durable across a crash
-    /// or restart of the relay; an OS crash or power cut can lose the queue writes since
-    /// the last sync (seconds of them) — messages their senders were told the relay had
-    /// (docs/DEPLOYMENT.md "Backups"). Every other write — the KT log above all, whose
-    /// served tree heads must never roll back, and the directory's one-time keys — keeps
-    /// `FULL`.
-    ///
-    /// Off by default: a message its sender was told the relay holds and that a power cut
-    /// then loses is lost silently (clients do not send it again), and a relay's disk is
-    /// usually idle. The request log (`REQ_LOG=1`, its `db=` times) says whether a relay
-    /// needs it.
+    /// Since the queue has its own writer ([`queue`]) this is the path for a `Db` whose
+    /// writer is not running (tests that drive a bare `Db`, a writer that did not start or
+    /// stopped) — where the write is made under the relay's global state lock, as through
+    /// 0.1.71. With `NORMAL` (SQLite's recommendation for WAL) a commit is written to the
+    /// log and synced at the next checkpoint or the next `FULL` commit: never corrupt,
+    /// durable across a crash or restart of the relay; an OS crash or power cut can lose
+    /// the queue writes since the last sync (seconds of them) — messages their senders
+    /// were told the relay had (docs/DEPLOYMENT.md "Backups"). Every other write — the KT
+    /// log above all, whose served tree heads must never roll back, and the directory's
+    /// one-time keys — keeps `FULL`; the connection is put back straight after.
     fn queue_write<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
@@ -161,15 +175,24 @@ impl Db {
     pub fn open(path: &str, storage_key: &[u8; 32]) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // The queue writer has a connection of its own ([`queue`]): a write here may find
+        // the file's write lock taken by its commit, and must wait for it rather than fail
+        // (SQLite's default is to fail at once, and the callers' errors are not retried).
+        conn.busy_timeout(queue::BUSY_TIMEOUT)?;
         let mut index_key = [0u8; 32];
         Hkdf::<Sha256>::new(None, storage_key)
             .expand(INDEX_KEY_INFO, &mut index_key)
             .expect("32 bytes is a valid HKDF-SHA256 output length");
         let db = Self {
             conn: Mutex::new(conn),
-            cipher: XChaCha20Poly1305::new(storage_key.into()),
-            index_key,
+            keys: Keys {
+                cipher: XChaCha20Poly1305::new(storage_key.into()),
+                index_key,
+            },
+            path: path.to_owned(),
             queue_normal: false,
+            queue: None,
+            uploading: Default::default(),
         };
         // Order matters: rewrite any legacy tables FIRST (they exist under the same names
         // with the old columns, so `CREATE TABLE IF NOT EXISTS` would silently leave them
@@ -236,39 +259,12 @@ impl Db {
 
     // ── Blind index + sealed records ──────────────────────────────────────────
 
-    /// Keyed, deterministic index for a mailbox hash in one table. Same input ⇒ same
-    /// output, so `WHERE hash_idx = ?` still works; without `index_key` the mapping is a
-    /// PRF and the offline dictionary that recovers a username from a SHA-256 does not
-    /// apply. `tag` is a fixed internal constant and the hash is 64 hex chars, so the two
-    /// cannot run together ambiguously.
     fn blind(&self, tag: &str, hash: &str) -> String {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.index_key).expect("HMAC takes any key");
-        mac.update(tag.as_bytes());
-        mac.update(b"|");
-        mac.update(hash.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        self.keys.blind(tag, hash)
     }
 
-    /// Row key for one queued message: keyed over **both** halves of the old primary key.
-    ///
-    /// `msg_id` must not survive in the clear. It is minted by the sender, so an attacker
-    /// who has ever messaged the victim knows one of the victim's row ids by heart; a
-    /// plaintext column would let them find that row in a stolen database and read off the
-    /// victim's `target_idx`, re-identifying every other row that mailbox owns. Keying the
-    /// two together also keeps the fan-out unlinkable: one logical message delivered to
-    /// several mailboxes no longer shares a visible token across them.
     fn blind_row(&self, target_hash: &str, msg_id: &str) -> String {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.index_key).expect("HMAC takes any key");
-        mac.update(IDX_MESSAGE_ROW.as_bytes());
-        mac.update(b"|");
-        // Fixed-width (64 hex chars, validated on the wire) — no separator ambiguity with
-        // an attacker-chosen msg_id.
-        mac.update(target_hash.as_bytes());
-        mac.update(b"|");
-        mac.update(msg_id.as_bytes());
-        hex::encode(mac.finalize().into_bytes())
+        self.keys.blind_row(target_hash, msg_id)
     }
 
     /// Seal a record together with the plaintext mailbox hash it belongs to. The hash has
@@ -285,24 +281,11 @@ impl Db {
     }
 
     fn encrypt(&self, plain: &[u8]) -> Vec<u8> {
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ct = self
-            .cipher
-            .encrypt(XNonce::from_slice(&nonce), plain)
-            .expect("XChaCha20-Poly1305 encryption does not fail");
-        let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&ct);
-        out
+        self.keys.encrypt(plain)
     }
 
     fn decrypt(&self, blob: &[u8]) -> Option<Vec<u8>> {
-        if blob.len() < NONCE_LEN {
-            return None;
-        }
-        let (nonce, ct) = blob.split_at(NONCE_LEN);
-        self.cipher.decrypt(XNonce::from_slice(nonce), ct).ok()
+        self.keys.decrypt(blob)
     }
 
     // ── Directory (public key material, sealed so the row cannot be linked back
@@ -350,21 +333,7 @@ impl Db {
     // ── Messages (envelope encrypted at rest) ─────────────────────────────────
 
     pub fn insert_message(&self, env: &Envelope, expires_at: Option<u64>) -> rusqlite::Result<()> {
-        let plain = serde_json::to_vec(env).expect("Envelope serializes");
-        let blob = self.encrypt(&plain);
-        self.queue_write(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO messages (msg_key, target_idx, blob, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    self.blind_row(env.to.as_str(), &env.msg_id),
-                    self.blind(IDX_MESSAGE_TARGET, env.to.as_str()),
-                    blob,
-                    expires_at.map(|e| e as i64)
-                ],
-            )
-        })?;
-        Ok(())
+        self.queue_write(|conn| queue::insert(conn, &self.keys, env, expires_at))
     }
 
     /// Drop one delivered message from **one** mailbox, on that mailbox's own ack.
@@ -378,45 +347,97 @@ impl Db {
     /// knows every id it sent — a way for any account to delete a message out of
     /// someone else's mailbox by acking that id on its own socket.
     pub fn delete_message(&self, target_hash: &str, msg_id: &str) -> rusqlite::Result<()> {
-        self.queue_write(|conn| {
-            conn.execute(
-                "DELETE FROM messages WHERE msg_key = ?1",
-                params![self.blind_row(target_hash, msg_id)],
-            )
-        })?;
-        Ok(())
+        self.queue_write(|conn| queue::delete(conn, &self.keys, target_hash, msg_id))
     }
 
     /// Drop every queued message for one mailbox (account deletion).
     pub fn delete_messages_for(&self, target_hash: &str) -> rusqlite::Result<()> {
-        self.conn().execute(
-            "DELETE FROM messages WHERE target_idx = ?1",
-            params![self.blind(IDX_MESSAGE_TARGET, target_hash)],
-        )?;
-        Ok(())
+        self.queue_write(|conn| queue::delete_mailbox(conn, &self.keys, target_hash))
     }
 
     pub fn prune_expired(&self, now: u64) -> rusqlite::Result<()> {
-        self.queue_write(|conn| {
-            conn.execute(
-                "DELETE FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-                params![now as i64],
-            )
-        })?;
-        Ok(())
+        self.queue_write(|conn| queue::prune_expired(conn, now))
     }
 
     /// Clamp legacy rows with no expiry (written before the server-side TTL ceiling) to
     /// `ceiling`, so they too eventually prune. New inserts always carry a clamped expiry,
     /// so this only affects rows migrated from an older schema (M-3).
     pub fn clamp_null_expiry(&self, ceiling: u64) -> rusqlite::Result<()> {
-        self.queue_write(|conn| {
-            conn.execute(
-                "UPDATE messages SET expires_at = ?1 WHERE expires_at IS NULL",
-                params![ceiling as i64],
-            )
-        })?;
-        Ok(())
+        self.queue_write(|conn| queue::clamp_null_expiry(conn, ceiling))
+    }
+
+    /// The reaper's sweep of the queue: expired rows, then legacy rows given the ceiling.
+    /// Submitted to the writer and not waited for (an expired row the relay still holds
+    /// after a crash is swept at the next boot).
+    pub fn sweep_queue(&self, now: u64, ceiling: u64) {
+        let _ = self.submit(
+            vec![
+                queue::Op::PruneExpired(now),
+                queue::Op::ClampNullExpiry(ceiling),
+            ],
+            None,
+            false,
+        );
+    }
+
+    /// Start the message queue's writer: a second connection to this file, on a thread of
+    /// its own, that makes every message-queue write from then on (see [`queue`]). Called
+    /// once the state is loaded, before the relay serves. If the connection does not
+    /// open, the relay says so and keeps writing inline, as through 0.1.71.
+    pub fn start_queue_writer(&mut self) {
+        self.start_queue_writer_with(None);
+    }
+
+    pub(crate) fn start_queue_writer_with(&mut self, hook: Option<queue::Hook>) {
+        if self.queue.is_some() {
+            return;
+        }
+        match queue::Writer::start(&self.path, self.keys.clone(), self.queue_normal, hook) {
+            Ok(w) => self.queue = Some(w),
+            Err(e) => eprintln!(
+                "[db] the message queue's writer did not start ({e}): queued messages are \
+                 written under the state lock, as before"
+            ),
+        }
+    }
+
+    /// Hand message-queue writes to the writer, in the order they were decided: call it
+    /// under the relay's state lock, right where the in-memory queue changed, so the disk
+    /// sees the same order the memory did. `after` runs once the writes are committed (as
+    /// durably as `QUEUE_SYNC` says) — on the writer, in submission order, which is what
+    /// keeps a mailbox's live frames in queue order. With `wait`, the returned
+    /// [`queue::Committed`] resolves at that point; await it **after** releasing the lock.
+    ///
+    /// Without a writer (not started, or stopped), the writes are made here and now, then
+    /// `after` runs — the 0.1.71 behaviour.
+    pub(crate) fn submit(
+        &self,
+        ops: Vec<queue::Op>,
+        after: Option<queue::After>,
+        wait: bool,
+    ) -> queue::Committed {
+        let (job, committed) = queue::Job::new(ops, after, wait);
+        let job = match &self.queue {
+            Some(w) => match w.send(job) {
+                Ok(()) => return committed,
+                Err(job) => job,
+            },
+            None => job,
+        };
+        job.run_inline(|op| {
+            // An attachment is not the queue: it keeps FULL whatever `QUEUE_SYNC` says.
+            let written = match op {
+                queue::Op::Blob { .. } => queue::apply(&self.conn(), &self.keys, op),
+                _ => self.queue_write(|conn| queue::apply(conn, &self.keys, op)),
+            };
+            match written {
+                Ok(()) => true,
+                Err(e) => {
+                    queue::report(&e);
+                    false
+                }
+            }
+        })
     }
 
     /// Load all non-expired messages (decrypting each). Corrupt/undecryptable rows are
@@ -424,7 +445,9 @@ impl Db {
     pub fn load_messages(&self, now: u64) -> rusqlite::Result<Vec<Envelope>> {
         let conn = self.conn();
         let mut stmt =
-            conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1")?;
+            // In insertion order: a mailbox reloads in its queue's order (and sheds its oldest
+            // first if it is over its bounds).
+            conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY rowid")?;
         let rows = stmt.query_map(params![now as i64], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -506,11 +529,16 @@ impl Db {
     }
 
     pub fn prune_sync(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        // Look before deleting: a delete takes the file's write lock even when it matches
+        // nothing, and would wait out a queue commit in progress — under the state lock,
+        // once a minute (`delete_if_any`).
+        delete_if_any(
+            &conn,
+            "SELECT EXISTS(SELECT 1 FROM sync_blobs WHERE expires_at <= ?1)",
             "DELETE FROM sync_blobs WHERE expires_at <= ?1",
-            params![now as i64],
-        )?;
-        Ok(())
+            now,
+        )
     }
 
     // ── Attachment blobs (opaque client ciphertext — already E2E encrypted) ───
@@ -521,11 +549,34 @@ impl Db {
         data: &[u8],
         expires_at: Option<u64>,
     ) -> rusqlite::Result<()> {
-        self.conn().execute(
-            "INSERT OR REPLACE INTO blobs (blob_id, data, expires_at) VALUES (?1, ?2, ?3)",
-            params![id, data, expires_at.map(|e| e as i64)],
-        )?;
-        Ok(())
+        queue::insert_blob(&self.conn(), id, data, expires_at)
+    }
+
+    /// Store an attachment through the queue's writer (see [`queue`]): the upload is
+    /// answered once the returned handle resolves — committed as durably as before — and
+    /// the state lock is not held while the disk syncs it. Blobs are addressed by a fresh
+    /// random id and nothing else orders against them, so the writer's order is all they
+    /// need. Their bytes count against the storage ceiling from now on.
+    pub(crate) fn submit_blob(
+        &self,
+        id: String,
+        data: Vec<u8>,
+        expires_at: Option<u64>,
+    ) -> queue::Committed {
+        // After the commit (or its failure) the bytes are counted by the table, or not at
+        // all; between the commit and the release they count twice, which only errs
+        // towards full. Released when the job is done with — run or dropped unrun.
+        let in_flight = queue::InFlight::claim(&self.uploading, data.len() as u64);
+        let done: queue::After = Box::new(move |_| drop(in_flight));
+        self.submit(
+            vec![queue::Op::Blob {
+                id,
+                data,
+                expires_at,
+            }],
+            Some(done),
+            true,
+        )
     }
 
     /// Fetch a blob if present and not expired.
@@ -544,11 +595,13 @@ impl Db {
     }
 
     pub fn prune_blobs(&self, now: u64) -> rusqlite::Result<()> {
-        self.conn().execute(
+        let conn = self.conn();
+        delete_if_any(
+            &conn,
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1)",
             "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-            params![now as i64],
-        )?;
-        Ok(())
+            now,
+        )
     }
 
     // ── Push subscriptions (endpoint URL encrypted at rest) ───────────────────
@@ -578,6 +631,10 @@ impl Db {
     /// payload, and both tables are small (row counts bounded by the quota itself), so
     /// this is cheap enough per upload.
     pub fn storage_bytes(&self) -> rusqlite::Result<u64> {
+        // In flight first, then the table: an upload whose commit lands between the two
+        // reads is then counted once or twice — never zero times, which reading the table
+        // first allows (its snapshot misses the row, and the counter has let go of it).
+        let in_flight = self.uploading.load(std::sync::atomic::Ordering::SeqCst);
         let conn = self.conn();
         conn.query_row(
             "SELECT COALESCE((SELECT SUM(LENGTH(data)) FROM blobs), 0)
@@ -585,6 +642,7 @@ impl Db {
             [],
             |r| r.get::<_, i64>(0).map(|v| v.max(0) as u64),
         )
+        .map(|stored| stored.saturating_add(in_flight))
     }
 
     // ── Call-control key bindings ─────────────────────────────────────────────
@@ -666,5 +724,74 @@ impl Db {
             }
         }
         Ok(out)
+    }
+}
+
+/// Run `delete` only if `exists` finds a row. The reaper's sweeps run under the state lock
+/// and almost always match nothing; a read does not wait for the queue writer's commit
+/// (WAL), but a delete takes the write lock even to change nothing, and would.
+fn delete_if_any(conn: &Connection, exists: &str, delete: &str, now: u64) -> rusqlite::Result<()> {
+    let any: bool = conn.query_row(exists, params![now as i64], |r| r.get(0))?;
+    if any {
+        conn.execute(delete, params![now as i64])?;
+    }
+    Ok(())
+}
+
+impl Keys {
+    /// Keyed, deterministic index for a mailbox hash in one table. Same input ⇒ same
+    /// output, so `WHERE hash_idx = ?` still works; without `index_key` the mapping is a
+    /// PRF and the offline dictionary that recovers a username from a SHA-256 does not
+    /// apply. `tag` is a fixed internal constant and the hash is 64 hex chars, so the two
+    /// cannot run together ambiguously.
+    fn blind(&self, tag: &str, hash: &str) -> String {
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&self.index_key).expect("HMAC takes any key");
+        mac.update(tag.as_bytes());
+        mac.update(b"|");
+        mac.update(hash.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Row key for one queued message: keyed over **both** halves of the old primary key.
+    ///
+    /// `msg_id` must not survive in the clear. It is minted by the sender, so an attacker
+    /// who has ever messaged the victim knows one of the victim's row ids by heart; a
+    /// plaintext column would let them find that row in a stolen database and read off the
+    /// victim's `target_idx`, re-identifying every other row that mailbox owns. Keying the
+    /// two together also keeps the fan-out unlinkable: one logical message delivered to
+    /// several mailboxes no longer shares a visible token across them.
+    fn blind_row(&self, target_hash: &str, msg_id: &str) -> String {
+        let mut mac =
+            <HmacSha256 as Mac>::new_from_slice(&self.index_key).expect("HMAC takes any key");
+        mac.update(IDX_MESSAGE_ROW.as_bytes());
+        mac.update(b"|");
+        // Fixed-width (64 hex chars, validated on the wire) — no separator ambiguity with
+        // an attacker-chosen msg_id.
+        mac.update(target_hash.as_bytes());
+        mac.update(b"|");
+        mac.update(msg_id.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Vec<u8> {
+        let mut nonce = [0u8; NONCE_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = self
+            .cipher
+            .encrypt(XNonce::from_slice(&nonce), plain)
+            .expect("XChaCha20-Poly1305 encryption does not fail");
+        let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        out
+    }
+
+    fn decrypt(&self, blob: &[u8]) -> Option<Vec<u8>> {
+        if blob.len() < NONCE_LEN {
+            return None;
+        }
+        let (nonce, ct) = blob.split_at(NONCE_LEN);
+        self.cipher.decrypt(XNonce::from_slice(nonce), ct).ok()
     }
 }

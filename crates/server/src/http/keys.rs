@@ -14,8 +14,8 @@ pub(crate) async fn fetch_bundle(
     };
     let t = now();
     let mut inner = state.lock_inner();
-    if !inner.rate.check(&format!("bundle:{key}"), t) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.rate.admit(&format!("bundle:{key}"), t) {
+        return rate_limited(wait);
     }
     // Disjoint borrows of the directory, the drain floor, and the db field through one
     // guard.
@@ -167,8 +167,8 @@ pub(crate) async fn upload_one_time_keys(
     }
     let mut inner = state.lock_inner();
     // Same bucket convention as the rest of the key surface (`bundle:{key}`).
-    if !inner.rate.check(&format!("otk:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.rate.admit(&format!("otk:{key}"), now()) {
+        return rate_limited(wait);
     }
     let Inner { directory, db, .. } = &mut *inner;
     let Some(entry) = directory.get_mut(&req.identity_hash) else {
@@ -229,8 +229,8 @@ pub(crate) async fn one_time_key_count(
     };
     let mut inner = state.lock_inner();
     // Shares the bundle-surface bucket: both are cheap directory reads by the same actors.
-    if !inner.rate.check(&format!("bundle:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.rate.admit(&format!("bundle:{key}"), now()) {
+        return rate_limited(wait);
     }
     match inner.directory.get(&hash) {
         Some(e) => {

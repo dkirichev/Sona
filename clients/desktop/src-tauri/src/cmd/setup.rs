@@ -134,11 +134,19 @@ pub async fn configure(
         &serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // What the old client still waits to post gives up instead of going out the old way.
+    if let Some(old) = s.client.take() {
+        old.retire();
+    }
     s.client = Some(Arc::new(
         Client::with_access_token(base_url, ws_url, pinned_kt_key, access_token)
             .with_proxy(s.prefs.socks_proxy.clone()),
     ));
     s.config = Some(cfg);
+    // What the last relay answered says nothing about this one.
+    if s.prefs.relay_multi_device.take().is_some() {
+        s.save_prefs()?;
+    }
     Ok(())
 }
 
@@ -190,6 +198,10 @@ pub async fn set_socks_proxy(
     s.prefs.socks_proxy = proxy;
     s.save_prefs()?;
     if let Some(cfg) = s.config.clone() {
+        // Nothing still waiting may go out around (or through) the proxy as it was.
+        if let Some(old) = s.client.take() {
+            old.retire();
+        }
         s.client = Some(Arc::new(
             Client::with_access_token(
                 cfg.base_url,
@@ -237,7 +249,10 @@ pub async fn create_account(
         .await
         .map_err(|e| e.to_string())?;
     crate::diag!("[create] registered");
-    s.multi_device = detect_capabilities(&client).await;
+    match super::unlock_steps::probe_multi_device(&client).await {
+        Some(multi) => super::unlock_steps::remember_multi_device(&mut s, multi),
+        None => s.multi_device = false,
+    }
     let id = account.account_id().to_string();
     let my_key = account.ratchet_ref().identity_key();
     s.account = Some(account);
@@ -270,7 +285,7 @@ pub(crate) async fn finish_unlock(
     s: &mut Session,
     account: Account,
 ) -> Result<String, String> {
-    let id = install_unlocked_account(s, account).await?;
+    let id = install_unlocked_account(inner, s, account).await?;
     spawn_subscriber(inner, s);
     // Delivery mode C+P / P: (re-)register the push endpoint — idempotent upsert, and
     // it self-heals a rotated FCM token (§6.4 token lifecycle).
@@ -334,33 +349,33 @@ pub(crate) async fn finish_unlock(
     Ok(id)
 }
 
-/// The longest one network step of an unlock may take (see [`install_unlocked_account`]).
+/// The longest one network step of an unlock may take (see [`super::unlock_steps`]).
 #[cfg(not(test))]
 pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 pub(crate) const UNLOCK_STEP: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn unlock_step_late(what: &str) {
+pub(crate) fn unlock_step_late(what: &str) {
     crate::diag!(
         "[unlock] the relay did not answer ({what}) within {UNLOCK_STEP:?}: left for later"
     );
 }
 
 /// The delivery-agnostic half of an unlock: load + install history and the account,
-/// top up keys, persist. Shared by the interactive unlock paths (which then start the
-/// full subscriber) and the headless push drain (which starts a drain loop instead).
+/// persist. Shared by the interactive unlock paths (which then start the full subscriber)
+/// and the headless push drain (which starts a drain loop instead). Waits on no network:
+/// the relay's steps (capabilities, self-audit, key top-up) run beside the unlock, off the
+/// session lock ([`super::unlock_steps`]).
 pub(crate) async fn install_unlocked_account(
+    inner: &Arc<Mutex<Session>>,
     s: &mut Session,
-    mut account: Account,
+    account: Account,
 ) -> Result<String, String> {
     // Load encrypted history (fail-soft to empty on a bad/missing blob).
     let mut history = match std::fs::read(s.history_path()) {
         Ok(hist_blob) => History::open(&account.data_key(), &hist_blob),
         Err(_) => History::new(),
     };
-    // Heal any thread that drifted into self-sync arrival order on an older build; new
-    // messages stay ordered on insert. One-time, cheap on already-ordered threads.
-    history.normalize_message_order();
     // On the primary (which includes every single-device account) our own identity key IS
     // the account primary key. Seed it so History::apply can recognize "us" in a group
     // epoch (kick/re-add detection) without waiting for a multi-device selfsync to run —
@@ -369,50 +384,12 @@ pub(crate) async fn install_unlocked_account(
         history.set_self_primary_key(&account.ratchet_ref().identity_key());
     }
     let id = account.account_id().to_string();
-    // Best-effort key top-up so peers can keep starting sessions with us, plus a
-    // capability probe (multi-device gating). A linked device tops up its DEVICE mailbox.
-    if let Some(client) = s.client.clone() {
-        // Each step bounded: they run under the session lock, the HTTP client has no timeout
-        // of its own, and a request on a connection that died with the network (a pooled
-        // one, written into and never answered) does not return for many minutes — the
-        // unlock, and every command after it, waited that long. All of it is best effort and
-        // done again at the next unlock.
-        match tokio::time::timeout(UNLOCK_STEP, detect_capabilities(&client)).await {
-            Ok(multi) => s.multi_device = multi,
-            Err(_) => unlock_step_late("capabilities"),
-        }
-        if history.is_primary_device() {
-            // Self-heal a relay that lost our binding (e.g. a non-persistent relay
-            // restarted): the vault outlives the relay's KT log, and without the
-            // binding nobody can discover us and the self-audit reads "not
-            // registered". register() is idempotent for a name we own (and reclaims
-            // through a release), so this is safe to run opportunistically.
-            match tokio::time::timeout(UNLOCK_STEP, client.audit_own_key(&account, &history)).await
-            {
-                Ok(Ok(client_core::AuditOutcome::NotRegistered)) => {
-                    let register = client.register(&mut account, 20);
-                    if tokio::time::timeout(UNLOCK_STEP, register).await.is_err() {
-                        unlock_step_late("registration");
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => unlock_step_late("self-audit"),
-            }
-            let top_up = client.replenish_own_keys(&mut account, 20);
-            if tokio::time::timeout(UNLOCK_STEP, top_up).await.is_err() {
-                unlock_step_late("key top-up");
-            }
-        } else {
-            let username = account.account_id().to_string();
-            let device = history.self_device_id();
-            let top_up = client.replenish_device_keys(&mut account, &username, &device, 20);
-            if tokio::time::timeout(UNLOCK_STEP, top_up).await.is_err() {
-                unlock_step_late("key top-up");
-            }
-        }
-    }
     s.account = Some(account);
     s.history = history;
+    s.unlock_seq = s.unlock_seq.wrapping_add(1);
+    // How everything is sent depends on it: the relay's last answer, or (none kept yet) a
+    // bounded ask.
+    super::unlock_steps::install_multi_device(s).await;
     if s.prefs.pin_attempts != 0 {
         s.prefs.pin_attempts = 0;
         let _ = s.save_prefs();
@@ -423,6 +400,7 @@ pub(crate) async fn install_unlocked_account(
     // notifications. A generic ring left ringing past this point reads as a second
     // incoming call (§7.4).
     eng().clear_generics();
+    super::unlock_steps::spawn(inner, s.unlock_seq);
     Ok(id)
 }
 

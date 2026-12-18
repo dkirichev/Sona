@@ -18,7 +18,7 @@ impl PendingReconnect {
             peer_reply_to_mailbox: call.peer_reply_to_mailbox.clone(),
             caller: call.caller,
             peer_media2: call.peer_media2.load(Relaxed),
-            connected_at: call.connected_at.load(Relaxed),
+            clock: call.clock.clone(),
             media: call.media.clone(),
             deadline: tokio::time::Instant::now() + resume_window(call.peer_resumes),
             peer_resumes: call.peer_resumes,

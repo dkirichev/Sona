@@ -67,8 +67,11 @@ async fn drain_as(client: &Client, account: &mut Account, offset: i64) -> Vec<In
             }
             Decoded::Ignore {
                 ack_msg_id: Some(id),
+                ..
             } => sub.ack(&id).await.unwrap(),
-            Decoded::Ignore { ack_msg_id: None } => {}
+            Decoded::Ignore {
+                ack_msg_id: None, ..
+            } => {}
             other => panic!("unexpected frame: {other:?}"),
         }
     }

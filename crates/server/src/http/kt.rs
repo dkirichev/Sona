@@ -126,8 +126,8 @@ pub(crate) async fn publish_roster(
     let mut inner = state.lock_inner();
     // Roster appends grow the permanent public log — same strict budget as /register,
     // and the same permanent-growth backstop (SP-11).
-    if !inner.auth_rate.check(&format!("roster:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    if let Err(wait) = inner.auth_rate.admit(&format!("roster:{key}"), now()) {
+        return rate_limited(wait);
     }
     if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();

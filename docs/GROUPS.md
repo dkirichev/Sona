@@ -101,7 +101,8 @@ and picker as in a 1:1 call; several members can share at once.
   is a small live thumbnail, about one picture a second. Click a thumbnail to put it on
   the stage. The first share started takes the stage; a new share never takes it from one
   already there; your pick sticks until that share ends. At most five thumbnails on a
-  desktop, two on a phone, a short window or in fullscreen; the rest behind a "+N" chip.
+  desktop, four in a call's own window, two on a phone, a short window or in fullscreen;
+  the rest behind a "+N" chip.
 * **Each share is encoded once** and sent to each member over that pair's own room: the
   full picture to members who have it on their stage, the thumbnail to everyone else. A
   share you put on your stage is asked for in full after half a second and let go twenty

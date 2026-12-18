@@ -40,6 +40,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use http::{build_http, Traffic};
+
 mod api;
 pub mod attest;
 pub mod call;
@@ -53,11 +55,14 @@ mod events;
 pub mod groupcall;
 pub mod groupshare;
 pub mod history;
+mod http;
 pub mod media;
 pub mod multidevice;
 mod padding;
+mod patience;
 mod quicmedia;
 pub mod relayclock;
+pub mod sealorder;
 mod subscribe;
 mod types;
 mod wire;
@@ -69,6 +74,7 @@ pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
     GroupRecord, History, StoredMessage,
 };
+pub use patience::{PatientBatch, Reuse, PATIENCE, ROUTE_REUSE};
 pub use subscribe::{
     SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
     WATCHDOG_IDLE_SECS,
@@ -78,7 +84,7 @@ pub use types::*;
 pub(crate) use wire::{
     ack_frame, build_envelope, envelope_expiry_for, wake_class_for, ChatPayload,
 };
-pub use wire::{decode_frame, Decoded};
+pub use wire::{decode_frame, Decoded, DropReason, Dropped};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -184,6 +190,17 @@ pub enum ContactOutcome {
     },
 }
 
+/// What [`Client::check_contact`] found: an outcome, or a session still to start.
+#[derive(Debug, Clone)]
+pub enum ContactCheck {
+    Done(ContactOutcome),
+    Start {
+        discovered: Discovered,
+        /// No key was pinned for the contact: [`ContactOutcome::New`].
+        first: bool,
+    },
+}
+
 /// Result of [`Client::audit_own_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuditOutcome {
@@ -193,33 +210,6 @@ pub enum AuditOutcome {
     RogueKey { published_identity_key: String },
     /// We are not registered in the log.
     NotRegistered,
-}
-
-/// Build the HTTP client, attaching the access token as a default header when present
-/// (marked sensitive so proxies/logging layers redact it) and routing through the
-/// SOCKS5 proxy when one is set.
-fn build_http(access_token: Option<&str>, proxy: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder();
-    if let Some(token) = access_token {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Ok(mut v) = reqwest::header::HeaderValue::from_str(token) {
-            v.set_sensitive(true);
-            headers.insert(ACCESS_HEADER, v);
-        }
-        builder = builder.default_headers(headers);
-    }
-    if let Some(url) = proxy {
-        // FAIL CLOSED: when a proxy is configured but its URL doesn't parse (corrupted
-        // prefs edited outside the app — the settings path validates before saving),
-        // every request must fail rather than silently go direct. A Tor user's traffic
-        // leaking to the network unproxied is strictly worse than an outage, so the
-        // fallback proxy is a guaranteed-dead loopback port.
-        let p = reqwest::Proxy::all(url).unwrap_or_else(|_| {
-            reqwest::Proxy::all("socks5h://127.0.0.1:1").expect("static fallback proxy parses")
-        });
-        builder = builder.proxy(p);
-    }
-    builder.build().expect("reqwest client builds")
 }
 
 /// Plain HTTPS GET returning the body, honoring the same fail-closed SOCKS proxy
@@ -242,7 +232,7 @@ pub async fn http_get_bytes_progress(
     max_len: usize,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<Vec<u8>, String> {
-    let client = build_http(None, proxy);
+    let client = build_http(None, proxy, Traffic::Bulk);
     let resp = client
         .get(url)
         .send()
@@ -323,7 +313,10 @@ fn effective_proxy(base_url: &str, proxy: Option<String>) -> Option<String> {
 /// A handle to one relay. `pinned_kt_key` is the server's Key Transparency public key,
 /// shipped to the client out-of-band (config/build) — the root of all key-binding trust.
 pub struct Client {
+    /// Ordinary requests: connect and answer bounded (see [`http`]).
     http: reqwest::Client,
+    /// Uploads of unbounded size: only the connect is bounded.
+    bulk: reqwest::Client,
     base_url: String,
     ws_url: String,
     pinned_kt_key: String,
@@ -337,6 +330,9 @@ pub struct Client {
     /// would leak the real IP the proxy is hiding); calls fall back to relay-bridged
     /// WebSocket media transparently.
     proxy: Option<String>,
+    /// Rate refusals seen from this relay, and the short reuse of resolved device routes
+    /// (see `patience`).
+    rate: patience::RateState,
 }
 
 impl Client {
@@ -364,12 +360,14 @@ impl Client {
         // taken from some other relay must not carry over to it.
         relayclock::global().bind(&base_url);
         Self {
-            http: build_http(access_token.as_deref(), proxy.as_deref()),
+            http: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Ordinary),
+            bulk: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Bulk),
             base_url,
             ws_url: ws_url.into(),
             pinned_kt_key: pinned_kt_key.into(),
             access_token,
             proxy,
+            rate: Default::default(),
         }
     }
 
@@ -380,7 +378,16 @@ impl Client {
     /// `proxy` field for the QUIC-disable side effect.
     pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
         self.proxy = effective_proxy(&self.base_url, proxy);
-        self.http = build_http(self.access_token.as_deref(), self.proxy.as_deref());
+        self.http = build_http(
+            self.access_token.as_deref(),
+            self.proxy.as_deref(),
+            Traffic::Ordinary,
+        );
+        self.bulk = build_http(
+            self.access_token.as_deref(),
+            self.proxy.as_deref(),
+            Traffic::Bulk,
+        );
         self
     }
 
@@ -511,7 +518,7 @@ pub(crate) fn seal_payload_to(
         .map_err(|e| ClientError::Crypto(e.to_string()))?;
     let to = IdentityHash::from_hex(mailbox_hash)
         .ok_or_else(|| ClientError::Protocol("bad mailbox hash".into()))?;
-    Ok(Envelope {
+    let envelope = Envelope {
         to,
         ciphertext: serde_json::to_string(&cipher)
             .map_err(|e| ClientError::Protocol(e.to_string()))?,
@@ -520,7 +527,13 @@ pub(crate) fn seal_payload_to(
         expires_at: envelope_expiry_for(payload),
         wake: wake_class_for(payload),
         raw_identifier: None,
-    })
+    };
+    sealorder::sealed(
+        &account.ratchet_ref().identity_key(),
+        &envelope,
+        crypto_core::ratchet::ratchet_chain(&cipher),
+    );
+    Ok(envelope)
 }
 
 /// The connected+authenticated WebSocket stream type.

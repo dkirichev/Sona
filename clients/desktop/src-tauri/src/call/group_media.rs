@@ -194,7 +194,7 @@ impl Parts {
             answer_arbiters: Default::default(),
             peer_caps: setup.peer_caps,
             connected: self.connected,
-            connected_at: Default::default(),
+            clock: Default::default(),
             caps_seen: Default::default(),
             caps_owed: Default::default(),
             leg_tx: self.leg_tx,

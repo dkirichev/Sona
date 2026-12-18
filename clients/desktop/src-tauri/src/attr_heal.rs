@@ -48,7 +48,8 @@ pub(crate) async fn resolve_attr_and_replay(
         if events.is_empty() {
             return;
         }
-        // Lock across the network call matches the add_contact/open_chat precedent.
+        // Still across the network call (bounded by the client's request timeouts); the
+        // commands a page runs by itself no longer do this (`cmd::off_lock`).
         let resolved = match client
             .resolve_account_devices(&mut s.history, username)
             .await

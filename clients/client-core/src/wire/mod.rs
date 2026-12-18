@@ -97,6 +97,11 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (see [`ChatPayload::Text::fwd`]).
         #[serde(default)]
         fwd: bool,
+        /// Only in the copies to the sender's own other devices: the message this one
+        /// followed on the sending device (see [`ChatPayload::SelfText::after`]). Never
+        /// sent to other members.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// Replace the body of a group message this sender previously sent (same
     /// client-enforced send window as [`ChatPayload::Edit`]; recipients apply it only
@@ -126,6 +131,11 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (see [`ChatPayload::Text::fwd`]).
         #[serde(default)]
         fwd: bool,
+        /// Only in the copies to the sender's own other devices: the message this one
+        /// followed on the sending device (see [`ChatPayload::SelfText::after`]). Never
+        /// sent to other members.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// A disappearing-messages timer change for a group thread (fanned out pairwise to
     /// every member, and to the sender's own other devices). `None` = off. Any member
@@ -298,6 +308,12 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (mirrored so every device shows the tag).
         #[serde(default)]
         fwd: bool,
+        /// The `msg_id` of the message this one followed in the sending device's thread
+        /// when it was sent (system chips, which are each device's own, skipped). The
+        /// copy is jittered and can arrive late; this is what puts it in the same place
+        /// on every device. Older senders omit it, older receivers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// Multi-device self-sync of an attachment we sent (see [`ChatPayload::SelfText`]).
     SelfFile {
@@ -312,6 +328,9 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (mirrored so every device shows the tag).
         #[serde(default)]
         fwd: bool,
+        /// See [`ChatPayload::SelfText::after`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// Multi-device self-sync of a read (`seen`) marker: another of our devices opened the
     /// `peer_key` conversation, so this device marks those incoming messages read too.
@@ -764,5 +783,9 @@ mod clock_tests {
 #[cfg(test)]
 mod compat_tests;
 mod decode;
+mod dropped;
+#[cfg(test)]
+mod order_compat_tests;
 pub(crate) use decode::ack_frame;
 pub use decode::{decode_frame, Decoded};
+pub use dropped::{DropReason, Dropped};

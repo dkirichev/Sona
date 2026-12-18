@@ -449,8 +449,32 @@ let lastActivity = Date.now();
 setInterval(async () => {
   if (!sec || !sec.lock_after_secs) return;
   if (['loading', 'connect', 'create', 'unlock'].includes(current)) return;
-  if (Date.now() - lastActivity >= sec.lock_after_secs * 1000) await doLock(true);
+  // A call in progress is not an idle app — the shell's own auto-lock waits calls out for
+  // the same reason. Somebody watching a share, or a call running in its own window while
+  // this one sits untouched, must not be hung up by the lock; the delay counts from the
+  // call's end.
+  // But a call the page only believes in (an end it missed) must not keep the lock off for
+  // ever: once the delay has run out, the shell says whether there is a call; with none,
+  // the stale call screen goes and the app locks as usual.
+  const inCall = typeof callUi !== 'undefined' && !!callUi.mode;
+  if (!inCall && idleWasCall) { idleWasCall = false; lastActivity = Date.now(); }
+  if (inCall) idleWasCall = true; // the delay counts from the call's end, however short
+  if (Date.now() - lastActivity < sec.lock_after_secs * 1000) return;
+  if (inCall) {
+    if (await shellHasCall()) { lastActivity = Date.now(); return; }
+    if (callUi.mode) hideCall();
+  }
+  await doLock(true);
 }, 5000);
+let idleWasCall = false;
+// Any call the shell holds — ringing, joining, running or reconnecting, 1:1 or group.
+// Unknown (the command failed): treated as a call, the safe side for a call in progress.
+async function shellHasCall() {
+  try {
+    const st = await invoke('call_status');
+    return !!st && ['active', 'incoming', 'claiming', 'reconnecting', 'group_active', 'group_incoming', 'group_claiming'].some((k) => st[k]);
+  } catch (_) { return true; }
+}
 
 async function doLock(auto) {
   try { await invoke('lock'); } catch (e) { return toast(say(e), 'err'); }

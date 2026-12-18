@@ -151,6 +151,10 @@ pub(super) fn audio_thread(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    // What the call's end itself said (how its media legs closed), not left for the next.
+    for line in client_core::media::take_video_stats() {
+        crate::diag!("[call] {line}");
+    }
     // A newer session is already running its own mic/playout — leaving them alive is
     // the point (see VOICE_SESSION); stopping here would kill the successor's audio.
     if VOICE_SESSION.load(Ordering::SeqCst) == session {

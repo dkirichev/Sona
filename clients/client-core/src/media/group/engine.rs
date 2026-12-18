@@ -239,6 +239,12 @@ impl<A: AudioIo, SA: ScreenAudioSource> Session<A, SA> {
         for id in silent {
             let (legs, mut cx) = self.parts();
             if let Some(leg) = legs.remove(&id) {
+                // Said here because the leg's socket cannot: it is let go open.
+                crate::media::note_process_wide(format!(
+                    "group leg to {} let go: nothing heard from the peer for {} s",
+                    leg.peer_key.get(..8).unwrap_or(&leg.peer_key),
+                    PEER_SILENCE_DROP.as_secs()
+                ));
                 let _ = cx.events.send(GroupMediaEvent::PeerLeft {
                     peer_key: leg.peer_key.clone(),
                 });

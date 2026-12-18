@@ -65,6 +65,7 @@ function actionToast(msg, label, onAct) {
 // a single time; an end it cannot explain is only recorded). A moment after
 // startup, so it does not land on top of whatever the first screen says.
 setTimeout(async () => {
+  if (CALL_WINDOW) return; // the notice is handed over once: to the main window
   let notice = null;
   try { notice = await invoke('crash_notice'); } catch (_) { return; }
   if (notice) actionToast(notice, 'View report', openCrashReports);
