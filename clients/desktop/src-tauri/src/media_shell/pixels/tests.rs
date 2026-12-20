@@ -58,6 +58,40 @@ fn i420_conversion_shapes_and_decimation() {
 }
 
 #[test]
+fn packed_order_offsets_select_the_same_rgb_channels() {
+    let (w, h) = (16usize, 16usize);
+    let red = [211u8, 37u8, 19u8];
+    let frames: Vec<_> = [Order::Bgrx, Order::Rgbx, Order::Xbgr, Order::Xrgb]
+        .into_iter()
+        .map(|order| {
+            let data = packed(w, h, order, |_, _| red);
+            screen_to_i420(&data, w, h, order, w).expect("converts")
+        })
+        .collect();
+    for frame in &frames[1..] {
+        assert_eq!(frame.i420, frames[0].i420);
+    }
+}
+
+#[test]
+fn all_packed_orders_take_the_filtered_scaling_path() {
+    let (w, h) = (64usize, 48usize);
+    for max in [48, 32] {
+        let frames: Vec<_> = [Order::Bgrx, Order::Rgbx, Order::Xbgr, Order::Xrgb]
+            .into_iter()
+            .map(|order| {
+                let data = packed(w, h, order, busy);
+                screen_to_i420(&data, w, h, order, max).expect("converts")
+            })
+            .collect();
+        assert_eq!((frames[0].width, frames[0].height), (max, max * 3 / 4));
+        for frame in &frames[1..] {
+            assert_eq!(frame.i420, frames[0].i420, "max {max}");
+        }
+    }
+}
+
+#[test]
 fn decimation_targets() {
     assert_eq!(decim_for(640, 960), 1);
     assert_eq!(decim_for(1920, 960), 2);
@@ -89,7 +123,11 @@ fn packed(w: usize, h: usize, order: Order, px: impl Fn(usize, usize) -> [u8; 3]
         for x in 0..w {
             let [r, g, b] = px(x, y);
             let p = &mut data[(y * w + x) * 4..][..4];
-            (p[ro], p[go], p[bo], p[3]) = (r, g, b, 255);
+            (p[ro], p[go], p[bo]) = (r, g, b);
+            let filler = (0..4)
+                .find(|i| ![ro, go, bo].contains(i))
+                .expect("one unused byte");
+            p[filler] = 255;
         }
     }
     data

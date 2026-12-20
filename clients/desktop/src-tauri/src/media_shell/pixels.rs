@@ -104,6 +104,10 @@ pub(crate) enum Order {
     /// R, G, B, A: `xcap` on Windows and macOS, Android's `ImageReader`.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     Rgbx,
+    /// X, B, G, R: PipeWire `xBGR`/`ABGR` memory layout.
+    Xbgr,
+    /// X, R, G, B: PipeWire `xRGB`/`ARGB` memory layout.
+    Xrgb,
 }
 
 impl Order {
@@ -111,6 +115,8 @@ impl Order {
         match self {
             Order::Bgrx => (2, 1, 0),
             Order::Rgbx => (0, 1, 2),
+            Order::Xbgr => (3, 2, 1),
+            Order::Xrgb => (1, 2, 3),
         }
     }
 }
@@ -163,8 +169,12 @@ pub(crate) fn screen_to_i420(
     match (order, half) {
         (Order::Bgrx, false) => planar::<2, 1, 0>(data, w, pw, ph, planes),
         (Order::Rgbx, false) => planar::<0, 1, 2>(data, w, pw, ph, planes),
+        (Order::Xbgr, false) => planar::<3, 2, 1>(data, w, pw, ph, planes),
+        (Order::Xrgb, false) => planar::<1, 2, 3>(data, w, pw, ph, planes),
         (Order::Bgrx, true) => planar_half::<2, 1, 0>(data, w, pw, ph, planes),
         (Order::Rgbx, true) => planar_half::<0, 1, 2>(data, w, pw, ph, planes),
+        (Order::Xbgr, true) => planar_half::<3, 2, 1>(data, w, pw, ph, planes),
+        (Order::Xrgb, true) => planar_half::<1, 2, 3>(data, w, pw, ph, planes),
     }
     let frame = finish([&y, &u, &v], (pw, ph), (ow, oh));
     WORK.with(|work| work.set((y, u, v)));

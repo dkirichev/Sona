@@ -242,13 +242,15 @@ forgery, and cross-track splices are all dropped), keys die at hangup. Video/scr
 tracks are enabled only when both peers advertise `media2` *inside the ratchet* and the
 relay allows it — a downgrade only ever yields a voice call, never a weaker video path.
 On Android the app's own window is FLAG_SECURE, so a screen share shows Sona itself as
-black: sharing your screen cannot leak your chats. The share picker names the exact
-screen or window it is about to send before anything is captured, so a share is never
-wider than what was chosen. Capture ends with the call, whichever way the call ends (a
-hang-up by either side, a resume given up, the vault locking); through v0.1.66 the
-Android camera and MediaProjection were stopped only by the user's own button, and a
-call that ended any other way left them running. Where a GPU encoder is used it sits
-**before** sealing — it
+black: sharing your screen cannot leak your chats. Before anything is captured, the
+share picker names the exact source, or the operating system's screen-share dialog does;
+on Wayland that dialog is the only component permitted to enumerate other windows. A
+share is never wider than what was chosen. A source that disappears ends its capture;
+it is never replaced with another screen or window. Capture ends with the call,
+whichever way the call ends (a hang-up by either side, a resume given up, the vault
+locking); through v0.1.66 the Android camera and MediaProjection were stopped only by
+the user's own button, and a call that ended any other way left them running. Where a
+GPU encoder is used it sits **before** sealing — it
 receives pixels and returns an H.264 access unit, which the media layer then seals with
 the per-call, per-track key — so no key, no plaintext frame and no ciphertext is ever
 handed to a driver. The pixels themselves are already the GPU's: that is where the

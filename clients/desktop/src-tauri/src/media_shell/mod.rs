@@ -12,9 +12,9 @@
 //!
 //! Backends:
 //! * camera — `nokhwa` (V4L2 / AVFoundation / MSMF)
-//! * screen — X11 `GetImage` via pure-Rust `x11rb` on Linux, through the MIT-SHM
-//!   extension where the server offers it (Wayland needs a PipeWire portal — not
-//!   wired yet, see the README); `xcap` on Windows/macOS
+//! * screen — xdg-desktop-portal ScreenCast plus PipeWire on Linux/Wayland; X11
+//!   `GetImage` via pure-Rust `x11rb` on Linux/X11, through the MIT-SHM extension where
+//!   the server offers it; `xcap` on Windows/macOS
 //! * screen audio — the whole machine via cpal: WASAPI loopback on Windows (input stream
 //!   on the output device), a PulseAudio/PipeWire "monitor" input on Linux when one is
 //!   exposed; absent otherwise and the toggle reports unavailable rather than failing
@@ -29,9 +29,9 @@
 //! desk — the game is on the other screen.
 
 //! The pieces live in submodules by device: [`pixels`] (colour conversion shared by
-//! all of them), [`camera`], [`screen`] (+ its X11 backend), and [`sysaudio`]. What
-//! stays here is what they have in common — the lazy capture-thread mailbox every
-//! video source is built on, and the sink that pushes decoded peer media out.
+//! all of them), [`camera`], [`screen`] (+ its X11/Wayland backends), and
+//! [`sysaudio`]. What stays here is what they have in common — the lazy capture-thread
+//! mailbox every video source is built on, and the sink that pushes decoded peer media out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

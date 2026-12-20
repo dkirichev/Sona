@@ -5437,6 +5437,7 @@ dependencies = [
  "nnnoiseless",
  "nokhwa",
  "notify-rust",
+ "pipewire",
  "png 0.17.16",
  "pulseaudio",
  "serde",
@@ -5456,6 +5457,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "xcap",
+ "zbus",
  "zeroize",
 ]
 

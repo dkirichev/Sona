@@ -1,5 +1,6 @@
 //! What a screen share points at, how the picker lists the options, and the capture
-//! loops that pull frames from the chosen one. The X11 backend lives in [`x11`].
+//! loops that pull frames from the chosen one. The X11 backend lives in [`x11`], the
+//! Wayland portal/PipeWire backend in [`wayland`].
 
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 use super::pixels::{decim_for, screen_to_i420, Order};
 use super::SlotShared;
 
+#[cfg(target_os = "linux")]
+mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -170,7 +173,11 @@ fn thumb_png(
 pub fn screen_sources() -> Result<Vec<ScreenSourceView>, String> {
     #[cfg(target_os = "linux")]
     {
-        x11::sources()
+        if wayland::active() {
+            wayland::sources()
+        } else {
+            x11::sources()
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -297,14 +304,16 @@ fn interval(ask: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> Durat
     }
 }
 
-/// Linux/X11: grab the chosen monitor or window via pure-Rust XCB. No system deps
-/// beyond the X server itself. (Wayland sessions need the PipeWire portal — not wired
-/// yet.)
+/// Linux: on Wayland the portal chooses the concrete source and PipeWire supplies it;
+/// on X11 the chosen monitor or window is grabbed through pure-Rust XCB.
 #[cfg(target_os = "linux")]
 pub(super) fn capture_screen(
     shared: &SlotShared,
     width: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 ) -> Result<(), String> {
+    if wayland::active() {
+        return wayland::capture_screen(shared, width);
+    }
     let mut g = x11::Grabber::open()?;
     let mut epoch = u64::MAX;
     let mut area: Option<x11::Area> = None;
@@ -654,12 +663,10 @@ mod tests {
         }
     }
 
-    /// Real display, real X server: `cargo test -- --ignored share_sources_smoke` on a
-    /// machine with a desktop session. Ignored by default (CI runners have no display),
-    /// but it is the check that covers everything the share picker depends on and unit
-    /// tests cannot reach — RandR monitor enumeration, `_NET_CLIENT_LIST` window
-    /// discovery, the MIT-SHM grab path and its plain-`GetImage` fallback, and PNG
-    /// preview encoding.
+    /// Real display server or portal: `cargo test -- --ignored share_sources_smoke` on a
+    /// machine with a desktop session. On X11 this covers monitor and window enumeration,
+    /// grabbing, and PNG previews. On Wayland it covers the portal's advertised source
+    /// types; concrete source choice and previews belong to the system dialog there.
     #[test]
     #[ignore]
     #[cfg(not(target_os = "android"))]
@@ -677,6 +684,11 @@ mod tests {
                 s.detail,
                 s.thumb.len()
             );
+        }
+        #[cfg(target_os = "linux")]
+        if wayland::active() {
+            assert!(sources.iter().all(|s| s.thumb.is_empty()));
+            return;
         }
         // Previews are best-effort per source, but a monitor grab that fails means the
         // capture path itself is broken, not just one awkward window.
