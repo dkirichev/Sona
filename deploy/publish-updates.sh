@@ -11,6 +11,7 @@
 #   updates/manifest.json{,.minisig}                  In-app update feed (update.rs).
 #   updates/Sona_<v>_x64-setup.exe{,.minisig}         Windows installer.
 #   updates/Sona-<v>-arm64.apk{,.minisig}             Android package.
+#   updates/sona-messenger-<v>-1-x86_64.pkg.tar.zst{,.minisig}   Arch Linux package.
 #
 # Publish ORDER matters and is enforced below: artifacts first, signed indexes last —
 # a client can never observe an index that points at a missing file.
@@ -24,7 +25,7 @@
 # --mirror-only is for a machine that can build and sign artifacts (it holds the
 # minisign key) but cannot publish the channel: no SSH to the VPS, or no apt archive key
 # — that key never leaves the machine it was generated on, so a second build machine
-# does not have it. It signs the exe/apk/manifest and uploads them, with the deb, to the
+# does not have it. It signs the exe/apk/Arch package/manifest and uploads them, with the deb, to the
 # GitHub release, and touches nothing else. The in-app update channel is NOT moved: the
 # VPS manifest and the apt repository still name the previous version, so nobody is
 # offered this build — it is there to be downloaded and installed by hand until a full
@@ -37,10 +38,12 @@
 #   SONA_WWW_DIR       server dir Caddy serves the channel from (default /srv/sona-www)
 #   SONA_GH_MIRROR     "1" to also mirror artifacts to a GitHub release via `gh`
 #   SONA_GH_REPO       owner/name the releases go to (default: the cwd's origin —
-#                      set this when the dev remote and the public repo differ)
+#                      set this when the dev remote and the public repo differ). With the
+#                      mirror on, the manifest also names the release's page there: it is
+#                      what a copy that cannot update itself tells its user.
 #
 # Keys live in ~/.config/sona-release/ :
-#   minisign.key/.pub  (rsign2)  — signs manifest + exe + apk; pubkey baked into builds
+#   minisign.key/.pub  (rsign2)  — signs manifest + exe + apk + Arch package; pubkey baked into builds
 #   apt-archive.gpg / GPG keyring — signs the apt Release; pubkey shipped inside the deb
 set -euo pipefail
 
@@ -107,10 +110,12 @@ log "publishing version $VERSION"
 DEB="$DESKTOP/src-tauri/target/release/bundle/deb/Sona_${VERSION}_amd64.deb"
 EXE="$DESKTOP/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Sona_${VERSION}_x64-setup.exe"
 APK="$DESKTOP/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
+PKG="$DESKTOP/src-tauri/target/release/bundle/pacman/sona-messenger-${VERSION}-1-x86_64.pkg.tar.zst"
 [ -f "$DEB" ] || { log "no deb for $VERSION — Linux channel skipped this round"; DEB=""; }
 [ -f "$EXE" ] || { log "no exe for $VERSION — Windows entry skipped this round"; EXE=""; }
 [ -f "$APK" ] || { log "no apk — Android entry skipped this round"; APK=""; }
-[ -n "$DEB$EXE$APK" ] || die "nothing to publish — build first (build.sh)"
+[ -f "$PKG" ] || { log "no Arch package for $VERSION — pacman installs are not offered this release"; PKG=""; }
+[ -n "$DEB$EXE$APK$PKG" ] || die "nothing to publish — build first (build.sh)"
 
 # Sign $1 → detached signature $2. rsign insists on a TTY for the key password; when
 # ~/.config/sona-release/minisign.password exists (or $SONA_MINISIGN_PW_FILE points
@@ -155,7 +160,7 @@ if [ -n "$APT_DEB" ]; then
 fi
 
 # ------------------------------------------------------------- updates/ + manifest
-EXE_NAME="" APK_NAME=""
+EXE_NAME="" APK_NAME="" PKG_NAME=""
 if [ -n "$EXE" ]; then
   EXE_NAME="$(basename "$EXE")"
   cp "$EXE" "$OUT/updates/"
@@ -166,9 +171,19 @@ if [ -n "$APK" ]; then
   cp "$APK" "$OUT/updates/$APK_NAME"
   sign "$OUT/updates/$APK_NAME" "$OUT/updates/$APK_NAME.minisig"
 fi
+if [ -n "$PKG" ]; then
+  PKG_NAME="$(basename "$PKG")"
+  cp "$PKG" "$OUT/updates/"
+  sign "$OUT/updates/$PKG_NAME" "$OUT/updates/$PKG_NAME.minisig"
+fi
 
 log "writing manifest.json"
 BASE="${SONA_UPDATE_BASE%/}"
+# Only when this run puts the release there.
+PAGE=""
+if [[ "${SONA_GH_MIRROR:-0}" == "1" || "$MIRROR_ONLY" == 1 ]] && [ -n "${SONA_GH_REPO:-}" ]; then
+  PAGE="https://github.com/$SONA_GH_REPO/releases/tag/v$VERSION"
+fi
 python3 - "$OUT/updates/manifest.json" <<EOF
 import hashlib, json, sys, pathlib
 out = pathlib.Path(sys.argv[1])
@@ -189,7 +204,13 @@ if "$EXE_NAME":
     plat["windows-x86_64"] = entry("$OUT/updates/$EXE_NAME", "$BASE/updates/$EXE_NAME")
 if "$APK_NAME":
     plat["android-arm64"] = entry("$OUT/updates/$APK_NAME", "$BASE/updates/$APK_NAME")
-out.write_text(json.dumps({"version": "$VERSION", "pub_date": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), "platforms": plat}, indent=2))
+if "$PKG_NAME":
+    # Clients up to 0.1.72 do not know this entry, nor "page" below, and ignore both.
+    plat["linux-pacman"] = entry("$OUT/updates/$PKG_NAME", "$BASE/updates/$PKG_NAME")
+manifest = {"version": "$VERSION", "pub_date": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), "platforms": plat}
+if "$PAGE":
+    manifest["page"] = "$PAGE"
+out.write_text(json.dumps(manifest, indent=2))
 EOF
 sign "$OUT/updates/manifest.json" "$OUT/updates/manifest.json.minisig"
 
@@ -228,6 +249,7 @@ prune() { ls -t $1 2>/dev/null | tail -n "+$((KEEP + 1))" | xargs -r rm -f; }
 prune 'apt/pool/main/s/sona/sona_*.deb'
 prune 'updates/Sona_*_x64-setup.exe'
 prune 'updates/Sona-*-arm64.apk'
+prune 'updates/sona-messenger-*-x86_64.pkg.tar.zst'
 # Drop signature files whose artifact is gone (manifest's own sig always stays).
 for f in updates/*.minisig; do
   [ "$f" = "updates/manifest.json.minisig" ] && continue
@@ -246,6 +268,7 @@ if [[ "${SONA_GH_MIRROR:-0}" == "1" || "$MIRROR_ONLY" == 1 ]]; then
       [ -n "$DEB" ] && files+=("$DEB")
       [ -n "$EXE_NAME" ] && files+=("$OUT/updates/$EXE_NAME" "$OUT/updates/$EXE_NAME.minisig")
       [ -n "$APK_NAME" ] && files+=("$OUT/updates/$APK_NAME" "$OUT/updates/$APK_NAME.minisig")
+      [ -n "$PKG_NAME" ] && files+=("$OUT/updates/$PKG_NAME" "$OUT/updates/$PKG_NAME.minisig")
       files+=("$OUT/updates/manifest.json" "$OUT/updates/manifest.json.minisig")
       "${GH[@]}" release upload "v$VERSION" "${files[@]}" --clobber
   } )

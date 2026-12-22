@@ -1,0 +1,35 @@
+# Which Arch package provides each shared library the Sona binary is linked against.
+# build-package.sh derives the package's `depends` from this and from the binary itself,
+# and stops at a library it does not find here. check-package.sh --container proves every
+# line that is used against a real Arch system.
+#
+# library (as `readelf -d` prints it)   Arch package
+libasound.so.2                          alsa-lib
+libcairo.so.2                           cairo
+libdbus-1.so.3                          dbus
+libgcc_s.so.1                           libgcc
+libstdc++.so.6                          libstdc++
+libgdk_pixbuf-2.0.so.0                  gdk-pixbuf2
+libgio-2.0.so.0                         glib2
+libglib-2.0.so.0                        glib2
+libgobject-2.0.so.0                     glib2
+libgdk-3.so.0                           gtk3
+libgtk-3.so.0                           gtk3
+libjavascriptcoregtk-4.1.so.0           webkit2gtk-4.1
+libwebkit2gtk-4.1.so.0                  webkit2gtk-4.1
+libsoup-3.0.so.0                        libsoup3
+libc.so.6                               glibc
+libm.so.6                               glibc
+ld-linux-x86-64.so.2                    glibc
+# Not linked today; here so that starting to costs nothing.
+libdl.so.2                              glibc
+libpthread.so.0                         glibc
+libpipewire-0.3.so.0                    libpipewire
+libX11.so.6                             libx11
+libxcb.so.1                             libxcb
+libwayland-client.so.0                  wayland
+libEGL.so.1                             libglvnd
+libGL.so.1                              libglvnd
+libgbm.so.1                             mesa
+libdrm.so.2                             libdrm
+libva.so.2                              libva

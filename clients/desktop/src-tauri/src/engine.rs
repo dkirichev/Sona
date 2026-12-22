@@ -61,7 +61,7 @@ pub struct Engine {
     /// The natively-ringing call (call_id / group call_instance), if any. One per process
     /// because one call slot per account means at most one ring (`call::route::call_slot_free`);
     /// in the unit tests that makes it state every test shares (`test_device`).
-    ring: StdMutex<Option<String>>,
+    ring: RingSlot,
     /// Presentation handles handed to the platform and not yet taken back. A handle that
     /// outlives its call is a system call nothing will ever disconnect.
     system_calls: StdMutex<HashSet<String>>,
@@ -81,6 +81,12 @@ pub struct Engine {
     /// released.
     drains: StdMutex<usize>,
 }
+
+#[cfg(not(test))]
+type RingSlot = StdMutex<Option<String>>;
+/// The same, but a unit test that fails under its lock does not take it from the others.
+#[cfg(test)]
+use crate::test_device::RingSlot;
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
@@ -117,7 +123,7 @@ pub fn global() -> &'static Engine {
         socket_up: tokio::sync::Notify::new(),
         notif_lines: StdMutex::new(HashMap::new()),
         seen_ids: StdMutex::new((VecDeque::new(), HashSet::new())),
-        ring: StdMutex::new(None),
+        ring: RingSlot::new(None),
         system_calls: StdMutex::new(HashSet::new()),
         push_token: StdMutex::new(None),
         up_endpoint: StdMutex::new(None),
@@ -135,6 +141,8 @@ impl Engine {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        #[cfg(test)]
+        let fut = crate::test_device::inherited(fut);
         self.rt.spawn(fut)
     }
 
@@ -650,14 +658,10 @@ impl Engine {
         // `UNLOCK_TO_ANSWER_SECS` with no socket, and the foreground service that carried
         // the ring is what carries the process through it (E-5).
         notifier::accept_call(ring_id);
+        #[cfg(test)]
+        crate::test_device::check_taking_down(ring_id, &self.ring);
         {
             let mut ring = self.ring.lock().unwrap();
-            #[cfg(test)]
-            if ring_id == notifier::LOCKED_CALL_RING {
-                crate::test_device::check("answering the locked ring");
-            } else if ring.as_deref() == Some(ring_id) {
-                crate::test_device::check_own("answering the ring that is showing");
-            }
             // The *bookkeeping* stays guarded: a stale handle must not wipe the record of a
             // ring that really is showing (A-12's cancel depends on that record).
             if ring.as_deref() == Some(ring_id) {
@@ -703,13 +707,9 @@ impl Engine {
         // The *bookkeeping* stays guarded: a stale handle must not wipe the record of a
         // ring that really is showing, which is what `ring_active` reads to keep the
         // in-app ringtone and the native one from sounding at once.
-        let mut ring = self.ring.lock().unwrap();
         #[cfg(test)]
-        if ring_id == notifier::LOCKED_CALL_RING {
-            crate::test_device::check("cancelling the locked ring");
-        } else if ring.as_deref() == Some(ring_id) {
-            crate::test_device::check_own("cancelling the ring that is showing");
-        }
+        crate::test_device::check_taking_down(ring_id, &self.ring);
+        let mut ring = self.ring.lock().unwrap();
         if ring.as_deref() == Some(ring_id) {
             *ring = None;
         }
@@ -830,26 +830,8 @@ impl Default for Backoff {
     }
 }
 
-/// What this thread asked of the page and the platform — UI events, native rings, system
-/// calls — for tests to read back: in a unit test neither the webview nor Telecom is there
-/// to see it.
 #[cfg(test)]
-pub(crate) mod observed {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub(crate) fn record(what: String) {
-        SEEN.with(|seen| seen.borrow_mut().push(what));
-    }
-
-    /// Everything recorded on this thread since the last call.
-    pub(crate) fn take() -> Vec<String> {
-        SEEN.with(|seen| seen.borrow_mut().drain(..).collect())
-    }
-}
+pub(crate) mod observed;
 
 #[cfg(test)]
 mod tests {

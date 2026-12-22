@@ -75,7 +75,8 @@ pub(crate) async fn mesh_with(cadence: Cadence, strangers: bool) -> std::sync::A
     mesh_full(cadence, strangers, CALL_RING_TIMEOUT_SECS).await
 }
 
-/// [`mesh_with`], Alice's ring running out in `ring_left` seconds (its signal 15 s after).
+/// [`mesh_with`], Alice's ring running out `ring_left` seconds after the mesh is made (its
+/// signal 15 s after that).
 pub(crate) async fn mesh_full(
     cadence: Cadence,
     strangers: bool,
@@ -132,7 +133,7 @@ pub(crate) async fn mesh_of_with(
         .iter()
         .map(|(n, k)| (n.as_str(), k.as_str()))
         .collect();
-    let g = group_with(alice, &others, ring_left);
+    let mut g = group_with(alice, &others, ring_left);
     // The sibling's account: its primary (a member) and the linked device, by key.
     let linked = sibling.map(|name| {
         let primary = accounts[..n]
@@ -227,6 +228,14 @@ pub(crate) async fn mesh_of_with(
             nodes[i].hello(&nodes[j]).await;
         }
     }
+    // From now: on a busy machine making the accounts and their sessions can take longer than
+    // a short ring lasts, and a test would begin with its ring over.
+    g.ring.deadline = ring_out_in(ring_left);
+    for node in &nodes[..n] {
+        if let Some(call) = node.dev.inner.lock().await.group_call.as_mut() {
+            call.deadline = g.ring.deadline;
+        }
+    }
     let mesh = Mesh {
         g,
         nodes,
@@ -247,6 +256,8 @@ pub(crate) async fn mesh_of_with(
                     // What the ring's offers said, both ways (each member offers each other).
                     call.peer_caps
                         .learn(&peer, &client_core::groupshare::local_group_caps());
+                    call.caps_seen
+                        .insert(peer.clone(), mesh.g.ring.deadline.created_at);
                     call.legs_added.insert(peer.clone());
                     call.used_call_ids.insert(room.0.clone());
                     if me == i {
@@ -542,6 +553,26 @@ impl Mesh {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Until nothing more is on its way: no post has reached a relay for a second and a half,
+    /// and every one that did was handed on. For a count of posts to mean something, before
+    /// and after: a post is sealed under the lock and made by a task of its own, so what
+    /// was sent before a moment can arrive after it (a caps offer, say: `tell_caps`), and
+    /// what a handler sends has not arrived when the handler returns.
+    pub(crate) async fn quiet(&self) -> usize {
+        const STILL: Duration = Duration::from_millis(1500);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let (mut arrived, mut since) = (self.arrived(), tokio::time::Instant::now());
+        while since.elapsed() < STILL {
+            assert!(tokio::time::Instant::now() < deadline, "posts never stop");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if self.arrived() != arrived {
+                (arrived, since) = (self.arrived(), tokio::time::Instant::now());
+            }
+        }
+        self.handed_on(Duration::from_secs(10)).await;
+        arrived
     }
 
     /// Device `k`'s network goes: nothing gets in or out, and every pair it is heard in

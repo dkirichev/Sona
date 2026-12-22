@@ -57,6 +57,7 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     ) {
         return;
     }
+    super::busy_ring::over(&mut s, &call_instance_id, reason);
     if let Some(offer) = s
         .incoming
         .take_if(|offer| offer.call_instance_id == call_instance_id)

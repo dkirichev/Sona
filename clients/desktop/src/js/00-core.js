@@ -181,13 +181,21 @@ function clampSafe(left, top, w, h) {
 let toastTimer;
 function toast(msg, kind = '') {
   const t = $('#toast');
-  t.textContent = msg;
+  t.textContent = noUrl(msg);
   t.className = 'toast show ' + kind;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.className = 'toast ' + kind), 2600);
 }
+// A request that did not get through names itself and the relay's address: all it means to
+// the reader is that there is no connection, whatever was being done ("Reaction failed: …").
+function noUrl(msg) {
+  const out = String(msg).replace(/network error: error sending request for url \(\S*\)(?:: [^\n]*)?/, 'no connection');
+  return out.startsWith('no connection') ? 'N' + out.slice(1) : out;
+}
 // Turn a backend error into something a human can read.
 function say(e) { return typeof e === 'string' ? e : (e && e.message) || String(e); }
+// …where the only news in a request that did not get through is that there is no network.
+function sayNet(e) { return /^network error|error sending request/.test(say(e)) ? 'No connection' : say(e); }
 
 // Busy state for a button: disable + spinner + optional label swap, restore after.
 function busy(btn, on, labelWhile) {
@@ -423,7 +431,7 @@ const MAIN_SCREENS = new Set(['requests', 'thread', 'chatsettings', 'groupsettin
 const BACK_TO = { requests: 'chats', thread: 'chats', chatsettings: 'thread', groupsettings: 'thread', newchat: 'chats', newgroup: 'chats', settings: 'chats' };
 
 const wideMq = window.matchMedia('(min-width: 900px)');
-wideMq.addEventListener('change', () => show(current, true));
+wideMq.addEventListener('change', () => { show(current, true); refreshListBeside(); });
 
 function show(name, fromPop) {
   const wide = wideMq.matches;

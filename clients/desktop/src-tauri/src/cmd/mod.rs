@@ -12,8 +12,8 @@ pub(crate) mod off_lock;
 mod off_lock_tests;
 #[cfg(test)]
 mod own_order_tests;
-pub(crate) mod patient;
 pub mod pins;
+pub mod queue;
 pub mod reactions;
 pub(crate) mod receipts;
 pub(crate) mod relay_url;

@@ -1125,6 +1125,11 @@ pub enum MediaEvent {
     VideoReady(bool),
     /// The peer toggled a track (show/hide the tile before/after frames arrive).
     PeerTrack { track: Track, on: bool },
+    /// What the peer's voice frames say of its microphone: `Some(muted)`, or `None` from a
+    /// peer that does not say (an older version) — unknown, not "unmuted". Sent with the
+    /// session's first voice frame, whatever it says (a session that resumes a call must
+    /// not leave the last one's word standing), and at every change.
+    PeerMic { muted: Option<bool> },
     /// The peer hung up (or its connection died).
     PeerLeft,
     /// The session ended (stop signal, socket close, or fatal error).
@@ -1618,6 +1623,7 @@ where
     let mut connected_sent = false;
     // Has a single voice frame opened yet? (E-7)
     let mut voice_flowing_sent = false;
+    let mut mic_news = crate::call::MicNews::default();
     // The last voice tick read the microphone (there was one, and we were not muted).
     let mut reading_mic = false;
     // When the peer joined the room, so a call that never produces audio can be given up on
@@ -1838,6 +1844,8 @@ where
                         audio.drop_stale_capture();
                     }
                     reading_mic = !muted;
+                    // Said in the frame itself: the peer hears of it with the silence.
+                    voice_keys.say_mic(muted);
                     if muted || !audio.read_frame(&mut capture) {
                         capture = [0i16; SAMPLES_PER_FRAME];
                     }
@@ -2068,6 +2076,9 @@ where
                                 if !voice_flowing_sent {
                                     voice_flowing_sent = true;
                                     let _ = events.send(MediaEvent::VoiceFlowing);
+                                }
+                                if let Some(muted) = mic_news.heard(voice_keys.peer_mic()) {
+                                    let _ = events.send(MediaEvent::PeerMic { muted });
                                 }
                                 // Exactly one frame missing before this one: Opus'
                                 // in-band FEC carries a copy of it inside this packet, so

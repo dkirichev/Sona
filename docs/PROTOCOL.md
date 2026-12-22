@@ -467,7 +467,7 @@ Frame format (constant size, constant 20 ms cadence, both directions, silence in
 ```
 wire  = seq(8, BE) || XChaCha20-Poly1305(key = HKDF(call_key, direction-label),
                                          nonce = 0^16 || seq, aad = seq,
-                                         plaintext = len(2, BE) || opus || zero-pad)
+                                         plaintext = len(2, BE) || opus || zero-pad || mic(1))
 ```
 
 `plaintext` is padded to 256 bytes (Opus is CBR 32 kbps, so ~80 bytes of codec output —
@@ -476,6 +476,14 @@ Opus **in-band FEC** is on: each packet carries a low-bitrate copy of the previo
 and a receiver that sees exactly one sequence number missing rebuilds it from the packet
 that follows. Frame size and cadence are unchanged by any of this, so it costs nothing in
 metadata.
+`mic`, the last byte of the padding (0.1.73), says whether the sender's microphone is
+muted: bit 7 set = it says, bit 0 = muted, the rest zero and ignored. An earlier version pads
+it with the zero that means "does not say" — shown as unknown, never as unmuted — and never
+reads it, since it takes only the `len` bytes of Opus. Every frame carries the whole state,
+so it needs no acknowledgement and survives loss, a resume and a late joiner by itself; the
+word of the highest `seq` opened stands, so a frame overtaken on the way cannot bring an
+old mute back. The same frames run on every pair leg of a group call. Muted means that
+what is sent is silence: the user's own button, or another call holding the audio.
 Each `seq` is accepted **at most once**, enforced by a sliding 64-frame replay window
 rather than by demanding arrival in order — voice rides QUIC unreliable datagrams, where
 reordering is the network working normally. (It *was* "must strictly increase", which on

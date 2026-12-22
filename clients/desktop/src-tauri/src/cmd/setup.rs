@@ -387,6 +387,7 @@ pub(crate) async fn install_unlocked_account(
     s.account = Some(account);
     s.history = history;
     s.unlock_seq = s.unlock_seq.wrapping_add(1);
+    crate::call::group_seen::back_at_unlock(s);
     // How everything is sent depends on it: the relay's last answer, or (none kept yet) a
     // bounded ask.
     super::unlock_steps::install_multi_device(s).await;
@@ -452,9 +453,13 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     let _ = call_hangup_inner(inner).await;
     let _ = group_call_hangup_inner(inner).await;
     let mut s = inner.lock().await;
+    // Group calls that go on without us, the one just left included, are still there to join
+    // after an unlock.
+    crate::call::group_seen::keep_at_lock(&mut s);
     // What the outbox holds — those ends included — goes out without the vault, and leaves
     // it: nothing of it is posted a second time at the next unlock.
     crate::outbox::hand_over_at_lock(inner, &mut s);
+    crate::chat_outbox::hand_over_at_lock(inner, &mut s);
     s.account = None;
     s.history = History::new();
     s.last_presence_ok = None;
@@ -466,6 +471,7 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(offer) = s.incoming.take() {
         eng().cancel_ring(&offer.ring_handle, "");
     }
+    s.busy_rings.clear();
     if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
@@ -500,7 +506,8 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     if let Some(start) = s.group_starting.take() {
         eng().end_system_call(&start.ring_handle, telecom::cause::LOCAL);
     }
-    // What we knew of calls running without us — and the rooms held for them — goes too.
+    // What we knew of calls running without us — and the rooms held for them — leaves memory
+    // (sealed above, without the rooms).
     crate::call::group_seen::clear(&mut s);
     if let Some(stop) = s.stop.take() {
         let _ = stop.send(true); // the live-delivery task exits promptly

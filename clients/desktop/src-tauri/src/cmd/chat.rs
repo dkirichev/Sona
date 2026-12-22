@@ -52,6 +52,7 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 note: false,
                 peer,
             }
+            .with_unsent(&s.history)
         })
         .collect();
     for (group_id, g) in s.history.groups() {
@@ -80,6 +81,9 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             manual_unread: g.unread,
             note: false,
         });
+        if let Some(row) = out.pop() {
+            out.push(row.with_unsent(&s.history));
+        }
     }
     // Note-to-self: a synthetic row (there is no ContactPin for it). Shown once it has
     // content; the UI can also open it any time from the "+" menu.
@@ -160,6 +164,14 @@ pub async fn thread(
     for m in &mut messages {
         resolve_reactors(&mut m.reactions, |_| peer_name.clone());
     }
+    // What is not out yet: marked so where it is in the thread, and — not even sealed yet —
+    // after everything else.
+    for m in &mut messages {
+        if let Some(waiting) = s.history.unsent_by_id(&m.msg_id) {
+            m.not_out(waiting);
+        }
+    }
+    messages.extend(s.history.unsealed(&peer).map(MsgView::from));
     let mut pinned: Vec<MsgView> = all
         .iter()
         .filter(|m| m.pinned && !m.system)
@@ -293,12 +305,20 @@ pub async fn accept_key_change(
     let username = username.trim().to_string();
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
+    let was = s.history.pinned_contact_key(&username).map(str::to_string);
     let account = s.account.as_mut().ok_or("locked")?;
     let c = client
         .add_contact(account, &username)
         .await
         .map_err(|e| e.to_string())?;
     s.history.pin_contact(&c.username, &c.identity_key, false);
+    // What was typed for them and did not go because of the change moves to the conversation
+    // with the new key. It is still the user's to send: to a key they have now accepted.
+    if let Some(was) = was.filter(|was| *was != c.identity_key) {
+        s.history
+            .fail_unsent(&was, "their security code had changed");
+        s.history.move_unsent(&was, &c.identity_key);
+    }
     s.history.record_system(
         &c.identity_key,
         &format!("{}'s security code changed", c.username),
@@ -337,9 +357,8 @@ pub async fn mark_verified(
     s.persist()
 }
 
-/// Send a text message to a contact. Re-resolves the contact by username + KT on every
-/// send (so a rotated/forged key is caught before sending), records the sent message in
-/// local history, and re-seals. A key change aborts the send and asks the UI to warn.
+/// Send a text message to a contact: recorded at once, and on its way from then on
+/// (`cmd::queue`). The view returned says "sending".
 #[tauri::command]
 pub async fn send(
     state: tauri::State<'_, AppState>,
@@ -358,152 +377,70 @@ pub(crate) async fn send_inner(
     text: String,
     reply_to: Option<String>,
 ) -> Result<MsgView, String> {
-    let username = username.trim().to_string();
     if text.trim().is_empty() {
         return Err("empty message".into());
     }
-    // This conversation's sends are sealed and posted in the order they were made: the
-    // waits below (contact discovery, rosters, a refusal for rate) happen with the session
-    // lock released, and a later send must not overtake one still waiting there. Sends to
-    // other conversations do not wait behind it (`cmd::patient`).
-    let _turn = cmd::patient::conversation_turn(&format!("u:{username}")).await;
-    let client = {
-        let s = inner.lock().await;
-        if s.history
-            .contacts()
-            .iter()
-            .any(|(u, p)| u == &username && p.blocked)
-        {
-            return Err("contact is blocked — unblock them in chat settings first".into());
-        }
-        s.client.clone().ok_or("not configured")?
-    };
-    // A live ratchet session skips the network; otherwise a KT-verified discovery runs,
-    // with the session lock released. Also rejects sending to ourselves.
-    let contact: Contact = resolve_call_contact(inner, &client, &username).await?;
-    // Self-heal a dead ratchet session before we seal anything to it.
-    cmd::session_heal::auto_reset_if_dead(inner, &contact.username, &contact.identity_key).await;
-    let mut s = inner.lock().await;
-    if !is_current(&s, &client) {
-        return Err("the relay settings changed meanwhile — try again".into());
-    }
-    // Quoting? Build the reply ref (id + short snippet) from our own copy.
-    let reply = reply_to.as_deref().and_then(|id| {
-        s.history.message(&contact.identity_key, id).map(|m| {
-            let mut preview: String = m.body.chars().take(80).collect();
-            if m.body.chars().count() > 80 {
-                preview.push('…');
-            }
-            client_core::ReplyRef {
-                msg_id: id.to_string(),
-                preview,
-            }
-        })
-    });
-    let peer = contact.identity_key.clone();
-    let contact_username = contact.username.clone();
-
-    // Multi-device: fan the message out to every recipient device AND our own other
-    // devices (self-sync, jittered). Single-device (or an old relay): the 1:1 path.
-    let (msg_id, sent_at) = if s.multi_device {
-        // The rosters (and any device session still missing) are asked of the relay with
-        // the session lock released; sealing needs no network.
-        let snap = cmd::off_lock::Snapshot::take(&s)?;
-        drop(s);
-        let reuse = client_core::Reuse::IfUnchanged;
-        let (routes, mut s) =
-            cmd::off_lock::fan_routes(inner, &snap, &contact.username, reuse).await?;
-        if s.history
-            .contacts()
-            .iter()
-            .any(|(u, p)| u == &username && p.blocked)
-        {
-            return Err("contact is blocked — unblock them in chat settings first".into());
-        }
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        let fan = client
-            .prepare_text_fanout_routed(
-                &routes,
-                account,
-                &mut sess.history,
-                &contact,
-                &text,
-                reply.clone(),
-                false,
-            )
-            .map_err(|e| e.to_string())?;
-        // Own-device self-sync copies go through the DURABLE outbox with their privacy
-        // jitter (so the relay can't correlate the burst back to who is talking to
-        // whom). Persisted before anything hits the network: an app close/kill between
-        // send and jitter no longer silently desyncs the other devices' history.
-        let jitter = cmd::patient::queue_self_sync(sess, &fan.deferred);
-        sess.persist()?;
-        drop(s);
-        // Recipient copies go now, through the relay's rate refusals.
-        cmd::patient::post_fanout(inner, &client, &fan.immediate, &fan.deferred, jitter).await?;
-        (fan.msg_id, fan.sent_at)
-    } else {
-        // Carry the timer inside the message (Some(0) = off) — anti-race, see core docs.
-        let expire = Some(s.history.timer(&peer).unwrap_or(0));
-        let account = s.account.as_mut().ok_or("locked")?;
-        let prepared = client
-            .prepare_message_replying(account, &contact, &text, reply.clone(), expire, false)
-            .map_err(|e| e.to_string())?;
-        s.persist()?;
-        drop(s);
-        client
-            .post_envelope_patient(&prepared.envelope)
-            .await
-            .map_err(|e| e.to_string())?;
-        (prepared.msg_id, prepared.sent_at)
-    };
-
-    // Delivered to the relay: record it in history. Sending to a pending requester is
-    // consent — the request clears and the chat surfaces on every device (self-sync
-    // applies the same rule there). By KEY: pending rows key on identity key (SP-02).
-    let mut s = inner.lock().await;
-    s.history.accept_request_for_key(&peer);
-    let verified = s.history.contact_verified(&contact_username);
-    s.history.pin_contact(&contact_username, &peer, verified);
-    s.history.record_full(
-        &peer,
-        Direction::Outgoing,
-        &msg_id,
-        &text,
-        sent_at,
-        reply.clone(),
-        None,
-    );
-    // The recorded copy carries the authoritative delete_at (derived from the timer).
-    let delete_at = s.history.message(&peer, &msg_id).and_then(|m| m.delete_at);
-    let view = MsgView {
-        msg_id,
-        direction: "outgoing",
+    let draft = cmd::queue::Draft {
+        convo: String::new(),
+        username: String::new(),
+        group: false,
         body: text,
-        sent_at,
-        delete_at,
-        attachment: false,
-        voice: false,
-        duration_secs: 0,
-        status: "sent",
-        edited: false,
-        reply_to_id: reply.as_ref().map(|r| r.msg_id.clone()),
-        reply_preview: reply.map(|r| r.preview),
-        reactions: Vec::new(),
-        caption: None,
-        peaks: Vec::new(),
-        system: false,
-        unread: false,
-        pinned: false,
+        reply_to,
+        attachment: None,
         forwarded: false,
     };
-    s.persist()?;
+    send_to_contact(inner, username.trim(), draft).await
+}
+
+/// Send `draft` to `username`, whatever it is; `draft.convo` is filled in here.
+pub(crate) async fn send_to_contact(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    mut draft: cmd::queue::Draft,
+) -> Result<MsgView, String> {
+    let known = |s: &Session| -> Result<Option<String>, String> {
+        s.client.as_ref().ok_or("not configured")?;
+        let account = s.account.as_ref().ok_or("locked")?;
+        let key = s.history.pinned_contact_key(username).map(str::to_string);
+        ensure_not_self(account, username, key.as_deref())?;
+        if key.as_deref().is_some_and(|k| s.history.peer_blocked(k)) {
+            return Err("contact is blocked — unblock them in chat settings first".into());
+        }
+        Ok(key)
+    };
+    let mut s = inner.lock().await;
+    let peer = match known(&s)? {
+        Some(key) => key,
+        // Never talked to, never opened: there is no key to file the message under. Find out
+        // who they are first (a KT-verified discovery, with the session lock released).
+        None => {
+            let client = s.client.clone().ok_or("not configured")?;
+            drop(s);
+            let contact = resolve_call_contact(inner, &client, username).await?;
+            s = inner.lock().await;
+            match known(&s)? {
+                Some(key) if key == contact.identity_key => key,
+                Some(_) => return Err("KEY_CHANGED".into()),
+                None => {
+                    s.history
+                        .pin_contact(username, &contact.identity_key, false);
+                    contact.identity_key
+                }
+            }
+        }
+    };
+    draft.convo = peer.clone();
+    draft.username = username.to_string();
+    let m = cmd::queue::enqueue(&mut s, draft)?;
+    // Writing to a pending requester is consent — the request clears and the chat surfaces on
+    // every device (self-sync applies the same rule there). By KEY: pending rows key on
+    // identity key (SP-02).
+    if s.history.accept_request_for_key(&peer) {
+        s.persist()?;
+    }
     drop(s);
-    // A session with them provably exists now — make sure they have our profile picture
-    // (covers the contact we added and messaged first, and the accepted requester).
-    cmd::contacts::spawn_profile_reconcile(inner.clone(), contact_username);
-    Ok(view)
+    cmd::queue::kick(inner, &peer, false);
+    Ok(MsgView::from(&m))
 }
 
 /// Mark the peer's messages in a conversation as seen: send a "seen" receipt over the
@@ -523,7 +460,7 @@ pub async fn mark_seen(
     if !eng().on_screen() {
         return Ok(());
     }
-    mark_seen_inner(&state.inner, username, peer).await
+    super::receipts::mark_seen_first(&state.inner, username, peer).await
 }
 
 pub(crate) use super::receipts::mark_seen_inner;
@@ -540,6 +477,21 @@ pub async fn set_typing(
     set_typing_inner(&state.inner, username, peer, typing).await
 }
 
+/// Post typing signals in their devices' lines — a start and its stop, or the message that
+/// follows, must not pass each other — but not for long: a message may be waiting behind.
+async fn post_typing(client: &Client, placed: client_core::Placed) {
+    let post = client.post_placed(placed);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), post).await;
+}
+
+/// Is a message of `convo` still on its way? Typing sealed after it must not get there first.
+fn waits(s: &Session, convo: &str) -> bool {
+    s.history
+        .unsent()
+        .iter()
+        .any(|m| m.convo == convo && m.failed.is_none())
+}
+
 pub(crate) async fn set_typing_inner(
     inner: &Arc<Mutex<Session>>,
     username: String,
@@ -553,7 +505,10 @@ pub(crate) async fn set_typing_inner(
     let client = s.client.clone().ok_or("not configured")?;
     // The relay is refusing us for rate: a typing signal would take a slot a waiting
     // message needs. The peer's indicator lapses on its own.
-    if client.under_rate_pressure() {
+    if client.under_rate_pressure()
+        || waits(&s, peer.trim())
+        || client.sends_wait(&s.history, username.trim())
+    {
         return Ok(());
     }
     // Only signal to a peer we already have live sessions with — never burn a one-time
@@ -572,9 +527,10 @@ pub(crate) async fn set_typing_inner(
         return Ok(());
     }
     // Typing frames advance the ratchet; persist before hitting the network.
+    let placed = client.place_now_or_never(&s.history, envelopes);
     s.persist()?;
     drop(s);
-    let _ = client.post_envelopes(&envelopes).await;
+    post_typing(&client, placed).await;
     Ok(())
 }
 
@@ -590,13 +546,17 @@ pub async fn set_group_typing(
         return Ok(());
     }
     let client = s.client.clone().ok_or("not configured")?;
-    if client.under_rate_pressure() {
+    if client.under_rate_pressure() || waits(&s, &group_id) {
         return Ok(()); // as for 1:1 typing
     }
     let Some(g) = s.history.group(&group_id) else {
         return Ok(());
     };
     let group = group_from_record(&group_id, g);
+    let behind = |m: &GroupMember| client.sends_wait(&s.history, &m.username);
+    if group.members.iter().any(behind) {
+        return Ok(());
+    }
     let sess = &mut *s;
     let Some(account) = sess.account.as_mut() else {
         return Ok(());
@@ -609,9 +569,10 @@ pub async fn set_group_typing(
     if envelopes.is_empty() {
         return Ok(());
     }
+    let placed = client.place_now_or_never(&s.history, envelopes);
     s.persist()?;
     drop(s);
-    let _ = client.post_envelopes(&envelopes).await;
+    post_typing(&client, placed).await;
     Ok(())
 }
 
@@ -625,42 +586,66 @@ pub async fn edit_message(
     msg_id: String,
     text: String,
 ) -> Result<(), String> {
-    let text = text.trim().to_string();
+    edit_inner(
+        &state.inner,
+        username.trim(),
+        peer.trim(),
+        msg_id.trim(),
+        text.trim(),
+    )
+    .await
+}
+
+pub(crate) async fn edit_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    peer: &str,
+    msg_id: &str,
+    text: &str,
+) -> Result<(), String> {
     if text.is_empty() {
         return Err("empty message".into());
     }
-    let mut s = state.inner.lock().await;
+    let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    // Nobody has it yet: it goes out as it reads now.
+    if s.history.edit_unsealed(msg_id, text) {
+        return s.persist();
+    }
+    let now = now_secs();
     {
-        let m = s
-            .history
-            .message(peer.trim(), msg_id.trim())
-            .ok_or("no such message")?;
+        let m = s.history.message(peer, msg_id).ok_or("no such message")?;
         if !matches!(m.direction, Direction::Outgoing) {
             return Err("not your message".into());
         }
-        if now.saturating_sub(m.sent_at) > EDIT_WINDOW_SECS {
+        // (One that failed, and that they may have all the same, waits for the user.)
+        let failed = s
+            .history
+            .unsent_by_id(msg_id)
+            .is_some_and(|m| m.failed.is_some());
+        if now.saturating_sub(m.sent_at) > EDIT_WINDOW_SECS && !failed {
             return Err("edit window (5 min) has passed".into());
         }
     }
-    // Note-to-self: no peer exists — the local edit is the whole operation.
-    if peer.trim() != client_core::NOTE_TO_SELF_PEER {
+    // Note-to-self: no peer exists — the local edit is the whole operation. Otherwise the
+    // edit goes through the durable outbox: behind the message it edits, if that is still on
+    // its way, and when the network allows.
+    if peer != client_core::NOTE_TO_SELF_PEER {
         let account = s.account.as_mut().ok_or("locked")?;
-        let contact = contact_for(username.trim(), peer.trim());
-        client
-            .send_edit(account, &contact, msg_id.trim(), &text)
-            .await
+        let contact = contact_for(username, peer);
+        let edit = client
+            .prepare_edit(account, &contact, msg_id, text)
             .map_err(|e| e.to_string())?;
+        s.history.outbox_push(vec![edit], 0);
     }
-    s.history.edit_local(peer.trim(), msg_id.trim(), &text);
-    s.persist()
+    s.history.edit_local(peer, msg_id, text);
+    s.persist()?;
+    drop(s);
+    spawn_outbox_drain(inner.clone(), client, 0);
+    Ok(())
 }
 
-/// Delete one message locally ("delete for me").
+/// Delete one message locally ("delete for me"). One still on its way does not go out.
 #[tauri::command]
 pub async fn delete_message(
     state: tauri::State<'_, AppState>,
@@ -680,27 +665,42 @@ pub async fn delete_message_everyone(
     peer: String,
     msg_id: String,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
+    delete_everyone_inner(&state.inner, username.trim(), peer.trim(), msg_id.trim()).await
+}
+
+pub(crate) async fn delete_everyone_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    peer: &str,
+    msg_id: &str,
+) -> Result<(), String> {
+    let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
-    {
-        let m = s
-            .history
-            .message(peer.trim(), msg_id.trim())
-            .ok_or("no such message")?;
+    let waiting = s.history.unsent_by_id(msg_id).is_some();
+    if !waiting {
+        let m = s.history.message(peer, msg_id).ok_or("no such message")?;
         if !matches!(m.direction, Direction::Outgoing) {
             return Err("not your message".into());
         }
     }
-    if peer.trim() != client_core::NOTE_TO_SELF_PEER {
+    // Still on its way: what has not gone does not go. A copy of it may have got there — then
+    // its deletion follows it, as for a message that is out.
+    let maybe_there = s.history.cancel_unsent(msg_id).unwrap_or(true);
+    if maybe_there && peer != client_core::NOTE_TO_SELF_PEER {
         let account = s.account.as_mut().ok_or("locked")?;
-        let contact = contact_for(username.trim(), peer.trim());
-        client
-            .send_delete_msg(account, &contact, msg_id.trim())
-            .await
-            .map_err(|e| e.to_string())?;
+        let contact = contact_for(username, peer);
+        match client.prepare_delete_msg(account, &contact, msg_id) {
+            Ok(delete) => s.history.outbox_push(vec![delete], 0),
+            Err(e) if !waiting => return Err(e.to_string()),
+            // No session to say so over: it is taken back all the same.
+            Err(e) => crate::diag!("[queue] a deletion could not be sealed: {e}"),
+        }
     }
-    s.history.delete_message(peer.trim(), msg_id.trim());
-    s.persist()
+    s.history.delete_message(peer, msg_id);
+    s.persist()?;
+    drop(s);
+    spawn_outbox_drain(inner.clone(), client, 0);
+    Ok(())
 }
 
 /// Mute (or unmute with `None`) a group — local preference, encrypted at rest.
@@ -744,7 +744,7 @@ pub async fn set_disappearing(
         // so the self-sync burst-correlation jitter buys nothing here.
         let mut all = fan.immediate;
         all.extend(fan.deferred);
-        sess.history.outbox_push(all, now_secs());
+        sess.history.outbox_push(all, 0);
     } else {
         // Single-device: one control message over the existing session — no discovery
         // round-trip (and no one-time-key burn) just to flip a timer.

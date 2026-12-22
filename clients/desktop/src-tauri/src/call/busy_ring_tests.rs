@@ -1,0 +1,243 @@
+//! A 1:1 call that rings while the callee is in another call (`busy_ring`): no ring, and the
+//! trace a ring nobody answered leaves — unless another device of the callee's took it.
+//!
+//! Real handlers and real sealing on both ends (`group_test_mesh::real_pair`): the pair's
+//! owner calls the peer, who is in a call with somebody else.
+
+use std::time::Duration;
+
+use client_core::callstate::{
+    random_call_id, CallTerminalReason, CALL_RING_TIMEOUT_SECS, CALL_SIGNAL_TTL_SECS,
+};
+
+use super::group_test_mesh::{real_pair, Device, Pair};
+use super::ring_out_tests::{chips, deliver_controls, place_call};
+use super::self_signal::handle_self_call_terminal;
+use crate::engine::observed;
+use crate::*;
+
+const SIBLING: &str = "sibling-key";
+const MISSED: [&str; 1] = ["📞 Missed call"];
+
+/// The peer's other call, untouched by any of this.
+const OTHER_ROOM: &str = "the other call's room";
+
+struct Busy {
+    pair: Pair,
+    offer: client_core::Envelope,
+}
+
+impl Busy {
+    fn caller(&self) -> &Device {
+        &self.pair.owner
+    }
+
+    fn callee(&self) -> &Device {
+        &self.pair.peer
+    }
+
+    /// The caller's offer arrives at the callee — twice, as the fan's copies do.
+    async fn rings(&self) {
+        let callee = self.callee();
+        let event = callee.open(&self.offer).await.expect("the offer opens");
+        handle_call_signal(&callee.inner, &callee.client, event.clone()).await;
+        handle_call_signal(&callee.inner, &callee.client, event).await;
+        let s = callee.inner.lock().await;
+        assert!(s.incoming.is_none(), "it rings over a call");
+        let call = s.call.as_ref().expect("the callee's own call");
+        assert_eq!(call.call_id, OTHER_ROOM);
+    }
+
+    async fn missed(&self) -> Vec<String> {
+        chips(self.callee(), self.caller()).await
+    }
+
+    /// Whether the callee still waits for the call's outcome.
+    async fn settled(&self) -> bool {
+        self.callee().inner.lock().await.busy_rings.is_empty()
+    }
+
+    /// The call as the caller has it.
+    async fn ids(&self) -> (String, String) {
+        let s = self.caller().inner.lock().await;
+        let call = s.call.as_ref().expect("the caller rings");
+        (call.call_instance_id.clone(), call.offer_id.clone())
+    }
+
+    /// Another of the callee's devices says how the call ended for the account.
+    async fn sibling_says(&self, reason: CallTerminalReason) {
+        let (call_instance_id, offer_id) = self.ids().await;
+        let event = InboundEvent::SelfCallTerminalV2 {
+            sender_identity_key: SIBLING.into(),
+            call_instance_id,
+            offer_id,
+            reason,
+            actor_device_id: "aa".repeat(16),
+            expires_at: now_secs() + CALL_SIGNAL_TTL_SECS,
+        };
+        handle_self_call_terminal(&self.callee().inner, event).await;
+    }
+}
+
+/// A call from the pair's owner to a peer who is in another call; `linked`: the peer has a
+/// second device, which the caller rings too.
+async fn busy(ring_left: u64, linked: bool) -> Busy {
+    let pair = real_pair();
+    let (offer, _, _) = place_call(&pair, ring_left).await;
+    {
+        let mut s = pair.peer.inner.lock().await;
+        s.call = Some(crate::call::system::tests::a_call(
+            &random_call_id(),
+            OTHER_ROOM,
+        ));
+        s.history.set_self_primary_key(&pair.peer.key);
+        if linked {
+            let device = |id: &str, key: &str| client_core::history::RosterDevice {
+                device_id: id.into(),
+                identity_key: key.into(),
+                signing_key: String::new(),
+            };
+            s.multi_device = true;
+            let devices = vec![
+                device(client_core::PRIMARY_DEVICE_ID, &pair.peer.key),
+                device(&"aa".repeat(16), SIBLING),
+            ];
+            s.history
+                .pin_roster(pair.peer_name, 1, 1, &pair.peer.key, devices)
+                .unwrap();
+        }
+    }
+    Busy { pair, offer }
+}
+
+/// The callee has no other device: missed as soon as it says busy — the chat line and the
+/// notification, no ring, its own call and page untouched. The caller hears busy and stops,
+/// as before.
+#[tokio::test]
+async fn a_call_during_another_is_a_missed_call() {
+    let _device = crate::test_device::share().await;
+    let b = busy(CALL_RING_TIMEOUT_SECS, false).await;
+    observed::take();
+    b.rings().await;
+    assert_eq!(b.missed().await, MISSED);
+    let said = observed::take();
+    assert!(
+        !said.iter().any(|e| e.contains(r#""kind""#)),
+        "the page was told of a ring it never showed: {said:?}"
+    );
+    // What the caller sees: "No answer", and its own chat line.
+    assert!(deliver_controls(b.callee(), b.caller()).await.is_empty());
+    assert!(
+        b.caller().inner.lock().await.call.is_none(),
+        "still ringing"
+    );
+    assert_eq!(chips(b.caller(), b.callee()).await, ["📞 Unanswered call"]);
+    let said = observed::take();
+    assert!(
+        said.iter().any(|e| e.contains(r#""kind":"no_answer""#)),
+        "{said:?}"
+    );
+}
+
+/// The callee's other device rings on: answered (or declined) there, it was not missed here,
+/// then or when the ring's time is up.
+#[tokio::test]
+async fn a_call_another_device_took_is_not_missed() {
+    let _device = crate::test_device::share().await;
+    for reason in [
+        CallTerminalReason::AnsweredElsewhere,
+        CallTerminalReason::DeclinedElsewhere,
+    ] {
+        let b = busy(2, true).await;
+        b.rings().await;
+        assert!(b.missed().await.is_empty(), "missed while it still rings");
+        b.sibling_says(reason).await;
+        assert!(b.settled().await);
+        assert!(b.missed().await.is_empty(), "{reason:?}");
+    }
+}
+
+/// Answered on the other device in the ring's last moment: the caller names the winner as it
+/// takes the answer, the other device speaks only once it is in the call, seconds after the
+/// ring's end.
+#[tokio::test]
+async fn a_call_another_device_took_at_the_last_moment_is_not_missed() {
+    let _device = crate::test_device::share().await;
+    // Only the other device's word, late.
+    let b = busy(2, true).await;
+    b.rings().await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(b.missed().await.is_empty(), "missed while it was answered");
+    b.sibling_says(CallTerminalReason::AnsweredElsewhere).await;
+    assert!(b.settled().await);
+    assert!(b.missed().await.is_empty());
+    // The caller's word: only from the device that called, for this call.
+    let b = busy(CALL_RING_TIMEOUT_SECS, true).await;
+    b.rings().await;
+    let (call_instance_id, offer_id) = b.ids().await;
+    for (from, settles) in [("somebody else's key", false), (&*b.caller().key, true)] {
+        let event = InboundEvent::CallWinnerV2 {
+            sender_identity_key: from.into(),
+            call_instance_id: call_instance_id.clone(),
+            offer_id: offer_id.clone(),
+            claim_nonce: random_call_id(),
+            winner_device_id: "aa".repeat(16),
+            expires_at: now_secs() + CALL_SIGNAL_TTL_SECS,
+        };
+        handle_call_signal(&b.callee().inner, &b.callee().client, event).await;
+        assert_eq!(b.settled().await, settles, "{from}");
+        assert!(b.missed().await.is_empty());
+    }
+}
+
+/// Nobody takes it: missed when the caller gives up, once.
+#[tokio::test]
+async fn a_call_nobody_took_is_missed_when_the_caller_gives_up() {
+    let _device = crate::test_device::share().await;
+    let b = busy(3, true).await;
+    b.rings().await;
+    let handle = b.callee().inner.lock().await.busy_rings[0]
+        .ring_handle
+        .clone();
+    call_hangup_inner(&b.caller().inner).await.unwrap();
+    assert_eq!(
+        deliver_controls(b.caller(), b.callee()).await,
+        vec![CallTerminalReason::CallerCancelled]
+    );
+    assert_eq!(b.missed().await, MISSED);
+    // The notification, under the caller's name.
+    let posted = format!("missed {handle}: {}", b.pair.owner_name);
+    assert!(notifier::cancelled::contains(&posted), "{posted}");
+    // The timer finds nothing left to write.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(b.missed().await, MISSED, "written down twice");
+}
+
+/// Nobody takes it and nobody says so: missed when the ring's time is up.
+#[tokio::test]
+async fn a_call_nobody_took_is_missed_when_the_ring_runs_out() {
+    let _device = crate::test_device::share().await;
+    let b = busy(2, true).await;
+    b.rings().await;
+    assert!(b.missed().await.is_empty(), "missed while it still rings");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    while b.missed().await.is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "never missed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(b.missed().await, MISSED);
+}
+
+/// A blocked caller leaves no trace, as ever.
+#[tokio::test]
+async fn a_blocked_callers_call_leaves_nothing() {
+    let _device = crate::test_device::share().await;
+    let b = busy(CALL_RING_TIMEOUT_SECS, false).await;
+    {
+        let mut s = b.callee().inner.lock().await;
+        let name = b.pair.owner_name;
+        assert!(s.history.with_contact_mut(name, |c| c.blocked = true));
+    }
+    b.rings().await;
+    assert!(b.missed().await.is_empty());
+}

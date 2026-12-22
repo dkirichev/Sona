@@ -33,6 +33,7 @@ use crate::groupshare::api::{GroupMediaEvent, GroupMediaIo, GroupMediaShared, Gr
 use crate::media::{
     ScreenAudioSource, VideoSource, PEER_SILENCE_DROP, SCREEN_AUDIO_BITRATE, SCREEN_AUDIO_SAMPLES,
 };
+use crate::speaking::SpeakingMeter;
 use crate::{ClientError, Result};
 
 /// The engine for one call, until `stop`. See the module docs.
@@ -82,6 +83,7 @@ where
         links,
         back: back_tx,
         reading_mic: false,
+        speaking: SpeakingMeter::default(),
     };
     // Absolute-deadline send clock, as in 1:1 and `run_group_call`: one slipped cadence
     // chops every leg of the mesh at once (see `call::VoicePacer`).
@@ -138,6 +140,8 @@ struct Session<A: AudioIo, SA: ScreenAudioSource> {
     /// The last tick read the microphone (someone was in the room to send to, and we were
     /// not muted).
     reading_mic: bool,
+    /// Whether we are speaking: never while the microphone is not read.
+    speaking: SpeakingMeter,
 }
 
 /// The session's own buffers for one tick.
@@ -256,6 +260,11 @@ impl<A: AudioIo, SA: ScreenAudioSource> Session<A, SA> {
         let muted = self.shared.toggles.muted.load(Ordering::Relaxed);
         let reading = here && !muted;
         let was_reading = std::mem::replace(&mut self.reading_mic, reading);
+        if !reading {
+            if let Some(on) = self.speaking.off() {
+                let _ = self.events.send(GroupMediaEvent::SelfSpeaking { on });
+            }
+        }
         if here {
             if resync {
                 for leg in self.legs.values() {
@@ -276,12 +285,17 @@ impl<A: AudioIo, SA: ScreenAudioSource> Session<A, SA> {
             if muted || !self.audio.read_frame(&mut b.capture) {
                 b.capture = [0; SAMPLES_PER_FRAME];
             }
+            if reading {
+                if let Some(on) = self.speaking.frame(&b.capture) {
+                    let _ = self.events.send(GroupMediaEvent::SelfSpeaking { on });
+                }
+            }
             let n = self
                 .voice_enc
                 .encode(&b.capture, &mut b.opus)
                 .map_err(ClientError::Crypto)?;
             for leg in self.legs.values_mut().filter(|l| l.peer_here) {
-                leg.send_voice(&b.opus[..n])?;
+                leg.send_voice(&b.opus[..n], muted)?;
             }
         }
         // ── Our share's sound: encoded once, to each viewer told it is on. ──
@@ -312,7 +326,14 @@ impl<A: AudioIo, SA: ScreenAudioSource> Session<A, SA> {
             .legs
             .values_mut()
             .map(|l| (l.peer_key.as_str(), &mut l.voice));
-        if voice::mix(legs, &self.shared.gains, &mut b.playout) {
+        let events = &self.events;
+        let spoke = |peer_key: &str, on: bool| {
+            let _ = events.send(GroupMediaEvent::Speaking {
+                peer_key: peer_key.to_string(),
+                on,
+            });
+        };
+        if voice::mix(legs, &self.shared.gains, &mut b.playout, spoke) {
             self.audio.write_frame(&b.playout);
         }
         // ── Each capable leg's control. ──

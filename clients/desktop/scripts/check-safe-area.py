@@ -20,7 +20,7 @@ Escape hatch: put `safe-area-ok` in a comment on the offending declaration's lin
 
     bottom: 12px; /* safe-area-ok — sits inside .composer, which already pads itself */
 
-Run: python3 clients/desktop/scripts/check-safe-area.py [styles.css ...]
+Run: python3 clients/desktop/scripts/check-safe-area.py [styles.css ...]   (default: src/*.css)
 """
 
 import pathlib
@@ -115,9 +115,9 @@ def check(path: pathlib.Path) -> list:
 
 
 def main() -> int:
-    paths = [pathlib.Path(p) for p in sys.argv[1:]] or [
-        pathlib.Path(__file__).resolve().parents[1] / "src" / "styles.css"
-    ]
+    paths = [pathlib.Path(p) for p in sys.argv[1:]] or sorted(
+        (pathlib.Path(__file__).resolve().parents[1] / "src").glob("*.css")
+    )
     failed = False
     for path in paths:
         for line, sel, side, value in check(path):

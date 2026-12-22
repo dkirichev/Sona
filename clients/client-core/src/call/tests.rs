@@ -61,6 +61,48 @@ fn gain_is_exact_at_unity_and_zero_and_saturates_between() {
     assert_eq!(absurd, capped);
 }
 
+/// A volume moved mid-call must not click: no step between two samples bigger than the
+/// level's own slope over the frame, the new level reached by its end — and a level that
+/// did not move is `apply_gain`'s, bit for bit.
+#[test]
+fn a_volume_change_is_spread_over_its_frame() {
+    let flat = [10_000i16; SAMPLES_PER_FRAME];
+    let mut ramp = GainRamp::default();
+    let mut frame = flat;
+    ramp.apply(&mut frame, 50);
+    assert!(frame.iter().all(|&s| s == 2500), "the first frame: at once");
+
+    let (mut last, mut out) = (2500i32, Vec::new());
+    for percent in [50, 100, 0, 0, 200, 100] {
+        let mut frame = flat;
+        ramp.apply(&mut frame, percent);
+        out.extend_from_slice(&frame);
+        let mut level = flat;
+        apply_gain(&mut level, percent);
+        assert_eq!(
+            *frame.last().unwrap(),
+            *level.last().unwrap(),
+            "at {percent} % by the end of its frame"
+        );
+    }
+    for s in out {
+        // The steepest ramp here is 0 → 4x over 960 samples: 41.7 a sample at this level.
+        assert!((s as i32 - last).abs() <= 43, "a step from {last} to {s}");
+        last = s as i32;
+    }
+
+    // Held, it is exactly the plain gain — silence and unity included.
+    for percent in [0, 70, GAIN_UNITY, GAIN_MAX] {
+        let mut ramp = GainRamp::default();
+        for _ in 0..2 {
+            let (mut a, mut b) = (flat, flat);
+            ramp.apply(&mut a, percent);
+            apply_gain(&mut b, percent);
+            assert_eq!(a, b);
+        }
+    }
+}
+
 #[test]
 fn frames_round_trip_constant_size_and_reject_replay_and_forgery() {
     let t = CallTicket::mint();
@@ -400,4 +442,76 @@ fn opus_cbr_stays_within_padding() {
     let n_silent = enc.encode(&silent, &mut out).unwrap();
     assert!(n_loud <= PADDED_PLAINTEXT - 2, "loud frame {n_loud}B");
     assert!(n_silent <= PADDED_PLAINTEXT - 2, "silent frame {n_silent}B");
+}
+
+/// Whether the microphone is muted travels in the padding of the voice frames: the peer
+/// reads it, a peer from before this reads the same voice as ever and nothing else, and on
+/// the wire a muted microphone's frame is as long as any other.
+#[test]
+fn a_voice_frame_says_whether_the_microphone_is_muted() {
+    let t = CallTicket::mint();
+    let mut us = CallKeys::derive(&t.key_b64, true).unwrap();
+    let mut peer = CallKeys::derive(&t.key_b64, false).unwrap();
+    assert_eq!(peer.peer_mic(), None, "nothing heard yet");
+    // An older version: its frames say nothing, which is not "unmuted".
+    let old = us.seal_frame(&[7u8; 80]).unwrap();
+    assert_eq!(peer.open_frame(&old).unwrap(), vec![7u8; 80]);
+    assert_eq!(peer.peer_mic(), None);
+    for muted in [false, true, true, false] {
+        us.say_mic(muted);
+        let wire = us.seal_frame(&[7u8; 80]).unwrap();
+        assert_eq!(wire.len(), WIRE_FRAME);
+        assert_eq!(peer.open_frame(&wire).unwrap(), vec![7u8; 80]);
+        assert_eq!(peer.peer_mic(), Some(muted));
+    }
+    // A frame that does not open says nothing.
+    us.say_mic(true);
+    let mut forged = us.seal_frame(&[7u8; 80]).unwrap();
+    forged[WIRE_FRAME - 20] ^= 1;
+    assert!(peer.open_frame(&forged).is_err());
+    assert_eq!(peer.peer_mic(), Some(false));
+    // The voice comes first: a frame that fills the plaintext is whole, and its last bytes
+    // are not read as a word about the microphone.
+    let full = [0xffu8; PADDED_PLAINTEXT - 2];
+    let wire = us.seal_frame(&full).unwrap();
+    assert_eq!(peer.open_frame(&wire).unwrap(), full);
+    assert_eq!(peer.peer_mic(), Some(false));
+    // …and the largest that leaves room says it.
+    let wire = us.seal_frame(&full[1..]).unwrap();
+    assert_eq!(peer.open_frame(&wire).unwrap(), &full[1..]);
+    assert_eq!(peer.peer_mic(), Some(true));
+}
+
+/// Voice travels in datagrams that overtake one another and get lost: a frame from before an
+/// unmute that arrives after it does not mute the peer again, and one lost frame costs
+/// nothing — the next says it all.
+#[test]
+fn an_overtaken_frame_does_not_bring_an_old_mute_back() {
+    let t = CallTicket::mint();
+    let mut us = CallKeys::derive(&t.key_b64, true).unwrap();
+    let mut peer = CallKeys::derive(&t.key_b64, false).unwrap();
+    us.say_mic(true);
+    let first = us.seal_frame(&[1; 80]).unwrap();
+    let late = us.seal_frame(&[2; 80]).unwrap();
+    us.say_mic(false);
+    let _lost = us.seal_frame(&[3; 80]).unwrap();
+    let newest = us.seal_frame(&[4; 80]).unwrap();
+    peer.open_frame(&first).unwrap();
+    assert_eq!(peer.peer_mic(), Some(true));
+    peer.open_frame(&newest).unwrap();
+    assert_eq!(peer.peer_mic(), Some(false));
+    assert_eq!(peer.open_frame(&late).unwrap(), vec![2; 80], "still voice");
+    assert_eq!(peer.peer_mic(), Some(false), "an old word came back");
+}
+
+/// The first word of a session is news even when it is "says nothing" (it replaces what an
+/// earlier session left standing); after it, only changes are.
+#[test]
+fn a_word_about_the_microphone_is_told_once() {
+    let mut news = MicNews::default();
+    assert_eq!(news.heard(None), Some(None));
+    assert_eq!(news.heard(None), None);
+    assert_eq!(news.heard(Some(true)), Some(Some(true)));
+    assert_eq!(news.heard(Some(true)), None);
+    assert_eq!(news.heard(Some(false)), Some(Some(false)));
 }

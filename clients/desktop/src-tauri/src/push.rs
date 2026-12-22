@@ -625,7 +625,7 @@ pub(crate) async fn headless_wake(inner: &Arc<Mutex<Session>>, wake_class: PushW
         let inner = inner.clone();
         let client = client.clone();
         eng().spawn(async move {
-            drain_outbox(&inner, &client).await;
+            cmd::queue::resume(&inner, &client).await;
         });
     }
     // Once the drain loop task ends, no receiver holds the watch channel any more —
@@ -815,13 +815,16 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
             };
             let outcome = match target {
                 None => Err("Unlock Sona to send — reply not sent".to_string()),
-                Some((_, true)) => send_group_inner(inner, chat.clone(), text.clone(), None)
+                Some((_, true)) => {
+                    replied(
+                        inner,
+                        send_group_inner(inner, chat.clone(), text.clone(), None).await,
+                    )
                     .await
-                    .map_err(|e| format!("Reply failed: {e}")),
-                Some((Some(username), false)) => send_inner(inner, username, text.clone(), None)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("Reply failed: {e}")),
+                }
+                Some((Some(username), false)) => {
+                    replied(inner, send_inner(inner, username, text.clone(), None).await).await
+                }
                 Some((None, false)) => Err("Reply failed: unknown contact".to_string()),
             };
             match outcome {
@@ -833,5 +836,23 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
             }
         }
         _ => {}
+    }
+}
+
+/// How long a reply from the shade is given to go out before it is left to go by itself: this
+/// process may only be kept alive for the action.
+const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What to say of a reply: nothing more once it is recorded — it goes out by itself — unless
+/// it turns out at once that it cannot.
+async fn replied(inner: &Arc<Mutex<Session>>, sent: Result<MsgView, String>) -> Result<(), String> {
+    let failed = |e: String| format!("Reply failed: {e}");
+    let m = sent.map_err(failed)?;
+    if m.status == "sent" {
+        return Ok(());
+    }
+    match cmd::queue::outcome(inner, &m.msg_id, REPLY_WAIT).await {
+        cmd::queue::Outcome::Failed(why) => Err(failed(why)),
+        cmd::queue::Outcome::Out | cmd::queue::Outcome::Waiting => Ok(()),
     }
 }

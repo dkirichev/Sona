@@ -1378,6 +1378,13 @@ class CallAudioService : Service() {
     return START_NOT_STICKY
   }
 
+  /// The app was swiped from recents during a call, which ended with the process. The system
+  /// restarts this service all the same, to deliver this callback again
+  /// ([DeliveryService.onTaskRemoved]): without a call there is nothing to hold.
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (live !== this && starting.get() == 0) stopSelf()
+  }
+
   override fun onDestroy() {
     applyProximity(false)
     if (live === this) live = null
@@ -1404,7 +1411,10 @@ class MediaProjectionService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  private var begun = false
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    begun = true
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val nm = getSystemService(NotificationManager::class.java)
       nm?.createNotificationChannel(
@@ -1429,6 +1439,11 @@ class MediaProjectionService : Service() {
       MediaBridge.beginProjection(this, code, data)
     }
     return START_NOT_STICKY
+  }
+
+  /// As [CallAudioService.onTaskRemoved]: the share ended with the process.
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (!begun) stopSelf()
   }
 
   override fun onDestroy() {

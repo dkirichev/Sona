@@ -16,20 +16,20 @@ use crate::*;
 /// Alice on her primary, with a linked device of her own and a contact Bob (in a group with
 /// her), against a stand-in relay that writes down what is posted. Her KT resolves are
 /// stood in for (`keep_routes`): the stand-in has no log.
-struct Linked {
-    inner: Arc<Mutex<Session>>,
-    client: Arc<Client>,
-    asked: Asked,
+pub(super) struct Linked {
+    pub(super) inner: Arc<Mutex<Session>>,
+    pub(super) client: Arc<Client>,
+    pub(super) asked: Asked,
     /// The linked device, to open what reaches it.
-    linked: Mutex<crypto_core::Account>,
-    linked_mailbox: String,
-    alice_key: String,
-    bob_key: String,
-    devices: Vec<RosterDevice>,
-    group_id: String,
+    pub(super) linked: Mutex<crypto_core::Account>,
+    pub(super) linked_mailbox: String,
+    pub(super) alice_key: String,
+    pub(super) bob_key: String,
+    pub(super) devices: Vec<RosterDevice>,
+    pub(super) group_id: String,
 }
 
-fn device(device_id: &str, key: &str) -> RosterDevice {
+pub(super) fn device(device_id: &str, key: &str) -> RosterDevice {
     RosterDevice {
         device_id: device_id.into(),
         identity_key: key.into(),
@@ -37,7 +37,7 @@ fn device(device_id: &str, key: &str) -> RosterDevice {
     }
 }
 
-fn linked() -> Linked {
+pub(super) fn linked() -> Linked {
     let (client, asked) = room_recorder();
     // Our linked device's id in our roster: one per test, so tests running at once never
     // share its mailbox (the outbox drain's bookkeeping is per process).
@@ -92,19 +92,8 @@ fn linked() -> Linked {
 
 impl Linked {
     /// Both accounts' devices, as a verified resolve made just now would give them.
-    fn keep_routes(&self) {
-        let alice = ResolvedDevices {
-            primary_key: self.alice_key.clone(),
-            roster_seq: Some(1),
-            devices: self.devices.clone(),
-        };
-        let update = RosterUpdate::Verified {
-            binding_seq: 0,
-            seq: 1,
-            primary_key: self.alice_key.clone(),
-            devices: self.devices.clone(),
-        };
-        self.client.keep_resolve_for_tests("alice", (alice, update));
+    pub(super) fn keep_routes(&self) {
+        self.keep_our_route();
         let bob = ResolvedDevices {
             primary_key: self.bob_key.clone(),
             roster_seq: None,
@@ -117,10 +106,26 @@ impl Linked {
         self.client.keep_resolve_for_tests("bob", (bob, update));
     }
 
+    /// Our own account's alone.
+    pub(super) fn keep_our_route(&self) {
+        let alice = ResolvedDevices {
+            primary_key: self.alice_key.clone(),
+            roster_seq: Some(1),
+            devices: self.devices.clone(),
+        };
+        let update = RosterUpdate::Verified {
+            binding_seq: 0,
+            seq: 1,
+            primary_key: self.alice_key.clone(),
+            devices: self.devices.clone(),
+        };
+        self.client.keep_resolve_for_tests("alice", (alice, update));
+    }
+
     /// A copy sealed to the linked device and queued as a sent message's self-sync copy is
     /// (its jitter, then its drain once the message's own copies are in). Its envelope id.
     async fn queue_a_copy(&self) -> String {
-        let (copy, jitter) = {
+        let (copy, due) = {
             let mut s = self.inner.lock().await;
             let contact = contact_for("alice", &self.alice_key);
             let sess = &mut *s;
@@ -136,19 +141,14 @@ impl Linked {
             assert_eq!(sealed.len(), 1, "one copy, to the linked device");
             let copy = sealed.remove(0);
             assert_eq!(copy.to.as_str(), self.linked_mailbox);
-            let jitter = cmd::patient::queue_self_sync(sess, std::slice::from_ref(&copy));
+            let due = now_secs() + client_core::multidevice::self_sync_jitter_secs();
+            sess.history.outbox_push(vec![copy.clone()], due);
             sess.persist().unwrap();
-            (copy, jitter)
+            (copy, due)
         };
-        cmd::patient::post_fanout(
-            &self.inner,
-            &self.client,
-            &[],
-            std::slice::from_ref(&copy),
-            jitter,
-        )
-        .await
-        .unwrap();
+        // What starts it going once it is due, as after a message was sealed.
+        assert!(due >= now_secs());
+        spawn_outbox_drain(self.inner.clone(), self.client.clone(), 0);
         copy.msg_id
     }
 
@@ -381,8 +381,8 @@ async fn queued_due_now(t: &Linked) -> String {
     copy.msg_id
 }
 
-/// A group message whose members' copies wait out a refusal, sent while the outbox holds a
-/// copy for the linked device: our copy is held behind that copy until the members' are in
+/// A group message whose member's copy waits out a refusal, sent while the outbox holds a
+/// copy for the linked device: our copy is held behind that copy until the member's is in
 /// — a drain meanwhile posts the copy ahead of it, not ours (none of our devices may show as
 /// sent what the group never got).
 #[tokio::test]
@@ -391,15 +391,13 @@ async fn a_group_messages_queued_copy_waits_for_the_members_copies() {
     let t = linked();
     let ahead = queued_due_now(&t).await;
     t.keep_routes();
-    t.asked.refuse_posts(1);
-    let send = {
-        let (inner, group) = (t.inner.clone(), t.group_id.clone());
-        tokio::spawn(async move {
-            cmd::groups::send_group_inner(&inner, group, "to the group".into(), None).await
-        })
-    };
+    t.asked.answer_to(Some((&identity_hash_for("bob"), 429)));
+    let sent =
+        cmd::groups::send_group_inner(&t.inner, t.group_id.clone(), "to the group".into(), None)
+            .await
+            .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while t.asked.refused.load(SeqCst) == 0 {
+    while t.asked.refused.load(SeqCst) == 0 || t.at_linked().is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "never refused");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -415,50 +413,34 @@ async fn a_group_messages_queued_copy_waits_for_the_members_copies() {
         vec![ahead.clone()],
         "ours went before the members' were in"
     );
-    send.await.unwrap().expect("waited out, then sent");
+    t.asked.answer_to(None);
+    let out = cmd::queue::outcome(&t.inner, &sent.msg_id, Duration::from_secs(20)).await;
+    assert_eq!(out, cmd::queue::Outcome::Out, "waited out, then sent");
     let order = t.linked_opens(2).await;
     assert_eq!(order[0], ahead);
 }
 
-/// The same group message, its members' copies failing: our held copy is withdrawn, and the
-/// copy ahead of it still goes.
+/// The same group message, its member's copy never to be taken by the relay: the message
+/// fails, our held copy is withdrawn, and the copy ahead of it still goes. (A network that is
+/// down fails nothing any more: the message waits.)
 #[tokio::test]
 async fn a_group_messages_held_copy_is_withdrawn_when_the_members_copies_fail() {
     let t = linked();
     let ahead = queued_due_now(&t).await;
     t.keep_routes();
-    t.asked.set_net(crate::call::test_relay::Net::Down);
+    t.asked.answer_to(Some((&identity_hash_for("bob"), 400)));
     let sent =
         cmd::groups::send_group_inner(&t.inner, t.group_id.clone(), "to the group".into(), None)
-            .await;
-    assert!(sent.is_err(), "the network is down");
-    let queued: Vec<String> = t
-        .inner
-        .lock()
-        .await
-        .history
-        .outbox_due(u64::MAX)
-        .into_iter()
-        .map(|e| e.msg_id)
-        .collect();
-    assert_eq!(
-        queued,
-        vec![ahead.clone()],
-        "ours withdrawn, the one ahead kept"
-    );
-    t.asked.set_net(crate::call::test_relay::Net::Up);
-    // Drained again until it is in (a drain started while the network was down may still
-    // hold the device's queue for a moment).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while t.at_linked().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the copy ahead never went"
-        );
-        drain_outbox(&t.inner, &t.client).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+            .await
+            .unwrap();
+    let out = cmd::queue::outcome(&t.inner, &sent.msg_id, Duration::from_secs(20)).await;
+    assert!(matches!(out, cmd::queue::Outcome::Failed(_)), "{out:?}");
+    drain_outbox(&t.inner, &t.client).await;
     assert_eq!(t.linked_opens(1).await, vec![ahead]);
+    assert!(
+        t.inner.lock().await.history.outbox_is_empty(),
+        "ours withdrawn"
+    );
 }
 
 /// A drain pass whose post of a copy fails on the way (the connection lost) posts nothing

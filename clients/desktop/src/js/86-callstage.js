@@ -90,7 +90,10 @@ function buildTile(spec) {
     (spec.owner === 'self'
       ? `<span class="vt-note"><span class="spinner-sm"></span>starting ${spec.kind === 'screen' ? 'share' : 'camera'}…</span>`
       : '') +
-    `<span class="vt-tag">${spec.kind === 'screen' ? '<span class="vt-live">Live</span>' : ''}<span class="vt-name"></span></span>` +
+    `<span class="vt-tag">${spec.kind === 'screen' ? '<span class="vt-live">Live</span>' : ''}<span class="vt-name"></span>` +
+    (spec.owner === 'peer' ? `<span class="vt-micoff" aria-hidden="true">${icon('micoff')}</span>` : '') + '</span>' +
+    // Said on whatever has the stage (92-callmute.js).
+    (stream ? `<span class="muted-note vt-muted"><span>${icon('micoff')}</span><span class="mn-name"></span> <span>is muted</span></span>` : '') +
     '<span class="vt-ctls">' +
     `<button class="cv-ctl vt-menu" type="button" aria-haspopup="menu" aria-expanded="false">${icon('dots')}</button>` +
     (stream ? `<button class="cv-ctl vt-full" type="button">${icon('full')}</button>` : '') +
@@ -218,11 +221,15 @@ const PARKED_ROOM = [160, 90];
 // inside past them, so one ultrawide window does not make a strip-wide thumbnail.
 const THUMB_ASPECT = [3 / 4, 16 / 9];
 const STRIP_GAP = 10;
+// How tall the thumbnails are: in a row of their own, and over the edge of the picture.
+const stripHeight = (h) => clampN(Math.round(h * 0.17), 72, 128);
+const overHeight = (side) => clampN(Math.round(side * 0.22), 56, 150);
 const SWAP_MS = 190;
 // In a call's own window the control bar floats over the bottom of the picture; the
 // thumbnails sit above the band it takes (its height and its gap to the edge).
 const CALLWIN_BAR_ROOM = 84;
 const CALLWIN_BAR_ROOM_SHORT = 60; // under 420 px of height (callwin.css)
+const FULL_BAR_ROOM = 100; // the main window's bar over a group call's fullscreen (people.css)
 
 const clampN = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -410,6 +417,10 @@ function layoutStage(animate) {
   V.classList.toggle('full', mode === 'full');
   const ui = $('#callui');
   const covered = !!focus && !isCardKey(focus);
+  // A group call's fullscreen in the main window keeps the control bar over the picture
+  // (people.css), fading with the rest: mute and End stay in reach, as in a call's own window.
+  const fullBar = callUi.group && mode === 'full' && !IS_ANDROID && window.matchMedia('(min-width: 701px)').matches;
+  ui.classList.toggle('full-bar', fullBar);
   // The avatar card coming back onto the stage from behind a stream fades in, as a tile
   // would; it does not when it was there all along (our first share only adds a strip).
   const cardBack = !covered && ui.classList.contains('has-video') && live.length > 0;
@@ -419,23 +430,34 @@ function layoutStage(animate) {
     $('#call-idle').animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'ease-out' });
   }
   $('#cm-avatar').hidden = peerStreams.length > 0;
+  if (callUi.group) miniFaces(); // a group's bubble without a picture shows its people (92)
 
   const boxes = new Map();
   const rooms = new Map();
   let stripRoom = 0;
+  let aside = null; // where a group call's people go while a stream has the stage (92)
   if (shown.length) {
     const cs = getComputedStyle(V);
     const pl = parseFloat(cs.paddingLeft) || 0, pt = parseFloat(cs.paddingTop) || 0;
-    const W = Math.max(0, V.clientWidth - pl - (parseFloat(cs.paddingRight) || 0));
-    const H = Math.max(0, V.clientHeight - pt - (parseFloat(cs.paddingBottom) || 0));
+    let W = Math.max(0, V.clientWidth - pl - (parseFloat(cs.paddingRight) || 0));
+    let H = Math.max(0, V.clientHeight - pt - (parseFloat(cs.paddingBottom) || 0));
     if (mode === 'bubble') {
       const t = vtiles.get(bubbleKey);
       boxes.set(bubbleKey, fitBox(aspectOf(t), pl, pt, W, H));
       rooms.set(bubbleKey, [W, H]);
     } else {
+      if (callUi.group && covered && (mode === 'strip' || mode === 'compact')) {
+        const t = vtiles.get(focus);
+        // The thumbnails' own row, as it is about to be laid out: under the picture, or on a
+        // short screen over its edge.
+        const row = !strip.length || H < 380 ? 0
+          : STRIP_GAP + thumbRow(strip, mode === 'strip' ? stripHeight(H) : overHeight(Math.min(W, H)), W).th;
+        aside = peopleAside(W, H, aspectOf(t), t.kind === 'screen' ? SHARE_TILE_MAX_W : CAMERA_TILE_MAX_W, row);
+        if (aside) { W = aside.w; H = aside.h; }
+      }
       let main = { x: pl, y: pt, w: W, h: H };
       if (strip.length && mode === 'strip') {
-        const row = thumbRow(strip, clampN(Math.round(H * 0.17), 72, 128), W);
+        const row = thumbRow(strip, stripHeight(H), W);
         let x = pl + Math.round((W - row.total) / 2);
         const y = pt + H - row.th;
         strip.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
@@ -449,12 +471,16 @@ function layoutStage(animate) {
         const edge = wide ? 18 : 0;
         // A short window's bar is smaller, and so are the thumbnails over its picture.
         const short = mode === 'window' && H < 420;
-        const lift = mode === 'window' ? (short ? CALLWIN_BAR_ROOM_SHORT : CALLWIN_BAR_ROOM) : 0;
+        const lift = mode === 'window' ? (short ? CALLWIN_BAR_ROOM_SHORT : CALLWIN_BAR_ROOM) : fullBar ? FULL_BAR_ROOM : 0;
         const room = W - s.left - s.right - 2 * edge;
-        const row = thumbRow(strip, clampN(Math.round(Math.min(W, H - lift) * (wide ? 0.18 : 0.22)), short ? 40 : 56, 150), room);
-        let x = pl + W - s.right - edge - row.total;
+        const row = thumbRow(strip, wide ? clampN(Math.round(Math.min(W, H - lift) * 0.18), short ? 40 : 56, 150)
+          : overHeight(Math.min(W, H)), room);
+        // (A row of its own, under a picture with a group's people below, is centred like them.)
+        let x = aside && aside.thumbH ? pl + Math.round((W - row.total) / 2) : pl + W - s.right - edge - row.total;
         const y = pt + H - s.bottom - edge - lift - row.th;
         strip.forEach((k, i) => { boxes.set(k, { x, y, w: row.ws[i], h: row.th }); x += row.ws[i] + STRIP_GAP; });
+        // With people under the picture the thumbnails have a row of their own, not its edge.
+        if (aside && aside.thumbH) main = { x: pl, y: pt, w: W, h: H - row.th - STRIP_GAP };
       }
       for (const k of strip) if (k !== MORE_KEY) rooms.set(k, [boxes.get(k).w, boxes.get(k).h]);
       if (focus && !isCardKey(focus)) {
@@ -504,6 +530,9 @@ function layoutStage(animate) {
     setRoom(t.track, r ? [r[0], r[1]] : null, thumb);
   }
   paintTileLabels(focus);
+  // A group call's people, around whatever the streams left them (92).
+  if (callUi.group) layoutPeople(mode, covered, aside, boxes, motion && !bubbleHop);
+  else if (ui.classList.contains('folk')) layoutPeople(mode, covered, null, boxes, false);
   // A group call's "+N" chip, and its stage tile's name kept clear of the thumbnails (89).
   if (callUi.group) groupAfterLayout(boxes, over, mode, focus);
   if (typeof syncCallMenus === 'function') syncCallMenus();
@@ -599,7 +628,9 @@ function paintTileLabels(focus) {
         t.full.title = t.full.getAttribute('aria-label');
       }
     }
-    if (t.avatar) {
+    if (t.key === GROUP_CARD) {
+      if (!t.avatar.firstElementChild) t.avatar.innerHTML = icon('users'); // the way back to the people
+    } else if (t.avatar) {
       const src = $('#call-avatar');
       if (t.avatar.textContent !== src.textContent) t.avatar.textContent = src.textContent;
       t.avatar.style.setProperty('--av-h', src.style.getPropertyValue('--av-h'));
@@ -622,6 +653,7 @@ function updateVideoStage() { layoutStage(true); }
 function updateSelfStage() {
   const cam = setTileLive(vtiles.get('self:camera'), !!callUi.cameraOn);
   const scr = setTileLive(vtiles.get('self:screen'), !!callUi.screenOn);
+  if (callUi.group) paintMembers(); // "sharing", on our own tile in a group call (92)
   if (cam || scr) layoutStage(true);
 }
 

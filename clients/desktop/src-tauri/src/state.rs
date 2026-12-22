@@ -173,6 +173,8 @@ pub(crate) struct Session {
     pub(crate) client: Option<Arc<Client>>,
     pub(crate) account: Option<Account>,
     pub(crate) history: History,
+    /// Does the outbox on the disk hold envelopes that the relay has by now?
+    pub(crate) outbox_behind: crate::chat_outbox::Behind,
     pub(crate) prefs: Prefs,
     /// When the last successful OS presence check happened (change-ceremony step 2).
     /// Cleared on lock.
@@ -195,6 +197,7 @@ pub(crate) struct Session {
     pub(crate) outgoing_setup: Option<OutgoingSetup>,
     /// An unanswered inbound ring. Never persisted: the call key must not touch disk.
     pub(crate) incoming: Option<PendingOffer>,
+    pub(crate) busy_rings: Vec<crate::call::busy_ring::BusyRing>,
     /// An answer claim awaiting the caller's matching winner acknowledgement. Keeping
     /// media material only in memory prevents a losing sibling from joining the room.
     pub(crate) claiming: Option<PendingClaim>,
@@ -822,10 +825,6 @@ impl Session {
         .map_err(|e| e.to_string())
     }
 
-    /// Re-seal the vault (after ratchet advance) and the history, writing both to disk.
-    /// No-op silently if we're somehow locked. Called after any state-mutating command.
-    /// Cheap: the vault key was derived once at create/unlock (`Account::reseal` runs no
-    /// KDF), so this is safe to do per message.
     /// The call-control store, marked for sealing. Every mutation goes through here so
     /// `persist` knows there is something to write — the store is the only call state
     /// that must outlive the process.
@@ -841,19 +840,23 @@ impl Session {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Re-seal the vault and the history and put both on the disk. No-op if locked. After any
+    /// command that changed either; no KDF runs, but both are written whole and flushed.
     pub(crate) fn persist(&self) -> Result<(), String> {
         let Some(account) = &self.account else {
             return Ok(());
         };
         let vault = account.reseal().map_err(|e| e.to_string())?;
-        crate::privfile::write_private(&self.vault_path(), &vault).map_err(|e| e.to_string())?;
         let hist = self.history.seal(&account.data_key());
-        crate::privfile::write_private(&self.history_path(), &hist).map_err(|e| e.to_string())?;
+        // The vault first: a ratchet ahead of the history wastes a key, one behind it would
+        // use a key twice.
+        let files = [(self.vault_path(), vault), (self.history_path(), hist)];
+        crate::privfile::replace_private(&files).map_err(|e| e.to_string())?;
+        self.outbox_behind.caught_up();
         // The call-control store rides along whenever it changed, so a tombstone written
         // by the encrypted signalling path survives a restart exactly like one written by
-        // a capsule. Through the same helper `save_call_store` uses, so the two cannot drift
-        // on which of them owns the dirty flag — and so this one clears it, which is what
-        // stops every later persist re-sealing and re-`fsync`ing the store for nothing.
+        // a capsule. The helper clears the dirty flag, which is what stops every later
+        // persist re-sealing and re-`fsync`ing the store for nothing.
         crate::call::store::save_call_store(self);
         Ok(())
     }

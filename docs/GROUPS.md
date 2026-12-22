@@ -67,6 +67,17 @@ group-call leg from an ordinary voice call while nobody on it shares a screen. S
 "Group calls" section of [`PROTOCOL.md`](PROTOCOL.md) for the glare rule, key hygiene,
 drop recovery, rejoining, and screen sharing on the wire.
 
+**The people in the call.** The call's screen is a tile for everybody in it, you included:
+picture, name, and a ring while that person is speaking (told on your own device from the
+voice you hear and from your microphone; nothing about it is sent). A crossed microphone
+says that somebody has muted themselves. Whoever is not simply in the call has it in words:
+"ringing…", "connecting…", "reconnecting…", and for a moment "left", "declined" or "no
+answer". While a share is on the stage the tiles move beside or under it; in fullscreen and
+in a call's own window they are a row of faces. Click, right-click or long-press somebody to
+set how loud you hear them (0–200 %, remembered for that contact, in every later call), to
+mute them for yourself for this call, and for their share's volume. Nobody is told, and
+nobody else hears a difference.
+
 **Joining a call that is already running.** A member who left a group call, declined or
 missed its ring, or whose app restarted while it ran sees the group's call button read
 "Join call" while their device believes the call is still going. Pressing it joins the
@@ -115,9 +126,8 @@ and picker as in a 1:1 call; several members can share at once.
   stage says "Heard when it is on the stage".
 * **Who sees your share.** Your own share's tile says "Seen by k of m", and how many
   members' devices cannot see shares at all; its menu names them.
-* **The member list** marks each member "sharing", "reconnecting…" (their connection
-  dropped; their share tile keeps its last picture until they are back) or "can't see
-  shares (update)".
+* **The members' tiles** say "sharing", "reconnecting…" (their connection dropped; their
+  share tile keeps its last picture until they are back) or "can't see shares (update)".
 * **Android** views shares like the desktop, and shares through the same screen-capture
   permission as in a 1:1 call.
 

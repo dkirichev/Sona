@@ -203,6 +203,10 @@ the relay cannot link a call to the identities in it, only "two sockets shared a
 Frames are constant-size (CBR Opus + padding) at a constant 20 ms cadence in both
 directions — silence and mute included — so traffic analysis of the stream yields
 nothing beyond the call's existence and duration, which the relay necessarily observes.
+Whether a participant is muted is said to the others inside that constant-size, sealed
+frame, on the cadence it already has: pressing mute sends nothing, and changes neither the
+size nor the time of anything that is sent. The people in the call learn it; the relay
+cannot.
 Call keys live only in memory and die at hangup (per-call forward secrecy).
 
 *Answer arbitration.* An account's devices all ring, and the **caller** picks the
@@ -244,15 +248,18 @@ relay allows it — a downgrade only ever yields a voice call, never a weaker vi
 On Android the app's own window is FLAG_SECURE, so a screen share shows Sona itself as
 black: sharing your screen cannot leak your chats. The share picker names the exact
 screen or window it is about to send before anything is captured, so a share is never
-wider than what was chosen. Capture ends with the call, whichever way the call ends (a
-hang-up by either side, a resume given up, the vault locking); through v0.1.66 the
-Android camera and MediaProjection were stopped only by the user's own button, and a
-call that ended any other way left them running. Where a GPU encoder is used it sits
-**before** sealing — it
-receives pixels and returns an H.264 access unit, which the media layer then seals with
-the per-call, per-track key — so no key, no plaintext frame and no ciphertext is ever
-handed to a driver. The pixels themselves are already the GPU's: that is where the
-screen was captured from.
+wider than what was chosen. On Wayland, where no app may see what there is to share, the
+desktop's own dialog does the naming and gives Sona that one source and nothing else.
+From then on the desktop counts it as shared (and shows that it is), so Sona already
+receives the picture and shows it to you, but sends nothing until you press Share;
+closing the picker gives the source back. Capture ends with the call, whichever way the
+call ends (a hang-up by either side, a resume given up, the vault locking); through
+v0.1.66 the Android camera and MediaProjection were stopped only by the user's own
+button, and a call that ended any other way left them running. Where a GPU encoder is
+used it sits **before** sealing — it receives pixels and returns an H.264 access unit,
+which the media layer then seals with the per-call, per-track key — so no key, no
+plaintext frame and no ciphertext is ever handed to a driver. The pixels themselves are
+already the GPU's: that is where the screen was captured from.
 *Accepted (and documented):* the QUIC media path is visible as QUIC-on-UDP to an
 on-path observer (vs. WebSocket blending into HTTPS TCP) — same endpoints, same
 "a call is happening" information, so nothing new is learned; networks that block UDP

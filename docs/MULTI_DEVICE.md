@@ -248,12 +248,27 @@ blunts the burst-correlation the relay could otherwise use to link sender↔reci
 so the receiving device files them correctly (outgoing message / read marker). Groups and
 read receipts flow through the same fan-out.
 
-**Durable outbox:** the jittered self-sync copies (and a primary's forwards of
-legacy-sender traffic) are persisted in the sealed history (`History::outbox`, capped,
-oldest-first eviction) *before* anything hits the network, and drained on unlock, every
-30 s while unlocked, and once right after the jitter elapses. An in-memory jitter timer
-alone silently lost the copy whenever the app closed or Android killed the process
-inside the jitter window — which is exactly how linked devices' histories drifted apart.
+**Recorded when it is sent:** a message (a text, a forward, the reference to an uploaded
+attachment; 1:1 or group) is written into the sealed history the moment the user sends it
+(`History::unsent`) and goes out by itself whenever it can. It is sealed only once the relay
+has answered for the recipient's devices as they are now — a device linked in the meantime
+would never get what was sealed without it — and from that write on its sealed copies are in
+the durable outbox: after an outage, a rate refusal, a post whose answer was lost, a lock or
+a restart the *same* envelopes under the *same* id are posted again, so nothing is delivered
+twice. A copy that waited longer than a few seconds goes only after the recipient's roster
+was looked at again: a device linked since gets a copy of its own, one revoked since gets
+none, a changed account key stops the message until the user has accepted it. Deleting a
+message that is still on its way withdraws what has not gone. What fails is what waiting
+cannot cure, and the thread says why.
+
+**Durable outbox:** everything sealed that must reach a device in order — messages, their
+self-sync copies (after their jitter), edits, reactions, a primary's forwards of
+legacy-sender traffic, and any receipt sealed while something for the same device waits — is
+persisted in the sealed history (`History::outbox`, capped; a copy of a message still being
+sent is never evicted) *before* it hits the network. Each mailbox's queue is posted in the
+order it was sealed, one envelope at a time. An in-memory jitter timer alone silently lost
+the copy whenever the app closed or Android killed the process inside the jitter window —
+which is exactly how linked devices' histories drifted apart.
 
 **Ephemeral typing** never rides the full fan-out: `prepare_typing_fanout` /
 `prepare_group_typing_fanout` seal one copy per device we **already** share a session

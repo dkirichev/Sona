@@ -191,6 +191,78 @@ fn a_device_whose_clock_steps_back_does_not_jump_its_next_message_up() {
     assert_eq!(thread(&h), ["before", "mine", "after"]);
 }
 
+/// A live chat, a message a second each way, and the peer's clock is set back between two of
+/// theirs by less than the reorder span: what they say next stays under what was said. It
+/// used to go above up to a minute of the conversation, and everything after it with it.
+#[test]
+fn a_clock_set_back_a_little_in_a_live_chat_does_not_file_what_follows_above_it() {
+    for (back, pause) in [(50, 20), (50, 16), (70, 20), (59, 30), (20, 16)] {
+        let mut h = two_of_us();
+        let mut want = Vec::new();
+        let mut say = |h: &mut History, id: String, at: u64, skew: i64| {
+            h.apply_at(&text(PEER, &format!("{id}p"), skewed(at, skew)), at);
+            send(h, &format!("{id}m"), at + 1);
+            want.extend([format!("{id}p"), format!("{id}m")]);
+        };
+        for i in 0..20 {
+            say(&mut h, format!("a{i}"), T + 2 * i, 0);
+        }
+        for i in 0..40 {
+            say(&mut h, format!("b{i}"), T + 40 + pause + 2 * i, -back);
+        }
+        assert_eq!(thread(&h), want, "set back {back} s, {pause} s of silence");
+    }
+}
+
+/// Set back in the middle of a burst, with no pause to tell it from messages that overtook
+/// each other: only what arrived in the last moments can end up below what follows it, and
+/// the chat is back in order as soon as those moments have passed.
+#[test]
+fn a_clock_set_back_in_a_burst_moves_nothing_past_the_last_moments() {
+    for back in [5, 20, 50, 58] {
+        let mut h = two_of_us();
+        let step = T + 60;
+        for i in 0..120u64 {
+            let at = T + i;
+            let skew = if at >= step { -back } else { 0 };
+            h.apply_at(&text(PEER, &format!("p{at}"), skewed(at, skew)), at);
+        }
+        let arrived: Vec<u64> = thread(&h)
+            .iter()
+            .map(|id| id[1..].parse().unwrap())
+            .collect();
+        let bound = order::REORDER_ARRIVAL_SECS;
+        for (i, &at) in arrived.iter().enumerate() {
+            let above = arrived[i..].iter().any(|&later| later + bound < at);
+            assert!(!above, "back {back} s: T+{} went too far up", at - T);
+        }
+        let settled = (step + bound + 1).max(step) - T;
+        assert_eq!(
+            arrived[settled as usize..],
+            (T + settled..T + 120).collect::<Vec<_>>(),
+            "back {back} s: still out of order after the last moments"
+        );
+    }
+}
+
+/// What the bound must not cost: messages of one device that overtook each other, live or
+/// drained together after hours, keep that device's order.
+#[test]
+fn messages_that_overtook_each_other_keep_their_order_up_to_the_bound() {
+    let bound = order::REORDER_ARRIVAL_SECS;
+    let mut h = two_of_us();
+    h.apply_at(&text(PEER, "b", T + 1), T + 1);
+    h.apply_at(&text(PEER, "a", T), T + 1 + bound);
+    assert_eq!(thread(&h), ["a", "b"]);
+
+    let mut h = two_of_us();
+    let drain = T + 40_000;
+    for (id, sent) in [("b", 30), ("a", 0), ("d", 95), ("c", 60)] {
+        h.apply_at(&text(PEER, id, T + sent), drain);
+    }
+    assert_eq!(thread(&h), ["a", "b", "c", "d"]);
+}
+
 #[test]
 fn my_message_from_my_other_device_lands_where_it_was_sent_however_late() {
     let mut h = two_of_us();
@@ -249,6 +321,28 @@ fn my_message_from_my_other_device_lands_where_it_was_sent_however_late() {
         morning + 33,
     );
     assert_eq!(thread(&h)[9..], ["good morning", "c1", "c2", "d1", "d2"]);
+}
+
+/// Several people write at once, and what they wrote reached our two devices in different
+/// orders. Each of our laptop's messages names what it followed there — but its messages stay
+/// in the order it sent them.
+#[test]
+fn copies_that_name_places_keep_the_order_their_device_sent_them() {
+    let mut h = two_of_us();
+    // Here: the phone's message, then the desktop's. On the laptop the other way round.
+    h.apply_at(&text(PEER_PHONE, "phone", T + 1), T + 1);
+    h.apply_at(&text(PEER, "desk", T + 1), T + 1);
+    // On the laptop: desk, mine 1, phone, mine 2.
+    h.apply_at(&own_copy_after(PEER, "mine 1", T + 2, "desk"), T + 4);
+    h.apply_at(&own_copy_after(PEER, "mine 2", T + 3, "phone"), T + 5);
+    assert_eq!(thread(&h), ["phone", "desk", "mine 1", "mine 2"]);
+    // One that comes much later than what the laptop sent after it still goes to its place.
+    h.apply_at(&own_copy_after(PEER, "mine 4", T + 900, "mine 2"), T + 901);
+    h.apply_at(&own_copy_after(PEER, "mine 3", T + 4, "mine 2"), T + 950);
+    assert_eq!(
+        thread(&h),
+        ["phone", "desk", "mine 1", "mine 2", "mine 3", "mine 4"]
+    );
 }
 
 #[test]

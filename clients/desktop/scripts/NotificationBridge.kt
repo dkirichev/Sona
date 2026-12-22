@@ -52,6 +52,8 @@ object NotificationBridge {
   /// never touches the message generic beside it, and so the unlock can revoke it.
   private const val CALL_GENERIC_ID = 7103
   private const val CALL_ID_BASE = 7200
+  /// What the locked phone's generic ring is posted under (`notifier::LOCKED_CALL_RING`).
+  const val LOCKED_RING = "locked-call"
   private const val GROUP_KEY = "sona_msgs"
 
   // ── Rust → Kotlin entry points (called via JNI reflection; keep signatures) ──
@@ -600,7 +602,7 @@ object NotificationBridge {
   fun showGeneric(kind: Int) {
     val ctx = app()
     if (kind == 1) {
-      showCall("locked-call", "Sona", false)
+      showCall(LOCKED_RING, "Sona", false)
       return
     }
     // SONA-TELECOM — a call is happening and this device cannot take it (`internal/CALL_PLAN.md`
@@ -646,6 +648,15 @@ object NotificationBridge {
     )
   }
 
+  /// Is the locked phone's generic ring on screen? Asked of the system, not of this process,
+  /// which may have been started since it was posted.
+  fun lockedRingPosted(): Boolean =
+    try {
+      nm(app()).activeNotifications.any { it.id == callNotifId(LOCKED_RING) }
+    } catch (_: Throwable) {
+      true // cannot tell: leave the ring, its window ends it
+    }
+
   /// The vault just unlocked: the locked-state generics are superseded — the drain
   /// or live socket now produces real (leveled) notifications, and a lingering
   /// generic ring must not keep "ringing" a call the user is already handling.
@@ -653,7 +664,7 @@ object NotificationBridge {
   fun clearGenerics() {
     val nm = nm(app())
     nm.cancel(GENERIC_ID)
-    nm.cancel(callNotifId("locked-call"))
+    nm.cancel(callNotifId(LOCKED_RING))
     // The unactionable-call notice is superseded the moment the vault opens: the drain and
     // the live socket now produce a real, answerable ring, and an "open Sona to answer"
     // line for a call that is already on screen (or already over) is noise.
@@ -993,6 +1004,9 @@ class CallRingService : Service() {
     /// would ring until something killed the process.
     private const val RING_WINDOW_MS = 48_000L
 
+    /// How long the system is given to post the ring of a service it restarted.
+    private const val RING_REPOST_MS = 2_000L
+
     @Volatile private var live: CallRingService? = null
     /// The ring this service is holding, so a stale cancel for a different call cannot
     /// take down the one that is actually up.
@@ -1202,7 +1216,11 @@ class CallRingService : Service() {
 
   private val handler = Handler(Looper.getMainLooper())
 
+  /// This instance was asked for a ring. Main thread only.
+  private var begun = false
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    begun = true
     val callId = intent?.getStringExtra(EXTRA_ID) ?: ""
     val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Sona"
     val isGroup = intent?.getBooleanExtra(EXTRA_GROUP, false) ?: false
@@ -1268,6 +1286,31 @@ class CallRingService : Service() {
     }, RING_WINDOW_MS)
     // NOT sticky: a restart with no intent would re-post a ring for a call that is over.
     return START_NOT_STICKY
+  }
+
+  /// The app was swiped from recents while it rang. The process ends with its activity, and
+  /// the system then restarts this service — `START_NOT_STICKY` or not — to deliver this
+  /// callback again ([DeliveryService.onTaskRemoved]), putting the ring back up as it does.
+  ///
+  /// With the vault open that ring is a leftover: the offer behind it was in the memory of the
+  /// process that died, so its Answer does nothing, and it rang on after the caller had given
+  /// up. It goes. The locked phone's ring stays: Answer reads the call store from disk, and a
+  /// terminal names the id it is posted under. It only needs its window back.
+  ///
+  /// Also called in a living process, each time [CallActivity] removes its own task: `begun`.
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (begun || wanted.isNotEmpty() || holding) return
+    // Which ring it is shows only once the system has posted it again, which it does on its own
+    // time. A ring asked for, or an answer, takes this back (`removeCallbacksAndMessages`).
+    handler.postDelayed({
+      if (NotificationBridge.lockedRingPosted()) {
+        handler.postDelayed({
+          NotificationBridge.cancelCall(NotificationBridge.LOCKED_RING, "")
+        }, RING_WINDOW_MS)
+      } else if (wanted.isEmpty()) {
+        stopSelf()
+      }
+    }, RING_REPOST_MS)
   }
 
   override fun onBind(intent: Intent?): IBinder? = null

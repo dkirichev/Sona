@@ -135,6 +135,34 @@ GPU encoder, a microphone, a screen.
 | [REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md) | proving the binary matches the source |
 | [clients/README.md](clients/README.md) | building the desktop and Android apps |
 
+## Install
+
+From the [latest release](https://github.com/dkirichev/Sona/releases/latest):
+
+| System | File | Updates |
+|---|---|---|
+| Debian 13, Ubuntu 24.04, Mint 22 — or newer | `Sona_<v>_amd64.deb` — `sudo apt install ./Sona_<v>_amd64.deb` | with the system (`apt upgrade`), or Settings → "Check for updates" |
+| Arch, CachyOS, Manjaro, EndeavourOS | `sona-messenger-<v>-1-x86_64.pkg.tar.zst` — `sudo pacman -U sona-messenger-<v>-1-x86_64.pkg.tar.zst` | Settings → "Check for updates" |
+| Windows 10/11 | `Sona_<v>_x64-setup.exe` | Settings → "Check for updates" |
+| Android 8+ | `Sona-<v>-arm64.apk` | Settings → "Check for updates" |
+
+**On another Linux** either Linux package can be unpacked by hand; the program is the one
+file `usr/bin/sona-desktop`. It needs glibc 2.39 or newer, WebKitGTK 4.1, GTK 3, libsoup 3,
+ALSA, GStreamer's "good" plugins and `libayatana-appindicator3` (without that one it exits
+at start). A copy installed like this cannot update itself: "Check for updates" says when
+there is a new version and where to get it.
+
+**Unpacked by hand on Arch before there was a package?** pacman will not replace files it
+does not know, so tell it to, once:
+
+```sh
+sudo pacman -U --overwrite 'usr/*' sona-messenger-<v>-1-x86_64.pkg.tar.zst
+```
+
+Accounts and messages live in your home directory; none of this touches them. (On the AUR,
+`sona-bin` is a different program. A PKGBUILD for this one is in
+[packaging/arch](packaging/arch/PKGBUILD).)
+
 ## Quickstart
 
 ```sh

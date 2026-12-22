@@ -115,19 +115,23 @@ pub(crate) fn spawn_subscriber(inner: &Arc<Mutex<Session>>, s: &mut Session) {
     );
     // Disappearing-messages reaper: lives and dies with this session's delivery tasks.
     spawn_reaper(inner.clone(), stop_rx.clone());
-    // Durable-outbox drain: once now (post anything a previous run left behind), then
-    // every 30s while unlocked — self-sync copies whose jitter elapsed, failed retries. Each
-    // pass on its own task: one may wait out a refusal for minutes, the next still starts
-    // on time (it lines up behind it).
+    // What is still to be sent: once now (anything a previous run left behind, typed or
+    // sealed), then every 30s while unlocked and whenever there is a sign the network is back.
+    // Each pass on its own task: one may wait out a refusal for minutes, the next still starts
+    // on time.
     {
         let inner = inner.clone();
         let client = client.clone();
         let mut stop = stop_rx.clone();
         eng().spawn(async move {
             loop {
-                spawn_outbox_drain(inner.clone(), client.clone(), 0);
+                {
+                    let (inner, client) = (inner.clone(), client.clone());
+                    eng().spawn(async move { cmd::queue::resume(&inner, &client).await });
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    _ = eng().network_back() => {}
                     // Own-device copies queued behind others, by whatever path sealed them.
                     _ = client.own_copies_queued() => {}
                     _ = stop.changed() => break,
@@ -646,7 +650,12 @@ pub(crate) fn spawn_delivery_loop(
                                                     false,
                                                 )
                                                 .ok()
-                                                .flatten();
+                                                .flatten()
+                                                // Behind a message of ours still on its way
+                                                // to that device, and before the next.
+                                                .map(|receipt| {
+                                                    client.place(&mut sess.history, vec![receipt])
+                                                });
                                         }
                                     }
                                 }
@@ -663,7 +672,7 @@ pub(crate) fn spawn_delivery_loop(
                                         // not lose the linked devices' copy for good.
                                         if !forward_out.is_empty() {
                                             sess.history
-                                                .outbox_push(forward_out.clone(), now_secs());
+                                                .outbox_push(forward_out.clone(), 0);
                                         }
                                     }
                                 }
@@ -783,18 +792,19 @@ pub(crate) fn spawn_delivery_loop(
                         continue 'reconnect;
                     }
                 }
-                if let Some(env) = receipt {
+                let queued_behind = receipt.as_ref().is_some_and(|placed| placed.queued);
+                if let Some(placed) = receipt {
                     // Refused for rate, it goes again once the relay admits us — without
                     // holding up the next frame.
                     let client = client.clone();
                     eng().spawn(async move {
-                        let _ = client.post_envelope_patient(&env).await;
+                        let _ = client.post_placed(placed).await;
                     });
                 }
                 // Forwards were queued durably above; a drain posts + acks them (and any
                 // other due outbox traffic) — a failure leaves them for the next pass.
                 // Spawned: its posts may wait out a refusal, the next frame must not.
-                if !forward_out.is_empty() {
+                if !forward_out.is_empty() || queued_behind {
                     spawn_outbox_drain(inner.clone(), client.clone(), 0);
                 }
                 if let Some(sig) = call_sig {

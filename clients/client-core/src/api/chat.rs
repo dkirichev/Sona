@@ -98,25 +98,22 @@ impl Client {
             .await
             .map(|_| ())
     }
-    /// Edit one of our previously sent messages on the peer's side (pair with a local
-    /// history edit). The recipient only applies it to messages we sent.
-    pub async fn send_edit(
+    /// Seal an edit of one of our previously sent messages for the peer's side (pair with a
+    /// local history edit), without sending it. The recipient only applies it to messages we
+    /// sent — and only if it has the message, so it must not get there first
+    /// ([`Client::in_order`], or the durable outbox).
+    pub fn prepare_edit(
         &self,
         account: &mut Account,
         contact: &Contact,
         msg_id: &str,
         body: &str,
-    ) -> Result<()> {
-        self.send_payload(
-            account,
-            contact,
-            &ChatPayload::Edit {
-                msg_id: msg_id.to_string(),
-                body: body.to_string(),
-            },
-        )
-        .await
-        .map(|_| ())
+    ) -> Result<Envelope> {
+        let payload = ChatPayload::Edit {
+            msg_id: msg_id.to_string(),
+            body: body.to_string(),
+        };
+        build_envelope(account, contact, &payload)
     }
     /// Pin (or unpin) a message in this 1:1 conversation on the peer's side (pair with
     /// [`History::set_msg_pinned`]). Either side may pin — shared metadata.
@@ -138,22 +135,18 @@ impl Client {
         .await
         .map(|_| ())
     }
-    /// Delete one of our previously sent messages on the peer's side ("for everyone").
-    pub async fn send_delete_msg(
+    /// Seal the deletion of one of our previously sent messages on the peer's side ("for
+    /// everyone"), without sending it. Not before the message itself, as an edit.
+    pub fn prepare_delete_msg(
         &self,
         account: &mut Account,
         contact: &Contact,
         msg_id: &str,
-    ) -> Result<()> {
-        self.send_payload(
-            account,
-            contact,
-            &ChatPayload::DeleteMsg {
-                msg_id: msg_id.to_string(),
-            },
-        )
-        .await
-        .map(|_| ())
+    ) -> Result<Envelope> {
+        let payload = ChatPayload::DeleteMsg {
+            msg_id: msg_id.to_string(),
+        };
+        build_envelope(account, contact, &payload)
     }
     /// Ask the peer to delete the conversation on their side too ("delete for both").
     /// The caller wipes its own local copy separately.

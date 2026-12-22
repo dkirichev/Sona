@@ -12,7 +12,7 @@
   padding: 12px 12px 10px;
 }
 .cm-awayav { flex: none; width: 36px; height: 36px; font-size: 15px; }
-.cm-awayid { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cm-awayid { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .cm-awayname {
   font-size: 13.5px; font-weight: 700; line-height: 17px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -112,6 +112,7 @@ html.callwin .call-video:not(.full) .vt-main .vt-tag {
   bottom: calc(max(102px, var(--pic-y, 0px) + 12px) + env(safe-area-inset-bottom, 0px));
 }
 html.callwin .call-video:not(.full) .vt-main .vt-reach,
+html.callwin .call-video:not(.full) .vt-main .vt-muted,
 html.callwin .call-video:not(.full) .vt-main .vt-flag {
   top: calc(58px + env(safe-area-inset-top, 0px));
   left: calc(14px + env(safe-area-inset-left, 0px));

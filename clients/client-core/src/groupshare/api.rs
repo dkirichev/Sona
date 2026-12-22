@@ -124,17 +124,29 @@ pub struct GroupMediaShared {
     pub focus: ShareFocus,
 }
 
-/// Engine → shell, per member device. The first three are `GroupCallEvent`'s, unchanged in
+/// Engine → shell, per member device. The first six are `GroupCallEvent`'s, with its
 /// meaning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupMediaEvent {
     /// This member's leg is up and voice flows both ways.
     PeerConnected { peer_key: String },
+    /// What this member's voice frames say of its microphone (`GroupCallEvent::PeerMic`):
+    /// `Some(muted)`, or `None` from an older version — unknown, not "unmuted". After
+    /// `PeerConnected`, once per leg and at every change.
+    PeerMic {
+        peer_key: String,
+        muted: Option<bool>,
+    },
     /// This member's leg ended (a leave, or a drop the pair's owner will re-offer). Its
     /// streams end with it: the engine also says `video_off` to the sink for each.
     PeerLeft { peer_key: String },
     /// The engine exited.
     Ended,
+    /// This member started or stopped speaking (`crate::speaking`), as heard here — before
+    /// the listener's own volume for them. Never after its `PeerLeft`, which ends it unsaid.
+    Speaking { peer_key: String, on: bool },
+    /// We started or stopped speaking (never while muted, or with nobody to hear it).
+    SelfSpeaking { on: bool },
     /// `peer_key` proved `gshare1` on its leg with an authenticated control cell, though no
     /// offer of its said so (the shell learns it into [`PeerCaps`] as if one had).
     Capable { peer_key: String },

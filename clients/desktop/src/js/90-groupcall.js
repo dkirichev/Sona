@@ -1,9 +1,8 @@
 // ═══════════════════════════════════════════════════════════════════════════════
-// The people in a group call that carries shares (89-groupstage.js is their streams):
-// who is in it, by name, on the group's card; who cannot see shares; who dropped and is
-// being brought back; and the whole picture again from `call_status` after a reload or
-// when the window comes back. Like 89, nothing here shows before the group's own
-// `video_ready`: a voice-only group call looks exactly as it always did.
+// Who comes and goes in a group call: the members' legs and what their streams (89) and
+// tiles (92-people.js) do as one drops, is being brought back, or is gone; the whole
+// picture again from `call_status` after a reload or when the window comes back; and the
+// group's call button while a call of the group runs without us.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // A member whose leg came back but whose stream did not: given this long to say it is
@@ -39,6 +38,7 @@ function groupPeerChanged(p) {
       else if (gshare.gone.has(key)) noteGone(key, null, reason);
     }
   }
+  personChanged(p); // their tile (92-people.js)
   paintMembers();
 }
 
@@ -67,7 +67,7 @@ function groupTick() {
     if (s.away && now - s.away > RESUME_MS) groupStreamDown(s.id, 'stopped');
   }
   for (const [u, a] of [...gshare.away]) {
-    if (now - a.at > RESUME_MS) { clearTimeout(a.backTimer); gshare.away.delete(u); changed = true; }
+    if (now - a.at > RESUME_MS) { clearTimeout(a.backTimer); gshare.away.delete(u); folk.who.delete(u); changed = true; }
   }
   if (changed) paintMembers();
 }
@@ -84,31 +84,6 @@ document.addEventListener('visibilitychange', () => {
   groupResync();
 });
 
-// ── The member list (the group's card) ───────────────────────────────────────────────
-// Everyone else in the call by name, with what is worth knowing about each: sharing,
-// reconnecting, or a version that cannot see shares. Written only when it changes.
-function paintMembers() {
-  const el = $('#call-members');
-  const show = callUi.group && gshare.ready && !!callUi.mode;
-  const who = show ? [...new Set([...callUi.peers, ...gshare.away.keys()])].sort((a, b) => a.localeCompare(b)) : [];
-  const rows = who.map((u) => {
-    const away = gshare.away.has(u);
-    const sharing = !!streamByKey(memberKey(u, 'screen'));
-    const mark = away ? 'reconnecting…' : gshare.caps.get(u) === false ? "can't see shares (update)" : sharing ? 'sharing' : '';
-    const cls = away ? 'away' : gshare.caps.get(u) === false ? 'old' : sharing ? 'live' : '';
-    return { u, mark, cls };
-  });
-  const sig = JSON.stringify(rows);
-  if (el.dataset.sig === sig) return;
-  el.dataset.sig = sig;
-  el.hidden = rows.length === 0;
-  el.innerHTML = rows.map(({ u, mark, cls }) => `<li class="cmem ${cls}">`
-    + `<span class="avatar cmem-av" style="--av-h:${hue(u)}">${escapeHtml(initial(u))}</span>`
-    + `<span class="cmem-name">${escapeHtml(u)}</span>`
-    + (mark ? `<span class="cmem-mark">${mark === 'reconnecting…' ? '<span class="spinner-sm"></span>' : ''}${escapeHtml(mark)}</span>` : '')
-    + '</li>').join('');
-}
-
 // ── A reload, or the window back ─────────────────────────────────────────────────────
 // What `call_status` says the call carries, made the page's: the shares, who can see
 // them, ours. Run on a webview reload (80's resyncCall) and when the window comes back;
@@ -118,6 +93,9 @@ function paintMembers() {
 // passes nothing: nothing came before it.
 function resyncGroupStage(ga, asked) {
   if (!ga) return;
+  // Who is in it and who is on their way: any group call's, shares or not (92-people.js).
+  peopleGroup(ga.group_id);
+  if (Array.isArray(ga.members)) peopleFromStatus(ga, asked);
   if (!ga.video_ready) { if (gshare.ready) setGroupReady(false); return; }
   const newer = (what) => groupTouchedSince(what, asked);
   if (ga.caps && typeof ga.caps === 'object') {
@@ -161,7 +139,7 @@ function resyncGroupStage(ga, asked) {
 
 async function groupResync() {
   try {
-    const asked = gshare.tick;
+    const asked = gshare.tick, mics = callMics.tick;
     const st = await invoke('call_status');
     const ga = st && st.group_active;
     if (!ga || !callUi.group || !callUi.mode) return;
@@ -173,6 +151,7 @@ async function groupResync() {
       else peers.delete(u);
     }
     callUi.peers = peers;
+    resyncPeerMuted(ga, mics);
     resyncGroupStage(ga, asked);
   } catch (_) { /* the next event says it anyway */ }
 }

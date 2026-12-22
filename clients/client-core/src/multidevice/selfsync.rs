@@ -870,7 +870,9 @@ impl Client {
         let (msg_id, members, own) = self
             .seal_group_payloads(account, history, group, payload, own)
             .await?;
-        for env in &members {
+        // Behind what still waits for the same devices: a change to a message must not get
+        // there before the message.
+        for env in &self.in_order(history, members, 0).0 {
             self.post_envelope(env).await?;
         }
         // Ours behind what the outbox holds for our devices (see `own_copies_in_order`).

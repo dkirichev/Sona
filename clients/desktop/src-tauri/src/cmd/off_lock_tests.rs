@@ -154,7 +154,13 @@ async fn the_first_unlock_after_an_update_offline_holds_nothing_after_it() {
     })
     .await;
     until("the one-time keys uploaded", 10, || uploads(&asked) > 0).await;
-    assert_eq!(inner.lock().await.prefs.relay_multi_device, Some(true));
+    // (Asked is not answered: on a busy machine the step may give up on its first try after the
+    // relay has counted it, and ask again.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while inner.lock().await.prefs.relay_multi_device != Some(true) {
+        assert!(Instant::now() < deadline, "the capability never kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     open.abort();
     send.abort();
     seen.abort();
@@ -240,14 +246,20 @@ async fn a_refusal_for_rate_is_waited_out_with_the_session_lock_released() {
         let (inner, peer) = (owner.inner.clone(), peer.clone());
         async move { cmd::chat::send_inner(&inner, peer, "one".into(), None).await }
     });
-    refusals_waited("kt", 2).await;
     let sent = tokio::time::timeout(Duration::from_secs(10), send)
         .await
         .expect("the send came back")
-        .unwrap();
-    // The stand-in relay proves nothing: the send fails on its answer, not on the refusals.
-    let err = sent.err().expect("the stand-in relay proves nothing");
-    assert!(!err.contains("429"), "{err}");
+        .unwrap()
+        .expect("recorded");
+    refusals_waited("kt", 2).await;
+    {
+        // Refused for rate, and then answered by a stand-in relay that knows nobody (itself
+        // included): neither fails the message. It waits — not for the rest of this test.
+        let mut s = owner.inner.lock().await;
+        let waits = s.history.unsent_by_id(&sent.msg_id).expect("not out");
+        assert_eq!(waits.failed, None);
+        s.history.delete_message(&peer_key, &sent.msg_id);
+    }
 
     // The read receipt: its rosters refused, then its post; both waited out unheld, and the
     // receipt goes once (over the session, as when the rosters cannot be had).
@@ -267,18 +279,20 @@ async fn a_refusal_for_rate_is_waited_out_with_the_session_lock_released() {
     assert_eq!(owner.take_posted().len(), 1, "the receipt, once");
 
     // The send's post (an account on one device: no rosters to ask for).
-    owner.inner.lock().await.multi_device = false;
+    {
+        let mut s = owner.inner.lock().await;
+        s.multi_device = false;
+        s.prefs.relay_multi_device = Some(false);
+    }
     owner.asked.refuse_posts(2);
     let send = spawn({
         let (inner, peer) = (owner.inner.clone(), peer.clone());
         async move { cmd::chat::send_inner(&inner, peer, "two".into(), None).await }
     });
     refusals_waited("post", 3).await;
-    let sent = tokio::time::timeout(Duration::from_secs(10), send)
-        .await
-        .expect("the send came back")
-        .unwrap()
-        .expect("a refusal for rate is not a failure");
+    let sent = send.await.unwrap().expect("recorded");
+    let out = cmd::queue::outcome(&owner.inner, &sent.msg_id, Duration::from_secs(20)).await;
+    assert_eq!(out, cmd::queue::Outcome::Out, "a refusal is not a failure");
     let posted = owner.take_posted();
     assert_eq!(posted.len(), 1, "the message, once");
     assert_eq!(posted[0]["msg_id"].as_str(), Some(sent.msg_id.as_str()));

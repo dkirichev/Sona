@@ -97,6 +97,9 @@ struct State {
     viewers: Viewers,
     /// Member devices heard in this call at some point.
     heard: HashSet<String>,
+    /// Member devices whose voice is speaking right now (device key → username), and us.
+    speaking: HashMap<String, String>,
+    self_speaking: bool,
     reconnecting: HashMap<String, Reconnecting>,
 }
 
@@ -496,6 +499,45 @@ impl GroupStage {
     /// `owner` (`username`) was heard in this call at some point.
     pub(crate) fn was_heard(&self, owner: &str) -> bool {
         self.with(|s| s.heard.contains(owner))
+    }
+
+    // ── Who is speaking ─────────────────────────────────────────────────────────────
+
+    /// `owner` (`username`) started or stopped speaking: the page's event, when that changes
+    /// whether the member speaks — two devices of theirs can be up for a moment.
+    pub(crate) fn speaking(&self, owner: &str, username: &str, on: bool) -> Option<Value> {
+        let changed = self.with(|s| {
+            let speaks = |s: &State| s.speaking.values().any(|name| name == username);
+            let before = speaks(s);
+            if on {
+                s.speaking.insert(owner.to_string(), username.to_string());
+            } else {
+                s.speaking.remove(owner);
+            }
+            speaks(s) != before
+        });
+        changed.then(|| json!({ "kind": "speaking", "username": username, "on": on }))
+    }
+
+    /// `owner`'s leg ended: whatever it was saying, it is not heard any more.
+    pub(crate) fn silent(&self, owner: &str) -> Option<Value> {
+        let username = self.with(|s| s.speaking.get(owner).cloned())?;
+        self.speaking(owner, &username, false)
+    }
+
+    /// We started or stopped speaking.
+    pub(crate) fn self_speaking(&self, on: bool) -> Value {
+        self.with(|s| s.self_speaking = on);
+        json!({ "kind": "speaking", "me": true, "on": on })
+    }
+
+    /// Whether `username` is speaking (for `call_status`), and whether we are.
+    pub(crate) fn speaks(&self, username: &str) -> bool {
+        self.with(|s| s.speaking.values().any(|name| name == username))
+    }
+
+    pub(crate) fn we_speak(&self) -> bool {
+        self.with(|s| s.self_speaking)
     }
 
     /// `owner`'s leg dropped without a terminal: `username` is reconnecting until `until`.

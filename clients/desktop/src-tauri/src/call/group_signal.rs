@@ -360,6 +360,7 @@ pub(super) async fn handle_group_answer_signal(
                 .as_ref()
                 .is_none_or(|call| call.call_instance != call_instance)
             {
+                s.group_seen.note_refusal(&call_instance, &sender_username);
                 super::group_seen::terminal_seen(
                     &mut s,
                     &group_id,

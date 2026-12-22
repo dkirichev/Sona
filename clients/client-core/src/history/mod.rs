@@ -21,13 +21,22 @@ use crate::{GroupMember, InboundEvent};
 mod attribution;
 #[cfg(test)]
 mod attribution_tests;
+mod early;
 mod model;
 mod order;
 #[cfg(test)]
 mod order_tests;
+mod posts;
+mod running_calls;
+mod unsent;
+#[cfg(test)]
+mod unsent_tests;
 pub use attribution::KT_BINDING_TTL;
 pub use model::*;
 use order::{insert_arrived, Arrival};
+pub use posts::Posts;
+pub use running_calls::{RunningCall, RunningCallStarter, RUNNING_CALLS_KEPT_SECS};
+pub use unsent::{Renewed, Sealed, SealedCopies, Settled, Unsent, RECHECK_SECS};
 
 /// The result of adopting a signed group-membership epoch (see
 /// [`History::adopt_group_epoch`]).
@@ -119,6 +128,13 @@ pub struct History {
     /// is exactly how cross-device history drifts apart.
     #[serde(default)]
     outbox: Vec<OutboxItem>,
+    /// Messages sent from this device that are not out yet (see `unsent`): recorded when
+    /// they are sent, and kept until the relay has every copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsent: Vec<Unsent>,
+    /// Receipts that came before the message they are for (see `early`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    early_receipts: Vec<early::EarlyReceipt>,
     /// What this device last published as its call-control key, so a later unlock can
     /// tell "already published" from "must publish", and so a fresh publication always
     /// carries a `created_at` the relay will accept as newer (its shelf is monotonic).
@@ -152,6 +168,10 @@ pub struct History {
     /// added, expired otherwise (see [`HeldGroupEvent`]).
     #[serde(default)]
     held_group_content: HashMap<String, Vec<HeldGroupEvent>>,
+    /// Group calls that were running without this device when the vault locked, for the
+    /// unlock to take back (see [`RunningCall`]). `None` while unlocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_calls: Option<running_calls::KeptCalls>,
 }
 
 /// Dead-session self-heal thresholds (see [`History::session_looks_dead`]). Tuned so a
@@ -162,7 +182,8 @@ const DEAD_SESSION_MIN_AGE_SECS: u64 = 600;
 const DEAD_SESSION_RETRY_SECS: u64 = 3600;
 
 /// Outbox depth cap: beyond this the OLDEST entries drop first. Bounds vault growth if
-/// the relay is unreachable for a long time; 512 sealed copies is days of traffic.
+/// the relay is unreachable for a long time; 512 sealed copies is days of traffic. A copy
+/// of a message the thread shows as still sending is never dropped (`trim_outbox`).
 const MAX_OUTBOX: usize = 512;
 /// A burst may contain one control per verified device. Keep enough room for several
 /// simultaneous 1:1/group outcomes without letting an unreachable relay grow the vault.
@@ -279,6 +300,7 @@ impl History {
             },
             arrival,
         );
+        self.apply_early_receipts();
     }
 
     /// Record a local, centered system-event chip in a conversation (disappearing-timer
@@ -453,7 +475,7 @@ impl History {
         self.messages(peer).iter().find(|m| m.msg_id == msg_id)
     }
 
-    /// Locally edit an *outgoing* message (pair with [`crate::Client::send_edit`]).
+    /// Locally edit an *outgoing* message (pair with [`crate::Client::prepare_edit`]).
     pub fn edit_local(&mut self, peer: &str, msg_id: &str, body: &str) -> bool {
         if let Some(c) = self.conversations.get_mut(peer) {
             if let Some(m) = c
@@ -463,6 +485,7 @@ impl History {
             {
                 m.body = body.to_string();
                 m.edited = true;
+                self.edit_sealed(msg_id, body);
                 return true;
             }
         }
@@ -483,8 +506,14 @@ impl History {
         }
     }
 
-    /// Delete one message locally (either direction — "delete for me").
+    /// Delete one message locally (either direction — "delete for me"). One still waiting to
+    /// go out does not go.
     pub fn delete_message(&mut self, peer: &str, msg_id: &str) {
+        self.cancel_unsent(msg_id);
+        self.delete_from_thread(peer, msg_id);
+    }
+
+    fn delete_from_thread(&mut self, peer: &str, msg_id: &str) {
         if let Some(c) = self.conversations.get_mut(peer) {
             c.messages.retain(|m| m.msg_id != msg_id);
         }
@@ -686,6 +715,7 @@ impl History {
             },
             arrival,
         );
+        self.apply_early_receipts();
     }
 
     /// The pinned admin/epoch state for a group (`None` = an unknown group).
@@ -870,6 +900,7 @@ impl History {
             if let Some(m) = g.messages.iter_mut().find(|m| m.msg_id == msg_id) {
                 m.body = body.to_string();
                 m.edited = true;
+                self.edit_sealed(msg_id, body);
                 return true;
             }
         }
@@ -897,8 +928,14 @@ impl History {
         }
     }
 
-    /// Delete one group message locally (any sender — "delete for me").
+    /// Delete one group message locally (any sender — "delete for me"). One still waiting to
+    /// go out does not go.
     pub fn delete_group_message(&mut self, group_id: &str, msg_id: &str) {
+        self.cancel_unsent(msg_id);
+        self.delete_from_group_thread(group_id, msg_id);
+    }
+
+    fn delete_from_group_thread(&mut self, group_id: &str, msg_id: &str) {
         if let Some(g) = self.groups.get_mut(group_id) {
             g.messages.retain(|m| m.msg_id != msg_id);
         }
@@ -1365,13 +1402,13 @@ impl History {
                 seen,
             } => {
                 let convo = self.attribute_device(sender_identity_key);
-                self.mark_receipt(&convo, ids, *seen)
+                self.mark_receipt_from(&convo, sender_identity_key, ids, *seen)
             }
             InboundEvent::ChatDeleted {
                 sender_identity_key,
             } => {
                 let convo = self.attribute_device(sender_identity_key);
-                self.delete_conversation(&convo)
+                self.conversation_deleted_by_peer(&convo)
             }
             // An explicit chat request: surface the pending-request row (no content).
             InboundEvent::Knock {
@@ -1962,7 +1999,11 @@ impl History {
     /// identity keys / group ids) — the notification pipeline uses this to pull the
     /// expired content out of the OS shade so it never outlives its timer there.
     pub fn reap_with_chats(&mut self, now: u64) -> (usize, Vec<String>) {
-        let expired = |m: &StoredMessage| matches!(m.delete_at, Some(t) if t <= now);
+        // One still on its way out stays until it is out: it must not vanish unsent.
+        let sending = self.on_their_way();
+        let expired = |m: &StoredMessage| {
+            matches!(m.delete_at, Some(t) if t <= now) && !sending.contains(&m.msg_id)
+        };
         let mut removed = 0;
         let mut chats = Vec::new();
         for (peer, convo) in self.conversations.iter_mut() {
@@ -1984,6 +2025,9 @@ impl History {
         // Quarantined group content ages out on the same periodic sweep (it was never
         // rendered, so it is not reported as a lost chat).
         self.prune_held_group_content(now);
+        if removed > 0 {
+            self.reap_unsent();
+        }
         (removed, chats)
     }
 
@@ -2063,6 +2107,8 @@ impl History {
             match m.direction {
                 // Anything acknowledged means the session is fine.
                 Direction::Outgoing if m.status != DeliveryStatus::Sent => break,
+                // Not out yet: it says nothing about whether they can open it.
+                Direction::Outgoing if self.still_sending(&m.msg_id) => {}
                 Direction::Outgoing => {
                     unacked += 1;
                     oldest = oldest.min(m.sent_at);
@@ -2085,17 +2131,31 @@ impl History {
     /// Apply a delivery receipt from the peer: upgrade the status of our matching outgoing
     /// messages (never downgrade — `Seen` sticks even if a stale `Delivered` arrives late).
     pub fn mark_receipt(&mut self, peer: &str, ids: &[String], seen: bool) {
+        self.mark_receipt_from(peer, peer, ids, seen);
+    }
+
+    /// [`mark_receipt`](Self::mark_receipt) for one sent by `device`, `peer` being whose it is
+    /// as far as is known here.
+    fn mark_receipt_from(&mut self, peer: &str, device: &str, ids: &[String], seen: bool) {
         let target = if seen {
             DeliveryStatus::Seen
         } else {
             DeliveryStatus::Delivered
         };
+        let mut here: Vec<&str> = Vec::new();
         if let Some(c) = self.conversations.get_mut(peer) {
             for m in c.messages.iter_mut() {
-                if m.direction == Direction::Outgoing && ids.iter().any(|i| i == &m.msg_id) {
-                    m.status = m.status.max(target);
+                if m.direction == Direction::Outgoing {
+                    if let Some(id) = ids.iter().find(|i| **i == m.msg_id) {
+                        m.status = m.status.max(target);
+                        here.push(id);
+                    }
                 }
             }
+        }
+        self.received_after_all(peer, &here);
+        for id in ids.iter().filter(|id| !here.contains(&id.as_str())) {
+            self.keep_early_receipt(device, id, target);
         }
     }
 
@@ -2776,6 +2836,16 @@ impl History {
     /// Wipe a conversation's messages and timer. The contact pin (and its local
     /// preferences) stays, so the chat can restart cleanly.
     pub fn delete_conversation(&mut self, peer: &str) {
+        self.drop_unsent(peer);
+        self.conversations.remove(peer);
+    }
+
+    /// The peer deleted the conversation for both of us. What we were still sending them is
+    /// not part of what they deleted: it goes out as a new conversation.
+    fn conversation_deleted_by_peer(&mut self, peer: &str) {
+        for id in self.contact_unsent(peer) {
+            self.unseal_or_finish(&id);
+        }
         self.conversations.remove(peer);
     }
 
@@ -2803,6 +2873,7 @@ impl History {
 
     /// Delete a group and its thread locally.
     pub fn delete_group(&mut self, group_id: &str) {
+        self.drop_unsent(group_id);
         self.groups.remove(group_id);
         self.held_group_content.remove(group_id);
     }
@@ -2933,10 +3004,7 @@ impl History {
                 .into_iter()
                 .map(|envelope| OutboxItem { envelope, due_at }),
         );
-        if self.outbox.len() > MAX_OUTBOX {
-            let excess = self.outbox.len() - MAX_OUTBOX;
-            self.outbox.drain(..excess);
-        }
+        self.trim_outbox(MAX_OUTBOX);
     }
 
     /// Every queued envelope that is due at `now`, oldest first.
@@ -3169,6 +3237,7 @@ impl History {
                 devices,
             },
         );
+        self.apply_early_receipts();
         Ok(())
     }
 
@@ -3235,6 +3304,7 @@ impl History {
             .and_then(|plain| serde_json::from_slice(&plain).ok())
             .unwrap_or_default();
         h.migrate_requests_to_key_addressing();
+        h.unsent_reopened();
         h
     }
 
@@ -3293,13 +3363,26 @@ impl History {
         // Device-local transfer state must never travel to another device.
         shared.pending_demotion = None;
         shared.pending_promotion = None;
+        shared.drop_own_sending();
         serde_json::to_vec(&shared).expect("History serializes")
     }
 
     /// Import a history exported by [`export_plaintext`] and decrypted on the new device.
     /// `None` if the plaintext is malformed.
     pub fn import_plaintext(plaintext: &[u8]) -> Option<Self> {
-        serde_json::from_slice(plaintext).ok()
+        let mut h: Self = serde_json::from_slice(plaintext).ok()?;
+        h.drop_own_sending();
+        Some(h)
+    }
+
+    /// Forget what this device still has to send: it is this device's to send and nobody
+    /// else's. A device that took it over with the history would post it too — also what the
+    /// user deletes here before it goes out.
+    fn drop_own_sending(&mut self) {
+        self.unsent.clear();
+        self.outbox.clear();
+        self.call_outbox.clear();
+        self.early_receipts.clear();
     }
 
     /// Merge another history (e.g. imported from a linked device) into this one without

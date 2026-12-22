@@ -12,9 +12,9 @@
 //!
 //! Backends:
 //! * camera — `nokhwa` (V4L2 / AVFoundation / MSMF)
-//! * screen — X11 `GetImage` via pure-Rust `x11rb` on Linux, through the MIT-SHM
-//!   extension where the server offers it (Wayland needs a PipeWire portal — not
-//!   wired yet, see the README); `xcap` on Windows/macOS
+//! * screen — on Linux, X11 `GetImage` via pure-Rust `x11rb`, through the MIT-SHM
+//!   extension where the server offers it, and on Wayland the desktop portal's screen cast
+//!   over PipeWire; `xcap` on Windows/macOS
 //! * screen audio — the whole machine via cpal: WASAPI loopback on Windows (input stream
 //!   on the output device), a PulseAudio/PipeWire "monitor" input on Linux when one is
 //!   exposed; absent otherwise and the toggle reports unavailable rather than failing
@@ -26,12 +26,13 @@
 //! Desktop shares are *targeted*: the user picks a monitor or a single application
 //! window before the share starts ([`ScreenTarget`], [`screen_sources`]). Sharing
 //! whichever monitor the platform calls primary is the wrong guess on any multi-head
-//! desk — the game is on the other screen.
+//! desk — the game is on the other screen. On Wayland the desktop's own dialog is the
+//! picker, and what it grants belongs to the share rather than to the capture thread.
 
 //! The pieces live in submodules by device: [`pixels`] (colour conversion shared by
-//! all of them), [`camera`], [`screen`] (+ its X11 backend), and [`sysaudio`]. What
-//! stays here is what they have in common — the lazy capture-thread mailbox every
-//! video source is built on, and the sink that pushes decoded peer media out.
+//! all of them), [`camera`], [`screen`] (+ its X11 and Wayland backends), and
+//! [`sysaudio`]. What stays here is what they have in common — the lazy capture-thread
+//! mailbox every video source is built on, and the sink that pushes decoded peer media out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,8 +78,10 @@ use screen::capture_screen;
 pub use camera::{list_cameras, pinned_camera, set_camera};
 #[cfg(target_os = "android")]
 pub(crate) use pixels::{rotate_i420, screen_to_i420, Order};
+#[cfg(target_os = "linux")]
+pub(crate) use screen::wayland;
 #[cfg(not(target_os = "android"))]
-pub use screen::screen_sources;
+pub use screen::{claim_source, screen_sources, share_not_started, share_over};
 pub use screen::{set_screen_target, ScreenTarget};
 pub use sysaudio::{screen_audio_available, SystemAudioSource};
 
@@ -122,6 +125,9 @@ struct SlotShared {
     slot: Mutex<Option<video::Frame>>,
     last_poll: Mutex<Instant>,
     running: AtomicBool,
+    /// How many times a share began ([`VideoSource::begin`]) and emptied the slot: a
+    /// capture that sends only what changes has to give its newest frame again.
+    begun: std::sync::atomic::AtomicU32,
 }
 
 impl SlotShared {
@@ -130,6 +136,7 @@ impl SlotShared {
             slot: Mutex::new(None),
             last_poll: Mutex::new(Instant::now()),
             running: AtomicBool::new(false),
+            begun: std::sync::atomic::AtomicU32::new(0),
         })
     }
     /// Capture threads call this to decide whether to keep going.
@@ -279,6 +286,7 @@ impl VideoSource for SlotSource {
         if let Ok(mut s) = self.shared.slot.lock() {
             *s = None;
         }
+        self.shared.begun.fetch_add(1, Ordering::SeqCst);
     }
 }
 

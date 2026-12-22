@@ -3,8 +3,8 @@
 //!
 //! The same pump runs behind both engines. The voice-only one (`run_group_call`, the
 //! engine with group sharing off) reports a member's leg coming and going and its own end;
-//! with the flag off the page is told exactly what v0.1.69 told it. The group media engine
-//! (`groupshare::run`) reports members' streams, what each sharer serves us, and who
+//! with the flag off the page is told exactly what v0.1.69 told it, and who is muted and who
+//! speaks. The group media engine (`groupshare::run`) reports members' streams, what each sharer serves us, and who
 //! receives our share as well; those become `member_stream`, `share_reach` and the
 //! extended `peer_connected`/`peer_left`.
 
@@ -19,6 +19,7 @@ use client_core::media::{MediaToggles, Track};
 use tokio::time::Instant;
 
 use super::group_stage::{Ended, GroupStage, StreamEnd};
+use super::peer_mic::PeerMics;
 use crate::*;
 
 /// How long a member whose leg dropped is shown as reconnecting before the page is told
@@ -48,7 +49,12 @@ impl PumpEvent for GroupCallEvent {
             GroupCallEvent::PeerConnected { peer_key } => {
                 GroupMediaEvent::PeerConnected { peer_key }
             }
+            GroupCallEvent::PeerMic { peer_key, muted } => {
+                GroupMediaEvent::PeerMic { peer_key, muted }
+            }
             GroupCallEvent::PeerLeft { peer_key } => GroupMediaEvent::PeerLeft { peer_key },
+            GroupCallEvent::Speaking { peer_key, on } => GroupMediaEvent::Speaking { peer_key, on },
+            GroupCallEvent::SelfSpeaking { on } => GroupMediaEvent::SelfSpeaking { on },
             GroupCallEvent::Ended => GroupMediaEvent::Ended,
         }
     }
@@ -75,9 +81,12 @@ pub(crate) struct Pump {
     pub(crate) caps: PeerCaps,
     pub(crate) stage: GroupStage,
     pub(crate) toggles: MediaToggles,
+    /// Which members are muted (`call::peer_mic`).
+    pub(crate) mics: PeerMics,
     /// The page's frame channel: the off marker of a stream that ended.
     pub(crate) ui: media_shell::UiChannel,
-    /// Group sharing is on (`SONA_GROUP_SHARE`). Off, the page hears v0.1.69's events.
+    /// Group sharing is on (`SONA_GROUP_SHARE`). Off, the page hears v0.1.69's events (and
+    /// `peer_muted` and `speaking`).
     pub(crate) on: bool,
     /// [`RECONNECTING_WINDOW`] (tests shorten it).
     pub(crate) window: Duration,
@@ -132,11 +141,40 @@ impl Pump {
 
     /// One event. `false`: the call is over here, stop.
     async fn handle(&self, ev: GroupMediaEvent, drops: &mut Vec<PendingDrop>) -> bool {
+        // Who is speaking, for the page's tiles: this call's own business, whichever engine
+        // says it, and nothing of the session is read for it — a light that waited for the
+        // session's lock would lag behind the voice. (A name comes with the leg: a member
+        // speaks here only once connected.)
+        match &ev {
+            GroupMediaEvent::Speaking { peer_key, on } => {
+                let username = self.connected.lock().unwrap().get(peer_key).cloned();
+                if let Some(event) =
+                    username.and_then(|name| self.stage.speaking(peer_key, &name, *on))
+                {
+                    eng().emit("group_call", event);
+                }
+                return true;
+            }
+            GroupMediaEvent::SelfSpeaking { on } => {
+                eng().emit("group_call", self.stage.self_speaking(*on));
+                return true;
+            }
+            GroupMediaEvent::PeerLeft { peer_key } => {
+                if let Some(event) = self.stage.silent(peer_key) {
+                    eng().emit("group_call", event);
+                }
+            }
+            _ => {}
+        }
         if !matches!(ev, GroupMediaEvent::Ended) && !self.mine().await {
             return true;
         }
         match ev {
             GroupMediaEvent::PeerConnected { peer_key } => self.peer_connected(&peer_key).await,
+            GroupMediaEvent::PeerMic { peer_key, muted } => {
+                self.mic(&peer_key, muted);
+                true
+            }
             GroupMediaEvent::PeerLeft { peer_key } => {
                 drops.extend(self.left(&peer_key).await);
                 true
@@ -145,6 +183,7 @@ impl Pump {
                 self.ended().await;
                 false
             }
+            GroupMediaEvent::Speaking { .. } | GroupMediaEvent::SelfSpeaking { .. } => true, // above
             // Only the group media engine says any of these, and only with the flag on.
             _ if !self.on => true,
             GroupMediaEvent::Capable { peer_key } => {
@@ -238,15 +277,17 @@ impl Pump {
             &self.call_instance,
             peer_key,
         );
-        // Apply this member's remembered volume now that the leg has a name to look it up
-        // by. Until this point they play as sent, which is a frame or two — the event lands
-        // with their audio.
+        // Apply this member's volume now that the leg has a name to look it up by: the one
+        // remembered for them, or silence if this listener muted them for the call (they
+        // dropped and are back, perhaps on another device). Until this point a device not
+        // heard before plays as sent, which is a frame or two — the event lands with their
+        // audio.
         {
             let s = self.inner.lock().await;
-            let gain = s.history.voice_gain(&username);
-            if gain != client_core::call::GAIN_UNITY {
-                self.gains.set(peer_key, gain);
-            }
+            self.gains.set(
+                peer_key,
+                super::volume::starting_gain(&s.history, &username),
+            );
         }
         // With group sharing on, it says whether this member can see a share.
         super::group_share::emit_peer_connected(
@@ -257,8 +298,15 @@ impl Pump {
             self.on,
         )
         .await;
+        // (A second device of theirs: what the first said is not all there is to know.)
+        let changed = self
+            .mics
+            .changed(&self.connected.lock().unwrap(), &username);
+        if let Some(event) = changed {
+            eng().emit("group_call", event);
+        }
+        self.stage.heard(peer_key, &username);
         if self.on {
-            self.stage.heard(peer_key, &username);
             self.reach_if_sharing().await;
         }
         true
@@ -270,6 +318,13 @@ impl Pump {
         let (username, nobody) = {
             let mut connected = self.connected.lock().unwrap();
             let username = connected.remove(peer_key);
+            // What it said of its microphone goes with the leg; the next one says it again.
+            if let Some(event) = username
+                .as_deref()
+                .and_then(|name| self.mics.heard(&connected, peer_key, name, None))
+            {
+                eng().emit("group_call", event);
+            }
             (username, connected.is_empty())
         };
         // Nobody heard any more: unless a pair comes back, the call's connected time for
@@ -302,6 +357,13 @@ impl Pump {
             return None;
         }
         if !self.on {
+            // The page's event says nothing of why; the status it reads does (`group_people`).
+            if let Some(name) = username.as_deref() {
+                if self.departed(name).await == Some(false) {
+                    self.stage
+                        .dropped(peer_key, name, Instant::now() + self.window);
+                }
+            }
             eng().emit(
                 "group_call",
                 serde_json::json!({
@@ -448,6 +510,19 @@ impl Pump {
         self.reach_if_sharing().await;
     }
 
+    /// A member's word on their microphone. (Their leg is connected: the engine says that
+    /// first.)
+    fn mic(&self, peer_key: &str, muted: Option<bool>) {
+        let connected = self.connected.lock().unwrap();
+        let event = connected
+            .get(peer_key)
+            .and_then(|name| self.mics.heard(&connected, peer_key, name, muted));
+        drop(connected);
+        if let Some(event) = event {
+            eng().emit("group_call", event);
+        }
+    }
+
     /// A member announced or withdrew a track.
     async fn track(&self, peer_key: &str, track: Track, on: bool) {
         if on {
@@ -474,6 +549,9 @@ impl Pump {
     fn lapsed(&self) {
         let in_call: HashSet<String> = self.connected.lock().unwrap().values().cloned().collect();
         for username in self.stage.lapsed(Instant::now(), &in_call) {
+            if !self.on {
+                continue; // (not one of v0.1.69's events: the status stops listing them)
+            }
             eng().emit(
                 "group_call",
                 serde_json::json!({ "kind": "peer_left", "username": username, "reason": "lost" }),

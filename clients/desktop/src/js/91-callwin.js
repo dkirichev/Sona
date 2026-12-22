@@ -257,7 +257,7 @@ function idleAllowed() {
 }
 function pointerOnControls() {
   try {
-    return !!document.querySelector('.call-bar:hover, .call-top:hover, .vt-ctls:hover, .vt-thumb:hover, #volmenu:hover');
+    return !!document.querySelector('.call-bar:hover, .call-top:hover, .vt-ctls:hover, .vt-thumb:hover, .call-people .pt:hover, #volmenu:hover');
   } catch (_) { return false; }
 }
 function setIdle(on) {

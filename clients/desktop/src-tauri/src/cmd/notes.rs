@@ -74,7 +74,7 @@ pub async fn send_note(
                 .await
             {
                 if !envs.is_empty() {
-                    sess.history.outbox_push(envs, now_secs());
+                    sess.history.outbox_push(envs, 0);
                 }
             }
         }
@@ -107,7 +107,7 @@ pub async fn set_note_disappearing(
                 .await
             {
                 if !envs.is_empty() {
-                    sess.history.outbox_push(envs, now_secs());
+                    sess.history.outbox_push(envs, 0);
                 }
             }
         }
@@ -165,7 +165,7 @@ pub(crate) async fn send_note_attachment(
                 .await
             {
                 if !envs.is_empty() {
-                    sess.history.outbox_push(envs, now_secs());
+                    sess.history.outbox_push(envs, 0);
                 }
             }
         }
@@ -184,6 +184,8 @@ pub(crate) async fn send_note_attachment(
         voice: voice_secs.is_some(),
         duration_secs: voice_secs.unwrap_or(0),
         status: "sent",
+        failed: None,
+        in_doubt: false,
         edited: false,
         reply_to_id: None,
         reply_preview: None,

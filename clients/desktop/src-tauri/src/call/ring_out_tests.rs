@@ -40,8 +40,12 @@ impl Ringing {
     }
 }
 
-async fn ringing(ring_left: u64) -> Ringing {
-    let pair = real_pair();
+/// The pair's owner places a call to the peer, `ring_left` seconds of its ring left: its
+/// `s.call`, and the offer it posts, with the room and the ring's end.
+pub(super) async fn place_call(
+    pair: &Pair,
+    ring_left: u64,
+) -> (client_core::Envelope, String, u64) {
     let (caller, callee) = (&pair.owner, &pair.peer);
     let (instance, offer_id) = (random_call_id(), random_call_id());
     let ticket = client_core::call::CallTicket::mint();
@@ -87,6 +91,13 @@ async fn ringing(ring_left: u64) -> Ringing {
         );
         s.call = Some(call);
     }
+    (offer, ticket.call_id, ring_expires_at)
+}
+
+async fn ringing(ring_left: u64) -> Ringing {
+    let pair = real_pair();
+    let (offer, room, ring_expires_at) = place_call(&pair, ring_left).await;
+    let callee = &pair.peer;
     let event = callee
         .open(&offer)
         .await
@@ -95,14 +106,14 @@ async fn ringing(ring_left: u64) -> Ringing {
     assert!(callee.inner.lock().await.incoming.is_some(), "rung");
     Ringing {
         pair,
-        room: ticket.call_id,
+        room,
         ring_expires_at,
     }
 }
 
 /// The call controls `from` has queued, opened by `to` and handed to its signal handler, as
 /// the delivery loop would: the terminals among them.
-async fn deliver_controls(from: &Device, to: &Device) -> Vec<CallTerminalReason> {
+pub(super) async fn deliver_controls(from: &Device, to: &Device) -> Vec<CallTerminalReason> {
     let mut reasons = Vec::new();
     for envelope in from.controls().await {
         if let Some(event) = to.open(&envelope).await {
@@ -116,7 +127,7 @@ async fn deliver_controls(from: &Device, to: &Device) -> Vec<CallTerminalReason>
 }
 
 /// The call-history entries `at` has for `peer`.
-async fn chips(at: &Device, peer: &Device) -> Vec<String> {
+pub(super) async fn chips(at: &Device, peer: &Device) -> Vec<String> {
     let s = at.inner.lock().await;
     s.history
         .messages(&peer.key)

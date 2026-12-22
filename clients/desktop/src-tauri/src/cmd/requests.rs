@@ -230,7 +230,7 @@ pub async fn send_chat_request(
             .map_err(|e| e.to_string())?;
         let mut all = fan.immediate;
         all.extend(fan.deferred);
-        sess.history.outbox_push(all, now_secs());
+        sess.history.outbox_push(all, 0);
     } else {
         let account = s.account.as_mut().ok_or("locked")?;
         client

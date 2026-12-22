@@ -81,9 +81,15 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
 # Screen share, Linux/X11: pure-Rust XCB (RandR monitor/window picking, GetImage, and
-# MIT-SHM so a 4K grab doesn't ship 33 MB per frame over the X socket). No system deps;
-# Wayland needs the PipeWire portal and is not wired yet.
+# MIT-SHM so a 4K grab doesn't ship 33 MB per frame over the X socket). No system deps.
 x11rb = { version = "0.13", features = ["randr", "shm"] }
+# Screen share, Linux/Wayland: the desktop portal's ScreenCast over D-Bus. The version the
+# notification and single-instance plugins already use; `futures-util` (for its signals) is
+# in the build many times over too. The PipeWire half is NOT a crate: the bindings link
+# libpipewire, which would stop the app starting where it is not installed, so the library
+# is opened at run time (media_shell::screen::wayland::pwffi).
+zbus = "5"
+futures-util = { version = "0.3", default-features = false }
 # mmap for the MIT-SHM segment the X server hands back as an fd (media_shell::x11).
 libc = "0.2"
 # Screen-share system audio: the ALSA host cannot enumerate Pulse/PipeWire "monitor"

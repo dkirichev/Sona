@@ -83,8 +83,13 @@ pub(crate) struct MsgView {
     pub(crate) voice: bool,
     /// Voice messages: recorded length in seconds.
     pub(crate) duration_secs: u32,
-    /// Delivery state for outgoing messages: "sent" | "delivered" | "seen".
+    /// Delivery state for outgoing messages: "sending" (not out yet) | "failed" | "sent" |
+    /// "delivered" | "seen".
     pub(crate) status: &'static str,
+    /// Why a "failed" one will not go out by itself.
+    pub(crate) failed: Option<String>,
+    /// Someone may have a "failed" one all the same: `failed` says so.
+    pub(crate) in_doubt: bool,
     pub(crate) edited: bool,
     pub(crate) reply_to_id: Option<String>,
     pub(crate) reply_preview: Option<String>,
@@ -175,6 +180,8 @@ impl From<&StoredMessage> for MsgView {
             voice: m.attachment.as_ref().is_some_and(|a| a.voice),
             duration_secs: m.attachment.as_ref().map_or(0, |a| a.duration_secs),
             status: status_str(m.status),
+            failed: None,
+            in_doubt: false,
             edited: m.edited,
             reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
             reply_preview: m.reply.as_ref().map(|r| r.preview.clone()),
@@ -190,6 +197,80 @@ impl From<&StoredMessage> for MsgView {
             pinned: m.pinned,
             forwarded: m.forwarded,
         }
+    }
+}
+
+impl From<&client_core::Unsent> for MsgView {
+    /// A message that is only typed: not in its thread yet, and shown after it.
+    fn from(m: &client_core::Unsent) -> Self {
+        let mut view = MsgView {
+            msg_id: m.msg_id.clone(),
+            direction: "outgoing",
+            body: m.body.clone(),
+            sent_at: m.typed_at,
+            // Its time starts when it goes.
+            delete_at: None,
+            attachment: m.attachment.is_some(),
+            voice: m.attachment.as_ref().is_some_and(|a| a.voice),
+            duration_secs: m.attachment.as_ref().map_or(0, |a| a.duration_secs),
+            status: "sending",
+            failed: None,
+            in_doubt: false,
+            edited: false,
+            reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
+            reply_preview: m.reply.as_ref().map(|r| r.preview.clone()),
+            reactions: Vec::new(),
+            caption: m.attachment.as_ref().and_then(|a| a.caption.clone()),
+            peaks: m
+                .attachment
+                .as_ref()
+                .map(|a| a.peaks.clone())
+                .unwrap_or_default(),
+            system: false,
+            unread: false,
+            pinned: false,
+            forwarded: m.forwarded,
+        };
+        view.not_out(m);
+        view
+    }
+}
+
+impl MsgView {
+    /// This message is not out yet, for all its place in the thread says. (Once some device of
+    /// theirs has it, a receipt says more than "sending" does.)
+    pub(crate) fn not_out(&mut self, waiting: &client_core::Unsent) {
+        if self.status == "sent" || self.status == "sending" {
+            self.status = unsent_status(waiting);
+            self.failed = waiting.failed.clone();
+            self.in_doubt = waiting.in_doubt();
+        }
+    }
+}
+
+pub(crate) fn unsent_status(m: &client_core::Unsent) -> &'static str {
+    match m.failed {
+        Some(_) => "failed",
+        None => "sending",
+    }
+}
+
+impl ConvView {
+    /// The last thing said here may be a message that is only typed: it is not in the thread
+    /// the rest of this row was read from.
+    pub(crate) fn with_unsent(mut self, history: &History) -> Self {
+        // (Not one that failed and was left there while the conversation went on.)
+        let last = history.unsealed(&self.peer).last();
+        if let Some(m) = last.filter(|m| m.typed_at >= self.last_arrived) {
+            self.last_body = m.body.clone();
+            self.last_ts = m.typed_at;
+            self.last_arrived = m.typed_at;
+            self.last_outgoing = true;
+            self.has_messages = true;
+            self.last_attachment = m.attachment.is_some();
+            self.last_voice = m.attachment.as_ref().is_some_and(|a| a.voice);
+        }
+        self
     }
 }
 
@@ -252,6 +333,10 @@ pub(crate) struct GroupMsgView {
     /// Display name of the sender (from the roster), or a key prefix if unknown.
     pub(crate) sender_name: String,
     pub(crate) mine: bool,
+    /// Ours: "sending", "failed" or "sent" (groups have no receipts).
+    pub(crate) status: &'static str,
+    pub(crate) failed: Option<String>,
+    pub(crate) in_doubt: bool,
     pub(crate) reactions: Vec<ReactionView>,
     pub(crate) system: bool,
     /// Attachment fields — same shape as the 1:1 `MsgView` so the webview reuses the

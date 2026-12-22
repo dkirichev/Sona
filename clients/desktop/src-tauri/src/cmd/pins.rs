@@ -62,7 +62,7 @@ pub async fn set_msg_pinned(
         // so a pin made offline is delivered later rather than lost.
         let mut queued = fan.immediate;
         queued.extend(fan.deferred);
-        sess.history.outbox_push(queued, now_secs());
+        sess.history.outbox_push(queued, 0);
         sess.persist()?;
         drop(s);
         spawn_outbox_drain(state.inner.clone(), client.clone(), 0);

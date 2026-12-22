@@ -111,7 +111,6 @@ pub(crate) fn group_with(
 /// A fresh ring coordinated by `username` (device "0").
 pub(crate) fn ring_by(username: &str, key: &str, ring_left: u64) -> Ring {
     let mailboxes = Client::new("http://127.0.0.1:1", "ws://127.0.0.1:1/v1/ws", "");
-    let created_at = now_secs() + ring_left - CALL_RING_TIMEOUT_SECS;
     Ring {
         call_instance: random_call_id(),
         ring_id: random_call_id(),
@@ -121,11 +120,17 @@ pub(crate) fn ring_by(username: &str, key: &str, ring_left: u64) -> Ring {
             device_id: "0".into(),
             reply_to_mailbox: mailboxes.device_mailbox(username, "0").unwrap(),
         },
-        deadline: GroupRingDeadline {
-            created_at,
-            ring_expires_at: created_at + CALL_RING_TIMEOUT_SECS,
-            expires_at: created_at + CALL_SIGNAL_TTL_SECS,
-        },
+        deadline: ring_out_in(ring_left),
+    }
+}
+
+/// The deadlines of a ring that runs out `ring_left` seconds from now.
+pub(crate) fn ring_out_in(ring_left: u64) -> GroupRingDeadline {
+    let created_at = now_secs() + ring_left - CALL_RING_TIMEOUT_SECS;
+    GroupRingDeadline {
+        created_at,
+        ring_expires_at: created_at + CALL_RING_TIMEOUT_SECS,
+        expires_at: created_at + CALL_SIGNAL_TTL_SECS,
     }
 }
 

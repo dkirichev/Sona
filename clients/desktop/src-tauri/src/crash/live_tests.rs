@@ -53,6 +53,16 @@ fn crash_child() {
         // SAFETY: setting a disposition.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
+    #[cfg(target_os = "linux")]
+    for (asked, sig) in [("ctrl-c", libc::SIGINT), ("term", libc::SIGTERM)] {
+        // As a desktop or a terminal starts the app: with the signal's default action. A
+        // suite run in the background by a script ignores SIGINT, its children inherit
+        // that, and a signal ignored from the start stays ignored (`install`).
+        if mode == asked {
+            // SAFETY: setting a disposition.
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+        }
+    }
     super::install();
     super::arm(&dir, "9.9.9-test");
     crate::crumb!("test: armed");

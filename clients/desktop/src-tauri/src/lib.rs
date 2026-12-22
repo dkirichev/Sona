@@ -19,9 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use client_core::devicekey::DeviceKeyProvider;
-use client_core::multidevice::{
-    self, self_sync_jitter_secs, FanRoutes, LinkRequest, RevocationCheck, RosterAudit,
-};
+use client_core::multidevice::{self, FanRoutes, LinkRequest, RevocationCheck, RosterAudit};
 use client_core::{
     contact_for, identity_hash_for, Client, Contact, ContactOutcome, DeliveryStatus, Direction,
     Group, GroupMember, History, InboundEvent, StoredMessage,
@@ -170,87 +168,20 @@ async fn send_group_attachment(
         attachment.voice = true;
         attachment.duration_secs = secs;
     }
-    attachment.caption = caption.clone();
+    attachment.caption = caption;
     attachment.peaks = peaks;
-    let view_peaks = attachment.peaks.clone();
 
-    let mut s = state.inner.lock().await;
-    let g = s.history.group(group_id).ok_or("no such group")?;
-    let group = group_from_record(group_id, g);
-    let my_key = s
-        .account
-        .as_ref()
-        .map(|a| a.ratchet_ref().identity_key())
-        .unwrap_or_default();
-    // File our own copy under the account PRIMARY key so it renders as ours on every
-    // one of our devices (same rule as group texts).
-    let sender_key = s
-        .history
-        .self_primary_key()
-        .map(str::to_string)
-        .unwrap_or_else(|| my_key.clone());
-    let (msg_id, sent_at) = if s.multi_device {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_file_multi(
-                account,
-                &mut sess.history,
-                &group,
-                attachment.clone(),
-                false,
-            )
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        let expire = Some(s.history.group_timer(group_id).unwrap_or(0));
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_file(account, &group, attachment.clone(), expire, false)
-            .await
-            .map_err(|e| e.to_string())?;
-        (
-            format!(
-                "g{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ),
-            attachment.ts,
-        )
-    };
-    s.history
-        .record_group_attachment(group_id, &sender_key, &msg_id, attachment, sent_at, None);
-    s.history.mark_group_seen(group_id);
-    let delete_at = s
-        .history
-        .group(group_id)
-        .and_then(|g| g.messages.iter().find(|m| m.msg_id == msg_id))
-        .and_then(|m| m.delete_at);
-    let view = MsgView {
-        msg_id,
-        direction: "outgoing",
-        body: filename,
-        sent_at,
-        delete_at,
-        attachment: true,
-        voice: voice_secs.is_some(),
-        duration_secs: voice_secs.unwrap_or(0),
-        status: "sent",
-        edited: false,
-        reply_to_id: None,
-        reply_preview: None,
-        reactions: Vec::new(),
-        caption,
-        peaks: view_peaks,
-        system: false,
-        unread: false,
-        pinned: false,
+    // The blob is at the relay; the reference to it is a message like any other.
+    let draft = cmd::queue::Draft {
+        convo: group_id.to_string(),
+        username: String::new(),
+        group: true,
+        body: attachment.filename.clone(),
+        reply_to: None,
+        attachment: Some(attachment),
         forwarded: false,
     };
-    s.persist()?;
-    Ok(view)
+    cmd::groups::send_to_group(&state.inner, draft).await
 }
 
 /// Human label for a disappearing-messages duration, for a system-event chip.
@@ -316,6 +247,8 @@ async fn attachment_ref(
                 .and_then(|g| g.messages.iter().find(|m| m.msg_id == msg_id))
                 .and_then(|m| m.attachment.clone())
         })
+        // One of ours that is not in its thread yet.
+        .or_else(|| s.history.unsent_by_id(msg_id)?.attachment.clone())
         .ok_or("no such attachment")?;
     Ok((client, att))
 }
@@ -675,6 +608,7 @@ pub fn run() {
             cmd::chat::mark_verified,
             cmd::chat::mark_seen,
             cmd::chat::send,
+            cmd::queue::retry_send,
             cmd::files::send_file,
             cmd::files::send_voice,
             cmd::files::fetch_attachment,
@@ -802,6 +736,8 @@ pub fn run() {
             call::cmd::call_set_muted,
             call::capture::call_set_camera,
             call::capture::call_set_screen,
+            call::capture::screen_pick,
+            call::capture::screen_pick_cancel,
             call::share_audio::call_set_screen_audio,
             call::share_audio::call_share_apps,
             call::share_audio::call_set_share_apps,
@@ -828,6 +764,7 @@ pub fn run() {
             call::group_end::group_call_decline,
             call::group_end::group_call_hangup,
             call::group_end::group_call_set_muted,
+            call::group_people::group_call_faces,
         ])
         .build(context)
         .expect("error while running Sona")

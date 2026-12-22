@@ -231,6 +231,14 @@ pub(crate) async fn handle_call_signal(
                         &call_instance_id,
                         &offer_id,
                     );
+                    let ring = super::busy_ring::BusyRing {
+                        call_instance_id,
+                        offer_id,
+                        ring_handle,
+                        username,
+                        peer_key: sender_identity_key,
+                    };
+                    super::busy_ring::told_busy(inner, &mut s, ring, ring_expires_at);
                 }
                 let _ = s.persist();
                 return;
@@ -340,6 +348,7 @@ pub(crate) async fn handle_call_signal(
                 );
                 return;
             }
+            super::busy_ring::answered(&mut s, &sender_identity_key, &call_instance_id, &offer_id);
             let my_device_id = s.history.self_device_id();
             let Some(origin) = s
                 .claiming
@@ -655,6 +664,7 @@ pub(crate) fn end_local_call_state(
     terminal: client_core::callstate::CallTerminalReason,
 ) {
     use client_core::callstate::CallTerminalReason::TransportError;
+    super::busy_ring::over(s, call_instance_id, terminal);
     // A call ending logged **nothing**, anywhere, which is the hole the 2026-08-01 round
     // fell into: the caller's own log went silent between placing a call and refusing the
     // answer to it, so "who ended this, and which of my states was holding it" could not be

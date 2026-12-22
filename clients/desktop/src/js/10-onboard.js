@@ -38,6 +38,7 @@ async function afterUnlock() {
   try { myName = (await invoke('app_status')).account_id || ''; } catch (_) {}
   await openChats();
   try { await handleNavigate(await invoke('take_pending_intent')); } catch (_) {}
+  gifAsked = false;
   probeGif(); // fire-and-forget capability probe (shows the composer GIF button)
   resyncCall();
   resumeDemotionWatch(); // primary transfer offered before a restart? (fire-and-forget)

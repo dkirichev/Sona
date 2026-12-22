@@ -11,6 +11,8 @@
     <link rel="stylesheet" href="styles.css" />
     <!-- A call in a window of its own, and fullscreen (91-callwin.js). -->
     <link rel="stylesheet" href="callwin.css" />
+    <!-- The people in a group call (92-people.js). -->
+    <link rel="stylesheet" href="people.css" />
     <!-- Before the first paint: is this a call's own window? (00-mode.js) -->
     <script src="js/00-mode.js"></script>
   </head>
@@ -161,14 +163,22 @@
         <div class="call-idle" id="call-idle">
           <div class="call-avwrap">
             <div class="avatar call-avatar" id="call-avatar">?</div>
+            <!-- The other person is muted (92-callmute.js): here, in the note under it,
+                 and on the stage's picture (86-callstage.js). -->
+            <span class="av-muted" id="call-avmuted" data-icon="micoff" aria-hidden="true" hidden></span>
             <button class="cv-ctl av-menu" id="call-voicemenu" data-icon="dots"
                     aria-label="Voice options" aria-haspopup="menu"
                     aria-expanded="false" hidden></button>
           </div>
-          <!-- A group call that carries shares: everyone else in it, by name, and who is
-               sharing, reconnecting or on a version that cannot see shares (90-groupcall.js). -->
-          <ul class="call-members" id="call-members" aria-label="In this call" hidden></ul>
+          <p class="muted-note" id="call-mutednote" role="status" hidden><span data-icon="micoff"></span><span class="mn-name"></span> <span>is muted</span></p>
           <p class="call-hint">End-to-end encrypted · routed through your relay · no IP shared</p>
+        </div>
+        <!-- A group call's people, a tile each: the whole stage while nothing is shared, a
+             strip beside or under a share, faces over a full window. Built and placed by
+             92-people.js: everyone else in the list, our own tile after it. -->
+        <div class="call-people" id="call-people" hidden>
+          <ul class="people-list" id="call-members" aria-label="In this call" hidden></ul>
+          <p class="people-hint" id="people-hint" hidden></p>
         </div>
       </div>
       <div class="call-bar">
@@ -209,7 +219,10 @@
     <div class="callmini" id="callmini" hidden>
       <div class="cm-stage" id="cm-stage">
         <div class="avatar cm-avatar" id="cm-avatar">?</div>
+        <!-- A group call with no picture to show: its people (92-people.js). -->
+        <div class="cm-faces" id="cm-faces" hidden></div>
         <button class="cm-expand" id="cm-expand" aria-label="Back to call" data-icon="expand"></button>
+        <span class="muted-note cm-muted" id="cm-muted" hidden><span data-icon="micoff"></span><span>Muted</span></span>
         <span class="cm-reconn"><span class="spinner-sm"></span>reconnecting…</span>
       </div>
       <!-- The call in its own window (91-callwin.js): no picture here, only who it is with. -->
@@ -220,6 +233,7 @@
           <span class="cm-awaynote"><span class="cm-awayico" data-icon="popout"></span>In its own window</span>
           <span class="cm-awayreconn"><span class="spinner-sm"></span>Reconnecting…</span>
         </span>
+        <span class="muted-note cm-awaymuted" id="cm-awaymuted" hidden><span data-icon="micoff"></span><span>Muted</span></span>
       </div>
       <div class="cm-bar">
         <span class="cm-time" id="cm-time">0:00</span>
@@ -245,6 +259,12 @@
           <button class="sp-tab" id="sp-tab-window" data-tab="window" role="tab" aria-selected="false">Applications</button>
         </div>
         <div class="sp-body" id="sp-body">
+          <!-- Where the desktop shows the list itself (Wayland): what to do there, and the
+               button that opens its dialog again. -->
+          <div class="sp-system" id="sp-system" hidden>
+            <p id="sp-system-text" role="status"></p>
+            <button class="btn btn-sm btn-ghost" id="sp-choose" type="button" hidden>Choose what to share</button>
+          </div>
           <!-- Radiogroup: exactly one source is shared, so the tiles behave like radios
                rather than a multi-select. -->
           <div class="sp-grid" id="sp-grid" role="radiogroup" aria-label="What to share"></div>
@@ -972,6 +992,7 @@
     <script src="js/29-media-cache.js"></script>
     <script src="js/30-thread.js"></script>
     <script src="js/31-scroll.js"></script>
+    <script src="js/32-sending.js"></script>
     <script src="js/33-msg-actions.js"></script>
     <script src="js/34-composer.js"></script>
     <script src="js/35-attach.js"></script>
@@ -1001,6 +1022,9 @@
     <script src="js/89-groupstage.js"></script>
     <script src="js/90-groupcall.js"></script>
     <script src="js/91-callwin.js"></script>
+    <script src="js/92-callmute.js"></script>
+    <script src="js/92-people.js"></script>
+    <script src="js/93-peoplemenu.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

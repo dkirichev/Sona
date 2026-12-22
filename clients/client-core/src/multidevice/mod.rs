@@ -182,7 +182,9 @@ mod revoke;
 mod roster;
 mod routes;
 mod selfsync;
+mod unsent;
 
 use fanroutes::routed;
 pub use fanroutes::FanRoutes;
 pub use routes::{DeviceRoute, RosterUpdate};
+pub use unsent::SealedUnsent;

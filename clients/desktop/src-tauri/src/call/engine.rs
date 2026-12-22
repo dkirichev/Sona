@@ -75,7 +75,7 @@ pub(crate) async fn spawn_call(
     // failing forever silently. The user retries after granting.
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
-    let (voice_gain, clock) = {
+    let (voice_gain, clock, mics) = {
         let s = inner.lock().await;
         // A room this device has already run a session in is never joined again (a call key
         // is used once): see `claim_room`, which takes it as the session starts.
@@ -86,6 +86,7 @@ pub(crate) async fn spawn_call(
         (
             s.history.voice_gain(&peer_username),
             clock_for(&s, &setup, &call_id),
+            super::peer_mic::PeerMics::of_resume(&s, &call_id),
         )
     };
     // Audio device init and the network join are independent — overlap them so call
@@ -168,6 +169,7 @@ pub(crate) async fn spawn_call(
             (fresh.toggles.clone(), Some(fresh))
         }
     };
+    let mics = fresh.as_ref().map_or(mics, |call| call.mics.clone());
     if fresh.is_some() {
         // This peer's remembered volume, applied from the first decoded frame rather than
         // when the UI gets round to asking. Mute and the shared-audio level are per-call
@@ -388,6 +390,9 @@ pub(crate) async fn spawn_call(
                             "call",
                             serde_json::json!({ "kind": "peer_track", "track": name, "on": on }),
                         );
+                    }
+                    MediaEvent::PeerMic { muted } => {
+                        eng().emit("call", mics.heard_one(muted));
                     }
                     MediaEvent::PeerLeft | MediaEvent::Ended => {
                         // Whatever comes of it, the call's media stopped here: if it is not

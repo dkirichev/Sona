@@ -594,6 +594,8 @@ mod desktop {
         cancelled::record(call_id);
         let _ = call_id;
         if !missed_title.is_empty() {
+            #[cfg(test)]
+            cancelled::record(&format!("missed {call_id}: {missed_title}"));
             plugin_show(missed_title, "Missed call");
         }
     }

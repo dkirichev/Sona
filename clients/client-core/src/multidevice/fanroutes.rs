@@ -15,14 +15,14 @@ use futures_util::FutureExt as _;
 use super::*;
 use crate::Reuse;
 
-/// Both accounts' KT-verified rosters for one fan-out, fetched without the account.
+/// The KT-verified rosters for one fan-out — the recipients' (one contact, or the members of a
+/// group) and our own — fetched without the account.
 #[derive(Debug, Clone)]
 pub struct FanRoutes {
-    peer_username: String,
-    my_username: String,
-    peer: (ResolvedDevices, RosterUpdate),
-    me: (ResolvedDevices, RosterUpdate),
-    /// One of the two is a resolve made earlier and reused (see [`Client::fetch_fan_routes`]).
+    pub(super) theirs: Vec<(String, (ResolvedDevices, RosterUpdate))>,
+    pub(super) my_username: String,
+    pub(super) me: (ResolvedDevices, RosterUpdate),
+    /// One of them is a resolve made earlier and reused (see [`Client::fetch_fan_routes`]).
     reused: bool,
 }
 
@@ -41,7 +41,7 @@ impl Client {
         peer_username: &str,
         my_username: &str,
     ) -> Result<FanRoutes> {
-        self.fan_routes_with(peer_username, my_username, Reuse::IfUnchanged)
+        self.fetch_routes(&[peer_username], my_username, Reuse::IfUnchanged)
             .await
     }
 
@@ -52,7 +52,7 @@ impl Client {
         peer_username: &str,
         my_username: &str,
     ) -> Result<FanRoutes> {
-        self.fan_routes_with(peer_username, my_username, Reuse::IfRecent)
+        self.fetch_routes(&[peer_username], my_username, Reuse::IfRecent)
             .await
     }
 
@@ -63,37 +63,47 @@ impl Client {
         peer_username: &str,
         my_username: &str,
     ) -> Result<FanRoutes> {
-        self.forget_reused_route(peer_username);
-        self.forget_reused_route(my_username);
-        self.fan_routes_with(peer_username, my_username, Reuse::Never)
+        self.fetch_routes(&[peer_username], my_username, Reuse::Never)
             .await
     }
 
-    async fn fan_routes_with(
+    /// [`fetch_fan_routes`](Self::fetch_fan_routes) for any recipients (a group's members;
+    /// `my_username` among them is left out), a kept resolve used again as `reuse` allows.
+    pub async fn fetch_routes(
         &self,
-        peer_username: &str,
+        recipients: &[&str],
         my_username: &str,
         reuse: Reuse,
     ) -> Result<FanRoutes> {
-        let mut both = self
-            .resolve_patiently(&[peer_username, my_username], reuse, false)
-            .await?
-            .into_iter();
-        let (Some((peer, peer_reused)), Some((me, me_reused))) = (both.next(), both.next()) else {
+        let mut names: Vec<&str> = recipients.to_vec();
+        names.retain(|n| *n != my_username);
+        names.push(my_username);
+        if reuse == Reuse::Never {
+            for name in &names {
+                self.forget_reused_route(name);
+            }
+        }
+        let mut answers = self.resolve_patiently(&names, reuse, false).await?;
+        if answers.len() != names.len() {
             return Err(ClientError::Protocol("a resolve went missing".into()));
-        };
+        }
+        let reused = answers.iter().any(|(_, reused)| *reused);
+        let (me, _) = answers.pop().expect("ours is the last of them");
         Ok(FanRoutes {
-            peer_username: peer_username.to_string(),
+            theirs: names
+                .iter()
+                .map(|n| n.to_string())
+                .zip(answers.into_iter().map(|(answer, _)| answer))
+                .collect(),
             my_username: my_username.to_string(),
-            peer,
             me,
-            reused: peer_reused || me_reused,
+            reused,
         })
     }
 }
 
 impl FanRoutes {
-    /// The devices the fan-out would seal to and has no session with yet: the peer's, and
+    /// The devices the fan-out would seal to and has no session with yet: the recipients', and
     /// ours other than `my_device_id`. Fetch their bundles without the account
     /// ([`Client::fetch_device_bundles`]) and install them with it
     /// ([`Client::install_device_sessions`]). Network-free.
@@ -103,28 +113,55 @@ impl FanRoutes {
         account: &Account,
         my_device_id: &str,
     ) -> Vec<DeviceRoute> {
-        let mut missing =
-            client.missing_device_sessions(account, &self.peer_username, &self.peer.0);
-        missing.extend(
-            client
-                .missing_device_sessions(account, &self.my_username, &self.me.0)
-                .into_iter()
-                .filter(|d| d.device_id != my_device_id),
-        );
-        missing
+        self.missing_of(client, account, my_device_id)
+            .into_iter()
+            .map(|(_, device)| device)
+            .collect()
     }
 
-    /// Pin both rosters against the live history now (fail-closed on rollback), as the
+    /// [`missing`](Self::missing), each with the username of the account it is a device of.
+    pub fn missing_of(
+        &self,
+        client: &Client,
+        account: &Account,
+        my_device_id: &str,
+    ) -> Vec<(&str, DeviceRoute)> {
+        let of = |name, devices| {
+            let missing = client.missing_device_sessions(account, name, devices);
+            missing.into_iter().map(move |device| (name, device))
+        };
+        self.theirs
+            .iter()
+            .flat_map(|(name, (devices, _))| of(name.as_str(), devices))
+            .chain(
+                of(self.my_username.as_str(), &self.me.0)
+                    .filter(|(_, device)| device.device_id != my_device_id),
+            )
+            .collect()
+    }
+
+    /// Pin the rosters against the live history now (fail-closed on rollback), as the
     /// sealing does again. For a caller that can still ask the relay: if this refuses a
     /// [`reused`](Self::reused) answer, fetch fresh
     /// ([`Client::fetch_fan_routes_fresh`]) and pin that before failing — a reused answer
     /// may only be older than a pin that a fresh one would pass.
     pub fn pin(&self, history: &mut History) -> Result<()> {
-        self.apply(history, &self.peer_username, &self.my_username)
-            .map(|_| ())
+        for (name, (devices, update)) in &self.theirs {
+            history.apply_resolved(name, devices, update)?;
+        }
+        history.apply_resolved(&self.my_username, &self.me.0, &self.me.1)?;
+        Ok(())
     }
 
-    /// Is one of the two rosters a reused resolve rather than one fetched for this call?
+    /// The key the log binds `username` to, if it is one of the recipients.
+    pub fn primary_key(&self, username: &str) -> Option<&str> {
+        self.theirs
+            .iter()
+            .find(|(name, _)| name == username)
+            .map(|(_, (devices, _))| devices.primary_key.as_str())
+    }
+
+    /// Is one of the rosters a reused resolve rather than one fetched for this call?
     pub fn reused(&self) -> bool {
         self.reused
     }
@@ -137,14 +174,18 @@ impl FanRoutes {
         peer_username: &str,
         my_username: &str,
     ) -> Result<(ResolvedDevices, ResolvedDevices)> {
-        if peer_username != self.peer_username || my_username != self.my_username {
-            return Err(ClientError::Protocol(
-                "these routes were fetched for another conversation".into(),
-            ));
-        }
-        history.apply_resolved(peer_username, &self.peer.0, &self.peer.1)?;
-        history.apply_resolved(my_username, &self.me.0, &self.me.1)?;
-        Ok((self.peer.0.clone(), self.me.0.clone()))
+        let peer = match self.theirs.as_slice() {
+            [(name, (devices, _))] if name == peer_username && my_username == self.my_username => {
+                devices.clone()
+            }
+            _ => {
+                return Err(ClientError::Protocol(
+                    "these routes were fetched for another conversation".into(),
+                ))
+            }
+        };
+        self.pin(history)?;
+        Ok((peer, self.me.0.clone()))
     }
 }
 

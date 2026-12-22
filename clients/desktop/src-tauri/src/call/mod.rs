@@ -8,6 +8,10 @@ pub mod capture;
 pub mod claim;
 // How long a call was connected: what its history chip says.
 pub(crate) mod clock;
+// A 1:1 call that rang while this device was in another: missed, unless a sibling took it.
+pub(crate) mod busy_ring;
+#[cfg(test)]
+mod busy_ring_tests;
 #[cfg(test)]
 mod clock_tests;
 pub mod cmd;
@@ -52,6 +56,8 @@ pub(crate) mod group_media;
 #[cfg(test)]
 mod group_media_tests;
 mod group_offer;
+// Who is in a group call and how each stands, for the page's tiles.
+pub mod group_people;
 // A member who rings the group while a call of it runs is shown into that call.
 mod group_redirect;
 #[cfg(test)]
@@ -117,6 +123,8 @@ pub mod share_audio;
 pub mod signal;
 pub mod store;
 pub mod store_locked;
+// Who else in the call is muted, as their voice frames say it.
+pub(crate) mod peer_mic;
 // What the user has switched on in a call, kept for the whole call (across a silent
 // resume), and the capture that ends with it.
 pub mod switches;

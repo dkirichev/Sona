@@ -374,7 +374,11 @@ the point is to not *retain* it. Logging less is a gift to your users.
 
 Clients update from a channel *you* serve — static, pre-signed files under `/apt`
 (a real apt repository for the Linux deb; GPG-signed `InRelease`) and `/updates`
-(a minisign-signed `manifest.json` plus the Windows installer and Android APK). The
+(a minisign-signed `manifest.json` plus the Windows installer, the Android APK and the Arch
+Linux package). On Linux the client asks which package manager owns the file it runs from:
+the deb is upgraded by apt; the Arch package is downloaded, checked against the signature in
+the manifest and handed to `pacman -U`, with one password prompt; a copy unpacked by hand is
+only told that a new version exists and where to get it. The
 signing keys live only on the operator's machine (`~/.config/sona-release/`): the
 server can go down or rogue and clients still refuse anything that doesn't verify.
 Manifests at or below the installed version are ignored (downgrade/replay-proof), and

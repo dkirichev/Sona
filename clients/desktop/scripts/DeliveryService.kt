@@ -49,9 +49,17 @@ class DeliveryService : Service() {
       }
     }
 
+    /// The notification goes with the service: Android removes it as it takes the service
+    /// down, which happens at once in the system but reaches onDestroy only later, on the
+    /// main thread. A status posted in between (the socket closing right after a lock) is
+    /// an ordinary notification nobody owns: "Reconnecting…" stayed up over a locked,
+    /// stopped app until the next unlock. So the service counts as gone from here.
     @JvmStatic
     fun stop(ctx: Context) {
-      status = 3
+      synchronized(postLock) {
+        status = 3
+        running = false
+      }
       ctx.stopService(Intent(ctx, DeliveryService::class.java))
     }
 
@@ -59,24 +67,29 @@ class DeliveryService : Service() {
     /// the service is running (notify with the same id is a cheap in-place update).
     @JvmStatic
     fun setStatus(ctx: Context, code: Int) {
-      if (status == code) return
-      status = code
-      if (code == 3) return // stopping — no repost
-      if (running) {
-        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(ctx))
+      synchronized(postLock) {
+        if (status == code) return
+        status = code
+        if (code == 3) return // stopping — no repost
+        if (running) manager(ctx).notify(NOTIF_ID, buildNotification(ctx))
       }
     }
 
+    /// The service is up and its notification is ours to update. Written, and every post
+    /// made, under [postLock].
     @Volatile private var running = false
+    private val postLock = Any()
+
+    private fun manager(ctx: Context) =
+      ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     /// Connectivity changed (NetworkMonitor): re-render the status text — the same
     /// engine code reads "Reconnecting…" with a network and "No network" without one.
     @JvmStatic
     fun refreshStatus(ctx: Context) {
-      if (!running || status == 3) return
-      val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      nm.notify(NOTIF_ID, buildNotification(ctx))
+      synchronized(postLock) {
+        if (running && status != 3) manager(ctx).notify(NOTIF_ID, buildNotification(ctx))
+      }
     }
 
     private fun statusText(): String = when {
@@ -152,8 +165,31 @@ class DeliveryService : Service() {
     }
   }
 
+  /// This instance has been told to run. Main thread only.
+  private var begun = false
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    running = true
+    begin()
+    return START_STICKY
+  }
+
+  /// Swiping the task away must NOT stop the service — surviving that is its job.
+  ///
+  /// And it can be the only thing a restarted service is ever told. The swipe ends the
+  /// process with its activity (`RunEvent::ExitRequested` in lib.rs), usually before this
+  /// callback was acknowledged; the system then delivers it again to the restarted service,
+  /// *instead of* the empty `onStartCommand` a sticky restart otherwise gets. Doing nothing
+  /// here left the engine down — no message, no ring — under the dead process's
+  /// "Connected — receiving messages", until the app was opened.
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (begun) return // told to run already: the process the swipe is about to end, or outlives
+    android.util.Log.i("SonaDelivery", "restarted after a swipe from recents")
+    begin()
+  }
+
+  private fun begin() {
+    begun = true
+    synchronized(postLock) { running = true }
     val n = buildNotification(this)
     if (Build.VERSION.SDK_INT >= 34) {
       // targetSdk 34+: the type must be declared at startForeground time too.
@@ -175,14 +211,14 @@ class DeliveryService : Service() {
         android.util.Log.e("SonaDelivery", "nativeStartHeadless failed", t)
       }
     }.start()
-    return START_STICKY
   }
 
-  // Swiping the task away must NOT stop the service — surviving that is its job.
-  override fun onTaskRemoved(rootIntent: Intent?) {}
-
   override fun onDestroy() {
-    running = false
+    // A start the stop overtook set `running` again: whatever was posted since goes too.
+    synchronized(postLock) {
+      running = false
+      manager(this).cancel(NOTIF_ID)
+    }
     super.onDestroy()
   }
 

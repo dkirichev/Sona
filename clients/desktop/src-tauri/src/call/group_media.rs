@@ -161,6 +161,7 @@ impl Parts {
             caps: setup.peer_caps.clone(),
             stage: stage.clone(),
             toggles: setup.media.toggles.clone(),
+            mics: setup.media.mics.clone(),
             ui,
             on,
             window: RECONNECTING_WINDOW,

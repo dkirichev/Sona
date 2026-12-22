@@ -395,7 +395,7 @@ pub async fn change_password(
     let new_blob = account
         .rekey(&new_password, dk.as_ref())
         .map_err(|e| e.to_string())?;
-    crate::privfile::write_private(&s.vault_path(), &new_blob).map_err(|e| e.to_string())?;
+    crate::privfile::replace_private(&[(s.vault_path(), new_blob)]).map_err(|e| e.to_string())?;
 
     // Every quick-unlock blob wrapped the OLD seal key — rotate them now.
     let account = s.account.as_ref().ok_or("locked")?;
@@ -599,11 +599,16 @@ fn wipe_local_account(s: &mut Session) {
         let _ = stop.send(true);
     }
     delivery_service::set_background_delivery(false);
-    let _ = std::fs::remove_file(s.vault_path());
-    let _ = std::fs::remove_file(s.history_path());
-    let _ = std::fs::remove_file(s.quick_pin_path());
-    let _ = std::fs::remove_file(s.quick_auto_path());
-    let _ = std::fs::remove_file(s.quick_bio_path());
+    for path in [
+        s.vault_path(),
+        s.history_path(),
+        s.quick_pin_path(),
+        s.quick_auto_path(),
+        s.quick_bio_path(),
+    ] {
+        let _ = std::fs::remove_file(crate::privfile::beside(&path));
+        let _ = std::fs::remove_file(path);
+    }
     // The call-control identity is not in the vault, so it needs its own erasure.
     wipe_call_identity(s);
     s.prefs = Prefs::default();
@@ -623,6 +628,7 @@ fn wipe_local_account(s: &mut Session) {
         let _ = call.stop.send(true);
     }
     s.incoming = None;
+    s.busy_rings.clear();
     s.claiming = None;
     s.answering = None;
     s.reconnect = None;

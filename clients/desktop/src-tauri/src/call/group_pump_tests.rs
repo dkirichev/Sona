@@ -51,6 +51,9 @@ pub(crate) async fn voice_call_with(
     call.my_key = BOB.into();
     // Carol's device advertised group sharing: with the feature on, the page hears it.
     call.peer_caps.learn(CAROL, &caps_for(true));
+    // One stage, the call's and its pump's (`group_media::voice`).
+    let stage = GroupStage::new(false);
+    call.stage = super::group_stage::CallStage::voice(stage.clone());
     let (events, rx) = mpsc::unbounded_channel();
     let pump = Pump {
         inner: dev.inner.clone(),
@@ -61,8 +64,9 @@ pub(crate) async fn voice_call_with(
         connected: call.connected.clone(),
         gains: call.gains.clone(),
         caps: call.peer_caps.clone(),
-        stage: GroupStage::new(false),
+        stage,
         toggles: call.media.toggles.clone(),
+        mics: call.media.mics.clone(),
         ui: channel().0,
         on,
         window,

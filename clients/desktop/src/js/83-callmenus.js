@@ -28,7 +28,7 @@ function closeVolMenu() {
   volState.open = null;
   if (volState.anchor) volState.anchor.setAttribute('aria-expanded', 'false');
   volState.anchor = null;
-  $$('#call-video .vt.menu-open').forEach((el) => el.classList.remove('menu-open'));
+  $$('.vt.menu-open, .pt.menu-open').forEach((el) => el.classList.remove('menu-open'));
 }
 
 // Must match the thumb size in `.volslider input[type="range"]::-*-slider-thumb`.
@@ -132,6 +132,7 @@ function openVolMenu(x, y, kind, items, anchor, above) {
   // Keep the tile's buttons visible while its menu is open, or they fade out from under
   // the pointer the moment it moves onto the menu.
   $$('#call-video .vt').forEach((el) => el.classList.toggle('menu-open', el.dataset.key === kind));
+  $$('#call-people .pt').forEach((el) => el.classList.toggle('menu-open', personMenuKey(el.dataset.person || ME) === kind));
   const first = m.querySelector('button, input');
   if (first) setTimeout(() => first.focus(), 0);
 }
@@ -140,7 +141,7 @@ function openVolMenu(x, y, kind, items, anchor, above) {
 document.addEventListener('pointerdown', (e) => {
   if (!volState.open) return;
   if (e.target.closest('#volmenu')) return;
-  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .vt-more')) return;
+  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .vt-more, .pt')) return;
   closeVolMenu();
 }, true);
 document.addEventListener('keydown', (e) => {
@@ -375,7 +376,8 @@ function syncCallMenus() {
   // be left floating over the chats. Fullscreen is the stage's to drop — see layoutStage.
   // The "+N" chip's list goes with the chip.
   if (volState.open) {
-    const solo = volState.open === 'voice' || volState.open === MORE_KEY;
+    // (Somebody's own menu goes with their tile: 92's dropPerson.)
+    const solo = volState.open === 'voice' || volState.open === MORE_KEY || isPersonMenu(volState.open);
     const t = solo ? null : vtiles.get(volState.open);
     const chipGone = volState.open === MORE_KEY && $('#call-more').hidden;
     if (callUi.collapsed || chipGone || (!solo && (!t || t.el.hidden))) closeVolMenu();

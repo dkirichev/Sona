@@ -12,6 +12,8 @@
 //!   of someone's microphone and room, not of one call, so it lives in the encrypted
 //!   history next to the other local contact preferences ([`ContactPin::voice_gain`])
 //!   and applies to every future call with them — group calls included.
+//!   A member of a group who is nobody's contact here has nowhere to keep one: their level
+//!   is held in memory, for as long as the app runs.
 //! * **Everything else is per-call.** Mute, and the shared-audio level, reset when the
 //!   call ends. A share is a thing that happens *during* a call; a level left over from
 //!   the last one would be a surprise the next time somebody shares.
@@ -21,7 +23,7 @@
 //!
 //! [`ContactPin::voice_gain`]: client_core::history::ContactPin::voice_gain
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use client_core::call::GAIN_MAX;
@@ -41,8 +43,35 @@ fn muted_set<T>(f: impl FnOnce(&mut HashSet<String>) -> T) -> T {
     f(g.get_or_insert_with(HashSet::default))
 }
 
-fn is_muted(username: &str) -> bool {
+pub(crate) fn is_muted(username: &str) -> bool {
     muted_set(|m| m.contains(username))
+}
+
+/// Levels of people who are not contacts, by username (see the module docs).
+static STRANGERS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
+fn strangers<T>(f: impl FnOnce(&mut HashMap<String, u32>) -> T) -> T {
+    let mut g = match STRANGERS.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    f(g.get_or_insert_with(HashMap::default))
+}
+
+/// The level this device plays `username` at — the slider's, mute or not: their contact's
+/// remembered one, else what was set for them since the app started.
+pub(crate) fn level(history: &client_core::History, username: &str) -> u32 {
+    if history.pinned_contact_key(username).is_some() {
+        return history.voice_gain(username);
+    }
+    strangers(|s| s.get(username).copied()).unwrap_or(client_core::call::GAIN_UNITY)
+}
+
+/// The gain a call's engine starts `username`'s voice at: their level, or nothing at all
+/// while they are muted for this call — a member who drops and comes back, or comes back on
+/// another device, comes back as this listener left them.
+pub(crate) fn starting_gain(history: &client_core::History, username: &str) -> u32 {
+    effective(level(history, username), username)
 }
 
 /// Forget every per-call volume control. Called when a call ends, from both the 1:1 and
@@ -60,6 +89,8 @@ pub struct VoiceVolume {
     pub muted: bool,
     /// The top of the slider, so the UI never has to hardcode it.
     pub max: u32,
+    /// The level is remembered for the next call with them (they are a contact).
+    pub saved: bool,
 }
 
 /// The same, for the peer's shared system audio.
@@ -146,14 +177,12 @@ pub async fn call_voice_volume(
     state: State<'_, AppState>,
     username: String,
 ) -> Result<VoiceVolume, String> {
-    let gain = {
-        let s = state.inner.lock().await;
-        s.history.voice_gain(&username)
-    };
+    let s = state.inner.lock().await;
     Ok(VoiceVolume {
-        gain,
+        gain: level(&s.history, &username),
         muted: is_muted(&username),
         max: GAIN_MAX,
+        saved: s.history.pinned_contact_key(&username).is_some(),
     })
 }
 
@@ -168,13 +197,14 @@ pub async fn call_set_voice_gain(
     {
         let mut s = state.inner.lock().await;
         // A volume for someone who is not a pinned contact has nowhere durable to live.
-        // It still applies to the call in progress — refusing to turn a stranger down
-        // would be worse than not remembering it — but say so rather than pretending.
+        // It is still theirs until the app closes — refusing to turn a stranger down would
+        // be worse than forgetting it — but say so rather than pretending.
         if s.history.set_voice_gain(&username, percent) {
             s.persist()?;
         } else {
+            strangers(|s| s.insert(username.clone(), percent));
             crate::diag!(
-                "[call] voice level for {username} applies to this call only \
+                "[call] voice level for {username} is kept until the app closes \
                  (not a saved contact, so there is nowhere to remember it)"
             );
         }
@@ -197,10 +227,7 @@ pub async fn call_set_voice_muted(
             m.remove(&username);
         }
     });
-    let gain = {
-        let s = state.inner.lock().await;
-        s.history.voice_gain(&username)
-    };
+    let gain = level(&state.inner.lock().await.history, &username);
     push_to_engine(&state, &username, effective(gain, &username)).await;
     Ok(())
 }
@@ -289,10 +316,14 @@ pub fn call_set_share_buffer(ms: u32) -> u32 {
 mod tests {
     use super::*;
 
+    /// The mutes are the process's: the tests that set or clear them take turns.
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Mute and level are independent: un-muting has to come back to the slider, not to
     /// the default, or every mute silently throws the setting away.
     #[test]
     fn muting_does_not_disturb_the_saved_level() {
+        let _one = ONE.blocking_lock();
         muted_set(|m| m.clear());
         assert_eq!(effective(140, "bob"), 140);
         muted_set(|m| {
@@ -351,9 +382,74 @@ mod tests {
         assert_eq!(gains.get("carol-desktop"), 0, "muted, and still heard");
     }
 
+    /// A member who drops and comes back — on the same device or another — comes back as this
+    /// listener left them: silenced for the call, or at their level. (The engine starts every
+    /// device it has not heard before as sent, and only a level other than 100 % used to be
+    /// put on it: a member muted here came back heard.)
+    #[tokio::test]
+    async fn a_member_silenced_here_comes_back_silenced() {
+        use crate::call::group_media_tests::settle;
+        use crate::call::group_test_mesh::{CAROL, DAVE};
+        use client_core::groupcall::GroupCallEvent::{PeerConnected, PeerLeft};
+        let _one = ONE.lock().await;
+        muted_set(|m| m.clear());
+        let (dev, events) =
+            crate::call::group_pump_tests::voice_call(true, std::time::Duration::from_secs(60))
+                .await;
+        let gains = {
+            let mut s = dev.inner.lock().await;
+            assert!(s.history.set_voice_gain("dave", 40));
+            s.group_call.as_ref().unwrap().gains.clone()
+        };
+        let connected = |key: &str| {
+            events
+                .send(PeerConnected {
+                    peer_key: key.into(),
+                })
+                .unwrap()
+        };
+        connected(CAROL);
+        connected(DAVE);
+        settle().await;
+        assert_eq!((gains.get(CAROL), gains.get(DAVE)), (100, 40));
+        muted_set(|m| m.insert("carol".into()));
+        push_gain(&*dev.inner.lock().await, "carol", 0);
+        assert_eq!(gains.get(CAROL), 0);
+        // Whatever the map holds for her device by then, her return puts it right.
+        events
+            .send(PeerLeft {
+                peer_key: CAROL.into(),
+            })
+            .unwrap();
+        gains.set(CAROL, 100);
+        connected(CAROL);
+        settle().await;
+        assert_eq!(gains.get(CAROL), 0, "back, and heard");
+        muted_set(|m| m.clear());
+        connected(CAROL);
+        settle().await;
+        assert_eq!(gains.get(CAROL), 100);
+    }
+
+    /// Somebody who is not a contact can be turned down too: for as long as the app runs.
+    #[test]
+    fn a_stranger_s_level_holds_without_a_contact_to_keep_it() {
+        let history = client_core::History::default();
+        assert_eq!(level(&history, "a-stranger"), 100);
+        strangers(|s| s.insert("a-stranger".into(), 30));
+        assert_eq!(starting_gain(&history, "a-stranger"), 30);
+        {
+            let _one = ONE.blocking_lock();
+            reset_for_new_call();
+        }
+        assert_eq!(level(&history, "a-stranger"), 30);
+        assert_eq!(level(&history, "another"), 100);
+    }
+
     /// Ending a call clears mute but must not touch anything saved.
     #[test]
     fn a_new_call_starts_unmuted_with_share_audio_back_at_the_default() {
+        let _one = ONE.blocking_lock();
         muted_set(|m| {
             m.insert("dave".into());
         });

@@ -131,6 +131,9 @@ fn give_stage(label: &str) {
         *ch = None;
     }
     crate::media_shell::frames::reset();
+    // A share dialog open in the window that had the stage went with it — also when that
+    // window was closed, and its page could not say so.
+    crate::media_shell::share_not_started();
 }
 
 /// The main window up and in front: the tray's "Open Sona", a second launch, and the call

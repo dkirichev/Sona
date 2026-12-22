@@ -21,6 +21,18 @@ listen('update_state', (ev) => {
   el.textContent = p.pct != null ? `${label}… ${p.pct}%` : `${label}…`;
 });
 
+// Something to finish outside Sona: what, and the link or command to copy. Stays up until
+// it is closed — a toast is gone before a command can be read.
+function updateByHandModal(title, text, copy, copyLabel) {
+  const card = openModal(
+    `<h3>${escapeHtml(title)}</h3><p>${escapeHtml(text)}</p>
+     ${copy ? `<p class="copyline">${escapeHtml(copy)}</p>
+     <button class="btn" id="mo-copy">${escapeHtml(copyLabel)}</button>` : ''}
+     <button class="btn btn-ghost btn-sm" id="mo-no">Close</button>`);
+  if (copy) card.querySelector('#mo-copy').onclick = async () => toast(await copyText(copy) ? 'Copied' : 'Could not copy');
+  card.querySelector('#mo-no').onclick = closeModal;
+}
+
 // After the "install unknown apps" bounce the user lands back here — resume the
 // update automatically instead of making them find the button again.
 let updateResumePending = false;
@@ -55,7 +67,10 @@ async function runUpdateInstall(info) {
       }
     } else {
       st.textContent = 'failed';
-      toast(say(e), 'err');
+      // pacman's failures come with a second line: the command that finishes the job.
+      const [what, command] = info.method === 'pacman' ? say(e).split('\n') : [say(e)];
+      if (command) updateByHandModal('Update not installed', what, command, 'Copy command');
+      else toast(what, 'err');
     }
   } finally { updateBusy = false; }
 }
@@ -70,8 +85,16 @@ $('#se-update').onclick = async () => {
     if (!info.configured) { st.textContent = 'no update channel in this build'; return; }
     if (!info.available) { st.textContent = `up to date (v${info.current})`; return; }
     st.textContent = `v${info.latest} available`;
+    if (info.method === 'manual') {
+      updateByHandModal(`Sona ${info.latest} is out`,
+        `You have ${info.current}. This copy was not installed from Sona's .deb or Arch package, so it cannot update itself: download the new version and install it the way you installed this one. A copy installed from either package updates from here.`,
+        info.page, 'Copy link');
+      return;
+    }
     const how = info.method === 'apt'
       ? 'Sona updates through your system package manager — you may be asked for your password. Your messages and settings are untouched.'
+      : info.method === 'pacman'
+      ? 'Sona downloads its Arch package, verifies the signature and installs it with pacman — you will be asked for your password. Restart Sona afterwards. Your messages and settings are untouched.'
       : info.method === 'installer'
         ? 'Sona closes for a few seconds while the update applies, then reopens by itself. Your messages and settings are untouched.'
         : "The verified update is handed to Android's installer. Your messages and settings are untouched.";

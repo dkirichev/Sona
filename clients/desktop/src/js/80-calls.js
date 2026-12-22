@@ -112,6 +112,7 @@ function paintMuted(on) {
     $(id).innerHTML = icon(on ? 'micoff' : 'mic');
     $(id).classList.toggle('on', on);
   }
+  if (callUi.group) paintMembers(); // our own tile says it too
 }
 
 // Identity and status live in two slots at once (top bar on a phone, control pill on
@@ -204,6 +205,8 @@ function showCall(mode, username) {
   if (mode === 'outgoing') startRingback(); else stopRingback();
   if (mode === 'incoming') startIncomingRing(); else stopIncomingRing();
   setCallButtons();
+  paintPeerMuted(); // theirs (92-callmute.js); a group call's tiles with it (92-people.js)
+  if (callUi.group) pullPeopleSoon();
   if (mode === 'connected' && !callUi.timer) {
     // A call's own window opened mid-call counts from when the call began (91-callwin.js).
     callUi.startedAt = callUi.sinceHint || Date.now();
@@ -260,6 +263,7 @@ function hideCall() {
   $('#cm-mute').innerHTML = icon('mic');
   $('#cm-mute').classList.remove('on');
   $('#cm-time').textContent = '0:00';
+  resetPeerMuted();
   resetStage(); // every tile down and every picture dropped, ours and theirs
   $('#callui').classList.remove('incoming');
   // Order matters: setCollapsed(false) puts the peer-video element back on the stage
@@ -285,6 +289,7 @@ $('#th-call').onclick = async () => {
   callUi.cancelled = false;
   if (cur.kind === 'group') {
     callUi.group = true;
+    peopleStarting(cur.peer, !$('#th-call').classList.contains('join'));
     showCall('connecting', cur.username);
     try { await invoke('group_call_start', { groupId: cur.peer }); }
     catch (e) { toast(say(e), 'err'); hideCall(); }
@@ -572,6 +577,7 @@ function onGroupCallEvent(ev) {
       break;
     case 'outgoing':
       callUi.group = true;
+      peopleStarting(p.group_id, !p.rejoin);
       // Getting into the group's running call (90-groupcall.js): nobody is rung.
       if (p.rejoin) groupJoining(p.name);
       else showCall('outgoing', p.name);
@@ -600,6 +606,8 @@ function onGroupCallEvent(ev) {
       if (callUi.group && callUi.mode) onGroupStageEvent(p);
       break;
     case 'share_lost': if (callUi.group && !callUi.away) shareLost(p); break;
+    case 'speaking': if (callUi.group && callUi.mode) peopleSpeaking(p); break; // 92-people.js
+    case 'peer_muted': peerMuted(p); break;
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
     case 'no_answer': toast('No one answered'); hideCall(); break;
@@ -643,6 +651,7 @@ function onCallEvent(ev) {
     // The backend sees frames going in and nothing coming back: the channel is stuck (a
     // frame lost in delivery holds every later one back). A fresh channel clears it.
     case 'media_rebind': if (callUi.mode) bindMediaChannel(); break;
+    case 'peer_muted': peerMuted(p); break;
     case 'video_ready': callUi.videoReady = !!p.ready; refreshScreenAudioAvail(); break;
     case 'peer_track': {
       if (p.track === 'camera') callUi.peerCam = !!p.on;
@@ -687,6 +696,7 @@ function onCallEvent(ev) {
 
 // Webview reloaded mid-call? Re-sync the overlay from backend state.
 async function resyncCall() {
+  const mics = callMics.tick;
   try {
     const st = await invoke('call_status');
     if (st.active) {
@@ -711,6 +721,7 @@ async function resyncCall() {
         callUi.reconnecting = true;
         paintCallState('<span class="spinner-sm"></span> reconnecting…');
       }
+      resyncPeerMuted(st.active, mics);
     } else if (st.incoming) {
       showCall('incoming', st.incoming.username);
     } else if (st.claiming) {
@@ -721,6 +732,7 @@ async function resyncCall() {
       paintCallState('<span class="spinner-sm"></span> reconnecting…');
       // The dropped call keeps what it was sending, and resumes sending it.
       applyCallSwitches(st.reconnecting);
+      resyncPeerMuted(st.reconnecting, mics);
     } else if (st.group_active) {
       callUi.group = true;
       callUi.peers = new Set(st.group_active.peers || []);
@@ -728,6 +740,7 @@ async function resyncCall() {
       if (callUi.peers.size || !st.group_active.joining) showCall(callUi.peers.size ? 'connected' : 'outgoing', st.group_active.name);
       else groupJoining(st.group_active.name);
       if (st.group_active.muted) paintMuted(true);
+      resyncPeerMuted(st.group_active, mics);
       resyncGroupStage(st.group_active); // shares, if the call carries them
     } else if (st.group_incoming) {
       callUi.group = true;
@@ -794,7 +807,23 @@ async function refreshScreenAudioAvail() {
 function threadOnScreen() {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
-async function onSync() {
+// Every message is several syncs (recorded, sent, delivered, seen), and in a fast chat they
+// come quicker than a repaint of the whole thread is worth: up to three are painted as they
+// come — a quiet chat waits for nothing — and from then on one every SYNC_GAP, for all that
+// came meanwhile. It goes by the clock alone: a command of the app that never answers holds
+// nothing up.
+const SYNC_GAP = 120;
+let syncDue = 0; // when the next one would be due, had all come SYNC_GAP apart
+let syncTimer = 0;
+function onSync() {
+  if (syncTimer) return;
+  const wait = syncDue - 2 * SYNC_GAP - performance.now();
+  if (wait > 0) syncTimer = setTimeout(paintSync, wait);
+  else paintSync();
+}
+async function paintSync() {
+  syncTimer = 0;
+  syncDue = Math.max(syncDue, performance.now()) + SYNC_GAP;
   if (current === 'chats') loadChats();
   else if (current === 'requests') loadRequests();
   else if (current === 'thread' && cur.peer && !cur.keyChanged) {
@@ -804,16 +833,17 @@ async function onSync() {
       if (seeable) { try { await invoke('mark_group_seen', { groupId: cur.peer }); } catch (_) {} }
     } else {
       await renderThread(cur.peer);
-      if (seeable) markSeen(); // thread is open AND on screen — ack as seen
+      if (seeable) markSeen().then(clearBadgeBeside); // thread is open AND on screen — ack as seen
     }
   }
+  refreshListBeside();
 }
 // Coming back to a thread that received messages while the window was hidden/blurred
 // (where onSync deliberately withheld the receipt) — ack them now that they're seen.
 window.addEventListener('focus', () => {
   if (current !== 'thread' || !cur.peer || cur.keyChanged || !threadOnScreen()) return;
-  if (cur.kind === 'group') { invoke('mark_group_seen', { groupId: cur.peer }).catch(() => {}); }
-  else markSeen();
+  if (cur.kind === 'group') { invoke('mark_group_seen', { groupId: cur.peer }).then(clearBadgeBeside).catch(() => {}); }
+  else markSeen().then(clearBadgeBeside);
 });
 (async () => {
   // Nothing is registered until the whole page has run. These handlers reach into files
@@ -830,6 +860,7 @@ window.addEventListener('focus', () => {
       $('#conn-note').hidden = up;
     });
     await listen('sync', onSync);
+    await listen('send_failed', (ev) => onSendFailed(ev.payload || {}));
     // Something addressed to us arrived that we couldn't decrypt. We can't name the
     // sender (a non-prekey message carries none), so point at the cure rather than a
     // chat: without this the conversation just looks silent on both ends. Rate-limited

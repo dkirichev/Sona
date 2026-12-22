@@ -41,8 +41,9 @@
 //! against 102 ms, with as many dropouts — a share's clumps are rare enough that holding
 //! their depth costs most of the window and buys nothing.)
 
-use crate::call::{codec, CallKeys, SAMPLES_PER_FRAME, SAMPLE_RATE};
+use crate::call::{codec, CallKeys, GainRamp, MicNews, SAMPLES_PER_FRAME, SAMPLE_RATE};
 use crate::groupcall::PeerGains;
+use crate::speaking::SpeakingMeter;
 use crate::{ClientError, Result};
 
 mod jitter;
@@ -60,6 +61,10 @@ pub(super) struct LegVoice {
     pub(super) heard_at: Option<tokio::time::Instant>,
     /// The peer was reported connected (its first frame decoded).
     pub(super) connected: bool,
+    mic_news: MicNews,
+    /// Whether the peer is speaking, and the volume its voice is played at.
+    speaking: SpeakingMeter,
+    gain: GainRamp,
     /// What a report says of the peer's voice: frames opened (wrapping), the least
     /// `arrival − nominal send time` since the last report, when the last one opened.
     /// Timed against this leg's own start: only differences count.
@@ -78,6 +83,9 @@ impl LegVoice {
             queue: Jitter::new(),
             heard_at: None,
             connected: false,
+            mic_news: MicNews::default(),
+            speaking: SpeakingMeter::default(),
+            gain: GainRamp::default(),
             heard: 0,
             lo: None,
             at: None,
@@ -86,9 +94,16 @@ impl LegVoice {
         })
     }
 
-    /// Seal this tick's frame for the leg (its own key, its own sequence).
-    pub(super) fn seal(&mut self, opus: &[u8]) -> Result<Vec<u8>> {
+    /// Seal this tick's frame for the leg (its own key, its own sequence), saying whether
+    /// it is a muted microphone's ([`CallKeys::say_mic`]).
+    pub(super) fn seal(&mut self, opus: &[u8], muted: bool) -> Result<Vec<u8>> {
+        self.keys.say_mic(muted);
         self.keys.seal_frame(opus)
+    }
+
+    /// What the peer says of its microphone, when that is news (a connected leg's).
+    pub(super) fn mic_news(&mut self) -> Option<Option<bool>> {
+        self.mic_news.heard(self.keys.peer_mic())
     }
 
     /// A v1 frame from the peer. Bad frames are dropped, never fatal (the relay is
@@ -118,17 +133,28 @@ impl LegVoice {
 }
 
 /// One playout frame from every leg's queue, each at its member's gain, summed and
-/// saturated into `out`. `false` if no leg had anything (nothing to play).
+/// saturated into `out`. `false` if no leg had anything (nothing to play). `spoke` hears of
+/// every member who started or stopped speaking — told from the frame about to be played,
+/// before the listener's volume: a member turned down is still seen to speak.
 pub(super) fn mix<'a>(
     legs: impl Iterator<Item = (&'a str, &'a mut LegVoice)>,
     gains: &PeerGains,
     out: &mut [i16; SAMPLES_PER_FRAME],
+    mut spoke: impl FnMut(&str, bool),
 ) -> bool {
     let mut sum = [0i32; SAMPLES_PER_FRAME];
     let mut any = false;
     for (peer_key, voice) in legs {
-        if let Some(mut frame) = voice.queue.pop() {
-            crate::call::apply_gain(&mut frame, gains.get(peer_key));
+        let frame = voice.queue.pop();
+        let changed = match &frame {
+            Some(frame) => voice.speaking.frame(frame),
+            None => voice.speaking.nothing(),
+        };
+        if let Some(on) = changed {
+            spoke(peer_key, on);
+        }
+        if let Some(mut frame) = frame {
+            voice.gain.apply(&mut frame, gains.get(peer_key));
             any = true;
             for (m, s) in sum.iter_mut().zip(frame.iter()) {
                 *m += *s as i32;
@@ -161,23 +187,109 @@ mod tests {
         let mut opus = [0u8; crate::call::PADDED_PLAINTEXT];
         let mut send = |rx: &mut LegVoice| {
             let n = enc.encode(&[0; SAMPLES_PER_FRAME], &mut opus).unwrap();
-            assert!(rx.arrived(&tx.seal(&opus[..n]).unwrap()));
+            assert!(rx.arrived(&tx.seal(&opus[..n], false).unwrap()));
         };
         let gains = PeerGains::default();
         let mut out = [0; SAMPLES_PER_FRAME];
         send(&mut rx);
         send(&mut rx);
-        assert!(!mix([("p", &mut rx)].into_iter(), &gains, &mut out));
+        assert!(!mix(
+            [("p", &mut rx)].into_iter(),
+            &gains,
+            &mut out,
+            |_, _| {}
+        ));
         send(&mut rx);
         for _ in 0..3 {
-            assert!(mix([("p", &mut rx)].into_iter(), &gains, &mut out));
+            assert!(mix(
+                [("p", &mut rx)].into_iter(),
+                &gains,
+                &mut out,
+                |_, _| {}
+            ));
         }
         // Dry: it waits for a new cushion.
-        assert!(!mix([("p", &mut rx)].into_iter(), &gains, &mut out));
+        assert!(!mix(
+            [("p", &mut rx)].into_iter(),
+            &gains,
+            &mut out,
+            |_, _| {}
+        ));
         send(&mut rx);
-        assert!(!mix([("p", &mut rx)].into_iter(), &gains, &mut out));
+        assert!(!mix(
+            [("p", &mut rx)].into_iter(),
+            &gains,
+            &mut out,
+            |_, _| {}
+        ));
         assert_eq!(rx.heard, 4);
         assert!(rx.connected || rx.heard_at.is_some());
+    }
+
+    /// One leg's voice through the codec, `ticks` of a tone at `amp` (0 = silence): what is
+    /// played each tick, and who was said to speak.
+    fn heard(
+        rx: &mut LegVoice,
+        tx: &mut LegVoice,
+        enc: &mut codec::Encoder,
+        gains: &PeerGains,
+        amp: f32,
+        ticks: usize,
+    ) -> (Vec<i16>, Vec<bool>) {
+        let (mut played, mut said) = (Vec::new(), Vec::new());
+        let mut opus = [0u8; crate::call::PADDED_PLAINTEXT];
+        for t in 0..ticks {
+            let mut pcm = [0i16; SAMPLES_PER_FRAME];
+            for (i, s) in pcm.iter_mut().enumerate() {
+                let at = (t * SAMPLES_PER_FRAME + i) as f32 / SAMPLE_RATE as f32;
+                *s = (amp * (at * 400.0 * std::f32::consts::TAU).sin()) as i16;
+            }
+            let n = enc.encode(&pcm, &mut opus).unwrap();
+            assert!(rx.arrived(&tx.seal(&opus[..n], false).unwrap()));
+            let mut out = [0; SAMPLES_PER_FRAME];
+            mix([("p", &mut *rx)].into_iter(), gains, &mut out, |who, on| {
+                assert_eq!(who, "p");
+                said.push(on);
+            });
+            played.extend_from_slice(&out);
+        }
+        (played, said)
+    }
+
+    /// A member is seen to speak while they do, whatever this listener's volume for them;
+    /// and the volume moves without a step (a click) between two frames.
+    #[test]
+    fn a_member_is_seen_to_speak_and_turned_down_without_a_click() {
+        let t = CallTicket::mint();
+        let epoch = std::time::Instant::now();
+        let mut tx = LegVoice::new(&t.key_b64, true, epoch).unwrap();
+        let mut rx = LegVoice::new(&t.key_b64, false, epoch).unwrap();
+        let mut enc =
+            codec::Encoder::voip_mono_cbr(SAMPLE_RATE, crate::call::OPUS_BITRATE).expect("encoder");
+        let gains = PeerGains::default();
+        let mut leg = |gains: &PeerGains, amp: f32, ticks: usize| {
+            heard(&mut rx, &mut tx, &mut enc, gains, amp, ticks)
+        };
+        assert_eq!(leg(&gains, 0.0, 50).1, Vec::<bool>::new());
+        let (_, said) = leg(&gains, 6000.0, 50);
+        assert_eq!(said, vec![true]);
+        // Turned right down for this listener, mid-word: silent, and still speaking.
+        gains.set("p", 0);
+        let (played, said) = leg(&gains, 6000.0, 50);
+        assert_eq!(said, Vec::<bool>::new());
+        assert!(played[SAMPLES_PER_FRAME..].iter().all(|&s| s == 0));
+        // The tone moves at most amp·ω per sample (~315); a cut would step by its amplitude.
+        let step = |pcm: &[i16]| {
+            pcm.windows(2)
+                .map(|w| (w[0] as i32 - w[1] as i32).abs())
+                .max()
+        };
+        assert!(step(&played[..2 * SAMPLES_PER_FRAME]).unwrap() < 500);
+        gains.set("p", 100);
+        let (played, _) = leg(&gains, 6000.0, 5);
+        assert!(step(&played).unwrap() < 500);
+        // And silent again, they go out.
+        assert_eq!(leg(&gains, 0.0, 50).1, vec![false]);
     }
 
     /// Never across a transient: a loud frame beside a quiet one waits for a smoother pair.

@@ -98,102 +98,21 @@ pub(crate) async fn send_attachment_inner(
         attachment.voice = true;
         attachment.duration_secs = secs;
     }
-    attachment.caption = caption.clone();
+    attachment.caption = caption;
     attachment.peaks = peaks;
-    let view_peaks = attachment.peaks.clone();
 
-    // Encrypt the reference under the lock, persist the advanced ratchet, then post.
-    // Multi-device: fan the reference out to every recipient device AND self-sync it to
-    // our own devices via the durable outbox (attachments previously skipped fan-out
-    // entirely — linked devices never saw them).
-    // In this conversation's order from here (the upload above did not hold it up), with
-    // the KT resolves made before the session lock (`cmd::patient`).
-    let _turn = cmd::patient::conversation_turn(&format!("u:{}", contact.username)).await;
-    cmd::patient::warm_routes(&state.inner, vec![contact.username.clone()]).await;
-    let (msg_id, sent_at) = {
-        let mut s = state.inner.lock().await;
-        if s.multi_device {
-            let sess = &mut *s;
-            let account = sess.account.as_mut().ok_or("locked")?;
-            let fan = client
-                .prepare_attachment_fanout(
-                    account,
-                    &mut sess.history,
-                    &contact,
-                    attachment.clone(),
-                    false,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            // Self-sync copies queued durably first (`cmd::patient`).
-            let jitter = cmd::patient::queue_self_sync(sess, &fan.deferred);
-            sess.persist()?;
-            drop(s);
-            cmd::patient::post_fanout(&state.inner, &client, &fan.immediate, &fan.deferred, jitter)
-                .await?;
-            (fan.msg_id, fan.sent_at)
-        } else {
-            let expire = Some(s.history.timer(&contact.identity_key).unwrap_or(0));
-            let account = s.account.as_mut().ok_or("locked")?;
-            let prepared = client
-                .prepare_attachment(account, &contact, attachment.clone(), expire, false)
-                .map_err(|e| e.to_string())?;
-            s.persist()?;
-            drop(s);
-            client
-                .post_envelope_patient(&prepared.envelope)
-                .await
-                .map_err(|e| e.to_string())?;
-            (prepared.msg_id, prepared.sent_at)
-        }
-    };
-
-    let mut s = state.inner.lock().await;
-    // Sending an attachment to a pending requester is consent, same as a text. By KEY:
-    // a pending row is keyed by the requester's identity key, not the name they claimed
-    // (SP-02), so the username would not find it.
-    s.history.accept_request_for_key(&contact.identity_key);
-    let verified = s.history.contact_verified(&contact.username);
-    s.history
-        .pin_contact(&contact.username, &contact.identity_key, verified);
-    s.history.record_attachment(
-        &contact.identity_key,
-        Direction::Outgoing,
-        &msg_id,
-        attachment,
-        sent_at,
-        None,
-    );
-    let delete_at = s
-        .history
-        .message(&contact.identity_key, &msg_id)
-        .and_then(|m| m.delete_at);
-    let view = MsgView {
-        msg_id,
-        direction: "outgoing",
-        body: filename,
-        sent_at,
-        delete_at,
-        attachment: true,
-        voice: voice_secs.is_some(),
-        duration_secs: voice_secs.unwrap_or(0),
-        status: "sent",
-        edited: false,
-        reply_to_id: None,
-        reply_preview: None,
-        reactions: Vec::new(),
-        caption,
-        peaks: view_peaks,
-        system: false,
-        unread: false,
-        pinned: false,
+    // The blob is at the relay; the reference to it is a message like any other: recorded, and
+    // on its way in this conversation's order from here (the upload did not hold that up).
+    let draft = cmd::queue::Draft {
+        convo: String::new(),
+        username: String::new(),
+        group: false,
+        body: attachment.filename.clone(),
+        reply_to: None,
+        attachment: Some(attachment),
         forwarded: false,
     };
-    s.persist()?;
-    drop(s);
-    // Same as a text send: the session provably exists — reconcile our profile picture.
-    cmd::contacts::spawn_profile_reconcile(state.inner.clone(), contact.username.clone());
-    Ok(view)
+    cmd::chat::send_to_contact(&state.inner, &contact.username, draft).await
 }
 
 #[tauri::command]
@@ -218,18 +137,19 @@ pub async fn send_file(
     .await
 }
 
-/// Whether the configured relay proxies GIF search (`CAP_GIF_SEARCH`).
+/// Whether the configured relay proxies GIF search (`CAP_GIF_SEARCH`). An error means it
+/// could not be asked, which is not a "no": the page asks again after one, not after a "no".
 #[tauri::command]
 pub async fn gif_available(state: tauri::State<'_, AppState>) -> Result<bool, String> {
     let client = {
         let s = state.inner.lock().await;
         s.client.clone().ok_or("not configured")?
     };
-    Ok(client
+    client
         .server_capabilities()
         .await
         .map(|caps| caps.iter().any(|c| c == multidevice::CAP_GIF_SEARCH))
-        .unwrap_or(false))
+        .map_err(|e| e.to_string())
 }
 
 /// Search GIFs via the relay proxy. Returns the relay's slimmed JSON

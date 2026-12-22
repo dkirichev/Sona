@@ -217,6 +217,7 @@ pub async fn group_thread(
         let mut reactions = group_reactions(&m.reactions);
         resolve_reactors(&mut reactions, &name_of);
         let mine = is_mine(&sender);
+        let waiting = s.history.unsent_by_id(&m.msg_id);
         GroupMsgView {
             msg_id: m.msg_id.clone(),
             body: m.body.clone(),
@@ -224,6 +225,9 @@ pub async fn group_thread(
             delete_at: m.delete_at,
             sender_name: name_of(&sender),
             mine,
+            status: waiting.map_or("sent", unsent_status),
+            failed: waiting.and_then(|w| w.failed.clone()),
+            in_doubt: waiting.is_some_and(client_core::Unsent::in_doubt),
             reactions,
             system: m.system,
             attachment: m.attachment.is_some(),
@@ -243,6 +247,34 @@ pub async fn group_thread(
             forwarded: m.forwarded,
         }
     };
+    // Ours that are only typed yet: after everything else, as in a 1:1 thread.
+    let typed = s.history.unsealed(&group_id).map(|m| {
+        let row = MsgView::from(m);
+        GroupMsgView {
+            msg_id: row.msg_id,
+            body: row.body,
+            sent_at: row.sent_at,
+            delete_at: None,
+            sender_name: name_of(&cmd::queue::own_sender_key(s)),
+            mine: true,
+            status: row.status,
+            failed: row.failed,
+            in_doubt: row.in_doubt,
+            reactions: Vec::new(),
+            system: false,
+            attachment: row.attachment,
+            voice: row.voice,
+            duration_secs: row.duration_secs,
+            caption: row.caption,
+            peaks: row.peaks,
+            edited: false,
+            reply_to_id: row.reply_to_id,
+            reply_preview: row.reply_preview,
+            unread: false,
+            pinned: false,
+            forwarded: row.forwarded,
+        }
+    });
     let total = g.messages.len();
     let start = window_start(
         total,
@@ -268,7 +300,11 @@ pub async fn group_thread(
     Ok(GroupThreadView {
         name: g.name.clone(),
         members: g.members.iter().map(|m| m.username.clone()).collect(),
-        messages: g.messages[start..].iter().map(to_view).collect(),
+        messages: g.messages[start..]
+            .iter()
+            .map(to_view)
+            .chain(typed)
+            .collect(),
         timer_secs: g.disappearing_secs,
         avatar: g.avatar.clone(),
         left: g.left,
@@ -294,7 +330,7 @@ pub async fn send_group_msg(
     group_id: String,
     text: String,
     reply_to: Option<String>,
-) -> Result<(), String> {
+) -> Result<MsgView, String> {
     send_group_inner(&state.inner, group_id, text, reply_to).await
 }
 
@@ -305,118 +341,92 @@ pub(crate) async fn send_group_inner(
     group_id: String,
     text: String,
     reply_to: Option<String>,
-) -> Result<(), String> {
+) -> Result<MsgView, String> {
     if text.trim().is_empty() {
         return Err("empty message".into());
     }
-    // In order behind this group's earlier sends, with the members' KT resolves made
-    // before the session lock (see `cmd::patient`).
-    let _turn = cmd::patient::conversation_turn(&format!("g:{group_id}")).await;
-    let members: Vec<String> = {
-        let s = inner.lock().await;
-        s.history
-            .group(&group_id)
-            .map(|g| group_from_record(&group_id, g).members)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| m.username)
-            .collect()
+    let draft = cmd::queue::Draft {
+        convo: group_id,
+        username: String::new(),
+        group: true,
+        body: text,
+        reply_to,
+        attachment: None,
+        forwarded: false,
     };
-    cmd::patient::warm_routes(inner, members).await;
+    send_to_group(inner, draft).await
+}
+
+/// Send `draft` to the group it names, whatever it is: recorded at once, and on its way from
+/// then on (`cmd::queue`). On a relay without multi-device: posted here and now, to each
+/// member over its one session, and recorded once it is out, as it always was.
+pub(crate) async fn send_to_group(
+    inner: &Arc<Mutex<Session>>,
+    draft: cmd::queue::Draft,
+) -> Result<MsgView, String> {
     let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
+    if s.account.is_none() {
+        return Err("locked".into());
+    }
+    let group_id = draft.convo.clone();
     let g = s.history.group(&group_id).ok_or("no such group")?;
     ensure_in_group(g)?;
     let group = group_from_record(&group_id, g);
-    // Quoting? Build the reply ref (id + short snippet) from our stored copy.
-    let reply = reply_to.as_deref().and_then(|id| {
-        s.history.group_message(&group_id, id).map(|m| {
-            let mut preview: String = m.body.chars().take(80).collect();
-            if m.body.chars().count() > 80 {
-                preview.push('…');
-            }
-            client_core::ReplyRef {
-                msg_id: id.to_string(),
-                preview,
-            }
-        })
-    });
-    let my_key = s
-        .account
-        .as_ref()
-        .map(|a| a.ratchet_ref().identity_key())
-        .unwrap_or_default();
-    // File our own copy under the account PRIMARY key so it renders as ours on every one of
-    // our devices (attribution maps device→primary). Single-device: primary == my_key.
-    let sender_key = s
-        .history
-        .self_primary_key()
-        .map(str::to_string)
-        .unwrap_or_else(|| my_key.clone());
-
-    // Multi-device: fan the group message out to every member's devices AND our own other
-    // devices, sharing one id so copies dedup. Single-device relay: the pairwise path.
-    // Record the local copy with the SAME `sent_at` the wire copies carry, so the
-    // disappearing deadline is identical on every member's device.
-    let (msg_id, sent_at) = if s.multi_device {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        let (msg_id, sent_at, members, own) = client
-            .prepare_group_text_fanout(
-                account,
-                &mut sess.history,
-                &group,
-                &text,
-                reply.clone(),
-                false,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        // Our own devices' copies only once the members' are in: none of our devices may
-        // show as sent what the group never got. Each waits in its place, in the order
-        // sealed: in its device's line, or — where the outbox still holds something for
-        // that device (a 1:1 message's copy waiting out its jitter) — held in the outbox
-        // behind it, never around it (`Client::own_copies_in_order`).
-        let (own, held) =
-            client.own_copies_in_order(&mut sess.history, own, cmd::patient::hold_until());
-        // Sealing advanced the ratchets: persist, then post with the lock released, through
-        // the relay's rate refusals.
-        if let Err(e) = sess.persist() {
-            for env in &held {
-                sess.history.outbox_ack(env);
-            }
-            return Err(e);
-        }
+    if s.multi_device {
+        let m = cmd::queue::enqueue(&mut s, draft)?;
+        s.history.mark_group_seen(&group_id);
         drop(s);
-        let posted = client.post_envelopes_patient_then(&members, &own).await;
-        if !held.is_empty() {
-            cmd::patient::settle_held_copies(inner, &client, &held, posted.is_ok()).await;
+        cmd::queue::kick(inner, &group_id, true);
+        return Ok(MsgView::from(&m));
+    }
+    let mut m = cmd::queue::prepare(&s, draft)?;
+    let expire = Some(s.history.group_timer(&group_id).unwrap_or(0));
+    let account = s.account.as_mut().ok_or("locked")?;
+    let sent = match &m.attachment {
+        Some(a) => {
+            client
+                .send_group_file(account, &group, a.clone(), expire, m.forwarded)
+                .await
         }
-        posted.map_err(|e| e.to_string())?;
-        s = inner.lock().await;
-        (msg_id, sent_at)
-    } else {
-        let expire = Some(s.history.group_timer(&group_id).unwrap_or(0));
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_timed(account, &group, &text, expire, reply.clone(), false)
-            .await
-            .map_err(|e| e.to_string())?;
-        (
-            format!(
-                "g{:x}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ),
-            now_secs(),
-        )
+        None => {
+            client
+                .send_group_timed(
+                    account,
+                    &group,
+                    &m.body,
+                    expire,
+                    m.reply.clone(),
+                    m.forwarded,
+                )
+                .await
+        }
     };
-    s.history
-        .record_group_message(&group_id, &sender_key, &msg_id, &text, sent_at, None, reply);
+    sent.map_err(|e| e.to_string())?;
+    m.typed_at = m.attachment.as_ref().map_or_else(now_secs, |a| a.ts);
+    let sender = cmd::queue::own_sender_key(&s);
+    match m.attachment.clone() {
+        Some(a) => s
+            .history
+            .record_group_attachment(&group_id, &sender, &m.msg_id, a, m.typed_at, None),
+        None => s.history.record_group_message(
+            &group_id,
+            &sender,
+            &m.msg_id,
+            &m.body,
+            m.typed_at,
+            None,
+            m.reply.clone(),
+        ),
+    }
+    if m.forwarded {
+        s.history.set_group_forwarded(&group_id, &m.msg_id);
+    }
     s.history.mark_group_seen(&group_id);
-    s.persist()
+    s.persist()?;
+    let mut view = MsgView::from(&m);
+    view.status = "sent";
+    Ok(view)
 }
 
 /// Edit one of our own group messages (5-minute window): update locally and fan the E2E
@@ -434,6 +444,10 @@ pub async fn edit_group_message(
     }
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
+    // Nobody has it yet: it goes out as it reads now.
+    if s.history.edit_unsealed(msg_id.trim(), &text) {
+        return s.persist();
+    }
     let g = s.history.group(&group_id).ok_or("no such group")?;
     ensure_in_group(g)?;
     let group = group_from_record(&group_id, g);
@@ -465,7 +479,8 @@ pub async fn edit_group_message(
     s.persist()
 }
 
-/// Delete one group message locally ("delete for me" — any sender's message).
+/// Delete one group message locally ("delete for me" — any sender's message). One of ours
+/// still on its way does not go out.
 #[tauri::command]
 pub async fn delete_group_message(
     state: tauri::State<'_, AppState>,
@@ -486,6 +501,14 @@ pub async fn delete_group_message_everyone(
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
+    // Still on its way: what has not gone does not go. If a copy of it may have got to someone,
+    // its deletion follows it; else there is nobody to tell.
+    let taken_back = s.history.cancel_unsent(msg_id.trim());
+    let left = s.history.group(&group_id).is_none_or(|g| g.left);
+    if taken_back == Some(false) || (taken_back.is_some() && left) {
+        s.history.delete_group_message(&group_id, msg_id.trim());
+        return s.persist();
+    }
     let g = s.history.group(&group_id).ok_or("no such group")?;
     ensure_in_group(g)?;
     let group = group_from_record(&group_id, g);
@@ -493,10 +516,20 @@ pub async fn delete_group_message_everyone(
     if s.multi_device {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
-        client
+        let told = client
             .send_group_delete_msg_multi(account, &mut sess.history, &group, msg_id.trim())
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+        if let Err(e) = told {
+            if taken_back.is_none() {
+                return Err(e.to_string());
+            }
+            // The rest of it is taken back already: it must not stand here as sent.
+            s.history.delete_group_message(&group_id, msg_id.trim());
+            s.persist()?;
+            return Err(format!(
+                "Removed here, but whoever already has it could not be told: {e}"
+            ));
+        }
     } else {
         let account = s.account.as_mut().ok_or("locked")?;
         client

@@ -101,16 +101,25 @@ pub(crate) enum Order {
     /// B, G, R, X: X11 `ZPixmap` at depth 24 on a little-endian machine.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Bgrx,
-    /// R, G, B, A: `xcap` on Windows and macOS, Android's `ImageReader`.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    /// R, G, B, A: `xcap` on Windows and macOS, Android's `ImageReader`, and some Wayland
+    /// compositors.
     Rgbx,
+    /// X, B, G, R: a Wayland compositor's `xBGR`/`ABGR`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Xbgr,
+    /// X, R, G, B: a Wayland compositor's `xRGB`/`ARGB`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Xrgb,
 }
 
 impl Order {
-    fn offsets(self) -> (usize, usize, usize) {
+    /// Where red, green and blue are in a pixel.
+    pub(crate) fn offsets(self) -> (usize, usize, usize) {
         match self {
             Order::Bgrx => (2, 1, 0),
             Order::Rgbx => (0, 1, 2),
+            Order::Xbgr => (3, 2, 1),
+            Order::Xrgb => (1, 2, 3),
         }
     }
 }
@@ -163,8 +172,12 @@ pub(crate) fn screen_to_i420(
     match (order, half) {
         (Order::Bgrx, false) => planar::<2, 1, 0>(data, w, pw, ph, planes),
         (Order::Rgbx, false) => planar::<0, 1, 2>(data, w, pw, ph, planes),
+        (Order::Xbgr, false) => planar::<3, 2, 1>(data, w, pw, ph, planes),
+        (Order::Xrgb, false) => planar::<1, 2, 3>(data, w, pw, ph, planes),
         (Order::Bgrx, true) => planar_half::<2, 1, 0>(data, w, pw, ph, planes),
         (Order::Rgbx, true) => planar_half::<0, 1, 2>(data, w, pw, ph, planes),
+        (Order::Xbgr, true) => planar_half::<3, 2, 1>(data, w, pw, ph, planes),
+        (Order::Xrgb, true) => planar_half::<1, 2, 3>(data, w, pw, ph, planes),
     }
     let frame = finish([&y, &u, &v], (pw, ph), (ow, oh));
     WORK.with(|work| work.set((y, u, v)));

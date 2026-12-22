@@ -181,6 +181,27 @@ async function loadChats() {
   scheduleGlobalHits(q); // content hits render below the name matches
 }
 let lastConvs = [];
+// On wide layouts the list stays on screen beside the thread, the requests and the
+// settings pages, and has to be as live as they are: without this its previews, times,
+// order and badges stood still for as long as a thread was open. One refresh at a time —
+// in a fast chat every message is a sync — and one more if something came meanwhile. Not
+// while the list is being searched: a repaint drops the message hits under it and searches
+// everything again, under the user's pointer. Clearing the search loads the list.
+let besideBusy = false;
+let besideAgain = false;
+async function refreshListBeside() {
+  if (!wideMq.matches || !MAIN_SCREENS.has(current) || $('#ch-search').value.trim()) return;
+  besideAgain = true;
+  if (besideBusy) return;
+  besideBusy = true;
+  try {
+    while (besideAgain) { besideAgain = false; await loadChats(); }
+  } finally { besideBusy = false; }
+}
+// The open thread was just marked read: its row must not keep a badge from before that.
+function clearBadgeBeside() {
+  if (besideBusy || lastConvs.some((c) => c.peer === cur.peer && c.unread)) refreshListBeside();
+}
 $('#ch-search').addEventListener('input', loadChats);
 
 // ── Global message search ─────────────────────────────────────────────────────────
@@ -464,7 +485,8 @@ function rowMenu(c) {
           if (c.unread || c.manual_unread) {
             // The badge is the real unseen-message count plus the manual flag —
             // clear BOTH (set_unread alone left the count, so "Mark read" looked
-            // dead). mark_seen also sends the receipts, honoring the privacy pref.
+            // dead). mark_seen returns with the count cleared; the receipts (if the
+            // privacy pref lets them out) go behind it.
             await invoke('mark_seen', { username: c.username, peer: c.peer });
             await invoke('set_unread', { username: c.username, unread: false });
           } else {

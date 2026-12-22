@@ -1,0 +1,32 @@
+# For the AUR, or for `makepkg -si` in a copy of this directory: Sona as an Arch package,
+# from the .deb on the GitHub release. The same files as the package a release ships
+# (build-package.sh), under a name of its own, so Sona does not offer to update it: an AUR
+# helper does.
+#
+# For a new version: set pkgver, run `updpkgsums`, and compare `depends` with
+# `check-package.sh <the .deb>`.
+pkgname=sona-messenger-bin
+pkgver=0.1.72
+pkgrel=1
+pkgdesc='End-to-end encrypted, self-hosted messenger with voice, video and screen sharing'
+arch=('x86_64')
+url='https://github.com/dkirichev/Sona'
+license=('GPL-3.0-or-later')
+depends=('alsa-lib' 'cairo' 'dbus' 'gdk-pixbuf2' 'glib2' 'glibc' 'gst-plugins-good' 'gtk3'
+         'libayatana-appindicator' 'libgcc' 'libsoup3' 'libstdc++' 'webkit2gtk-4.1')
+optdepends=('gst-libav: play videos people send you (H.264, AAC)'
+            'org.freedesktop.secrets: lock the vault to this computer as well as to your password'
+            'pipewire-alsa: call audio through PipeWire')
+provides=('sona-messenger')
+conflicts=('sona-messenger')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/Sona_${pkgver}_amd64.deb"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/dkirichev/Sona/v$pkgver/LICENSE")
+sha256sums=('224698f3db6da397ed41ba6ccc2fb1a7bda05dd894e32e525c9e38ef82e6e526'
+            '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986')
+
+package() {
+  # Everything but the apt source and its keyring.
+  bsdtar -xf data.tar.* -C "$pkgdir" usr/bin usr/share/applications usr/share/icons
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

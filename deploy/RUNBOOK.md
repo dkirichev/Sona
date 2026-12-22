@@ -89,12 +89,24 @@ clients ── https://your.relay.domain ─▶ YOUR.VPS.IP   (DNS-only / grey c
 ## Publishing a client release
 
 ```sh
-bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb + apk + exe
+bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb + Arch package + apk + exe
 ./deploy/publish-updates.sh                   # sign + assemble apt repo & manifest, rsync
 ```
 
-Clients then update via Settings → "Check for updates" (Windows/Android) or
-`apt upgrade` (Linux, self-enrolled by the deb).
+Clients then update via Settings → "Check for updates" (Windows/Android/Arch Linux) or
+`apt upgrade` (Debian and relatives, self-enrolled by the deb).
+
+The Arch package is made from the deb's own files by `packaging/arch/build-package.sh`: no
+docker, no network. It stops the build when the binary is linked against a library that
+`packaging/arch/sonames` has no Arch package for; add the line and build again with
+`SONA_NO_BUMP=1`. After such a change, or any other to what the app needs, prove it on a
+real Arch system: `./packaging/arch/check-package.sh --container <package>` (needs docker).
+
+A release published without one of the artifacts is still a release for the others: the
+platform is left out of the manifest and its clients are not offered the version.
+
+After changing `publish-updates.sh`, run `./scripts/test-publish-updates.sh`: the real script
+with throwaway keys and a local directory for a server.
 
 **From a second build machine.** The apt archive key exists only on the machine it was
 generated on (`--init`), and never travels — so a laptop that was handed the minisign key
@@ -105,7 +117,7 @@ can build and sign, but cannot publish the apt repository, and must not run `--i
 ./deploy/publish-updates.sh --mirror-only    # signed artifacts -> GitHub release, nothing else
 ```
 
-That puts the deb/exe/apk on the GitHub release for manual install and leaves the update
+That puts the deb/exe/apk/Arch package on the GitHub release for manual install and leaves the update
 channel on the previous version, so no client is offered a build whose apt package does
 not exist. Follow it with an ordinary publish from the machine that holds both keys.
 

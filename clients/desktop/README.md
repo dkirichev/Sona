@@ -125,8 +125,11 @@ without it Tauri v2 silently rejects `listen()` and the UI never repaints):
   screens and GPU encoders all need a real machine. Those tests are `#[ignore]`d and are
   meant to be run by hand on hardware that has the thing. Android call audio needs the
   RECORD_AUDIO runtime grant — the app prompts before opening the mic.
-* Screen share is X11-only on Linux. Wayland needs the PipeWire portal, which is not
-  wired yet.
+* Screen share on Wayland goes through the desktop: it needs `xdg-desktop-portal` with a
+  backend that can share screens (KDE, GNOME, wlroots, …) and PipeWire with a session
+  manager (WirePlumber). None of them is a link-time dependency — where one is missing the
+  app runs and the share picker says what is not there. The desktop's own dialog is the
+  picker, asked anew for every share; a restarted share is a new question.
 * Background delivery on Android runs a `specialUse` foreground service (persistent
   low-importance notification) and asks for the Doze exemption once; some OEM battery
   managers (Xiaomi/Huawei/Samsung "sleeping apps") still kill exempted apps and need a

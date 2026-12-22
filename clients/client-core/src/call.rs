@@ -20,7 +20,9 @@
 //!   frame sizes), padded to a constant [`PADDED_PLAINTEXT`] bytes, sealed with
 //!   XChaCha20-Poly1305 under a counter nonce. The wire shows a constant-size frame at a
 //!   constant cadence — silence and mute included — so the relay/network learns "a call
-//!   is happening" and nothing else. Sequence numbers are AEAD-bound, and each is
+//!   is happening" and nothing else. Whether the microphone is muted is said to the peer
+//!   inside that padding ([`CallKeys::say_mic`]): every frame says it, no frame is added, moved or
+//!   resized for it. Sequence numbers are AEAD-bound, and each is
 //!   accepted at most once — enforced by a sliding [`REPLAY_WINDOW`] rather than by
 //!   demanding they arrive in order, because voice rides QUIC unreliable datagrams and
 //!   reordering there is the network working normally, not an attack.
@@ -123,9 +125,50 @@ pub fn apply_gain(frame: &mut [i16; SAMPLES_PER_FRAME], percent: u32) {
     }
 }
 
+/// A listener's volume for one voice, moved without a click: a change of level is spread
+/// over the frame it arrives with instead of stepping between two samples — and a slider
+/// being dragged is a change with nearly every frame.
+///
+/// One per voice. The first frame plays at its level at once (there is nothing to move
+/// from), and a level that does not change costs exactly what [`apply_gain`] does.
+#[derive(Clone, Debug, Default)]
+pub struct GainRamp(Option<u32>);
+
+impl GainRamp {
+    /// Scale `frame` to `percent`, from wherever the last frame was left.
+    pub fn apply(&mut self, frame: &mut [i16; SAMPLES_PER_FRAME], percent: u32) {
+        let percent = percent.min(GAIN_MAX);
+        let from = self.0.replace(percent).unwrap_or(percent);
+        if from == percent {
+            apply_gain(frame, percent);
+            return;
+        }
+        let (a, b) = (gain_factor(from), gain_factor(percent));
+        for (i, s) in frame.iter_mut().enumerate() {
+            let g = a + (b - a) * (i + 1) as f32 / SAMPLES_PER_FRAME as f32;
+            *s = (*s as f32 * g).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        }
+    }
+}
+
 /// Every plaintext frame is padded to exactly this many bytes before sealing, so the
 /// ciphertext (and the wire frame) is constant-size. Leaves codec headroom.
 pub const PADDED_PLAINTEXT: usize = 256;
+/// What a voice frame says of its sender's microphone, in the **last byte of its padding**.
+///
+/// A frame's plaintext is `len || opus || zeros`, and every version reads only what `len`
+/// covers: a peer from before this never looks at the byte, and its own frames carry the
+/// zero there that means "says nothing" — which is not "unmuted". Sealed with the voice, so
+/// only the peer can read or set it. Every frame carries the whole state, so there is
+/// nothing to acknowledge or repeat, and nothing a loss, a new room or a late joiner can
+/// leave behind: the next frame, 20 ms later, says it again.
+///
+/// The other bits are zero and ignored: room for something else to be said this way.
+const MIC_AT: usize = PADDED_PLAINTEXT - 1;
+/// The sender says something of its microphone in this frame…
+const MIC_SAID: u8 = 0x80;
+/// …and it is muted.
+const MIC_MUTED: u8 = 0x01;
 /// Wire frame: `seq(8) || ciphertext(PADDED_PLAINTEXT + 16 tag)`.
 pub const WIRE_FRAME: usize = 8 + PADDED_PLAINTEXT + 16;
 
@@ -187,6 +230,10 @@ pub struct CallKeys {
     /// Which of the [`REPLAY_WINDOW`] sequences below `recv_last` have already been
     /// accepted — bit *i* is `recv_last - 1 - i`. See [`CallKeys::open_frame`].
     recv_seen: u64,
+    /// What our frames say of our microphone ([`MIC_AT`]); `None`: nothing.
+    mic: Option<bool>,
+    /// What the peer's newest frame said of its microphone.
+    peer_mic: Option<bool>,
 }
 
 impl Drop for CallKeys {
@@ -223,7 +270,22 @@ impl CallKeys {
             send_seq: 0,
             recv_last: None,
             recv_seen: 0,
+            mic: None,
+            peer_mic: None,
         })
+    }
+
+    /// Our microphone is muted or not: said in every frame sealed from here on. Until this
+    /// is called they say nothing of it.
+    pub fn say_mic(&mut self, muted: bool) {
+        self.mic = Some(muted);
+    }
+
+    /// What the peer's newest frame says of its microphone: `Some(muted)`, or `None` from a
+    /// peer that does not say (an older version, or not heard yet) — unknown, never
+    /// "unmuted". A frame overtaken on the way changes nothing.
+    pub fn peer_mic(&self) -> Option<bool> {
+        self.peer_mic
     }
 
     /// Nonce for a sequence number: 16 zero bytes + the counter, big-endian. Directions
@@ -241,10 +303,15 @@ impl CallKeys {
         }
         let seq = self.send_seq;
         self.send_seq += 1;
-        // Constant-size plaintext: len(2, BE) || opus || zero padding.
+        // Constant-size plaintext: len(2, BE) || opus || zero padding, whose last byte says
+        // whether the microphone is muted (`MIC_AT`).
         let mut plain = Zeroizing::new(vec![0u8; PADDED_PLAINTEXT]);
         plain[..2].copy_from_slice(&(opus.len() as u16).to_be_bytes());
         plain[2..2 + opus.len()].copy_from_slice(opus);
+        // (Opus never comes near it — 80 bytes at our rate — but the voice goes first.)
+        if let (Some(muted), true) = (self.mic, 2 + opus.len() <= MIC_AT) {
+            plain[MIC_AT] = MIC_SAID | if muted { MIC_MUTED } else { 0 };
+        }
 
         let cipher = XChaCha20Poly1305::new((&self.seal_key).into());
         let ct = cipher
@@ -328,6 +395,11 @@ impl CallKeys {
             return Err(ClientError::Crypto("bad frame length".into()));
         }
         self.mark_seen(seq);
+        // The newest frame has the last word; one overtaken on the way is history.
+        if self.recv_last == Some(seq) && 2 + len <= MIC_AT {
+            let word = plain[MIC_AT];
+            self.peer_mic = (word & MIC_SAID != 0).then_some(word & MIC_MUTED != 0);
+        }
         Ok((seq, plain[2..2 + len].to_vec()))
     }
 
@@ -354,6 +426,24 @@ impl CallKeys {
                 self.recv_last = Some(seq);
             }
         }
+    }
+}
+
+/// Turns what a peer's frames say of its microphone ([`CallKeys::peer_mic`]) into news: its
+/// first word on this session or leg, "says nothing" included — it replaces whatever an
+/// earlier session left standing — and every change after it.
+#[derive(Default)]
+pub(crate) struct MicNews {
+    told: Option<Option<bool>>,
+}
+
+impl MicNews {
+    /// `Some(word)` when there is something to tell.
+    pub(crate) fn heard(&mut self, word: Option<bool>) -> Option<Option<bool>> {
+        (self.told != Some(word)).then(|| {
+            self.told = Some(word);
+            word
+        })
     }
 }
 
@@ -645,7 +735,8 @@ pub enum CallEvent {
 }
 
 /// Live-session controls shared with the shell: flip `muted` any time (the wire keeps
-/// its cadence — mute is invisible on the network); send `true` on `stop` to hang up.
+/// its cadence — mute is invisible on the network; this v1 engine does not tell the peer
+/// either, see [`CallKeys::say_mic`]); send `true` on `stop` to hang up.
 pub struct CallControls {
     pub muted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub stop: tokio::sync::watch::Sender<bool>,

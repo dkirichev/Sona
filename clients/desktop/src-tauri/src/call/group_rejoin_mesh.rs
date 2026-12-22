@@ -120,6 +120,7 @@ impl Mesh {
             call.connected.lock().unwrap().remove(&key_k);
             call.legs_added.remove(&key_k);
             call.leg_rooms.remove(&key_k);
+            call.caps_seen.remove(&key_k);
             if node.dev.key < key_k {
                 call.my_tickets.insert(name_k.clone(), room.clone());
             } else {

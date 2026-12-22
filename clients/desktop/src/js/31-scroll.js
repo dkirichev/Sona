@@ -13,6 +13,13 @@ const threadWin = new Map(); // conversation id (peer/group) -> current window s
 let curMore = false;         // older messages exist above the rendered window
 let loadingEarlier = false;
 function winFor(id) { return threadWin.get(id) || THREAD_PAGE; }
+// More came than was asked for: an anchor or the first unread lay further back. That is a
+// real window growth — keep it across repaints. What is not out yet is not one: the app adds
+// it after the newest N, and counted in, every message sent would widen the window, and with
+// it the cost of every repaint, for as long as the thread is open.
+function keepWin(id, msgs) {
+  if (msgs.filter((m) => !notOut(m)).length > winFor(id)) threadWin.set(id, msgs.length);
+}
 // Page older history in, keeping the viewport anchored on what the user is reading.
 async function loadEarlier() {
   const peer = cur.peer;

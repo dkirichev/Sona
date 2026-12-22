@@ -575,7 +575,11 @@ Voice is the one that persists, in `ContactPin::voice_gain` inside the encrypted
 a voice that is too quiet is a property of somebody's microphone and room, not of one
 call, and being made to fix it again on every call is the actual complaint. It applies to
 group calls too — both group engines key gains by identity key, and the call seeds a
-member's saved level as their leg connects.
+member's saved level as their leg connects (silence, for somebody this listener muted for
+the call: a member who drops and comes back stays muted). A level moved mid-call reaches its
+voice over one 20 ms frame, not in one step, so a dragged slider does not click. A group
+member who is not a contact has nowhere to keep a level: theirs is held in memory until the
+app closes.
 
 Shared audio defaults to half deliberately. It is a whole desktop's output arriving next
 to one person talking, and at unity it buries them.

@@ -29,6 +29,7 @@ pub(crate) enum Net {
 /// What a stand-in relay was asked, and its network switch.
 #[derive(Clone, Default)]
 pub(crate) struct Asked {
+    addr: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     pub(crate) rooms: Arc<StdMutex<Vec<String>>>,
     pub(crate) posted: Arc<StdMutex<Vec<serde_json::Value>>>,
     /// Posts that reached this relay, counted as they arrive (`posted` is drained by
@@ -53,12 +54,25 @@ pub(crate) struct Asked {
     pub(crate) refused: Arc<std::sync::atomic::AtomicUsize>,
     /// Posts still to drop unanswered (the connection closed: a transport error).
     drop_posts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Posts still to take without answering (in, but the sender cannot know).
+    mute_posts: Arc<std::sync::atomic::AtomicUsize>,
+    /// Posts still to answer with 400: never to be taken.
+    reject_posts: Arc<std::sync::atomic::AtomicUsize>,
+    /// What every post to one mailbox is answered with meanwhile (`429` or `400`).
+    answer_to: Arc<StdMutex<Option<(String, u16)>>>,
     /// The same for KT reads (`/v1/kt/*`).
     refuse_kt: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) kt_refused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Asked {
+    /// A client of its own for this relay, as a process that starts makes one.
+    pub(crate) fn client(&self) -> Arc<Client> {
+        let addr = self.addr.get().expect("listening");
+        let (http, ws) = (format!("http://{addr}"), format!("ws://{addr}/v1/ws"));
+        Arc::new(Client::new(http, ws, ""))
+    }
+
     pub(crate) fn set_net(&self, net: Net) {
         self.net.store(net as u8, Ordering::SeqCst);
     }
@@ -95,6 +109,28 @@ impl Asked {
         self.drop_posts.store(n, Ordering::SeqCst);
     }
 
+    /// How many of those are still to come.
+    pub(crate) fn posts_to_drop(&self) -> usize {
+        self.drop_posts.load(Ordering::SeqCst)
+    }
+
+    /// Take the next `n` posts and close their connections unanswered: they landed, and their
+    /// sender cannot know.
+    pub(crate) fn mute_posts(&self, n: usize) {
+        self.mute_posts.store(n, Ordering::SeqCst);
+    }
+
+    /// Answer the next `n` posts with 400.
+    pub(crate) fn reject_posts(&self, n: usize) {
+        self.reject_posts.store(n, Ordering::SeqCst);
+    }
+
+    /// Answer every post to `mailbox` with `status` (`429`, counted in [`Asked::refused`], or
+    /// `400`), or stop doing so.
+    pub(crate) fn answer_to(&self, mailbox: Option<(&str, u16)>) {
+        *self.answer_to.lock().unwrap() = mailbox.map(|(m, status)| (m.to_string(), status));
+    }
+
     /// Refuse the next `n` KT reads for rate, the same way.
     pub(crate) fn refuse_kt_reads(&self, n: usize) {
         self.refuse_kt.store(n, Ordering::SeqCst);
@@ -117,6 +153,7 @@ pub(crate) fn room_recorder() -> (Arc<Client>, Asked) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let asked = Asked::default();
+    asked.addr.set(addr).unwrap();
     let seen = asked.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -125,8 +162,7 @@ pub(crate) fn room_recorder() -> (Arc<Client>, Asked) {
             std::thread::spawn(move || serve(conn, &seen));
         }
     });
-    let client = Client::new(format!("http://{addr}"), format!("ws://{addr}/v1/ws"), "");
-    (Arc::new(client), asked)
+    (asked.client(), asked)
 }
 
 fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
@@ -198,11 +234,37 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
             );
             return;
         }
+        let one_of = |n: &std::sync::atomic::AtomicUsize| {
+            n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        };
+        if one_of(&seen.reject_posts) {
+            let _ = conn.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
         let body = &raw[head_end..(head_end + length).min(raw.len())];
-        if let Ok(envelope) = serde_json::from_slice(body) {
+        let envelope = serde_json::from_slice::<serde_json::Value>(body);
+        let to = envelope.as_ref().ok().and_then(|e| e["to"].as_str());
+        let answer = seen.answer_to.lock().unwrap().clone();
+        if let Some((_, status)) = answer.filter(|(mailbox, _)| Some(mailbox.as_str()) == to) {
+            seen.refused.fetch_add(1, Ordering::SeqCst);
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 {status} No\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            return;
+        }
+        if let Ok(envelope) = envelope {
             seen.posted.lock().unwrap().push(envelope);
         }
         seen.arrived.fetch_add(1, Ordering::SeqCst);
+        if one_of(&seen.mute_posts) {
+            return;
+        }
         let _ =
             conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
         return;

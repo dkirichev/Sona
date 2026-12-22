@@ -80,6 +80,17 @@ impl LogHead {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl LogHead {
+    /// The head of a log that is not there ([`Client::keep_resolve_for_tests`]).
+    fn stood_in() -> Self {
+        Self {
+            size: 0,
+            root: String::new(),
+        }
+    }
+}
+
 /// A resolve kept for reuse.
 struct Kept {
     /// When it was made, or last confirmed current against the log.
@@ -90,12 +101,51 @@ struct Kept {
 
 /// One wait never exceeds the relay's window (a `Retry-After` larger than that is not one
 /// this relay would send).
-const MAX_ONE_WAIT: Duration = Duration::from_secs(61);
+pub(crate) const MAX_ONE_WAIT: Duration = Duration::from_secs(61);
 /// Without a `Retry-After` (an older relay): 2 s, doubling, at most 30 s.
-const FIRST_BACKOFF: Duration = Duration::from_secs(2);
+pub(crate) const FIRST_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Requests one patient batch has out at once.
 const POSTS_IN_FLIGHT: usize = 8;
+
+/// Posts refused for rate: how many in a row, and until when none is to be tried.
+#[derive(Default)]
+pub(crate) struct PostRefusals {
+    in_a_row: u32,
+    until: Option<Instant>,
+}
+
+impl PostRefusals {
+    /// How long the next post is to wait still.
+    pub(crate) fn left(&self) -> Option<Duration> {
+        self.until?
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Another refusal: how long to wait — what the relay asked, or longer each time it asks
+    /// for nothing (once for all the posts that were out at the same time).
+    pub(crate) fn refused(&mut self, asked: Option<Duration>) -> Duration {
+        if let (None, Some(left)) = (asked, self.left()) {
+            return left;
+        }
+        let backoff = FIRST_BACKOFF * 2u32.pow(self.in_a_row.min(4));
+        self.in_a_row += 1;
+        let wait = asked
+            .unwrap_or(backoff.min(MAX_BACKOFF))
+            .clamp(Duration::from_millis(250), MAX_ONE_WAIT);
+        self.until = Some(Instant::now() + wait);
+        wait
+    }
+
+    /// The relay took a post. (One that was out before another was refused says nothing of
+    /// what it does now.)
+    pub(crate) fn taken(&mut self) {
+        if self.left().is_none() {
+            *self = Self::default();
+        }
+    }
+}
 
 /// The per-relay state behind the above. Lives in [`Client`], so it dies with it.
 pub(crate) struct RateState {
@@ -103,14 +153,19 @@ pub(crate) struct RateState {
     pressure_until_ms: AtomicU64,
     /// Requests waiting out a refusal right now (an older relay says no `Retry-After`, so
     /// its refusal has no known end: it lasts while anything still waits).
-    waiting: AtomicUsize,
+    pub(crate) waiting: AtomicUsize,
     routes: StdMutex<HashMap<String, Kept>>,
     reuse: StdMutex<Duration>,
     /// One turn per recipient mailbox for patient posts (see [`Client::post_envelope_patient`]).
     mailboxes: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Requests [`crate::mailline`] has out at once.
+    pub(crate) posts: tokio::sync::Semaphore,
+    /// What the relay last said about posts, for all of a queue's mailboxes: they share one
+    /// budget (see [`crate::mailline`]).
+    pub(crate) post_refusals: StdMutex<PostRefusals>,
     /// Replaced by a client for another relay or route ([`Client::retire`]): what still
     /// waits stops trying.
-    retired: std::sync::atomic::AtomicBool,
+    pub(crate) retired: std::sync::atomic::AtomicBool,
     /// Own-device copies were queued in a history's outbox ([`Client::own_copies_in_order`]).
     queued: tokio::sync::Notify,
 }
@@ -123,6 +178,8 @@ impl Default for RateState {
             routes: StdMutex::new(HashMap::new()),
             reuse: StdMutex::new(ROUTE_REUSE),
             mailboxes: StdMutex::new(HashMap::new()),
+            posts: tokio::sync::Semaphore::new(POSTS_IN_FLIGHT),
+            post_refusals: StdMutex::default(),
             retired: std::sync::atomic::AtomicBool::new(false),
             queued: tokio::sync::Notify::new(),
         }
@@ -137,7 +194,7 @@ fn unix_ms() -> u64 {
 }
 
 /// The relay's `Retry-After`, in whole seconds (the only form it sends).
-fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
+pub(crate) fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     resp.headers()
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -149,7 +206,7 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
 }
 
 impl RateState {
-    fn note_refusal(&self, wait: Duration) {
+    pub(crate) fn note_refusal(&self, wait: Duration) {
         let until = unix_ms().saturating_add(wait.as_millis() as u64);
         self.pressure_until_ms.fetch_max(until, Ordering::Relaxed);
     }
@@ -199,6 +256,16 @@ impl RateState {
         Some(kept.answer.clone())
     }
 
+    #[cfg(feature = "test-hooks")]
+    fn has_stood_in(&self) -> bool {
+        let stood_in = LogHead::stood_in();
+        self.routes
+            .lock()
+            .unwrap()
+            .values()
+            .any(|kept| kept.head == stood_in)
+    }
+
     fn has_routes(&self, username: &str) -> bool {
         self.routes.lock().unwrap().contains_key(username)
     }
@@ -208,16 +275,25 @@ impl RateState {
     }
 
     /// Wait for `mailbox`'s turn: patient posts to one mailbox go in the order they started.
-    async fn mailbox_turn(&self, mailbox: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let turn = {
-            let mut turns = self.mailboxes.lock().unwrap();
-            turns.retain(|_, t| Arc::strong_count(t) > 1);
-            turns
-                .entry(mailbox.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        turn.lock_owned().await
+    pub(crate) async fn mailbox_turn(&self, mailbox: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.turn_of(mailbox).lock_owned().await
+    }
+
+    /// `mailbox`'s turn, if nobody has it or waits for it.
+    pub(crate) fn free_mailbox_turn(
+        &self,
+        mailbox: &str,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.turn_of(mailbox).try_lock_owned().ok()
+    }
+
+    fn turn_of(&self, mailbox: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.mailboxes.lock().unwrap();
+        turns.retain(|_, t| Arc::strong_count(t) > 1);
+        turns
+            .entry(mailbox.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub(crate) fn forget_routes(&self, username: Option<&str>) {
@@ -347,18 +423,14 @@ impl Client {
         let slots = tokio::sync::Semaphore::new(POSTS_IN_FLIGHT);
         let (outcome, heard) = tokio::sync::watch::channel(None::<bool>);
         let firsts = async {
-            let results = join_in_order(
-                first
-                    .iter()
-                    .map(|e| self.post_in_line(e, &slots, None, None)),
-            )
-            .await;
+            let results =
+                join_in_order(first.iter().map(|e| self.post_in_line(e, &slots, None))).await;
             let _ = outcome.send(Some(results.iter().all(Result::is_ok)));
             results
         };
         let thens = join_in_order(
             then.iter()
-                .map(|e| self.post_in_line(e, &slots, Some(heard.clone()), None)),
+                .map(|e| self.post_in_line(e, &slots, Some(heard.clone()))),
         );
         // Unconstrained: the runtime's per-poll budget must not leave the tail of a large
         // batch out of its lines on the first poll.
@@ -367,48 +439,14 @@ impl Client {
         firsts.into_iter().collect()
     }
 
-    /// Ask now for the place of each of `envelopes` in its mailbox's line, in order — no
-    /// waiting — and hand back the batch, to be posted patiently (each in its turn) by
-    /// [`PatientBatch::outcome`]. For a caller that must let go of something before the
-    /// posts are done (the durable outbox's one-pass-at-a-time hold) but must not let a later
-    /// caller's envelopes get ahead of these.
-    ///
-    /// An envelope that did not get in because the relay kept refusing it past the patience,
-    /// or the connection failed, stops the rest of its mailbox's envelopes in this batch
-    /// (they fail unposted, to be posted again after it — not before). Any other answer
-    /// does not: an envelope the relay always refuses must not hold its device's queue for
-    /// good.
-    pub async fn line_up_patient<'a>(&'a self, envelopes: &'a [Envelope]) -> PatientBatch<'a> {
-        let mut posting: std::pin::Pin<Box<dyn Future<Output = Vec<Result<()>>> + Send + 'a>> =
-            Box::pin(tokio::task::unconstrained(async move {
-                let slots = tokio::sync::Semaphore::new(POSTS_IN_FLIGHT);
-                let stopped = StdMutex::new(std::collections::HashSet::new());
-                join_in_order(
-                    envelopes
-                        .iter()
-                        .map(|e| self.post_in_line(e, &slots, None, Some(&stopped))),
-                )
-                .await
-            }));
-        // One poll: every envelope asks for its place (and those whose line is free start).
-        let first =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(posting.as_mut().poll(cx))).await;
-        PatientBatch(match first {
-            std::task::Poll::Ready(done) => Batch::Done(done),
-            std::task::Poll::Pending => Batch::Posting(posting),
-        })
-    }
-
     /// One envelope of a patient batch: its place in its mailbox's line first, then (for a
     /// `then` envelope) the outcome of the batch's first part, then the post — holding one
     /// of `slots` only while a request is out, never across a wait for the relay's window.
-    /// With `stopped`, see [`line_up_patient`](Self::line_up_patient).
     async fn post_in_line(
         &self,
         envelope: &Envelope,
         slots: &tokio::sync::Semaphore,
         after: Option<tokio::sync::watch::Receiver<Option<bool>>>,
-        stopped: Option<&StdMutex<std::collections::HashSet<String>>>,
     ) -> Result<()> {
         let _turn = self.rate.mailbox_turn(envelope.to.as_str()).await;
         if let Some(mut after) = after {
@@ -420,31 +458,15 @@ impl Client {
                 return Ok(());
             }
         }
-        let to = envelope.to.as_str();
-        if stopped.is_some_and(|s| s.lock().unwrap().contains(to)) {
-            return Err(ClientError::Protocol(
-                "not posted: an envelope ahead of it to its device did not get in".into(),
-            ));
-        }
         crate::sealorder::posting(envelope);
         let url = format!("{}/v1/messages", self.base_url);
-        let posted = async {
-            let resp = self
-                .patiently(|| async {
-                    let _slot = slots.acquire().await;
-                    self.http.post(&url).json(envelope).send().await
-                })
-                .await?;
-            crate::ensure_ok(resp).await
-        }
-        .await;
-        if let (Err(e), Some(stopped)) = (&posted, stopped) {
-            let transport = matches!(e, ClientError::Http(e) if e.status().is_none());
-            if transport || e.is_rate_limited() {
-                stopped.lock().unwrap().insert(to.to_string());
-            }
-        }
-        posted
+        let resp = self
+            .patiently(|| async {
+                let _slot = slots.acquire().await;
+                self.http.post(&url).json(envelope).send().await
+            })
+            .await?;
+        crate::ensure_ok(resp).await
     }
 
     /// Is a patient post to `mailbox` running or waiting? Other posts to it (the durable
@@ -484,7 +506,20 @@ impl Client {
         own: Vec<Envelope>,
         due_at: u64,
     ) -> (Vec<Envelope>, Vec<Envelope>) {
-        let (now, queued): (Vec<_>, Vec<_>) = own.into_iter().partition(|env| {
+        self.in_order(history, own, due_at)
+    }
+
+    /// [`own_copies_in_order`](Self::own_copies_in_order) for envelopes to anyone's devices.
+    /// A message on its way to a contact waits in the outbox until it is in, and what is sealed
+    /// to that contact's devices meanwhile — a receipt, an edit of that very message — goes
+    /// behind it.
+    pub fn in_order(
+        &self,
+        history: &mut History,
+        envelopes: Vec<Envelope>,
+        due_at: u64,
+    ) -> (Vec<Envelope>, Vec<Envelope>) {
+        let (now, queued): (Vec<_>, Vec<_>) = envelopes.into_iter().partition(|env| {
             let to = env.to.as_str();
             !history.outbox_holds(to) && !self.mailbox_busy(to)
         });
@@ -623,6 +658,10 @@ impl Client {
         let resp = self
             .kt_get(&format!("{}/v1/kt/sth", self.base_url), patient)
             .await?;
+        #[cfg(feature = "test-hooks")]
+        if self.rate.has_stood_in() {
+            return Ok(LogHead::stood_in());
+        }
         let sth: kt_log::SignedTreeHead = resp.error_for_status()?.json().await?;
         if !crate::verify_sth_b64(&self.pinned_kt_key, &sth) {
             return Err(ClientError::KtVerification(
@@ -638,15 +677,13 @@ impl Client {
         *self.rate.reuse.lock().unwrap() = reuse;
     }
 
-    /// Keep `answer` as a resolve of `username` made just now, as a verified fetch keeps one.
+    /// Keep `answer` as a resolve of `username` made just now, as a verified fetch keeps one,
+    /// and take the log as unchanged since whenever the relay answers for its head at all.
     /// For a shell's tests only: their stand-in relay has no log to verify against.
     #[cfg(feature = "test-hooks")]
     pub fn keep_resolve_for_tests(&self, username: &str, answer: (ResolvedDevices, RosterUpdate)) {
-        let head = LogHead {
-            size: 0,
-            root: String::new(),
-        };
-        self.rate.remember_routes(username, &answer, head);
+        self.rate
+            .remember_routes(username, &answer, LogHead::stood_in());
     }
 
     /// Drop the reusable resolves: this client changed something about an account (its
@@ -685,30 +722,12 @@ async fn join_in_order<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F
     .await
 }
 
-/// A batch whose places in the mailboxes' lines are taken ([`Client::line_up_patient`]).
-pub struct PatientBatch<'a>(Batch<'a>);
-
-enum Batch<'a> {
-    Done(Vec<Result<()>>),
-    Posting(std::pin::Pin<Box<dyn Future<Output = Vec<Result<()>>> + Send + 'a>>),
-}
-
-impl PatientBatch<'_> {
-    /// Post the batch (patiently, each in its turn): the outcome of each envelope, in order.
-    pub async fn outcome(self) -> Vec<Result<()>> {
-        match self.0 {
-            Batch::Done(done) => done,
-            Batch::Posting(posting) => posting.await,
-        }
-    }
-}
-
 /// Counts a request waiting out a refusal for as long as it lives (also when the waiting
 /// future is dropped).
-struct Waiting<'a>(&'a AtomicUsize);
+pub(crate) struct Waiting<'a>(&'a AtomicUsize);
 
 impl<'a> Waiting<'a> {
-    fn new(count: &'a AtomicUsize) -> Self {
+    pub(crate) fn new(count: &'a AtomicUsize) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         Self(count)
     }
@@ -721,6 +740,37 @@ impl Drop for Waiting<'_> {
 }
 
 impl ClientError {
+    /// Is this the network's or the relay's moment rather than its answer — nothing got
+    /// through, or the relay is refusing for rate or down — so that the same request may do
+    /// later? An access token refused counts too: the request is good again once the user
+    /// has entered the new one.
+    pub fn will_pass(&self) -> bool {
+        let passing = |status: u16| {
+            matches!(status, 401 | 403 | 407 | 408 | 425 | 429) || (500..600).contains(&status)
+        };
+        match self {
+            ClientError::Http(e) => e.status().is_none_or(|s| passing(s.as_u16())),
+            ClientError::Status(s) => passing(*s),
+            ClientError::Ws(_) | ClientError::AccessDenied | ClientError::AuthRejected => true,
+            ClientError::UserNotFound
+            | ClientError::Protocol(_)
+            | ClientError::Crypto(_)
+            | ClientError::KtVerification(_)
+            | ClientError::DeviceRevoked
+            | ClientError::RosterRollback(_) => false,
+        }
+    }
+
+    /// The relay answered that there is no such thing (404) — which is also all an access gate
+    /// may say to a token it no longer knows, whatever was asked for.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            ClientError::UserNotFound | ClientError::Status(404) => true,
+            ClientError::Http(e) => e.status() == Some(reqwest::StatusCode::NOT_FOUND),
+            _ => false,
+        }
+    }
+
     /// The relay refused for rate (after any patience was spent).
     pub fn is_rate_limited(&self) -> bool {
         match self {
@@ -745,6 +795,27 @@ mod tests {
             wake: protocol_types::WakeClass::None,
             raw_identifier: None,
         }
+    }
+
+    #[test]
+    fn refusals_hold_every_mailbox_back_and_longer_each_time() {
+        let mut r = PostRefusals::default();
+        assert_eq!(r.left(), None);
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            waits.push(r.refused(None).as_secs());
+            let left = r.refused(None); // another one that was out at the same time
+            assert!(left <= Duration::from_secs(waits[waits.len() - 1]));
+            r.taken(); // …and one that went in just before
+            assert!(r.left().is_some());
+            r.until = None; // the time passes
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30]);
+        // What the relay asks for is what is waited.
+        assert_eq!(r.refused(Some(Duration::from_secs(7))).as_secs(), 7);
+        r.until = None;
+        r.taken();
+        assert_eq!(r.refused(None).as_secs(), 2, "it took one in between");
     }
 
     /// A copy to a device the outbox holds something for is queued behind it (and the shell

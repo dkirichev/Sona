@@ -123,9 +123,10 @@ user who never touches UnifiedPush never sees it.
   decrypted notifications; the locked-state generics (§7.4) never carry them, because
   acting on an unknown message is meaningless. Mark read runs the exact same
   receipt path as opening the chat (honoring the read-receipts privacy pref; groups
-  mark locally). Reply sends through the exact same fan-out path as the composer and
-  confirms by appending "You: …" to the notification — that repost is also what
-  clears the RemoteInput spinner. Both re-check the vault at tap time: locked (it can
+  mark locally). Reply sends through the exact same path as the composer (recorded at
+  once, out when the network allows) and confirms by appending "You: …" to the
+  notification — that repost is also what clears the RemoteInput spinner; a reply that
+  fails within the first seconds says so there. Both re-check the vault at tap time: locked (it can
   lock between post and tap) → mark-read no-ops and a reply reposts with "Unlock Sona
   to send — reply not sent" instead of silently eating the text.
 
@@ -218,7 +219,8 @@ can never lie:
   are read before any watchdog is believed.
 - **Boot receiver**: mode C/CP + `isUserUnlocked` → `startForegroundService`
   (`specialUse` FGS type — not boot-restricted, no `dataSync` 6 h cap).
-- `onTaskRemoved` is a no-op; Doze-exemption status is surfaced live in the health
+- `onTaskRemoved` never stops it, and starts it where a restarted service is told nothing
+  else (after a swipe from recents); Doze-exemption status is surfaced live in the health
   panel instead of fire-and-forgotten.
 
 ## 5. Calls — Core-Telecom and the native ring
@@ -470,8 +472,8 @@ auto-unlock; it is never enabled silently.
 | # | Scenario | Behavior |
 |---|---|---|
 | 1 | Backgrounded, other app focused | C: socket live → instant. P: wake → drain |
-| 2 | Task swiped, process survives | engine + bridge are activity-independent → works |
-| 3 | Task swiped, OEM kills process | C: sticky restart → headless start → auto-unlock → reconnected in seconds; no auto-unlock → truthful "paused". C+P: next message wakes via push regardless |
+| 2 | Task swiped from recents | the process ends with its activity (a running call ends too). C: Android restarts the service → headless start → auto-unlock → reconnected in seconds; no auto-unlock → truthful "paused". C+P: next message wakes via push regardless |
+| 3 | Process killed (memory, OEM) | the same restart, longer for each further end within a minute (1 s, 4 s, 16 s… — Android's back-off) |
 | 4 | Deep Doze, exemption granted | network stays; watchdog covers hiccups |
 | 5 | Deep Doze, exemption revoked | C alone: delayed to maintenance windows (health panel shows it); C+P: dead socket → high-prio FCM punches Doze → drain |
 | 6 | NAT/carrier silently drops TCP | 75 s watchdog + 55 s client pings → reconnect |

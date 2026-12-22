@@ -204,6 +204,8 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "screen_audio_on": c.media.toggles.screen_audio_on.load(Relaxed),
                 "peer_camera": c.peer_camera.load(Relaxed),
                 "peer_screen": c.peer_screen.load(Relaxed),
+                // The peer's own mute: `null` = not known (`call::peer_mic`).
+                "peer_muted": c.media.mics.one(),
                 "screen_audio_available": media_shell::screen_audio_available(),
                 "video_encode": encode,
                 "video_encode_why": encode_why,
@@ -233,6 +235,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 serde_json::json!({
                     "username": r.peer_username,
                     "muted": r.media.mute.user(),
+                    "peer_muted": r.media.mics.one(),
                     "camera_on": r.media.toggles.camera_on.load(Relaxed),
                     "screen_on": r.media.toggles.screen_on.load(Relaxed),
                     "screen_audio_on": r.media.toggles.screen_audio_on.load(Relaxed),
@@ -245,6 +248,12 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "name": g.group_name,
                 "muted": g.media.mute.user(),
                 "peers": peers,
+                // Everybody the page has a tile for besides us, and whether we speak.
+                "members": crate::call::group_people::people(&s, g, now_secs()),
+                "speaking": g.stage.we_speak(),
+                // Which of them are muted, `{username: bool}`: one who does not say (an
+                // older version) is not in it (`call::peer_mic`).
+                "peer_muted": g.media.mics.members(&g.connected.lock().unwrap()),
             });
             // Getting back into a call that ran without us, nobody heard yet: "joining…"
             // on a reloaded page, not "ringing…" (`group_rejoin`).
@@ -279,6 +288,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
             serde_json::json!({
                 "group_id": pending.offer.group_id,
                 "name": pending.offer.group_name,
+                "members": crate::call::group_people::people_joining(&s, &pending.offer, now_secs()),
             })
         }),
         unlock_credential: s
@@ -705,8 +715,26 @@ pub fn call_set_media_device(kind: String, id: Option<String>) -> Result<(), Str
 /// Everything the user could share: each monitor and each ordinary application window,
 /// with a still preview. Desktop only — an Android share is the whole device, granted
 /// by the system's own MediaProjection consent dialog.
+///
+/// On Wayland there is no list: `system` says the desktop's own dialog is the picker (see
+/// [`super::capture::screen_pick`]), or `note` why it cannot be — and what is listed then
+/// is the windows of X11 programs, the only thing left that can be captured.
 #[tauri::command]
 pub async fn screen_sources() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "linux")]
+    match media_shell::wayland::picker().await {
+        media_shell::wayland::Picker::Ours => {}
+        media_shell::wayland::Picker::Desktop => {
+            return Ok(serde_json::json!({ "supported": true, "system": true, "sources": [] }))
+        }
+        media_shell::wayland::Picker::Missing(note) => {
+            let list = eng().spawn_blocking(media_shell::screen_sources).await;
+            // No XWayland, no list: the note says enough.
+            let mut list = list.map_err(|e| e.to_string())?.unwrap_or_default();
+            list.retain(|s| s.kind == "window");
+            return Ok(serde_json::json!({ "supported": true, "note": note, "sources": list }));
+        }
+    }
     #[cfg(not(target_os = "android"))]
     {
         // Grabbing and PNG-encoding one preview per window is tens of milliseconds of

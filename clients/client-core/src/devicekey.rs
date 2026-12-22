@@ -536,7 +536,12 @@ mod android {
             let mut fresh = [0u8; DEVICE_KEY_LEN];
             rand::rngs::OsRng.fill_bytes(&mut fresh);
             let blob = Self::wrap(&mut env, &key, &fresh)?;
-            std::fs::write(&path, blob)
+            // On the disk before a vault is bound to it: without it that vault never opens again.
+            std::fs::File::create(&path)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, &blob)?;
+                    file.sync_all()
+                })
                 .map_err(|e| DeviceKeyError::Unavailable(format!("write: {e}")))?;
             Ok(fresh)
         }

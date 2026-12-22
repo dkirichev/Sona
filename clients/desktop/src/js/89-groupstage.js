@@ -643,6 +643,7 @@ async function groupTileMenuItems(key) {
     // Only the share on the stage is heard: say so where its volume is set.
     ...(stageFocus.key === key ? [] : [{ kind: 'note', label: 'Heard when it is on the stage' }]),
     { kind: 'sep' },
+    silenceItem(username, vv.muted),
     {
       kind: 'slider',
       id: 'voice',
@@ -651,7 +652,7 @@ async function groupTileMenuItems(key) {
       max: vv.max,
       disabled: vv.muted,
       // Saved against the contact, as in a 1:1 call.
-      fn: (n) => invoke('call_set_voice_gain', { username, percent: n }).catch(() => {}),
+      fn: (n) => setPersonGain(username, n),
     },
     { kind: 'sep' },
     fullscreenItem(key),
@@ -699,6 +700,6 @@ function resetGroupStage() {
   for (const k of Object.keys(lastFrameAt)) if (isGroupId(Number(k))) delete lastFrameAt[k];
   $('#call-more').hidden = true;
   reachEl.hidden = true;
-  if (typeof paintMembers === 'function') paintMembers();
+  resetPeople();
   liftStageTag(new Map(), 'strip', null); // every name back where a 1:1 call has it
 }

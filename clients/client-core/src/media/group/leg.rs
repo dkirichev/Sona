@@ -332,8 +332,8 @@ impl Leg {
     }
 
     /// This tick's voice frame, sealed for the leg (`run_group_call`'s).
-    pub(super) fn send_voice(&mut self, opus: &[u8]) -> Result<()> {
-        let wire = self.voice.seal(opus)?;
+    pub(super) fn send_voice(&mut self, opus: &[u8], muted: bool) -> Result<()> {
+        let wire = self.voice.seal(opus, muted)?;
         // A failed send just means the socket is gone: its `Closed` reaps the leg.
         let _ = self.lossy.send(wire);
         self.sent.voice += 1;
@@ -405,10 +405,19 @@ impl Leg {
     fn frame(&mut self, wire: Vec<u8>, cx: &mut Ctx) {
         match classify(&wire) {
             Some(WireClass::VoiceV1) => {
-                if self.voice.arrived(&wire) && !self.voice.connected {
+                if !self.voice.arrived(&wire) {
+                    return;
+                }
+                if !self.voice.connected {
                     self.voice.connected = true;
                     let _ = cx.events.send(GroupMediaEvent::PeerConnected {
                         peer_key: self.peer_key.clone(),
+                    });
+                }
+                if let Some(muted) = self.voice.mic_news() {
+                    let _ = cx.events.send(GroupMediaEvent::PeerMic {
+                        peer_key: self.peer_key.clone(),
+                        muted,
                     });
                 }
             }

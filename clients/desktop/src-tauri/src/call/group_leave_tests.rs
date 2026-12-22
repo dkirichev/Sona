@@ -320,6 +320,7 @@ async fn the_starter_cancelling_before_anyone_answered_stops_every_ring() {
             let call = s.group_call.as_mut().unwrap();
             call.legs_added.clear();
             call.leg_rooms.clear();
+            call.caps_seen.clear();
         }
         for &j in &others {
             mesh.nodes[j]
@@ -656,32 +657,77 @@ async fn the_starter_s_network_drop_is_recovered_not_ended() {
 /// her leave — not end the call for them, as its `Expired` did through v0.1.69.
 #[tokio::test]
 async fn a_starter_never_connected_leaves_the_others_in_the_call() {
-    let mesh = mesh_full(CADENCE, false, 3).await;
+    let mesh = mesh(CADENCE).await;
+    let a = mesh.alice();
+    mesh.offline(a).await;
+    let expires_at = never_connected(&mesh, a, 3).await;
+    until(Duration::from_secs(120), "she gave up", async || {
+        !in_call(&mesh, a).await
+    })
+    .await;
+    assert!(now_secs() >= expires_at, "before the ring's signal ran out");
+    she_left_them_in_it(&mesh, a).await;
+}
+
+/// The same, her time running out in the moments after her pairs dropped. The pairs she
+/// owns are brought back only after a grace (`LEG_REOFFER_DELAY_MS`), so until then nothing
+/// but the members' offers says they are in the call — and that is enough.
+#[tokio::test]
+async fn a_starter_whose_time_is_up_as_her_pairs_drop_leaves_too() {
+    let mesh = mesh(CADENCE).await;
     let a = mesh.alice();
     mesh.offline(a).await;
     {
+        // As if she owned every pair of hers (whose keys are smaller is chance).
         let mut s = mesh.nodes[a].dev.inner.lock().await;
-        s.group_call.as_mut().unwrap().clock = CallClock::new();
+        s.group_call.as_mut().unwrap().recovering.clear();
+    }
+    never_connected(&mesh, a, -20).await;
+    until(Duration::from_secs(120), "she gave up", async || {
+        !in_call(&mesh, a).await
+    })
+    .await;
+    she_left_them_in_it(&mesh, a).await;
+}
+
+/// Device `a` was never connected in its call, whose ring runs out `ring_left` seconds from
+/// now and its signal 15 s after; its no-answer timeout armed. When that signal runs out.
+async fn never_connected(mesh: &Mesh, a: usize, ring_left: i64) -> u64 {
+    let ring_expires_at = now_secs().saturating_add_signed(ring_left);
+    let deadline = GroupRingDeadline {
+        created_at: ring_expires_at - CALL_RING_TIMEOUT_SECS,
+        ring_expires_at,
+        expires_at: ring_expires_at + 15,
+    };
+    {
+        let mut s = mesh.nodes[a].dev.inner.lock().await;
+        let call = s.group_call.as_mut().unwrap();
+        call.clock = CallClock::new();
+        call.deadline = deadline;
     }
     spawn_group_no_answer_timeout(
         mesh.nodes[a].dev.inner.clone(),
         mesh.nodes[a].dev.client.clone(),
         mesh.g.ring.call_instance.clone(),
     );
-    let past = mesh.g.ring.deadline.expires_at + 2;
-    until(Duration::from_secs(30), "she gave up", async || {
-        !in_call(&mesh, a).await && now_secs() >= past
-    })
-    .await;
-    let sent = flush_opened(&mesh, a, true).await;
-    assert!(!sent.is_empty());
+    deadline.expires_at
+}
+
+/// Alice (`a`) gave up on the call: a leave, told as one to each of the others, who are in
+/// it with each other as before; hers is a call she can join again.
+async fn she_left_them_in_it(mesh: &Mesh, a: usize) {
+    let sent = flush_opened(mesh, a, true).await;
+    let mut told: Vec<usize> = sent.iter().map(|(j, _)| *j).collect();
+    told.sort();
+    told.dedup();
+    assert_eq!(told, (0..3).filter(|&j| j != a).collect::<Vec<_>>());
     for (j, event) in &sent {
         assert_eq!(
             reason_of(event),
             Some(CallTerminalReason::DeclinedHere),
             "{j}"
         );
-        assert!(in_call(&mesh, *j).await, "{j}: the call ended with her");
+        assert!(in_call(mesh, *j).await, "{j}: the call ended with her");
     }
     let (b, c) = {
         let rest: Vec<usize> = (0..3).filter(|&j| j != a).collect();
@@ -689,7 +735,7 @@ async fn a_starter_never_connected_leaves_the_others_in_the_call() {
     };
     assert!(mesh.engines.lock().unwrap().heard.contains(&pair(b, c)));
     assert!(mesh.seen(a).await.is_some(), "she can try again");
-    let last = call_events(&mesh, a).await.last().cloned();
+    let last = call_events(mesh, a).await.last().cloned();
     assert_eq!(last.as_deref(), Some("📞 Group call"));
 }
 

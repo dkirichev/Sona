@@ -156,6 +156,8 @@ impl Engine for Voice069 {
                         }
                         GroupCallEvent::PeerLeft { peer_key } => MemberEvent::Left(peer_key),
                         GroupCallEvent::Ended => MemberEvent::Ended,
+                        // As the group media engine's (`engine.rs`).
+                        other => MemberEvent::Note(format!("{other:?}")),
                     });
                 }
             });

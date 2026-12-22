@@ -138,7 +138,7 @@ pub async fn set_my_avatar(
                 .prepare_profile_selfsync(account, &mut sess.history, stored.clone())
                 .await
             {
-                Ok(envs) if !envs.is_empty() => sess.history.outbox_push(envs, now_secs()),
+                Ok(envs) if !envs.is_empty() => sess.history.outbox_push(envs, 0),
                 _ => {}
             }
         }
@@ -179,8 +179,20 @@ pub async fn set_blocked(
     blocked: bool,
 ) -> Result<(), String> {
     edit_contact(&state, &username, |c| c.blocked = blocked).await?;
+    let mut s = state.inner.lock().await;
+    if blocked {
+        // Nor does anything still on its way to them go.
+        let peer = s
+            .history
+            .pinned_contact_key(username.trim())
+            .map(str::to_string);
+        if let Some(peer) = peer {
+            let why = format!("{} is blocked — unblock them to send", username.trim());
+            cmd::queue::fail(&state.inner, &mut s, &peer, false, &why);
+        }
+    }
     // A blocked caller must not be able to ring this device while it is locked either.
-    refresh_call_screen(&mut *state.inner.lock().await);
+    refresh_call_screen(&mut s);
     Ok(())
 }
 

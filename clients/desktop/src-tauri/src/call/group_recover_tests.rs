@@ -255,7 +255,8 @@ async fn a_late_offer_once_the_pair_is_back_changes_nothing() {
             member.dev.asked.rooms.lock().unwrap().len(),
         )
     };
-    let (before, arrived) = (rooms(), mesh.arrived());
+    let arrived = mesh.quiet().await;
+    let before = rooms();
     let legs = mesh.engines.lock().unwrap().legs.clone();
     let now = now_secs();
     for (room, at) in [(shared, now), (ticket(), now + 1)] {
@@ -293,8 +294,8 @@ async fn a_late_offer_once_the_pair_is_back_changes_nothing() {
         Some(ask),
     )
     .await;
+    assert_eq!(mesh.quiet().await, arrived, "something was posted");
     assert_eq!(rooms(), before, "a room was joined");
-    assert_eq!(mesh.arrived(), arrived, "something was posted");
     assert_eq!(mesh.running().await, 0, "a recovery began");
     assert_eq!(mesh.engines.lock().unwrap().legs, legs);
     assert_eq!(mesh.engines.lock().unwrap().connects.get(&(0, 2)), Some(&1));

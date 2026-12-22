@@ -2,8 +2,8 @@
 //! joins the call (`group_rejoin`) instead of starting a second one that rings everybody who
 //! is busy in the first.
 //!
-//! What a device outside a call learns about it, and keeps here (in memory only; the vault
-//! locking forgets it):
+//! What a device outside a call learns about it, and keeps here (in memory only; a lock
+//! seals it into the vault, without the rooms, for an unlock soon after: [`keep_at_lock`]):
 //!
 //! * **It left the call.** Who was in it then (the pairs it had, minus those who left).
 //! * **It was rung and did not join** — declined, missed, answered or declined on another of
@@ -33,6 +33,8 @@ use crate::*;
 const MAX_AGE_SECS: u64 = 12 * 3600;
 /// Calls known to be over (their coordinator's terminal, or a join that found nobody).
 const ENDED_KEPT: usize = 32;
+/// Refusals of rings kept: a few rings' worth (a call has eight members at most).
+const REFUSALS_KEPT: usize = 32;
 
 /// A pair owner's room, offered while we were not in its call: joined if we go back in
 /// before the offer expires (`group_rejoin`). Key material: memory only, bounded by the
@@ -118,6 +120,10 @@ pub(crate) struct SeenCalls {
     /// What our other devices said of calls this one was not in yet when it came: applied
     /// once this one is in (`group_takeover`).
     pub(crate) sibling_words: Vec<super::group_takeover::Word>,
+    /// Members who turned down (or left) a call this device was still being rung for or
+    /// joining, newest last: `(call, username)`. The call it becomes does not show them as
+    /// ringing (`group_people`); a word of theirs in it outranks this.
+    refusals: VecDeque<(String, String)>,
 }
 
 impl SeenCalls {
@@ -131,6 +137,25 @@ impl SeenCalls {
     /// Whether `call_instance` is known to be over.
     pub(crate) fn is_over(&self, call_instance: &str) -> bool {
         self.ended.iter().any(|c| c == call_instance)
+    }
+
+    /// `username`'s terminal for a call this device is not in yet.
+    pub(crate) fn note_refusal(&mut self, call_instance: &str, username: &str) {
+        if self.refused(call_instance, username) {
+            return;
+        }
+        if self.refusals.len() >= REFUSALS_KEPT {
+            self.refusals.pop_front();
+        }
+        self.refusals
+            .push_back((call_instance.to_string(), username.to_string()));
+    }
+
+    /// Whether `username` turned `call_instance` down while this device was not in it yet.
+    pub(crate) fn refused(&self, call_instance: &str, username: &str) -> bool {
+        self.refusals
+            .iter()
+            .any(|(call, name)| call == call_instance && name == username)
     }
 }
 
@@ -209,6 +234,91 @@ pub(crate) fn over(s: &mut Session, call_instance: &str) {
 /// The vault locked, or the account went: nothing is kept.
 pub(crate) fn clear(s: &mut Session) {
     s.group_seen = SeenCalls::default();
+}
+
+/// The vault is about to lock: what is believed goes into the history it seals, for the
+/// unlock ([`back_at_unlock`]). A lock in the middle of a group call leaves it running (as
+/// the hang-up does), and a device that forgot it rang the whole group again at the unlock —
+/// its members' other devices included, and every member in the call "busy". The rooms held
+/// do not go with it: their tickets never touch the disk.
+pub(crate) fn keep_at_lock(s: &mut Session) {
+    // A ring this device was still ringing ends with the lock: its call runs without us.
+    if let Some(offer) = s.group_incoming.take() {
+        ring_over(s, &offer, false);
+        s.group_incoming = Some(offer); // the lock takes its presentation down
+    }
+    let groups: Vec<&String> = s.group_seen.calls.keys().collect();
+    let kept: Vec<_> = groups
+        .into_iter()
+        .filter_map(|group_id| s.group_seen.get(group_id))
+        .map(|c| client_core::history::RunningCall {
+            group_id: c.group_id.clone(),
+            call_instance: c.call_instance.clone(),
+            ring_id: c.ring_id.clone(),
+            coordinator: client_core::history::RunningCallStarter {
+                username: c.coordinator.username.clone(),
+                identity_key: c.coordinator.identity_key.clone(),
+                device_id: c.coordinator.device_id.clone(),
+                reply_to_mailbox: c.coordinator.reply_to_mailbox.clone(),
+            },
+            deadline: c
+                .deadline
+                .map(|d| (d.created_at, d.ring_expires_at, d.expires_at)),
+            present: c
+                .present
+                .iter()
+                .map(|(key, name)| (key.clone(), name.clone()))
+                .collect(),
+            left: c.left.iter().cloned().collect(),
+            elsewhere: c.elsewhere,
+            seen_at: c.seen_at,
+            heard_at: c.heard_at,
+        })
+        .collect();
+    if kept.is_empty() {
+        return;
+    }
+    s.history.keep_running_calls(kept, now_secs());
+    if let Err(error) = s.persist() {
+        crate::diag!("[group] lock: the running call could not be kept: {error}");
+    }
+}
+
+/// The vault opened: what the lock kept is believed again, as before it. Leaves sent while
+/// the device was locked and still waiting for it are taken out as they are delivered; for
+/// the rest it is a belief like any other (see the module doc).
+pub(crate) fn back_at_unlock(s: &mut Session) {
+    for kept in s.history.take_running_calls(now_secs()) {
+        let c = kept.coordinator;
+        let coordinator = GroupCoordinator {
+            username: c.username,
+            identity_key: c.identity_key,
+            device_id: c.device_id,
+            reply_to_mailbox: c.reply_to_mailbox,
+        };
+        let call = SeenCall {
+            group_id: kept.group_id.clone(),
+            call_instance: kept.call_instance,
+            ring_id: kept.ring_id,
+            coordinator,
+            deadline: kept
+                .deadline
+                .map(
+                    |(created_at, ring_expires_at, expires_at)| GroupRingDeadline {
+                        created_at,
+                        ring_expires_at,
+                        expires_at,
+                    },
+                ),
+            present: kept.present.into_iter().collect(),
+            left: kept.left.into_iter().collect(),
+            rooms: HashMap::new(),
+            elsewhere: kept.elsewhere,
+            seen_at: kept.seen_at,
+            heard_at: kept.heard_at,
+        };
+        s.group_seen.calls.insert(kept.group_id, call);
+    }
 }
 
 /// Put back what was believed before a join that never got anyone (the user hung up, or it

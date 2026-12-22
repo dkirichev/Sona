@@ -56,6 +56,7 @@ pub mod groupcall;
 pub mod groupshare;
 pub mod history;
 mod http;
+mod mailline;
 pub mod media;
 pub mod multidevice;
 mod padding;
@@ -63,6 +64,7 @@ mod patience;
 mod quicmedia;
 pub mod relayclock;
 pub mod sealorder;
+pub mod speaking;
 mod subscribe;
 mod types;
 mod wire;
@@ -72,9 +74,10 @@ pub use api::callkey::{
 pub use events::InboundEvent;
 pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
-    GroupRecord, History, StoredMessage,
+    GroupRecord, History, Settled, StoredMessage, Unsent,
 };
-pub use patience::{PatientBatch, Reuse, PATIENCE, ROUTE_REUSE};
+pub use mailline::{MailboxLine, Placed, Posted};
+pub use patience::{Reuse, PATIENCE, ROUTE_REUSE};
 pub use subscribe::{
     SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
     WATCHDOG_IDLE_SECS,

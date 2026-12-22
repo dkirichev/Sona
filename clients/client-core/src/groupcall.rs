@@ -69,8 +69,20 @@ pub struct GroupLeg {
 pub enum GroupCallEvent {
     /// This peer's leg is up and audio is flowing both ways.
     PeerConnected { peer_key: String },
+    /// What this peer's voice frames say of its microphone, once its leg is connected:
+    /// `Some(muted)`, or `None` from an older version (unknown, not "unmuted"). Sent with
+    /// the leg's first frame and at every change.
+    PeerMic {
+        peer_key: String,
+        muted: Option<bool>,
+    },
     /// This peer's leg ended (hangup, drop, or room dissolved).
     PeerLeft { peer_key: String },
+    /// This peer started or stopped speaking (`crate::speaking`), as heard here — before
+    /// the listener's own volume for them. Never after its `PeerLeft`, which ends it unsaid.
+    Speaking { peer_key: String, on: bool },
+    /// We started or stopped speaking (never while muted, or with nobody to hear it).
+    SelfSpeaking { on: bool },
     /// The engine exited (stop signal or fatal local error).
     Ended,
 }
@@ -92,10 +104,14 @@ struct LegState {
     /// The peer's socket is in the room (stream only then — same rule as 1:1).
     peer_here: bool,
     connected_reported: bool,
+    mic_news: crate::call::MicNews,
     /// When this leg's last voice frame opened. A leg that has been heard and then hears
     /// nothing for [`crate::media::PEER_SILENCE_DROP`] is dead, as in a 1:1 call: muted
     /// members still send encoded silence on every leg.
     heard_at: Option<tokio::time::Instant>,
+    /// Whether this peer is speaking, and the volume its voice is played at.
+    speaking: crate::speaking::SpeakingMeter,
+    gain: crate::call::GainRamp,
 }
 
 /// Drive one leg's socket: forward sealed frames out, room events in. Owns the
@@ -195,6 +211,7 @@ pub async fn run_group_call(
     let mut pacer = crate::call::VoicePacer::new();
     // The last tick read the microphone (some leg's peer was here, and we were not muted).
     let mut reading_mic = false;
+    let mut speaking = crate::speaking::SpeakingMeter::default();
 
     loop {
         tokio::select! {
@@ -231,7 +248,10 @@ pub async fn run_group_call(
                         playing: false,
                         peer_here: false,
                         connected_reported: false,
+                        mic_news: Default::default(),
                         heard_at: None,
+                        speaking: Default::default(),
+                        gain: Default::default(),
                     });
                 }
                 None => legs_open = false, // shell dropped the sender; call runs on
@@ -252,6 +272,12 @@ pub async fn run_group_call(
                                     leg.connected_reported = true;
                                     let _ = events.send(GroupCallEvent::PeerConnected {
                                         peer_key: leg.peer_key.clone(),
+                                    });
+                                }
+                                if let Some(muted) = leg.mic_news.heard(leg.keys.peer_mic()) {
+                                    let _ = events.send(GroupCallEvent::PeerMic {
+                                        peer_key: leg.peer_key.clone(),
+                                        muted,
                                     });
                                 }
                                 if leg.playout.len() >= JITTER_FRAMES {
@@ -294,6 +320,11 @@ pub async fn run_group_call(
                 let here = legs.values().any(|l| l.peer_here);
                 let is_muted = muted.load(std::sync::atomic::Ordering::Relaxed);
                 let was_reading = std::mem::replace(&mut reading_mic, here && !is_muted);
+                if !reading_mic {
+                    if let Some(on) = speaking.off() {
+                        let _ = events.send(GroupCallEvent::SelfSpeaking { on });
+                    }
+                }
                 if here {
                     // Queued from before the gap the resync just closed (a starved task), or
                     // while the microphone was not read — nobody here (the ring before the
@@ -307,8 +338,15 @@ pub async fn run_group_call(
                     if is_muted || !audio.read_frame(&mut capture) {
                         capture = [0i16; SAMPLES_PER_FRAME];
                     }
+                    if reading_mic {
+                        if let Some(on) = speaking.frame(&capture) {
+                            let _ = events.send(GroupCallEvent::SelfSpeaking { on });
+                        }
+                    }
                     let n = enc.encode(&capture, &mut opus_buf).map_err(ClientError::Crypto)?;
                     for leg in legs.values_mut().filter(|l| l.peer_here) {
+                        // (Each frame says whether it is a muted microphone's.)
+                        leg.keys.say_mic(is_muted);
                         // Sealing is per-leg (own key, own sequence); a failed send just
                         // means the pump died — its Closed event will reap the leg.
                         let _ = leg.out_tx.send(leg.keys.seal_frame(&opus_buf[..n])?);
@@ -321,16 +359,25 @@ pub async fn run_group_call(
                     if !leg.playing {
                         leg.playing = leg.playout.len() >= JITTER_PREFILL;
                     }
-                    if !leg.playing {
-                        continue; // still building its cushion — silence, briefly, once
-                    }
-                    if leg.playout.is_empty() {
+                    // (A queue still building its cushion plays silence, briefly, once.)
+                    let frame = if leg.playing { leg.playout.pop_front() } else { None };
+                    if leg.playing && frame.is_none() {
                         leg.playing = false; // ran dry: re-cushion rather than stutter
                     }
-                    if let Some(mut frame) = leg.playout.pop_front() {
+                    let spoke = match &frame {
+                        Some(frame) => leg.speaking.frame(frame),
+                        None => leg.speaking.nothing(),
+                    };
+                    if let Some(on) = spoke {
+                        let _ = events.send(GroupCallEvent::Speaking {
+                            peer_key: leg.peer_key.clone(),
+                            on,
+                        });
+                    }
+                    if let Some(mut frame) = frame {
                         // Per-peer volume *before* the sum, which is the only place it
                         // can go: once legs are mixed there is no separating them again.
-                        crate::call::apply_gain(&mut frame, gains.get(&leg.peer_key));
+                        leg.gain.apply(&mut frame, gains.get(&leg.peer_key));
                         any = true;
                         for (m, s) in mix.iter_mut().zip(frame.iter()) {
                             *m += *s as i32;

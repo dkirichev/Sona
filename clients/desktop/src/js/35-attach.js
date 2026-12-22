@@ -130,8 +130,10 @@ window.addEventListener('resize', () => { if (!$('#lightbox').hidden) { lbReset(
   }, { passive: false });
 }
 // Outgoing delivery indicator: sending → sent (✓) → delivered (✓✓) → seen (✓✓ accent).
-function statusIcon(status) {
-  if (status === 'sending') return '<i class="tick spin"></i>';
+// `optimistic`: being handed to the app right now, not a message that waits for the network.
+function statusIcon(status, optimistic) {
+  if (optimistic) return '<i class="tick spin"></i>';
+  if (status === 'sending') return '<i class="tick spin waits" title="Sending — it goes out by itself once it can"></i>';
   if (status === 'seen') return `<i class="tick seen">${icon('checks')}</i>`;
   if (status === 'delivered') return `<i class="tick">${icon('checks')}</i>`;
   return `<i class="tick">${icon('check')}</i>`; // sent

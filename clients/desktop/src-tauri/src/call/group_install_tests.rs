@@ -252,6 +252,7 @@ async fn an_ended_install_s_pump_leaves_the_next_install_alone() {
         caps: first.peer_caps.clone(),
         stage: GroupStage::new(false),
         toggles: first.media.toggles.clone(),
+        mics: first.media.mics.clone(),
         ui: channel().0,
         on: false,
         window: Duration::from_secs(120),

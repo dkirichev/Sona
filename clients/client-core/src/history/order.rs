@@ -11,11 +11,12 @@
 //! * **One sending device's own clock.** A device's messages can arrive out of the order it
 //!   sent them (two posts racing, a retry, our own jittered self-sync copies). A message
 //!   is placed above that same device's messages that its clock says came later — within
-//!   [`REORDER_SPAN_SECS`]; a gap larger than that is the device's clock having moved, not
-//!   a reorder, and arrival wins.
+//!   [`REORDER_SPAN_SECS`] by its clock, and only those that reached this device within
+//!   [`REORDER_ARRIVAL_SECS`] before it; a gap larger than either is the device's clock
+//!   having moved, not a reorder, and arrival wins.
 //! * **Our own copies say where they go.** A copy of our message from another of our
 //!   devices names the message it followed there (`after`); it goes right after that one
-//!   here, however late it arrives. From a sender too old to name it (or if that message
+//!   here, however late it arrives — but below what that device sent before it. From a sender too old to name it (or if that message
 //!   is not here), a copy that arrives promptly ([`OWN_COPY_PROMPT_SECS`]) goes back above
 //!   what arrived here after it was sent, and a late one stays where it arrives.
 //!
@@ -34,6 +35,15 @@ use crate::multidevice::SELF_SYNC_MAX_JITTER_SECS;
 /// clock steps back by more than this (an NTP correction, a fixed time zone) does not get
 /// its next message filed above its last minute of conversation.
 pub(crate) const REORDER_SPAN_SECS: u64 = 60;
+
+/// A device's message goes above only those of its messages that reached this device at
+/// most this long before it (on this device's clock). Messages that overtook each other
+/// arrive within moments: racing posts within a round trip, self-sync copies within their
+/// jitter, a drained backlog all at once. A clock stepping back by less than
+/// [`REORDER_SPAN_SECS`] looks the same by that clock alone, and without this bound the
+/// device's next message went above up to a minute of what had been said — and the ones
+/// after it followed it there.
+pub(crate) const REORDER_ARRIVAL_SECS: u64 = OWN_COPY_PROMPT_SECS;
 
 /// A copy of our own message from another of our devices that names no place counts as
 /// prompt — so it may go back above what arrived here since it was sent — when it arrives
@@ -180,15 +190,23 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
     };
     let same_device = |p: &StoredMessage| p.from_device.as_deref() == Some(tag.as_str());
     // The sending device's own order: above the earliest of its messages that its clock
-    // puts after this one, as far back as the first one it puts before (or at) it.
+    // puts after this one, as far back as the first one it puts before (or at) it, or that
+    // had reached this device too long before it for the two to have overtaken each other.
+    let mut below = 0;
     for i in (floor..len).rev() {
         let p = &msgs[i];
         if !same_device(p) {
             continue;
         }
-        if p.sent_at > m.sent_at && p.sent_at - m.sent_at <= REORDER_SPAN_SECS {
+        if p.sent_at > m.sent_at
+            && p.sent_at - m.sent_at <= REORDER_SPAN_SECS
+            && m.received_at.saturating_sub(p.received_at) <= REORDER_ARRIVAL_SECS
+        {
             pos = i;
             continue;
+        }
+        if p.sent_at <= m.sent_at {
+            below = i + 1;
         }
         break;
     }
@@ -202,7 +220,9 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
         while at < len && same_device(&msgs[at]) && msgs[at].sent_at <= m.sent_at {
             at += 1;
         }
-        return at.min(pos);
+        // But never above what it sent before: what it names may have reached the two devices
+        // in another order than the messages around it (several people writing at once).
+        return at.max(below).min(pos);
     }
     // One that does not, but arrived promptly: also above what reached this device after
     // it was sent.

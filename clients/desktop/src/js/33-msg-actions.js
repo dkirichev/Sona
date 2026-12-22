@@ -158,6 +158,7 @@ function openReactionPicker(x, y, m, anchor) {
 let msheetEl = null;
 function openMsgSheet(m, el, items) {
   hideCtx();
+  const react = !notOut(m); // nobody has it: nothing to react to yet
   const ov = $('#msheet');
   ov.innerHTML = '';
   const row = document.createElement('div');
@@ -170,6 +171,7 @@ function openMsgSheet(m, el, items) {
     row.appendChild(b);
   }
   row.appendChild(reactMoreButton(m, closeMsgSheet));
+  row.hidden = !react;
   ov.appendChild(row);
   let menu = null;
   if (items && items.length) {
@@ -230,14 +232,16 @@ function wireMsgActions(el, m) {
   db.innerHTML = icon('gear') && '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>';
   db.title = 'Options';
   db.onclick = (e) => { e.stopPropagation(); showCtx(e.clientX, e.clientY, msgMenu(m, el)); };
-  acts.append(eb, rb, db);
+  // One that is not out has nothing to react to or answer.
+  if (notOut(m)) acts.append(db);
+  else acts.append(eb, rb, db);
   el.appendChild(acts);
   const openMenu = (x, y) => TOUCH_UI
     ? openMsgSheet(m, el, msgMenu(m, el, true))
     : showCtx(x, y, msgMenu(m, el));
   el.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); openMenu(e.clientX, e.clientY); };
   onHold(el, openMenu);
-  wireSwipeReply(el, m);
+  if (!notOut(m)) wireSwipeReply(el, m);
 }
 
 // ── Swipe right → reply (touch only) ─────────────────────────────────────────────
@@ -311,19 +315,23 @@ function msgMenu(m, anchorEl, skipReact) {
   // Left/removed group: everything that would SEND is off the table; local actions stay.
   const canSend = !(cur.kind === 'group' && cur.left);
   const items = [];
+  const copy = {
+    label: 'Copy', icon: 'file',
+    fn: async () => {
+      try { await navigator.clipboard.writeText(m.body); toast('Copied', 'ok'); }
+      catch (_) { toast('Copy failed', 'err'); }
+    },
+  };
+  if (notOut(m)) { // not out: ours to change or take back, nothing else
+    if (!m.attachment) items.push(copy, { label: 'Edit', icon: 'edit', fn: () => editModal(m) });
+    items.push({ label: 'Delete', icon: 'trash', danger: true, fn: () => deleteNotOut(m) });
+    return items;
+  }
   if (!skipReact && canSend) {
     items.push({ label: 'React…', icon: 'check', fn: () => openReactionPicker(window.innerWidth / 2, window.innerHeight / 2, m, anchorEl) });
   }
   if (canSend) items.push({ label: 'Reply', icon: 'back', fn: () => startReply(m) });
-  if (!m.attachment) {
-    items.push({
-      label: 'Copy', icon: 'file',
-      fn: async () => {
-        try { await navigator.clipboard.writeText(m.body); toast('Copied', 'ok'); }
-        catch (_) { toast('Copy failed', 'err'); }
-      },
-    });
-  }
+  if (!m.attachment) items.push(copy);
   // Forward works for text AND attachments (the original blob is re-referenced —
   // nothing re-uploads); targets are chats, groups and note-to-self.
   items.push({ label: 'Forward…', icon: 'send', fn: () => forwardModal(m) });

@@ -9,26 +9,65 @@ pub(crate) async fn mark_seen_inner(
     username: String,
     peer: String,
 ) -> Result<(), String> {
-    let (snap, ids) = {
+    match mark_seen_here(inner, &peer).await? {
+        Some((snap, ids)) => send_seen(inner, username, peer, snap, ids).await,
+        None => Ok(()),
+    }
+}
+
+/// [`mark_seen_inner`] for the page: returns once this device shows the conversation as read,
+/// with the receipt on its way behind that — it may wait out a relay's refusals for minutes.
+pub(crate) async fn mark_seen_first(
+    inner: &Arc<Mutex<Session>>,
+    username: String,
+    peer: String,
+) -> Result<(), String> {
+    if let Some((snap, ids)) = mark_seen_here(inner, &peer).await? {
+        let inner = inner.clone();
+        eng().spawn(async move {
+            if let Err(e) = send_seen(&inner, username, peer, snap, ids).await {
+                crate::diag!("[receipts] a read receipt did not go out: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Clear this device's unread state of a conversation. What is left to tell others: the ids,
+/// if there are any and the user lets receipts out.
+async fn mark_seen_here(
+    inner: &Arc<Mutex<Session>>,
+    peer: &str,
+) -> Result<Option<(cmd::off_lock::Snapshot, Vec<String>)>, String> {
+    {
         let mut s = inner.lock().await;
         if s.client.is_none() {
             return Err("not configured".into());
         }
         let ids = s.history.unseen_incoming_ids(peer.trim());
         if ids.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // Clear THIS device's unread state first and persist. The receipt to the sender is
         // best-effort (reaching every one of their devices may need the network); the local
         // badge must clear whether or not that send succeeds.
         s.history.mark_seen_receipted(peer.trim(), &ids);
         // Privacy: read receipts off ⇒ send NOTHING over the wire (no send-then-hide).
-        if !s.prefs.send_receipts {
-            return s.persist();
-        }
         s.persist()?;
-        (cmd::off_lock::Snapshot::take(&s)?, ids)
-    };
+        if !s.prefs.send_receipts {
+            return Ok(None);
+        }
+        Ok(Some((cmd::off_lock::Snapshot::take(&s)?, ids)))
+    }
+}
+
+async fn send_seen(
+    inner: &Arc<Mutex<Session>>,
+    username: String,
+    peer: String,
+    snap: cmd::off_lock::Snapshot,
+    ids: Vec<String>,
+) -> Result<(), String> {
     let contact = contact_for(username.trim(), peer.trim());
     // Fan the "seen" receipt to EVERY one of the SENDER's devices (roster-resolved),
     // plus a self-sync to our own devices. The old gate keyed this on OUR account being
@@ -47,8 +86,7 @@ pub(crate) async fn mark_seen_inner(
             Err(e) => (Err(e), inner.lock().await),
         };
     let client = snap.client.clone();
-    let mut queued_own = false;
-    let envelopes = {
+    let placed = {
         snap.holds(&s)?;
         if !s.prefs.send_receipts {
             return Ok(()); // turned off meanwhile: nothing goes out
@@ -68,13 +106,8 @@ pub(crate) async fn mark_seen_inner(
         });
         let envelopes = match fanned {
             Ok(Some(fan)) => {
-                // Our own devices' copies in the order sealed: behind anything the outbox
-                // still holds for them (a sent message's copy waiting out its jitter), never
-                // around it — see `Client::own_copies_in_order`.
-                let (own, queued) = client.own_copies_in_order(&mut sess.history, fan.deferred, 0);
-                queued_own = !queued.is_empty();
                 let mut all = fan.immediate;
-                all.extend(own);
+                all.extend(fan.deferred);
                 all
             }
             Ok(None) => Vec::new(),
@@ -84,14 +117,18 @@ pub(crate) async fn mark_seen_inner(
                 .into_iter()
                 .collect(),
         };
+        // In the order sealed: behind anything the outbox still holds for the same devices (a
+        // sent message on its way to theirs, its copy waiting out its jitter to ours), never
+        // around it — see `Client::own_copies_in_order`.
+        let placed = client.place(&mut sess.history, envelopes);
         // The ratchet advanced while encrypting — persist before hitting the network.
         sess.persist()?;
-        envelopes
+        placed
     };
     drop(s);
-    let posted = client.post_envelopes_patient(&envelopes).await;
-    if queued_own {
+    if placed.queued {
         spawn_outbox_drain(inner.clone(), client.clone(), 0);
     }
+    let posted = client.post_placed(placed).await;
     posted.map_err(|e| e.to_string())
 }

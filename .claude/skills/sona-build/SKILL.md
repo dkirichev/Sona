@@ -1,6 +1,6 @@
 ---
 name: sona-build
-description: Build Sona release artifacts — the desktop .deb, the Android .apk, and/or the Windows .exe installer — on this host. Use whenever asked to "build the deb", "build the apk", "build the exe / Windows installer", "make a release build", "build for my phone/PC", or package Sona for install. Encodes the host-environment workarounds (JDK pin, cmake, NDK, arm64-only, hardening, cargo-xwin cross toolchain, no-root NSIS) so the build isn't re-derived each time.
+description: Build Sona release artifacts — the desktop .deb, the Arch Linux package, the Android .apk, and/or the Windows .exe installer — on this host. Use whenever asked to "build the deb", "build the apk", "build the exe / Windows installer", "make a release build", "build for my phone/PC", or package Sona for install. Encodes the host-environment workarounds (JDK pin, cmake, NDK, arm64-only, hardening, cargo-xwin cross toolchain, no-root NSIS) so the build isn't re-derived each time.
 ---
 
 # Sona release builds
@@ -12,7 +12,8 @@ bash .claude/skills/sona-build/build.sh all   # .deb + .apk  (default)
 bash .claude/skills/sona-build/build.sh deb   # desktop .deb only
 bash .claude/skills/sona-build/build.sh apk   # Android .apk only
 bash .claude/skills/sona-build/build.sh exe   # Windows NSIS .exe installer (cross-compiled)
-bash .claude/skills/sona-build/build.sh release # deb + apk + exe under ONE version bump
+bash .claude/skills/sona-build/build.sh pkg   # desktop .deb + the Arch package made from it
+bash .claude/skills/sona-build/build.sh release # deb + Arch package + apk + exe under ONE version bump
 ```
 
 Use `release` (never `all` + `exe` back-to-back) when the goal is publishing via
@@ -30,6 +31,7 @@ prints `clients/desktop/.env.update`, which build.sh bakes into the binaries as 
 update channel — without that file, builds ship with in-app updates disabled).
 
 - `.deb` → `clients/desktop/src-tauri/target/release/bundle/deb/Sona_*_amd64.deb`
+- Arch package → `clients/desktop/src-tauri/target/release/bundle/pacman/sona-messenger-*-1-x86_64.pkg.tar.zst` (the deb's files; `packaging/arch/`, `deploy/RUNBOOK.md`)
 - `.apk` → `clients/desktop/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk` (arm64-v8a, V2-signed, hardened)
 - `.exe` → `clients/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Sona_*_x64-setup.exe` (unsigned; Windows hosts would be needed for Authenticode)
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Sona release-build helper. Builds the desktop .deb and/or the Android .apk with all the
+# Sona release-build helper. Builds the desktop .deb (and the Arch package made from it),
+# the Android .apk and the Windows .exe, with all the
 # host-environment workarounds baked in, so the build doesn't have to be re-derived.
 #
 #   ./build.sh deb      # desktop .deb only
 #   ./build.sh apk      # Android .apk only (arm64, hardened)
 #   ./build.sh exe      # Windows NSIS .exe installer (cross-compiled, no Windows box)
 #   ./build.sh all      # deb + apk  (default; exe only when asked)
-#   ./build.sh release  # deb + apk + exe under ONE version bump — the only correct way
+#   ./build.sh pkg      # desktop .deb, and the Arch package (.pkg.tar.zst) made from it
+#   ./build.sh release  # deb, Arch package, apk, exe under ONE version bump — the only correct way
 #                       # to build a publishable release: publish-updates.sh matches
 #                       # artifacts against tauri.conf's version, and separate runs
 #                       # would bump past each other.
@@ -296,13 +298,26 @@ EOF
   # broken ~/.local/bin pip shim (missing module) — point $CMAKE at the same working
   # bundled binary the apk build uses, or the deb dies before it starts.
   local CMAKE_BIN; CMAKE_BIN="$(pick_cmake)" || die "no usable cmake found"
-  ensure_linux_prereqs
+  ensure_linux_prereqs 1>&2
   local stamp; stamp="$(mktemp)"
-  ( cd "$DESKTOP" && CMAKE="$CMAKE_BIN" cargo tauri build --bundles deb ) || die ".deb build failed"
+  ( cd "$DESKTOP" && CMAKE="$CMAKE_BIN" cargo tauri build --bundles deb ) 1>&2 || die ".deb build failed"
   local deb
   deb="$(pick_fresh "$stamp" ".deb" "$DESKTOP"/src-tauri/target/release/bundle/deb/*.deb)"
   cp "$deb" "$DEST/"
   echo "$deb"
+}
+
+# The Arch package is the .deb's files under a pacman header: no second compile, no docker
+# (packaging/arch/build-package.sh says why). It fails on a library no Arch package has been
+# named for, which is why it comes right after the deb: name it in packaging/arch/sonames
+# and run again with SONA_NO_BUMP=1.
+build_pkg() { # build_pkg <deb>
+  log "building Arch package"
+  local pkg
+  pkg="$("$REPO/packaging/arch/build-package.sh" "$1" "$DESKTOP/src-tauri/target/release/bundle/pacman")" \
+    || die "Arch package failed (the .deb itself is fine: $1)"
+  cp "$pkg" "$DEST/"
+  echo "$pkg"
 }
 
 # Refuse an APK whose native libraries cannot be loaded on a 16 KB-page device.
@@ -414,22 +429,43 @@ build_apk() {
   echo "$apk"
 }
 
+# Runs a build step and puts the path it answers with into a variable. The answer is the last
+# line of the step's stdout, and has to be a file: a tool that prints there one day must not
+# turn the path into two lines, and a step whose inner check failed can still end with
+# status 0 and no path (`set -e` does not reach into $(…)). By now the version bump is
+# committed, so a failure says how to go on without another.
+built() { # built <variable> <step> [argument...]
+  local var="$1" out; shift
+  if ! out="$("$@")" || ! { out="${out##*$'\n'}"; [ -f "$out" ]; }; then
+    die "$1 failed. v$VERSION is already committed: fix the cause, then run
+       SONA_NO_BUMP=1 $REPO/.claude/skills/sona-build/build.sh $MODE"
+  fi
+  printf -v "$var" '%s' "$out"
+}
+
 mkdir -p "$DEST"
 load_update_env
 bump_version
-DEB_OUT="" APK_OUT="" EXE_OUT=""
+DEB_OUT="" PKG_OUT="" APK_OUT="" EXE_OUT=""
 case "$MODE" in
-  deb) DEB_OUT="$(build_deb)" ;;
-  apk) APK_OUT="$(build_apk)" ;;
-  exe) EXE_OUT="$(build_exe)" ;;
-  all) DEB_OUT="$(build_deb)"; APK_OUT="$(build_apk)" ;;
-  release) DEB_OUT="$(build_deb)"; APK_OUT="$(build_apk)"; EXE_OUT="$(build_exe)" ;;
-  *)   die "usage: build.sh [deb|apk|exe|all|release]" ;;
+  deb) built DEB_OUT build_deb ;;
+  apk) built APK_OUT build_apk ;;
+  exe) built EXE_OUT build_exe ;;
+  pkg) built DEB_OUT build_deb; built PKG_OUT build_pkg "$DEB_OUT" ;;
+  all) built DEB_OUT build_deb; built APK_OUT build_apk ;;
+  release)
+    built DEB_OUT build_deb
+    built PKG_OUT build_pkg "$DEB_OUT"
+    built APK_OUT build_apk
+    built EXE_OUT build_exe
+    ;;
+  *)   die "usage: build.sh [deb|pkg|apk|exe|all|release]" ;;
 esac
 
 echo
 log "done. artifacts:"
 [ -n "$DEB_OUT" ] && echo "  .deb: $DEB_OUT  (copied to $DEST/)"
+[ -n "$PKG_OUT" ] && echo "  Arch: $PKG_OUT  (copied to $DEST/)"
 [ -n "$APK_OUT" ] && echo "  .apk: $APK_OUT  (copied to $DEST/Sona-${VERSION}-arm64.apk)"
 [ -n "$EXE_OUT" ] && echo "  .exe: $EXE_OUT  (copied to $DEST/)"
 exit 0

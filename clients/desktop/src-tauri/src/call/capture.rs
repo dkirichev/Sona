@@ -43,14 +43,52 @@ pub async fn call_set_screen(
     // shows every stream as a tile the viewer picks from — so whether the peer is
     // sharing has no say in whether we may. (There used to be a refusal here.)
     if on {
-        media_shell::set_screen_target(match source {
+        let target = match source {
             Some(p) if p.kind == "screen" => media_shell::ScreenTarget::Screen(p.id),
             Some(p) if p.kind == "window" => media_shell::ScreenTarget::Window(p.id),
             _ => media_shell::ScreenTarget::Primary,
-        });
+        };
+        #[cfg(not(target_os = "android"))]
+        media_shell::claim_source(target)?;
+        media_shell::set_screen_target(target);
     }
     switch_screen(media, on);
     Ok(())
+}
+
+/// Have the user choose what to share in the desktop's own dialog — Wayland, where only
+/// the desktop can list screens and windows (`screen_sources` says when that is so). The
+/// answer is one source, with a preview, for [`call_set_screen`]; `null` when they closed
+/// the dialog. Nothing is sent to anybody yet, but the desktop counts it as shared from
+/// here on, so whatever ends the question must let go of it: [`screen_pick_cancel`], or
+/// the call ending.
+#[tauri::command]
+pub async fn screen_pick(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<serde_json::Value>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        super::group_share::share_switches(&*state.inner.lock().await)?;
+        let granted = media_shell::wayland::pick().await?;
+        if super::group_share::share_switches(&*state.inner.lock().await).is_err() {
+            media_shell::share_not_started(); // the call ended meanwhile
+            return Ok(None);
+        }
+        Ok(granted.map(|g| serde_json::json!(g)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err("this desktop has no share dialog of its own".into())
+    }
+}
+
+/// The share dialog closed without sharing: the desktop's own dialog, if it is still up,
+/// closes too, and what was chosen in it is let go of. A running share is not touched.
+#[tauri::command]
+pub fn screen_pick_cancel() {
+    #[cfg(not(target_os = "android"))]
+    media_shell::share_not_started();
 }
 
 /// What the camera button does to a call's switches.
@@ -78,12 +116,13 @@ pub(crate) fn switch_screen(media: &crate::call::switches::CallMedia, on: bool) 
             .toggles
             .screen_audio_on
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        // And nothing stays ticked for the next share to start sending unasked. (Not from
-        // the unit tests: the share's applications are process-wide state another test
-        // drives.)
+        // And nothing stays ticked for the next share to start sending unasked, nor a
+        // desktop's grant held for a share that is over. (Not from the unit tests: both
+        // are process-wide state another test drives.)
         #[cfg(not(target_os = "android"))]
         if !cfg!(test) {
             media_shell::appaudio::stopped();
+            media_shell::share_over();
         }
     }
     #[cfg(target_os = "android")]

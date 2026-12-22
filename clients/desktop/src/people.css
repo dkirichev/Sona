@@ -1,0 +1,234 @@
+/* Sona — the people in a group call (92-people.js): a tile each. Boxes come from JS (they
+   follow how many people there are, the window and the share on the stage); everything about
+   how a tile looks inside its box is here, by the shape the script gives it:
+     .pt-card  the grid's tile: a big face, the name in the corner
+     .pt-snug  a low one: the name and the state under the face
+     .pt-row   beside or under a share: face, name and state side by side
+     .pt-col   narrower: the face over the name
+     .pt-mini  the face alone (its name is its title)
+   --pa is the face's size, --av-h the person's colour. */
+
+/* The same box as the stream tiles' layer over the stage, and like it transparent to clicks
+   except where a tile is. */
+.call-people { position: absolute; inset: 0; z-index: 1; padding: inherit; pointer-events: none; }
+.people-list { display: contents; list-style: none; }
+.people-list > li { display: contents; }
+/* Nothing of the chats shows through between the tiles. */
+.callui.folk { background: #05080a; }
+/* The group's own card is only for a ring; from the answer on the people are the screen. */
+.callui.folk .call-idle { display: none; }
+.people-hint {
+  position: absolute; left: 16px; right: 16px; margin: 0;
+  text-align: center; font-size: 12px; line-height: 16px; color: var(--faint);
+}
+.call-people:not([data-as="grid"]) .people-hint { display: none; }
+
+.pt {
+  --edge: hsl(var(--av-h, 160) 26% 34% / .5);
+  position: absolute; left: 0; top: 0; transform-origin: 0 0;
+  display: flex; min-width: 0; overflow: hidden; pointer-events: auto; cursor: pointer;
+  border-radius: 16px; color: var(--text);
+  background:
+    radial-gradient(130% 100% at 50% 30%, hsl(var(--av-h, 160) 32% 25%), hsl(var(--av-h, 160) 30% 12%));
+  box-shadow: inset 0 0 0 1px var(--edge);
+  transition: box-shadow .14s ease, opacity .2s ease;
+  -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; user-select: none;
+}
+.pt:hover, .pt.menu-open { --edge: hsl(var(--av-h, 160) 34% 52% / .75); }
+.pt:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
+/* Speaking: a bright ring around the whole tile, seen from across the room and in the corner
+   of an eye, and a softer one around the face. */
+.pt.speaking {
+  box-shadow: inset 0 0 0 3px var(--brand-2), 0 0 0 1px var(--brand-2), 0 0 26px rgba(52, 211, 153, .3);
+}
+.pt.speaking .pt-av { box-shadow: 0 0 0 4px rgba(52, 211, 153, .38); }
+
+.pt-face { position: relative; flex: none; display: inline-flex; }
+/* (A little lighter than the chat list's: the letter has to read on every colour, also where it
+   is all there is of a name.) */
+.pt-av { width: var(--pa, 72px); height: var(--pa, 72px); font-size: calc(var(--pa, 72px) * .4); transition: box-shadow .14s ease; }
+.pt-av, .cm-faces .avatar { background: linear-gradient(150deg, hsl(var(--av-h, 160) 70% 74%), hsl(var(--av-h, 160) 52% 46%)); }
+/* Not in the call (yet, or any more): the face waits in the half-dark, its state in words. */
+.pt-dim { background: radial-gradient(130% 100% at 50% 30%, hsl(var(--av-h, 160) 16% 17%), hsl(var(--av-h, 160) 14% 9%)); }
+.pt-dim .pt-av { opacity: .5; }
+.pt-dim .pt-name { color: var(--muted); }
+.pt-coming .pt-av { opacity: .75; animation: callpulse 1.6s ease-in-out infinite; }
+
+/* Their microphone is off: a crossed microphone on the face, at any size. */
+.pt-mic {
+  position: absolute; right: calc(var(--pa, 72px) * -.06); bottom: calc(var(--pa, 72px) * -.06);
+  display: grid; place-items: center;
+  width: clamp(18px, calc(var(--pa, 72px) * .36), 38px); height: clamp(18px, calc(var(--pa, 72px) * .36), 38px);
+  border-radius: 50%; color: #fff; background: #b4232c;
+  box-shadow: 0 0 0 3px hsl(var(--av-h, 160) 30% 14%);
+}
+.pt-mic svg { width: 58%; height: 58%; stroke-width: 2.4; }
+
+.pt-words { min-width: 0; display: flex; }
+.pt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.pt-mark { min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; line-height: 17px; }
+.pt-mark > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pt-mark svg { flex: none; width: 13px; height: 13px; }
+.pt-mark .spinner-sm { flex: none; width: 11px; height: 11px; }
+.pt-coming .pt-mark { color: var(--brand-2); }
+.pt-away .pt-mark { color: #fbbf24; }
+.pt-away .pt-mark .spinner-sm { border-top-color: #fbbf24; }
+.pt-old .pt-mark { color: #fcd34d; }
+.pt-live .pt-mark { color: #fca5a5; } /* the streams' "Live", not the ring's green */
+
+/* How they are played on this device, when it is not as they send: a level, or silenced. */
+.pt-vol {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 3px 8px; border-radius: 8px; font-size: 12px; font-weight: 600; line-height: 16px;
+  font-variant-numeric: tabular-nums; color: #fff; background: rgba(8, 11, 14, .6);
+}
+.pt-vol::after { content: attr(data-level); }
+.pt-vol svg { display: block; width: 14px; height: 14px; }
+/* (Never the badge's red: that one is about their microphone, this about our ears.) Said in
+   words where there is room. */
+.pt:not(.pt-card) .pt-vol.off { padding: 4px; }
+.pt:not(.pt-card) .pt-vol.off::after { display: none; }
+
+/* The dots only say that there is a menu: the whole tile opens it. */
+.pt-menu { position: absolute; opacity: 0; transition: opacity .16s ease; }
+.pt:hover .pt-menu, .pt.menu-open .pt-menu { opacity: 1; }
+@media (hover: none), (pointer: coarse) { .pt-menu { display: none; } }
+
+/* ── The grid's card ──────────────────────────────────────────────────────────────── */
+.pt-card { flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+.pt-card .pt-words { flex-direction: column; align-items: center; max-width: calc(100% - 20px); }
+.pt-card .pt-name {
+  position: absolute; left: 10px; bottom: 10px; max-width: calc(100% - 20px);
+  padding: 3px 9px; border-radius: 8px; font-size: 13px; line-height: 18px; color: #fff;
+  background: rgba(8, 11, 14, .58);
+}
+.pt-card.pt-live .pt-mark {
+  position: absolute; left: 10px; top: 10px; padding: 3px 9px; border-radius: 8px;
+  font-weight: 600; background: rgba(8, 11, 14, .58);
+}
+.pt-card .pt-vol { position: absolute; right: 10px; bottom: 10px; line-height: 18px; }
+.pt-card:has(.pt-vol:not([hidden])) .pt-name { max-width: calc(100% - 96px); }
+.pt-card:has(.pt-vol.off:not([hidden])) .pt-name { max-width: calc(100% - 156px); }
+.pt-card .pt-menu { right: 10px; top: 10px; }
+/* The state sits under the face without moving it: a row of faces stays one line. */
+.pt-card:not(.pt-live) .pt-mark { position: absolute; top: calc(50% + var(--pa, 72px) / 2 + 12px); max-width: calc(100% - 20px); }
+
+.pt-snug { flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 0 8px; }
+.pt-snug .pt-words { flex-direction: column; align-items: center; max-width: 100%; min-height: 33px; } /* a line kept for the state */
+.pt-snug .pt-name { max-width: 100%; font-size: 13px; line-height: 17px; }
+.pt-snug .pt-mark { max-width: 100%; font-size: 12px; line-height: 16px; }
+.pt-snug .pt-vol { position: absolute; right: 8px; top: 8px; }
+.pt-snug .pt-vol:not(.off) { padding: 2px 6px; font-size: 11px; }
+.pt-snug .pt-vol:not(.off) svg { display: none; } /* clear of the face */
+.pt-snug .pt-menu { left: 8px; top: 8px; width: 28px; height: 28px; border-radius: 8px; }
+.pt-snug .pt-menu svg { width: 14px; height: 14px; }
+
+/* ── Beside or under a share ──────────────────────────────────────────────────────── */
+.pt-row { align-items: center; gap: 10px; padding: 0 10px; border-radius: 12px; }
+.pt-row .pt-words { flex: 1; flex-direction: column; justify-content: center; }
+.pt-row .pt-name { font-size: 13px; line-height: 17px; }
+.pt-row .pt-mark { font-size: 11.5px; line-height: 15px; gap: 5px; }
+.pt-row.pt-tight .pt-mark .spinner-sm { display: none; } /* the word itself fits */
+.pt-row .pt-vol { padding: 2px 6px; font-size: 11px; }
+/* Their mute at the end of the row, large and off the letter. */
+.pt-row .pt-face { position: static; }
+.pt-row .pt-mic { right: 10px; bottom: auto; top: calc(50% - 13px); width: 26px; height: 26px; box-shadow: none; }
+.pt-row.pt-muted { padding-right: 44px; }
+.pt-row.pt-muted .pt-menu { right: 42px; }
+.pt-row .pt-menu { right: 6px; top: 50%; width: 28px; height: 28px; margin-top: -14px; border-radius: 8px; }
+.pt-row .pt-menu svg { width: 14px; height: 14px; }
+
+.pt-col { flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 0 5px; border-radius: 12px; }
+.pt-col .pt-words { flex-direction: column; align-items: center; max-width: 100%; }
+.pt-col .pt-name { max-width: 100%; font-size: 11.5px; line-height: 15px; }
+.pt-col .pt-mark { display: none; }
+.pt-col.pt-dim .pt-mark { display: flex; max-width: 100%; font-size: 10px; line-height: 12px; }
+.pt-col .pt-mark .spinner-sm { display: none; } /* no room beside the word */
+.pt-col .pt-menu, .pt-mini .pt-menu { display: none; }
+.pt-col .pt-vol, .pt-mini .pt-vol { display: none; }
+.pt-col .pt-vol.off:not([hidden]), .pt-mini .pt-vol.off:not([hidden]) {
+  display: grid; position: absolute; right: 4px; top: 4px; padding: 3px; border-radius: 50%;
+}
+.pt-col .pt-vol.off svg, .pt-mini .pt-vol.off svg { width: 12px; height: 12px; }
+
+.pt-mini { align-items: center; justify-content: center; border-radius: 12px; }
+.pt-mini .pt-mic { right: -7px; bottom: -6px; }
+.pt-mini .pt-words { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.pt-mini.pt-away .pt-av { animation: callpulse 1.6s ease-in-out infinite; }
+
+/* ── Over a stage that is the whole window ────────────────────────────────────────────
+   A row of faces at the top left, on the glass the picture's own buttons wear; it comes and
+   goes with them (`ui-idle`, callwin.css). */
+.call-people[data-as="pill"] {
+  inset: auto; padding: 5px; gap: 6px;
+  left: calc(16px + env(safe-area-inset-left, 0px)); top: calc(16px + env(safe-area-inset-top, 0px));
+  display: flex; align-items: center; pointer-events: auto; z-index: 3;
+  max-width: calc(100% - 32px); border-radius: 14px;
+  background: rgba(12, 16, 20, .62); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, .35); transition: opacity .28s ease;
+}
+.call-people.over-full[data-as="pill"] { position: fixed; z-index: 69; }
+html.callwin .call-people[data-as="pill"] { top: calc(58px + env(safe-area-inset-top, 0px)); left: calc(14px + env(safe-area-inset-left, 0px)); }
+.call-people[data-as="pill"] .pt { position: relative; width: 38px; height: 38px; border-radius: 50%; background: none; box-shadow: none; overflow: visible; }
+.call-people[data-as="pill"] .pt.speaking .pt-av { box-shadow: 0 0 0 3px var(--brand-2), 0 0 14px rgba(52, 211, 153, .5); }
+.call-people[data-as="pill"] .pt-mic { box-shadow: 0 0 0 2px rgba(12, 16, 20, .9); }
+.call-people[data-as="pill"] .pt-vol.off:not([hidden]) { right: -3px; top: -3px; }
+.callui.ui-idle .call-people[data-as="pill"] { opacity: 0; pointer-events: none; }
+.callui.ui-idle .call-people[data-as="pill"] .pt { pointer-events: none; }
+@media (hover: none), (pointer: coarse) { .call-people[data-as="pill"] .pt { width: 40px; height: 40px; } }
+/* What is said at the picture's top left goes under the faces. */
+.callui.folk .call-video.full .vt-main .vt-reach, .callui.folk .call-video.full .vt-main .vt-flag {
+  top: calc(72px + env(safe-area-inset-top, 0px));
+}
+html.callwin .callui.folk .call-video:not(.full) .vt-main .vt-reach,
+html.callwin .callui.folk .call-video:not(.full) .vt-main .vt-flag {
+  top: calc(114px + env(safe-area-inset-top, 0px));
+}
+/* With nothing on the stage there is no picture for a call window's header to be read over. */
+html.callwin .callui.folk:not(.has-video) .call-top { background: none; }
+/* A short call window has one line for its header, and little height to give. */
+@media (max-height: 420px) {
+  html.callwin .call-people[data-as="pill"] { top: calc(44px + env(safe-area-inset-top, 0px)); padding: 3px; gap: 4px; }
+  html.callwin .callui.folk .call-video:not(.full) .vt-main .vt-reach,
+  html.callwin .callui.folk .call-video:not(.full) .vt-main .vt-flag { top: calc(94px + env(safe-area-inset-top, 0px)); }
+}
+
+/* ── The main window's fullscreen, in a group call ────────────────────────────────────
+   The control bar stays, over the picture, and fades with the names and the pointer; what
+   sits at the bottom of the picture sits above it. */
+.callui.full-bar .call-bar { position: fixed; z-index: 70; transition: opacity .28s ease, transform .28s ease; }
+.callui.full-bar.ui-idle .call-bar { opacity: 0; pointer-events: none; transform: translateX(-50%) translateY(10px); }
+.callui.full-bar .call-settings { position: fixed; z-index: 71; }
+.callui.full-bar .call-video.full .vt-main .vt-tag { bottom: calc(118px + env(safe-area-inset-bottom, 0px)); }
+
+/* ── The corner bubble ────────────────────────────────────────────────────────────── */
+.cm-faces {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; align-content: center;
+  gap: 7px 6px; width: 100%; height: 100%; padding: 6px 26px; /* two by two, clear of the expand button */
+  background: radial-gradient(120% 100% at 50% 30%, #14201d, #07090b);
+}
+.cm-faces .avatar { width: 34px; height: 34px; font-size: 14px; transition: box-shadow .14s ease; }
+.cm-faces .avatar:only-child { width: 54px; height: 54px; font-size: 22px; }
+.cm-faces .avatar.speaking { box-shadow: 0 0 0 3px var(--brand-2); }
+.cm-mic {
+  position: absolute; right: -6px; bottom: -5px; display: grid; place-items: center;
+  width: 17px; height: 17px; border-radius: 50%; color: #fff; background: #b4232c; box-shadow: 0 0 0 2px #0d1412;
+}
+.cm-mic svg { width: 11px; height: 11px; stroke-width: 2.4; }
+.cm-faces .avatar.cm-dim { opacity: .4; }
+.cm-more {
+  display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%;
+  background: var(--line-2); font-size: 13px; font-weight: 700; color: var(--text);
+}
+
+/* The smallest call window: smaller faces, and the picture's own name left to them. */
+@media (max-height: 320px) {
+  html.callwin .call-people[data-as="pill"] .pt { --pa: 24px !important; width: 28px; height: 28px; }
+  html.callwin .call-people[data-as="pill"] .pt-mic { width: 14px; height: 14px; }
+  html.callwin .callui.folk .call-video:not(.full) .vt-main .vt-tag { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pt, .pt-av { transition: none; }
+  .pt-coming .pt-av, .pt-mini.pt-away .pt-av { animation: none; }
+}

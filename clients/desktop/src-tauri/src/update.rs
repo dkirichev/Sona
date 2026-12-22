@@ -8,8 +8,12 @@
 //! disabled entirely (the settings row says so).
 //!
 //! Per platform the *apply* step differs:
-//! * Linux — the deb enrolls an apt repo (see build.sh); applying is one pkexec'd
-//!   `apt-get install --only-upgrade`. apt re-verifies the archive's GPG signature.
+//! * Linux — by whichever package manager owns the running binary (update/linux.rs):
+//!   the deb enrolls an apt repo (see build.sh) and applying is one pkexec'd `apt-get
+//!   install --only-upgrade`, where apt re-verifies the archive's GPG signature; the Arch
+//!   package is downloaded, minisign-verified and handed to one pkexec'd script that
+//!   installs those same bytes with `pacman -U` or nothing. A copy no package manager
+//!   knows is told where the new version is, and nothing is run.
 //! * Windows — download the NSIS installer, verify minisign, spawn it PASSIVE
 //!   (`/P /R`: progress-bar-only upgrade in place, auto-relaunch) and exit. Never the
 //!   interactive installer — its maintenance flow exposes an uninstall page whose
@@ -28,6 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
 
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+mod linux;
+
 /// Compile-time channel config; `None` (dev builds, forks without a channel) disables.
 const UPDATE_BASE: Option<&str> = option_env!("SONA_UPDATE_BASE");
 const UPDATE_PUBKEY: Option<&str> = option_env!("SONA_UPDATE_PUBKEY");
@@ -38,7 +45,6 @@ const UPDATE_FALLBACK: Option<&str> = option_env!("SONA_UPDATE_FALLBACK");
 /// Body caps: a hostile mirror must not balloon memory. Manifests are ~1 KB; installers
 /// are a few MB (desktop) to tens of MB (APK with bundled webview assets).
 const MANIFEST_MAX: usize = 64 * 1024;
-#[cfg(any(target_os = "android", target_os = "windows"))]
 const ARTIFACT_MAX: usize = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -46,23 +52,23 @@ struct Manifest {
     version: String,
     #[serde(default)]
     notes: Option<String>,
-    // Which platforms this release was actually published for. The entries themselves
-    // are read only on Windows/Android (Linux applies through apt); their *presence* is
-    // what decides whether a release is an update for this platform at all.
+    /// Where a person can download this release, for a copy that cannot update itself.
+    #[serde(default)]
+    page: Option<String>,
+    // Which platforms this release was actually published for. A deb's entry is never
+    // read (apt fetches from its own repository); the *presence* of an entry is what
+    // decides whether a release is an update for this platform at all.
     #[serde(default)]
     platforms: std::collections::HashMap<String, PlatformEntry>,
 }
 
 #[derive(Deserialize, Clone)]
-#[cfg_attr(
-    not(any(target_os = "android", target_os = "windows")),
-    allow(dead_code)
-)]
 struct PlatformEntry {
     url: String,
     #[serde(default)]
     sha256: Option<String>,
-    /// Full contents of the artifact's `.minisig` file. Required for exe/apk installs.
+    /// Full contents of the artifact's `.minisig` file. Required for everything
+    /// but the deb.
     #[serde(default)]
     minisig: Option<String>,
 }
@@ -75,38 +81,51 @@ pub struct UpdateInfo {
     pub latest: Option<String>,
     pub notes: Option<String>,
     pub available: bool,
-    /// How an install would be applied on this platform: "apt" | "installer" | "apk".
+    /// How an install would be applied to this copy: "apt" | "pacman" | "installer" |
+    /// "apk", or "manual" when Sona cannot do it itself.
     pub method: &'static str,
+    /// "manual" only: where to get the new version.
+    pub page: Option<String>,
 }
 
-fn method() -> &'static str {
+/// How this copy is updated, and the manifest entries any one of which makes a release an
+/// update for it.
+struct Route {
+    method: &'static str,
+    platforms: &'static [&'static str],
+}
+
+async fn route() -> Route {
     #[cfg(target_os = "android")]
     {
-        "apk"
+        Route {
+            method: "apk",
+            platforms: &["android-arm64"],
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        "installer"
+        Route {
+            method: "installer",
+            platforms: &["windows-x86_64"],
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "windows")))]
     {
-        "apt"
+        let installed = installed().await;
+        Route {
+            method: installed.method(),
+            platforms: installed.platforms(),
+        }
     }
 }
 
-fn platform_key() -> &'static str {
-    #[cfg(target_os = "android")]
-    {
-        "android-arm64"
-    }
-    #[cfg(target_os = "windows")]
-    {
-        "windows-x86_64"
-    }
-    #[cfg(not(any(target_os = "android", target_os = "windows")))]
-    {
-        "linux-deb"
-    }
+/// Asked anew each time: a copy can be put under a package manager while it runs.
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+async fn installed() -> linux::Installed {
+    tokio::task::spawn_blocking(linux::installed)
+        .await
+        .unwrap_or(linux::Installed::ByHand)
 }
 
 /// Strict `major.minor.patch` parse; anything else compares as "no version".
@@ -191,7 +210,6 @@ fn emit_stage(stage: &str, pct: Option<u64>) {
 /// Download an artifact and verify it against its manifest entry (minisign mandatory,
 /// sha256 as an extra pin when present). Returns the verified bytes. Emits
 /// `downloading` progress along the way.
-#[cfg(any(target_os = "android", target_os = "windows"))]
 async fn fetch_artifact(entry: &PlatformEntry, proxy: Option<&str>) -> Result<Vec<u8>, String> {
     let pubkey = UPDATE_PUBKEY.ok_or("no update signing key")?;
     let sig = entry
@@ -248,6 +266,7 @@ pub async fn update_check(
     state: tauri::State<'_, AppState>,
 ) -> Result<UpdateInfo, String> {
     let current = current_version(&app);
+    let route = route().await;
     if UPDATE_BASE.is_none() || UPDATE_PUBKEY.is_none() {
         return Ok(UpdateInfo {
             configured: false,
@@ -255,20 +274,39 @@ pub async fn update_check(
             latest: None,
             notes: None,
             available: false,
-            method: method(),
+            method: route.method,
+            page: None,
         });
     }
     let proxy = proxy_of(&state).await;
     let m = fetch_manifest(proxy.as_deref()).await?;
-    let available = offers_update(&m, &current, platform_key());
+    let available = route
+        .platforms
+        .iter()
+        .any(|platform| offers_update(&m, &current, platform));
+    let page = (route.method == "manual")
+        .then(|| download_page(&m))
+        .flatten();
     Ok(UpdateInfo {
         configured: true,
         current,
         latest: Some(m.version),
         notes: m.notes,
         available,
-        method: method(),
+        method: route.method,
+        page,
     })
+}
+
+/// Where to get this release by hand: the page it names, or failing that a Linux package.
+fn download_page(manifest: &Manifest) -> Option<String> {
+    let package = || {
+        ["linux-pacman", "linux-deb"]
+            .iter()
+            .find_map(|platform| manifest.platforms.get(*platform))
+            .map(|entry| entry.url.clone())
+    };
+    manifest.page.clone().or_else(package)
 }
 
 /// Is this manifest an update **for this platform**?
@@ -304,32 +342,16 @@ pub async fn update_install(
         _ => return Err("already up to date".into()),
     }
 
-    // Linux: apt does download + GPG verification + atomic replace itself; the running
-    // process keeps its old inode and the user restarts whenever convenient.
+    // Linux: the running process keeps its old inode, and the user restarts whenever
+    // convenient.
     #[cfg(not(any(target_os = "android", target_os = "windows")))]
-    {
-        let _ = m; // apt owns artifact fetch + verification on this platform
-        emit_stage("installing", None);
-        let out = tokio::task::spawn_blocking(|| {
-            std::process::Command::new("pkexec")
-                .args([
-                    "sh",
-                    "-c",
-                    "apt-get update && apt-get install -y --only-upgrade sona",
-                ])
-                .output()
-        })
-        .await
-        .map_err(|e| format!("spawn: {e}"))?
-        .map_err(|e| format!("pkexec not available ({e}) — run: sudo apt update && sudo apt install --only-upgrade sona"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!(
-                "apt upgrade failed: {} — run manually: sudo apt update && sudo apt install --only-upgrade sona",
-                err.trim()
-            ));
-        }
-        return Ok("updated — restart Sona to switch to the new version".into());
+    match installed().await {
+        linux::Installed::Apt => apt_upgrade().await,
+        linux::Installed::Pacman => pacman_upgrade(&app, &m, proxy.as_deref()).await,
+        linux::Installed::ByHand => Err(
+            "this copy of Sona was not installed from its .deb or Arch package, so it cannot update itself"
+                .into(),
+        ),
     }
 
     // Windows: verified installer to a temp file, hand off, exit so it can replace us.
@@ -337,7 +359,7 @@ pub async fn update_install(
     {
         let entry = m
             .platforms
-            .get(platform_key())
+            .get("windows-x86_64")
             .cloned()
             .ok_or("manifest has no Windows artifact")?;
         let bytes = fetch_artifact(&entry, proxy.as_deref()).await?;
@@ -374,7 +396,7 @@ pub async fn update_install(
         }
         let entry = m
             .platforms
-            .get(platform_key())
+            .get("android-arm64")
             .cloned()
             .ok_or("manifest has no Android artifact")?;
         let bytes = fetch_artifact(&entry, proxy.as_deref()).await?;
@@ -398,6 +420,75 @@ pub async fn update_install(
         android_install_apk(path.to_str().ok_or("bad path")?)?;
         return Ok("installer started".into());
     }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+const UPDATED: &str = "updated — restart Sona to switch to the new version";
+
+/// apt does download + GPG verification + atomic replace itself.
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+async fn apt_upgrade() -> Result<String, String> {
+    emit_stage("installing", None);
+    let out = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("pkexec")
+            .args([
+                "sh",
+                "-c",
+                "apt-get update && apt-get install -y --only-upgrade sona",
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("spawn: {e}"))?
+    .map_err(|e| format!("pkexec not available ({e}) — run: sudo apt update && sudo apt install --only-upgrade sona"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "apt upgrade failed: {} — run manually: sudo apt update && sudo apt install --only-upgrade sona",
+            err.trim()
+        ));
+    }
+    Ok(UPDATED.into())
+}
+
+/// The Arch package: verified here like the Windows and Android ones (pacman knows no key
+/// of ours), then installed as root in one step that checks it is still what was verified.
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+async fn pacman_upgrade(
+    app: &tauri::AppHandle,
+    m: &Manifest,
+    proxy: Option<&str>,
+) -> Result<String, String> {
+    use tauri::Manager as _;
+    // Already installed and not restarted since: no second download, no second password.
+    let on_disk = tokio::task::spawn_blocking(linux::pacman_version)
+        .await
+        .ok()
+        .flatten();
+    if on_disk.and_then(|v| parse_v(&v)) >= parse_v(&m.version) {
+        return Ok(UPDATED.into());
+    }
+    let entry = m
+        .platforms
+        .get("linux-pacman")
+        .ok_or("this release has no Arch package")?;
+    let bytes = fetch_artifact(entry, proxy).await?;
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("cache dir: {e}"))?
+        .join("updates");
+    emit_stage("installing", None);
+    let version = m.version.trim().to_string();
+    tokio::task::spawn_blocking(move || {
+        let package = linux::stage(&dir, &version, &bytes)
+            .map_err(|e| format!("could not save the update: {e}"))?;
+        linux::pacman_install(package)?;
+        let _ = linux::unstage(&dir);
+        Ok(UPDATED.into())
+    })
+    .await
+    .map_err(|e| format!("spawn: {e}"))?
 }
 
 /// Android bounce-out to the "install unknown apps" system toggle for this app.
@@ -562,8 +653,101 @@ mod tests {
             "0.1.61",
             "linux-deb"
         ));
-        // …and the platform this build runs on is one the publisher knows how to name.
-        assert!(["linux-deb", "windows-x86_64", "android-arm64"].contains(&super::platform_key()));
+    }
+
+    /// …and every platform this build can ask for is one the publisher knows how to name.
+    #[tokio::test]
+    async fn the_publisher_names_the_platforms_this_build_asks_for() {
+        let named = include_str!("../../../../deploy/publish-updates.sh");
+        #[allow(unused_mut)]
+        let mut asked = super::route().await.platforms.to_vec();
+        #[cfg(target_os = "linux")]
+        for installed in [
+            super::linux::Installed::Apt,
+            super::linux::Installed::Pacman,
+            super::linux::Installed::ByHand,
+        ] {
+            asked.extend(installed.platforms());
+        }
+        assert!(!asked.is_empty());
+        for platform in asked {
+            assert!(
+                named.contains(&format!("plat[\"{platform}\"]")),
+                "{platform}"
+            );
+        }
+    }
+
+    /// What a release published today looks like, entry for entry.
+    const PUBLISHED: &str = r#"{
+      "version": "0.1.73",
+      "pub_date": "2026-12-22T00:00:00+00:00",
+      "page": "https://example.org/releases/v0.1.73",
+      "platforms": {
+        "linux-deb": { "url": "https://example.org/apt" },
+        "linux-pacman": { "url": "https://example.org/updates/p.pkg.tar.zst", "sha256": "00", "minisig": "s" },
+        "windows-x86_64": { "url": "https://example.org/updates/s.exe", "sha256": "00", "minisig": "s" },
+        "android-arm64": { "url": "https://example.org/updates/s.apk", "sha256": "00", "minisig": "s" }
+      }
+    }"#;
+
+    #[test]
+    fn the_arch_package_is_one_more_platform() {
+        use super::{download_page, offers_update};
+        let mut m: super::Manifest = serde_json::from_str(PUBLISHED).unwrap();
+        assert!(offers_update(&m, "0.1.72", "linux-pacman"));
+        assert!(!offers_update(&m, "0.1.73", "linux-pacman"));
+        assert_eq!(
+            download_page(&m).as_deref(),
+            Some("https://example.org/releases/v0.1.73")
+        );
+        // Without a page to point at, the package itself is where to get it.
+        m.page = None;
+        assert_eq!(
+            download_page(&m).as_deref(),
+            Some("https://example.org/updates/p.pkg.tar.zst")
+        );
+        // Published without the Arch package: still an update for everyone else, and not
+        // one for a copy pacman owns.
+        m.platforms.remove("linux-pacman");
+        for platform in ["linux-deb", "windows-x86_64", "android-arm64"] {
+            assert!(offers_update(&m, "0.1.72", platform));
+        }
+        assert!(!offers_update(&m, "0.1.72", "linux-pacman"));
+        assert_eq!(
+            download_page(&m).as_deref(),
+            Some("https://example.org/apt")
+        );
+    }
+
+    /// Clients up to 0.1.72 are in the field and never change: their manifest, field for
+    /// field, must keep reading what is published now.
+    #[test]
+    fn a_client_from_before_the_arch_package_reads_the_same_release() {
+        #[derive(serde::Deserialize)]
+        struct Manifest0172 {
+            version: String,
+            #[serde(default)]
+            notes: Option<String>,
+            #[serde(default)]
+            platforms: std::collections::HashMap<String, PlatformEntry0172>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PlatformEntry0172 {
+            url: String,
+            #[serde(default)]
+            sha256: Option<String>,
+            #[serde(default)]
+            minisig: Option<String>,
+        }
+        let m: Manifest0172 = serde_json::from_str(PUBLISHED).unwrap();
+        assert_eq!(m.version, "0.1.73");
+        assert!(m.notes.is_none());
+        assert!(m.platforms.contains_key("linux-deb"));
+        let exe = &m.platforms["windows-x86_64"];
+        assert_eq!(exe.url, "https://example.org/updates/s.exe");
+        assert!(exe.sha256.is_some() && exe.minisig.is_some());
+        assert!(PUBLISHED.len() < super::MANIFEST_MAX);
     }
 
     #[test]

@@ -165,6 +165,11 @@ fn stop_platform_capture(was: Capturing) {
     if was.screen || was.screen_audio {
         crate::media_shell::appaudio::stopped();
     }
+    // A Wayland desktop's grant belongs to the call too, and not only to its share: the
+    // desktop's dialog may be up, or something chosen in it and not shared yet. Nothing of
+    // a newer call's can be there (see [`CaptureGuard`]).
+    #[cfg(not(target_os = "android"))]
+    crate::media_shell::share_over();
 }
 
 /// A call's switches, kept for the whole call: the toggles the engine reads, the two
@@ -176,6 +181,9 @@ pub(crate) struct CallMedia {
     /// that resumes this call.
     pub(crate) toggles: MediaToggles,
     pub(crate) mute: Mute,
+    /// The other side's mutes, as far as they say ([`super::peer_mic`]): here because they
+    /// too are the call's, not a session's.
+    pub(crate) mics: super::peer_mic::PeerMics,
     _capture: Arc<CaptureGuard>,
 }
 
@@ -250,6 +258,7 @@ impl CallMedia {
         };
         CallMedia {
             mute: mute.unwrap_or_else(|| Mute::new(toggles.muted.clone())),
+            mics: Default::default(),
             _capture: Arc::new(CaptureGuard {
                 toggles: toggles.clone(),
                 stop,

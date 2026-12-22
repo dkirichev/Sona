@@ -99,80 +99,11 @@ async function openNote() {
   cancelVoice();
   stopNowPlaying();
   restoreDraft();
+  const mine = cur;
   await renderThread(NOTE_PEER); // callers may jump to a message right after
+  if (cur !== mine) return; // another thread was opened meanwhile
   invoke('set_open_chat', { peer: NOTE_PEER }).catch(() => {});
   if (!IS_ANDROID) $('#th-input').focus();
-}
-
-// ── Failed sends ───────────────────────────────────────────────────────────────
-// A send that errored is kept (in memory) and re-rendered as a red bubble with
-// Retry/Discard at the end of the thread — a repaint must never eat an unsent message.
-let failedSeq = 0;
-const failedSends = new Map(); // draft key -> [{ fid, kind, ... }]
-function noteFailedSend(entry, key) {
-  key = key || draftKey(); // callers pass the key captured at send time (async races)
-  if (!key) return;
-  entry.fid = ++failedSeq;
-  entry.key = key;
-  const list = failedSends.get(key) || [];
-  list.push(entry);
-  failedSends.set(key, list);
-}
-function dropFailedSend(entry) {
-  const list = failedSends.get(entry.key) || [];
-  const i = list.findIndex((e) => e.fid === entry.fid);
-  if (i >= 0) list.splice(i, 1);
-  if (!list.length) failedSends.delete(entry.key);
-}
-function failedLabel(e) {
-  if (e.kind === 'voice') return '🎤 Voice message';
-  if (e.kind === 'file') return '📎 ' + e.name;
-  return e.text;
-}
-async function retryFailedSend(entry) {
-  dropFailedSend(entry);
-  if (entry.kind === 'text') return sendTextMessage(entry.text, entry.replyTo);
-  if (entry.kind === 'file') {
-    const r = await sendOneFile({ file: entry.file, bytes: entry.bytes, name: entry.name }, entry.caption || null);
-    if (r !== 'key_changed' && cur.peer) {
-      await (cur.kind === 'group' ? renderGroupThread(cur.peer) : renderThread(cur.peer));
-      loadChats();
-    }
-    return;
-  }
-  if (entry.kind === 'voice') return sendVoiceBlob(entry);
-}
-// Append the red failed bubbles for the open conversation (called after every repaint).
-function renderFailedSends(box) {
-  renderPendingSends(box); // still sending (50-media.js): above the failed ones
-  const list = failedSends.get(draftKey());
-  if (!list || !list.length) return;
-  for (const e of list) {
-    const el = document.createElement('div');
-    el.className = 'bubble out failed';
-    const tx = document.createElement('span');
-    tx.className = 'msg-text';
-    tx.textContent = failedLabel(e);
-    el.appendChild(tx);
-    const row = document.createElement('div');
-    row.className = 'failed-row';
-    const note = document.createElement('span');
-    note.className = 'failed-note';
-    note.textContent = 'Not sent';
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'failed-btn';
-    retry.textContent = 'Retry';
-    retry.onclick = (ev) => { ev.stopPropagation(); el.remove(); retryFailedSend(e); };
-    const drop = document.createElement('button');
-    drop.type = 'button';
-    drop.className = 'failed-btn';
-    drop.textContent = 'Discard';
-    drop.onclick = (ev) => { ev.stopPropagation(); dropFailedSend(e); el.remove(); };
-    row.append(note, retry, drop);
-    el.appendChild(row);
-    box.appendChild(el);
-  }
 }
 
 // "Request to chat": an explicit knock — the recipient's request screen shows a row
@@ -229,9 +160,13 @@ async function openGroup(groupId, name) {
   cancelVoice();
   stopNowPlaying();
   restoreDraft();
+  const mine = cur;
   await renderGroupThread(groupId);
+  // Another thread was opened meanwhile: it is the open one, and this one was not read.
+  if (cur !== mine) return;
   invoke('set_open_chat', { peer: groupId }).catch(() => {});
   try { await invoke('mark_group_seen', { groupId }); } catch (_) {}
+  if (cur !== mine) return;
   invoke('clear_group_unread_on_open', { groupId }).then(loadChats).catch(() => {});
   // Mobile: never autofocus on open — it pops the keyboard over the thread the user
   // came to read. Tapping the composer is the "I want to type" signal.
@@ -243,8 +178,12 @@ async function renderGroupThread(groupId, anchor) {
   try {
     t = await invoke('group_thread', { groupId, limit: winFor(groupId), anchor: anchor || null });
   } catch (e) { return; }
+  // The answer of a thread that is no longer the open one must not be painted into the one
+  // that is, nor written into `cur`: a group's name there became the username the next
+  // message, call or block of the chat opened since went to.
+  if (cur.kind !== 'group' || cur.peer !== groupId) return;
   curMore = t.more;
-  threadWin.set(groupId, Math.max(winFor(groupId), t.messages.length));
+  keepWin(groupId, t.messages);
   cur.avatar = t.avatar || null;
   setAvatarEl($('#th-avatar'), cur.avatar, t.name, true, groupId);
   cur.username = t.name;
@@ -310,9 +249,9 @@ function groupBubble(m, grp, mset) {
   // Groups have no receipts, so "mine" tops out at a single sent tick — honest, and
   // it still separates "handed to the relay" from the optimistic spinner.
   const edited = m.edited ? '<span class="edited-tag">edited</span>' : '';
-  const meta = m.mine ? statusIcon('sent') : '';
+  const meta = m.mine && m.status !== 'failed' ? statusIcon(m.status || 'sent') : '';
   const pinMark = m.pinned ? `<span class="pin-mark">${icon('pin')}</span>` : '';
-  const timeHtml = (grp === '' || grp === 'grp-bot') ? `<span class="t">${pinMark}${edited}${hhmm(m.sent_at)}${meta}</span>` : (pinMark ? `<span class="t">${pinMark}</span>` : '');
+  const timeHtml = (notOut(m) || grp === '' || grp === 'grp-bot') ? `<span class="t">${pinMark}${edited}${hhmm(m.sent_at)}${meta}</span>` : (pinMark ? `<span class="t">${pinMark}</span>` : '');
   if (m.forwarded) el.insertAdjacentHTML('afterbegin', `<span class="fwd-tag">${icon('send')}Forwarded</span>`);
   if (m.attachment) {
     // Same renderers as 1:1 (image preview / file chip / voice player); they fetch
@@ -346,6 +285,7 @@ function groupBubble(m, grp, mset) {
   // Full message actions in groups — the same hover icons / long-press sheet /
   // context menu as 1:1 (msgMenu routes each action to the group backend).
   if (m.msg_id) wireMsgActions(el, m);
+  if (m.status === 'failed') failedRow(el, m);
   return el;
 }
 
@@ -373,11 +313,16 @@ async function openThread(username, knownPeer, display) {
   $('#th-keychange').hidden = true;
   $('#th-searchbar').hidden = true;
   $('#th-timerchip').hidden = true;
+  // Everything below waits for the backend: if another thread is opened meanwhile, what
+  // comes back belongs to this one and must not be written into that one (`cur !== mine`).
+  const mine = cur;
   if (knownPeer) await renderThread(knownPeer); else $('#th-thread').innerHTML = '';
+  if (cur !== mine) return;
   // Re-resolve the contact (KT-verified) — establishes/refreshes the session, and detects
   // a key change before we ever show a composer the user trusts.
   try {
     const r = await invoke('open_chat', { username });
+    if (cur !== mine) return;
     cur.peer = r.peer;
     cur.safety = r.safety_number;
     cur.verified = r.verified;
@@ -389,6 +334,7 @@ async function openThread(username, knownPeer, display) {
     } else {
       updateBadge();
       await renderThread(r.peer);
+      if (cur !== mine) return;
       markSeen(); // tell the sender we opened it
       invoke('set_open_chat', { peer: r.peer }).catch(() => {});
       invoke('clear_unread_on_open', { username: cur.username }).catch(() => {});
@@ -397,12 +343,14 @@ async function openThread(username, knownPeer, display) {
       if (!IS_ANDROID) $('#th-input').focus();
       // Blocked contact? Show the banner (their traffic is being dropped).
       try {
-        const c = (await invoke('conversations')).find((x) => x.kind === 'chat' && x.username === cur.username);
+        const c = (await invoke('conversations')).find((x) => x.kind === 'chat' && x.username === username);
+        if (cur !== mine) return;
         cur.blocked = !!(c && c.blocked);
         $('#th-blocked').hidden = !cur.blocked;
       } catch (_) {}
     }
   } catch (e) {
+    if (cur !== mine) return;
     // No such account: for a brand-new chat (typed in "new chat") don't leave a dead
     // thread open — go back to the form so a typo is a two-second fix. For an
     // existing chat (deleted/released account) keep the history visible with a note.
@@ -418,7 +366,7 @@ async function openThread(username, knownPeer, display) {
       return;
     }
     $('#th-sub').textContent = 'offline';
-    toast(say(e), 'err');
+    toast(sayNet(e), 'err');
   }
 }
 
@@ -566,18 +514,19 @@ async function renderThread(peer, anchor) {
   let msgs = [], total = 0, pins = [];
   try {
     const t = await invoke('thread', { peer, limit: winFor(peer), anchor: anchor || null });
+    // Not the open thread any more (see `renderGroupThread`).
+    if (cur.kind !== 'chat' || cur.peer !== peer) return;
     msgs = t.messages;
     total = t.total;
     pins = t.pinned;
     curMore = t.more;
-    // An anchor/unread extension is a real window growth — keep it across repaints.
-    threadWin.set(peer, Math.max(winFor(peer), msgs.length));
+    keepWin(peer, msgs);
     cur.timer = t.timer_secs ?? null;
     syncTimerUi();
   } catch (e) { return; }
   // Brand-new 1:1 chat (nothing ever sent): offer an explicit "Request to chat" so a
   // knock reaches their request screen without the sender having to compose anything.
-  $('#th-knock').hidden = !(cur.kind === 'chat' && !cur.note && !cur.keyChanged && total === 0);
+  $('#th-knock').hidden = !(cur.kind === 'chat' && !cur.note && !cur.keyChanged && total === 0 && !msgs.length);
   const box = $('#th-thread');
   // Keep the reading position unless the user is already near the bottom (or it's a
   // fresh open) — a repaint must never yank them away from what they're reading.
@@ -711,10 +660,10 @@ function bubble(m, optimistic, grpPos = '') {
   el.dataset.msgId = m.msg_id || '';
   el.dataset.ts = m.sent_at || 0;
   const edited = m.edited ? '<span class="edited-tag">edited</span>' : '';
-  const meta = m.direction === 'outgoing' ? statusIcon(optimistic ? 'sending' : m.status) : '';
+  const meta = m.direction === 'outgoing' && m.status !== 'failed' ? statusIcon(m.status, optimistic) : '';
   const pinMark = m.pinned ? `<span class="pin-mark">${icon('pin')}</span>` : '';
   // Timestamp only on the last bubble of a cluster (or a standalone one).
-  const showTime = optimistic || grpPos === '' || grpPos === 'grp-bot';
+  const showTime = optimistic || notOut(m) || grpPos === '' || grpPos === 'grp-bot';
   const time = showTime ? `<span class="t">${pinMark}${edited}${hhmm(m.sent_at)}${meta}</span>` : (pinMark ? `<span class="t">${pinMark}</span>` : '');
   if (m.forwarded) el.insertAdjacentHTML('afterbegin', `<span class="fwd-tag">${icon('send')}Forwarded</span>`);
   if (m.attachment && m.voice) {
@@ -747,6 +696,7 @@ function bubble(m, optimistic, grpPos = '') {
   const q = el.querySelector('.quote');
   if (q) q.onclick = (e) => { e.stopPropagation(); jumpToMsg(q.dataset.jump); };
   if (!optimistic && m.msg_id && cur.kind === 'chat') wireMsgActions(el, m);
+  if (m.status === 'failed') failedRow(el, m);
   return el;
 }
 

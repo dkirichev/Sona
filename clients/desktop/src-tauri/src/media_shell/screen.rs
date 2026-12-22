@@ -1,5 +1,6 @@
 //! What a screen share points at, how the picker lists the options, and the capture
-//! loops that pull frames from the chosen one. The X11 backend lives in [`x11`].
+//! loops that pull frames from the chosen one. The X11 backend lives in [`x11`], the
+//! Wayland portal/PipeWire backend in [`wayland`].
 
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 use super::pixels::{decim_for, screen_to_i420, Order};
 use super::SlotShared;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -52,6 +55,41 @@ pub fn set_screen_target(t: ScreenTarget) {
 #[cfg(not(target_os = "android"))]
 fn screen_target() -> ScreenTarget {
     TARGET.lock().map(|t| *t).unwrap_or_default()
+}
+
+/// A share of `target` is about to start: is it there to be shared? Wherever we list the
+/// sources ourselves, anything is (the capture finds out). On Wayland it has to be what
+/// the desktop granted, or a window of an X11 program — a grab of the "screen" there is
+/// XWayland's empty root window, a black picture.
+#[cfg(not(target_os = "android"))]
+pub fn claim_source(target: ScreenTarget) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    match (wayland::granted(target), target) {
+        (Some(id), _) => return wayland::claim(id),
+        (None, ScreenTarget::Window(_)) => {}
+        (None, _) if wayland::active() => {
+            return Err("Choose a screen or a window to share first.".into())
+        }
+        _ => {}
+    }
+    let _ = target;
+    Ok(())
+}
+
+/// The share has stopped, or its call has ended: what was held for it is let go of. (Only
+/// a grant of the desktop's outlives the capture thread; see [`wayland`].)
+#[cfg(not(target_os = "android"))]
+pub fn share_over() {
+    #[cfg(target_os = "linux")]
+    wayland::release();
+}
+
+/// The share dialog is gone — closed, or its window is — without a share started from it.
+/// What it held, or was still asking the desktop for, is let go of; a running share is not.
+#[cfg(not(target_os = "android"))]
+pub fn share_not_started() {
+    #[cfg(target_os = "linux")]
+    wayland::release_unclaimed();
 }
 
 /// Is the target the one a capture loop read as `epoch`? A frame grabbed for a target
@@ -165,7 +203,8 @@ fn thumb_png(
 
 /// Everything the user could share right now: every monitor, then every ordinary
 /// application window, each with a preview. Best-effort throughout — one unreadable
-/// window must not empty the picker.
+/// window must not empty the picker. (On Wayland there is no such list to be had, except
+/// of X11 programs' windows: see [`wayland::picker`].)
 #[cfg(not(target_os = "android"))]
 pub fn screen_sources() -> Result<Vec<ScreenSourceView>, String> {
     #[cfg(target_os = "linux")]
@@ -297,14 +336,17 @@ fn interval(ask: &Option<std::sync::Arc<std::sync::atomic::AtomicU32>>) -> Durat
     }
 }
 
-/// Linux/X11: grab the chosen monitor or window via pure-Rust XCB. No system deps
-/// beyond the X server itself. (Wayland sessions need the PipeWire portal — not wired
-/// yet.)
+/// Linux: what the desktop granted on Wayland comes over PipeWire ([`wayland`]); an X11
+/// monitor or window is grabbed via pure-Rust XCB, with no system deps beyond the X server
+/// itself.
 #[cfg(target_os = "linux")]
 pub(super) fn capture_screen(
     shared: &SlotShared,
     width: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 ) -> Result<(), String> {
+    if wayland::granted(screen_target()).is_some() {
+        return wayland::capture_screen(shared, width);
+    }
     let mut g = x11::Grabber::open()?;
     let mut epoch = u64::MAX;
     let mut area: Option<x11::Area> = None;
@@ -317,6 +359,9 @@ pub(super) fn capture_screen(
         let now = TARGET_EPOCH.load(Ordering::Relaxed);
         let target = screen_target();
         if now != epoch {
+            if wayland::granted(target).is_some() {
+                return Ok(()); // the next poll starts the other capture
+            }
             epoch = now;
             lost = false;
             failures = 0;
