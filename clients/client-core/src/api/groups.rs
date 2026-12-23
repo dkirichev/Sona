@@ -151,15 +151,7 @@ impl Client {
             disappearing_secs: Some(timer_secs.unwrap_or(0)),
             avatar,
         };
-        let me = account.ratchet_ref().identity_key();
-        for member in recipients {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
+        self.fan_to_members(account, recipients, &payload).await
     }
     /// Send a message to a group by fanning it out to every other member over their 1:1
     /// session — establishing (KT-verified) any session we don't yet have. This is how any
@@ -189,6 +181,7 @@ impl Client {
             expire_secs,
             reply,
             fwd: forwarded,
+            sticker: None,
             after: None,
         };
         self.fan_group(account, group, &payload).await
@@ -201,13 +194,25 @@ impl Client {
         group: &Group,
         payload: &ChatPayload,
     ) -> Result<()> {
+        self.fan_to_members(account, &group.members, payload).await
+    }
+    /// [`fan_group`](Self::fan_group) to `members`. One whose username leads to somebody else
+    /// by now, or nowhere, is passed over (`multidevice::members`; the fan-outs that go to
+    /// every device say so in the thread).
+    async fn fan_to_members(
+        &self,
+        account: &mut Account,
+        members: &[GroupMember],
+        payload: &ChatPayload,
+    ) -> Result<()> {
         let me = account.ratchet_ref().identity_key();
-        for member in &group.members {
+        for member in members {
             if member.identity_key == me {
                 continue;
             }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, payload).await?;
+            if let Some(contact) = self.reach_member(account, member).await? {
+                self.send_payload(account, &contact, payload).await?;
+            }
         }
         Ok(())
     }
@@ -288,7 +293,6 @@ impl Client {
         expire_secs: Option<u64>,
         forwarded: bool,
     ) -> Result<()> {
-        let me = account.ratchet_ref().identity_key();
         let payload = ChatPayload::GroupFile {
             group_id: group.id.clone(),
             attachment,
@@ -297,14 +301,7 @@ impl Client {
             fwd: forwarded,
             after: None,
         };
-        for member in &group.members {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
+        self.fan_to_members(account, &group.members, &payload).await
     }
     /// Fan a group disappearing-timer change out pairwise to every other member (legacy
     /// single-device path; the multi-device shell uses
@@ -315,19 +312,11 @@ impl Client {
         group: &Group,
         secs: Option<u64>,
     ) -> Result<()> {
-        let me = account.ratchet_ref().identity_key();
         let payload = ChatPayload::GroupTimer {
             group_id: group.id.clone(),
             secs,
         };
-        for member in &group.members {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
+        self.fan_to_members(account, &group.members, &payload).await
     }
     /// Resolve a group member to a sendable [`Contact`]: reuse an existing session, or
     /// establish one (KT-verified) from the username.
@@ -354,24 +343,25 @@ impl Client {
     /// session with — network-free, for the call paths that prepare envelopes under a
     /// session lock. `None` means "not addressable yet"; the caller's off-lock
     /// [`warm_account_routes`](Self::warm_account_routes) is what makes it addressable.
+    ///
+    /// At the mailbox of the device that holds the listed key ([`History::device_contact`]):
+    /// a member whose primary role moved is still listed with the key of what is a linked
+    /// device now.
     pub fn member_contact_pinned(
         &self,
         account: &Account,
+        history: &History,
         member: &GroupMember,
     ) -> Option<Contact> {
         if !account.ratchet_ref().has_session(&member.identity_key) {
             return None;
         }
         Some(Contact {
-            username: member.username.clone(),
-            identity_hash: IdentityHash::from_identifier(&member.username)
-                .as_str()
-                .to_string(),
-            identity_key: member.identity_key.clone(),
             safety_number: safety_number(
                 &account.ratchet_ref().identity_key(),
                 &member.identity_key,
             ),
+            ..history.device_contact(&member.username, &member.identity_key)
         })
     }
     /// Toggle a group emoji reaction, fanned out over every other member's 1:1 session
@@ -384,7 +374,6 @@ impl Client {
         emoji: &str,
         add: bool,
     ) -> Result<()> {
-        let me = account.ratchet_ref().identity_key();
         let payload = ChatPayload::GroupReaction {
             group_id: group.id.clone(),
             target_msg_id: target_msg_id.to_string(),
@@ -392,14 +381,7 @@ impl Client {
             add,
             ts: now(),
         };
-        for member in &group.members {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
+        self.fan_to_members(account, &group.members, &payload).await
     }
     /// Ephemeral group typing signal, fanned out over each other member's 1:1 session.
     pub async fn send_group_typing(
@@ -408,51 +390,11 @@ impl Client {
         group: &Group,
         typing: bool,
     ) -> Result<()> {
-        let me = account.ratchet_ref().identity_key();
         let payload = ChatPayload::GroupTyping {
             group_id: group.id.clone(),
             typing,
         };
-        for member in &group.members {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
-    }
-    /// Tell a contact (over the existing E2E session) that we changed our username, so
-    /// their client re-pins us under the new name. Call after the new name is registered
-    /// in the KT log; recipients apply it via [`History::rename_contact`].
-    pub async fn send_rename(
-        &self,
-        account: &mut Account,
-        contact: &Contact,
-        new_username: &str,
-    ) -> Result<()> {
-        self.send_payload(
-            account,
-            contact,
-            &ChatPayload::Rename {
-                new_username: new_username.to_string(),
-            },
-        )
-        .await
-        .map(|_| ())
-    }
-    /// Tell one contact our profile picture changed (`avatar == None` clears it). Broadcast
-    /// per-contact over the existing E2E session — the caller loops its address book, exactly
-    /// like [`send_rename`](Self::send_rename). Recipients bound + format-check the value.
-    pub async fn send_profile(
-        &self,
-        account: &mut Account,
-        contact: &Contact,
-        avatar: Option<String>,
-    ) -> Result<()> {
-        self.send_payload(account, contact, &ChatPayload::Profile { avatar })
-            .await
-            .map(|_| ())
+        self.fan_to_members(account, &group.members, &payload).await
     }
     /// Fan a group picture change out pairwise to every other member (`avatar == None`
     /// clears it). Same transport + trust model as [`send_group_timer`](Self::send_group_timer).
@@ -462,18 +404,10 @@ impl Client {
         group: &Group,
         avatar: Option<String>,
     ) -> Result<()> {
-        let me = account.ratchet_ref().identity_key();
         let payload = ChatPayload::GroupAvatar {
             group_id: group.id.clone(),
             avatar,
         };
-        for member in &group.members {
-            if member.identity_key == me {
-                continue;
-            }
-            let contact = self.member_contact(account, member).await?;
-            self.send_payload(account, &contact, &payload).await?;
-        }
-        Ok(())
+        self.fan_to_members(account, &group.members, &payload).await
     }
 }

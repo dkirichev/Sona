@@ -166,7 +166,10 @@ async fn warm_device_routes(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, u
         if !is_current(&s, client) {
             return;
         }
-        if s.history.apply_roster_update(username, &update).is_err() {
+        if s.history
+            .apply_resolved(username, &resolved, &update)
+            .is_err()
+        {
             return; // rollback attempt: keep the pin we already trust, fan out over it
         }
         let Some(account) = s.account.as_ref() else {
@@ -175,7 +178,7 @@ async fn warm_device_routes(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, u
         let mine = account.account_id() == username;
         let missing = client.missing_device_sessions(account, username, &resolved);
         if mine {
-            s.history.set_self_primary_key(&resolved.primary_key);
+            s.history.adopt_self(&resolved);
         }
         let _ = s.persist();
         // A freshly verified roster changes which of that caller's devices may ring this
@@ -196,6 +199,34 @@ async fn warm_device_routes(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, u
                 }
             }
         }
+    }
+}
+
+/// After the routes of a group's members were warmed: a member whose username leads to
+/// somebody else by now is not rung (`client_core::multidevice::members`), and the group's
+/// thread says so. Asks the relay only about names that lead to another key than the group
+/// lists; if it cannot be asked, the ring goes to the devices the name shows.
+pub(crate) async fn check_group_names(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    group_id: &str,
+) {
+    let parted = inner.lock().await.history.parted_members(group_id);
+    if parted.is_empty() {
+        return;
+    }
+    let Ok((left_out, reached)) = client.check_member_names(&parted).await else {
+        return;
+    };
+    let mut s = inner.lock().await;
+    if !is_current(&s, client) {
+        return;
+    }
+    if s.history
+        .note_left_out(group_id, &left_out, &reached, now_secs())
+    {
+        let _ = s.persist();
+        eng().emit("sync", ());
     }
 }
 
@@ -242,7 +273,7 @@ pub(crate) async fn resolve_call_contact(
         let my_key = account.ratchet_ref().identity_key();
         if let Some(key) = known.as_deref() {
             if account.ratchet_ref().has_session(key) {
-                return Ok(contact_for(username, key));
+                return Ok(s.history.device_contact(username, key));
             }
         }
         (known, my_key)
@@ -293,19 +324,32 @@ pub(crate) fn call_slot_free(s: &Session) -> bool {
 /// start (or an inbound offer) sees the account as busy instead of racing into it.
 pub(crate) struct CallSlot {
     inner: Arc<Mutex<Session>>,
+    /// Which reservation this is ([`Session::call_setup_seq`]).
+    seq: u64,
 }
 
 impl CallSlot {
     /// Reserve the slot, or report why the account is busy.
     pub(crate) async fn reserve(inner: &Arc<Mutex<Session>>) -> Result<Self, String> {
+        Self::reserve_locked(inner, &mut *inner.lock().await)
+            .ok_or_else(|| "already in a call".into())
+    }
+
+    /// [`reserve`](Self::reserve) for a 1:1 call to `username`.
+    pub(crate) async fn reserve_for(
+        inner: &Arc<Mutex<Session>>,
+        username: &str,
+    ) -> Result<Self, String> {
         let mut s = inner.lock().await;
-        if !call_slot_free(&s) {
-            return Err("already in a call".into());
-        }
-        s.call_setup = true;
-        Ok(CallSlot {
-            inner: inner.clone(),
-        })
+        let slot = Self::reserve_locked(inner, &mut s).ok_or("already in a call")?;
+        s.dialing = Some(username.to_string());
+        Ok(slot)
+    }
+
+    /// Whether this start still has its reservation: a hang-up, or the peer's own call going
+    /// first (`call::glare`), takes it away.
+    pub(crate) fn held(&self, s: &Session) -> bool {
+        s.call_setup && s.call_setup_seq == self.seq
     }
 
     /// [`reserve`](Self::reserve), with the session already locked by the caller (`s` is
@@ -315,16 +359,23 @@ impl CallSlot {
             return None;
         }
         s.call_setup = true;
+        s.call_setup_seq += 1;
         Some(CallSlot {
             inner: inner.clone(),
+            seq: s.call_setup_seq,
         })
     }
 
     /// Release the reservation. Every exit path of a start must reach this — an
-    /// async `Drop` cannot take the lock, so it is explicit.
-    pub(crate) async fn release(self) {
+    /// async `Drop` cannot take the lock, so it is explicit. `false`: it had been taken away
+    /// ([`held`](Self::held)), the start with it — nothing of it is left to report.
+    pub(crate) async fn release(self) -> bool {
         let mut s = self.inner.lock().await;
+        if !self.held(&s) {
+            return false;
+        }
         s.call_setup = false;
+        s.dialing = None;
         // A group call's start is the start path's to end or install; one left behind would
         // hold claims for a call nothing will install.
         if s.group_starting.take().is_some() {
@@ -349,6 +400,7 @@ impl CallSlot {
                 dropped.claims.len()
             );
         }
+        true
     }
 }
 

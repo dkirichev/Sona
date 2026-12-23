@@ -20,13 +20,27 @@ pub struct SealedUnsent {
     pub gone: Vec<String>,
 }
 
+/// How many envelopes may wait for a device while what it is owed is sealed. (The outbox is
+/// bounded, and forgets the oldest of what no thread shows as "sending".)
+pub const OWED_AT_ONCE: usize = 24;
+
 /// One device to seal to: its mailbox and its identity key.
 type Target = (String, String);
+
+/// Does a copy wait for what its device is owed of the conversation from before
+/// ([`History::owed_before`])?
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InTurn {
+    Yes,
+    No,
+}
 
 impl Client {
     /// Seal `m` to every device in `routes` it has no copy for yet: the recipients', and our
     /// own others. The rosters are pinned against the live history first (fail-closed on a
-    /// rollback). Seals nothing unless every device has a session.
+    /// rollback). A device no session can be opened with, or that is still owed something older
+    /// of the conversation, is left out and named ([`SealedCopies::owed`]); seals nothing if
+    /// there is a session with none of a recipient's.
     ///
     /// `peer_username` is the contact's name for a 1:1 message (unused for a group).
     pub fn seal_unsent(
@@ -37,13 +51,26 @@ impl Client {
         m: &Unsent,
         peer_username: &str,
     ) -> Result<SealedUnsent> {
+        let (theirs, ours) = self.all_targets(routes, history)?;
+        for of_one in &theirs {
+            some_session(account, of_one)?;
+        }
+        let to = (theirs.concat(), ours);
+        self.seal_to(account, history, m, peer_username, to, InTurn::Yes)
+    }
+
+    /// The devices in `routes`, each recipient's and our own others, with the rosters pinned.
+    fn all_targets(
+        &self,
+        routes: &FanRoutes,
+        history: &mut History,
+    ) -> Result<(Vec<Vec<Target>>, Vec<Target>)> {
         routes.pin(history)?;
         let me = &routes.me.0;
-        history.set_self_primary_key(&me.primary_key);
-        let mut theirs: Vec<Target> = Vec::new();
-        for (name, (devices, _)) in &routes.theirs {
-            theirs.extend(self.targets(name, devices)?);
-        }
+        history.adopt_self(me);
+        let theirs = routes.theirs.iter();
+        let theirs = theirs.map(|(name, (devices, _))| self.targets(name, devices));
+        let theirs: Vec<Vec<Target>> = theirs.collect::<Result<_>>()?;
         let my_device = history.self_device_id();
         let others = ResolvedDevices {
             devices: me
@@ -55,7 +82,65 @@ impl Client {
             ..me.clone()
         };
         let ours = self.targets(&routes.my_username, &others)?;
-        self.seal_to(account, history, m, peer_username, theirs, ours)
+        Ok((theirs, ours))
+    }
+
+    /// Seal what devices in `routes` are owed in `convo` ([`crate::history::Owed`]) and can be
+    /// sent by now, into the outbox — while no more than [`OWED_AT_ONCE`] wait for the device: the
+    /// rest stays owed until those are in. What is owed to a device that is no longer there, and
+    /// what is gone from the thread, is owed no more. True if the history changed: the caller
+    /// writes it, and drains the outbox after that.
+    ///
+    /// `with_picture` puts a sticker's picture in the message ([`Unsent::picture`]). Without one
+    /// it goes as the words that stand for it.
+    pub fn seal_owed(
+        &self,
+        routes: &FanRoutes,
+        account: &mut Account,
+        history: &mut History,
+        convo: &str,
+        peer_username: &str,
+        with_picture: impl Fn(Unsent) -> Unsent,
+    ) -> Result<bool> {
+        let owed = history.owed_in(convo);
+        if owed.is_empty() {
+            return Ok(false);
+        }
+        let (theirs, ours) = self.all_targets(routes, history)?;
+        let theirs = theirs.concat();
+        let mut changed = false;
+        for o in owed {
+            let device: Target = (o.mailbox.clone(), o.key.clone());
+            let there = if o.ours { &ours } else { &theirs }.contains(&device);
+            if !there && !o.ours && routes.may_come_back() {
+                continue; // it may be that member's: their devices are not known just now
+            }
+            let m = history.as_sent(&o, now()).filter(|_| there);
+            if let Some(m) = m {
+                if !account.ratchet_ref().has_session(&o.key)
+                    || history.outbox_for(&o.mailbox).len() >= OWED_AT_ONCE
+                {
+                    continue;
+                }
+                let (to_them, to_us) = if o.ours {
+                    (Vec::new(), vec![device])
+                } else {
+                    (vec![device], Vec::new())
+                };
+                let mut m = with_picture(m);
+                if m.picture.is_none() {
+                    m.sticker = None;
+                }
+                // (This is the oldest of what it is owed.)
+                let to = (to_them, to_us);
+                let new = self.seal_to(account, history, &m, peer_username, to, InTurn::No)?;
+                let theirs = new.copies.theirs.into_iter().map(|(env, _)| env);
+                history.outbox_push(theirs.chain(new.copies.ours).collect(), 0);
+            }
+            history.no_longer_owed(&o.msg_id, &o.mailbox);
+            changed = true;
+        }
+        Ok(changed)
     }
 
     /// [`seal_unsent`](Self::seal_unsent) on a relay without multi-device: one copy, to the
@@ -68,7 +153,9 @@ impl Client {
         contact: &Contact,
     ) -> Result<SealedUnsent> {
         let to = (contact.identity_hash.clone(), contact.identity_key.clone());
-        self.seal_to(account, history, m, &contact.username, vec![to], Vec::new())
+        some_session(account, std::slice::from_ref(&to))?;
+        let to = (vec![to], Vec::new());
+        self.seal_to(account, history, m, &contact.username, to, InTurn::No)
     }
 
     /// Does something sealed for one of `username`'s devices (as far as they are known here)
@@ -104,8 +191,8 @@ impl Client {
         history: &History,
         m: &Unsent,
         peer_username: &str,
-        theirs: Vec<Target>,
-        ours: Vec<Target>,
+        (theirs, ours): (Vec<Target>, Vec<Target>),
+        in_turn: InTurn,
     ) -> Result<SealedUnsent> {
         // A copy is for a device: the mailbox and the key it was sealed to. (An account's own
         // mailbox passes to another key when its primary device changes.)
@@ -125,20 +212,31 @@ impl Client {
                 .filter(|to| !ours.iter().any(|(mine, _)| mine == *to))
                 .cloned(),
         );
-        let theirs: Vec<Target> = theirs.into_iter().filter(|d| !has.contains(d)).collect();
+        let mut owed = Vec::new();
+        let mut can_go = |(mailbox, key): &Target, ours: bool| {
+            let behind = in_turn == InTurn::Yes && history.owed_before(&m.convo, &m.msg_id, key);
+            let goes = account.ratchet_ref().has_session(key) && !behind;
+            if !goes {
+                owed.push(crate::history::Owed {
+                    msg_id: m.msg_id.clone(),
+                    convo: m.convo.clone(),
+                    group: m.group,
+                    mailbox: mailbox.clone(),
+                    key: key.clone(),
+                    ours,
+                    since: now(),
+                });
+            }
+            goes
+        };
+        let theirs: Vec<Target> = theirs
+            .into_iter()
+            .filter(|d| !has.contains(d) && can_go(d, false))
+            .collect();
         let ours: Vec<Target> = ours
             .into_iter()
-            .filter(|(to, _)| !has_own.contains(to))
+            .filter(|d| !has_own.contains(&d.0) && can_go(d, true))
             .collect();
-        if theirs
-            .iter()
-            .chain(&ours)
-            .any(|(_, key)| !account.ratchet_ref().has_session(key))
-        {
-            return Err(ClientError::Protocol(
-                "no session with one of the devices yet (its keys could not be fetched)".into(),
-            ));
-        }
 
         // What every copy carries: decided by the first sealing, the same ever after.
         let (sent_at, expire_secs, after) = match &m.sealed {
@@ -154,6 +252,11 @@ impl Client {
                 history.anchor_for(&m.convo, None),
             ),
         };
+        if m.sticker.is_some() && m.picture.is_none() {
+            return Err(ClientError::Protocol(
+                "the sticker's picture is not on this device any more".into(),
+            ));
+        }
         let (payload, own) = payloads(m, account, peer_username, sent_at, expire_secs, &after);
 
         let mut copies = SealedCopies {
@@ -162,6 +265,7 @@ impl Client {
             after,
             theirs: Vec::new(),
             ours: Vec::new(),
+            owed,
         };
         for (mailbox, key) in &theirs {
             let env = seal_payload_to(account, mailbox, key, &payload, &m.msg_id)?;
@@ -185,6 +289,17 @@ impl Client {
     }
 }
 
+/// Is there a device among one account's that can be sealed for?
+fn some_session(account: &Account, devices: &[Target]) -> Result<()> {
+    let has = |(_, key): &Target| account.ratchet_ref().has_session(key);
+    if devices.is_empty() || devices.iter().any(has) {
+        return Ok(());
+    }
+    Err(ClientError::Protocol(
+        "no session with any of their devices yet (their keys could not be fetched)".into(),
+    ))
+}
+
 /// `m` as its recipients get it, and as our own other devices do.
 fn payloads(
     m: &Unsent,
@@ -196,6 +311,11 @@ fn payloads(
 ) -> (ChatPayload, ChatPayload) {
     let expire_secs = Some(expire_secs);
     let fwd = m.forwarded;
+    let sticker = m
+        .picture
+        .as_deref()
+        .filter(|_| m.sticker.is_some())
+        .cloned();
     let attachment = m.attachment.clone().map(|mut a| {
         a.ts = ts;
         a
@@ -217,6 +337,7 @@ fn payloads(
                 expire_secs,
                 reply: m.reply.clone(),
                 fwd,
+                sticker: sticker.clone(),
                 after,
             },
         };
@@ -249,6 +370,7 @@ fn payloads(
                 reply: m.reply.clone(),
                 expire_secs,
                 fwd,
+                sticker: sticker.clone(),
             },
             ChatPayload::SelfText {
                 peer_key: m.convo.clone(),
@@ -259,6 +381,7 @@ fn payloads(
                 reply: m.reply.clone(),
                 expire_secs,
                 fwd,
+                sticker,
                 after: after.clone(),
             },
         ),

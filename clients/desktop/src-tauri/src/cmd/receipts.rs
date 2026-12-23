@@ -2,6 +2,9 @@
 
 use crate::*;
 
+/// That a conversation was read is on the disk this soon, or with the receipt.
+const SEEN_SAVED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The receipt logic itself, callable without a Tauri `State` — the mark-read
 /// notification action (`notif_action`) goes through the exact same path as the UI.
 pub(crate) async fn mark_seen_inner(
@@ -48,12 +51,12 @@ async fn mark_seen_here(
         if ids.is_empty() {
             return Ok(None);
         }
-        // Clear THIS device's unread state first and persist. The receipt to the sender is
+        // Clear THIS device's unread state first. The receipt to the sender is
         // best-effort (reaching every one of their devices may need the network); the local
         // badge must clear whether or not that send succeeds.
         s.history.mark_seen_receipted(peer.trim(), &ids);
+        s.change_for_later().soon(inner, SEEN_SAVED_WITHIN);
         // Privacy: read receipts off ⇒ send NOTHING over the wire (no send-then-hide).
-        s.persist()?;
         if !s.prefs.send_receipts {
             return Ok(None);
         }
@@ -86,7 +89,7 @@ async fn send_seen(
             Err(e) => (Err(e), inner.lock().await),
         };
     let client = snap.client.clone();
-    let placed = {
+    let (placed, sealed) = {
         snap.holds(&s)?;
         if !s.prefs.send_receipts {
             return Ok(()); // turned off meanwhile: nothing goes out
@@ -96,7 +99,7 @@ async fn send_seen(
         let fanned = routes.and_then(|routes| {
             client
                 .prepare_receipt_fanout_routed(
-                    &routes,
+                    &routes.with_sessions(account),
                     account,
                     &mut sess.history,
                     &contact,
@@ -121,11 +124,11 @@ async fn send_seen(
         // sent message on its way to theirs, its copy waiting out its jitter to ours), never
         // around it — see `Client::own_copies_in_order`.
         let placed = client.place(&mut sess.history, envelopes);
-        // The ratchet advanced while encrypting — persist before hitting the network.
-        sess.persist()?;
-        placed
+        // The ratchet advanced while encrypting — on the disk before hitting the network.
+        (placed, sess.change())
     };
     drop(s);
+    sealed.on_disk(inner).await?;
     if placed.queued {
         spawn_outbox_drain(inner.clone(), client.clone(), 0);
     }

@@ -277,10 +277,10 @@ function groupBubble(m, grp, mset) {
     const tx = document.createElement('span');
     tx.className = 'msg-text';
     tx.appendChild(formatText(m.body, mset));
-    el.appendChild(tx);
+    el.appendChild(m.sticker ? stickerInThread(el, m) : tx);
     if (timeHtml) el.insertAdjacentHTML('beforeend', timeHtml);
   }
-  if (m.delete_at) el.appendChild(expiryBadge(m.delete_at));
+  if (m.delete_at && !notOut(m)) el.appendChild(expiryBadge(m.delete_at)); // its time runs once it is out
   renderReactions(el, m);
   // Full message actions in groups — the same hover icons / long-press sheet /
   // context menu as 1:1 (msgMenu routes each action to the group backend).
@@ -424,6 +424,7 @@ function reconcileThread(box, items) {
     const el = it.build();
     el.dataset.rkey = it.key;
     el.dataset.rsig = it.sig;
+    if (it.at) el.dataset.at = it.at;
     if (old) {
       // In-place rebuild (a tick flip, a reaction): no entrance animation — only
       // genuinely NEW rows get the pop, or the whole pane appears to blink.
@@ -477,7 +478,7 @@ function threadItems(msgs, mkBubble, extraSig) {
     const key = m.msg_id ? 'm:' + m.msg_id : 'x:' + m.sent_at + ':' + i;
     const grp = m.system ? '' : groupPos(m, msgs[i - 1], msgs[i + 1]);
     const sig = JSON.stringify(m) + '|' + grp + (extraSig || '');
-    items.push({ key, sig, build: m.system ? () => sysChip(m) : () => mkBubble(m, grp) });
+    items.push({ key, sig, at: m.sent_at, build: m.system ? () => sysChip(m) : () => mkBubble(m, grp) });
   }
   return items;
 }
@@ -680,7 +681,7 @@ function bubble(m, optimistic, grpPos = '') {
     const tx = document.createElement('span');
     tx.className = 'msg-text';
     tx.appendChild(formatText(m.body));
-    el.appendChild(tx);
+    el.appendChild(m.sticker ? stickerInThread(el, m) : tx);
     if (time) el.insertAdjacentHTML('beforeend', time);
   }
   // Caption under an attachment, in the same bubble.
@@ -691,7 +692,7 @@ function bubble(m, optimistic, grpPos = '') {
     el.appendChild(cap);
   }
   // Disappearing message: per-message countdown badge (removed live at expiry).
-  if (m.delete_at) el.appendChild(expiryBadge(m.delete_at));
+  if (m.delete_at && !notOut(m)) el.appendChild(expiryBadge(m.delete_at)); // its time runs once it is out
   if (!optimistic) renderReactions(el, m);
   const q = el.querySelector('.quote');
   if (q) q.onclick = (e) => { e.stopPropagation(); jumpToMsg(q.dataset.jump); };

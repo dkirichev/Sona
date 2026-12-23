@@ -372,6 +372,14 @@ impl Quiet {
     }
 }
 
+impl Quiet {
+    /// How long before `at` the peer was last heard.
+    pub fn silent_before(&self, at: Instant) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+        at.saturating_duration_since(self.epoch + last)
+    }
+}
+
 impl AudioIo for Quiet {
     fn read_frame(&mut self, _buf: &mut [i16; SAMPLES_PER_FRAME]) -> bool {
         false

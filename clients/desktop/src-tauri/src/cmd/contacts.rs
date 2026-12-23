@@ -152,7 +152,7 @@ pub async fn set_my_avatar(
                 }
                 let contact = contact_for(username, key);
                 if client
-                    .send_profile(account, &contact, stored.clone())
+                    .send_profile(account, &sess.history, &contact, stored.clone())
                     .await
                     .is_ok()
                 {
@@ -196,9 +196,10 @@ pub async fn set_blocked(
     Ok(())
 }
 
-/// Delete a conversation. `for_both` additionally sends an end-to-end delete request the
-/// peer's client honors (both sides already hold the plaintext — cooperative hygiene,
-/// not a security boundary). Local deletion always succeeds even if the send fails.
+/// Delete a conversation. `for_both` additionally sends an end-to-end delete request to every
+/// device of the peer's, whose clients honor it (both sides already hold the plaintext —
+/// cooperative hygiene, not a security boundary), and has our own other devices wipe it. Local
+/// deletion always succeeds; the request goes out when the network allows.
 #[tauri::command]
 pub async fn delete_chat(
     state: tauri::State<'_, AppState>,
@@ -206,17 +207,37 @@ pub async fn delete_chat(
     peer: String,
     for_both: bool,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
+    delete_chat_inner(&state.inner, username.trim(), peer.trim(), for_both).await
+}
+
+pub(crate) async fn delete_chat_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    peer: &str,
+    for_both: bool,
+) -> Result<(), String> {
+    let mut s = inner.lock().await;
+    let client = match s.client.clone() {
+        None if for_both => return Err("not configured".into()),
+        client => client,
+    };
+    let upto = s.history.conversation_upto(peer, now_secs());
+    // First: what still waits for them is part of what is deleted, and goes no more.
+    s.history.delete_conversation(peer);
     if for_both {
-        let client = s.client.clone().ok_or("not configured")?;
-        if let Some(account) = s.account.as_mut() {
-            let contact = contact_for(username.trim(), peer.trim());
-            let _ = client.send_delete_chat(account, &contact).await;
+        let whole = client_core::history::Change::delete_conversation(Some(upto));
+        if let Err(e) = cmd::changes::say(&mut s, username, peer, whole) {
+            crate::diag!("[contacts] deleting a chat for both could not be sealed: {e}");
         }
     }
-    s.history.delete_conversation(peer.trim());
-    s.history.remove_contact(username.trim());
-    s.persist()
+    s.history.remove_contact(username);
+    s.persist()?;
+    drop(s);
+    if let Some(client) = client.filter(|_| for_both) {
+        cmd::changes::kick(inner);
+        spawn_outbox_drain(inner.clone(), client, 0);
+    }
+    Ok(())
 }
 
 /// Best-effort profile reconcile: if this contact has never been sent our **current**
@@ -245,7 +266,8 @@ pub(crate) fn spawn_profile_reconcile(inner: Arc<Mutex<Session>>, username: Stri
             return; // still no session — a later send retries
         }
         let contact = contact_for(&username, &key);
-        if client.send_profile(account, &contact, stored).await.is_ok() {
+        let sent = client.send_profile(account, &sess.history, &contact, stored);
+        if sent.await.is_ok() {
             sess.history.mark_profile_sent(&username);
             let _ = sess.persist();
         }

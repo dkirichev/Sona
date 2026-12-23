@@ -173,7 +173,7 @@ impl KtEntry {
 }
 
 /// Length-prefixed field append, so concatenated fields are unambiguous.
-fn push_field(buf: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_field(buf: &mut Vec<u8>, field: &[u8]) {
     buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
     buf.extend_from_slice(field);
 }

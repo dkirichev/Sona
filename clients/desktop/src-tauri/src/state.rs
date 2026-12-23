@@ -173,8 +173,12 @@ pub(crate) struct Session {
     pub(crate) client: Option<Arc<Client>>,
     pub(crate) account: Option<Account>,
     pub(crate) history: History,
-    /// Does the outbox on the disk hold envelopes that the relay has by now?
-    pub(crate) outbox_behind: crate::chat_outbox::Behind,
+    /// When devices that had no keys are looked for again.
+    pub(crate) owed: crate::cmd::owed::Looks,
+    /// How far this session is on the disk.
+    pub(crate) saved: Arc<crate::saving::Saved>,
+    /// The pictures of stickers, beside the history that names them.
+    pub(crate) stickers: crate::stickers::Stickers,
     pub(crate) prefs: Prefs,
     /// When the last successful OS presence check happened (change-ceremony step 2).
     /// Cleared on lock.
@@ -198,6 +202,10 @@ pub(crate) struct Session {
     /// An unanswered inbound ring. Never persisted: the call key must not touch disk.
     pub(crate) incoming: Option<PendingOffer>,
     pub(crate) busy_rings: Vec<crate::call::busy_ring::BusyRing>,
+    pub(crate) busy_group_rings: Vec<PendingGroupOffer>,
+    /// Calls from somebody we are calling ourselves, while ours goes on (`call::glare`).
+    /// Memory only: an offer carries its room's key.
+    pub(crate) held_offers: Vec<crate::call::glare::HeldOffer>,
     /// An answer claim awaiting the caller's matching winner acknowledgement. Keeping
     /// media material only in memory prevents a losing sibling from joining the room.
     pub(crate) claiming: Option<PendingClaim>,
@@ -237,6 +245,12 @@ pub(crate) struct Session {
     /// account as busy instead of racing into the same slot. Held only by
     /// `call::route::CallSlot`, which clears it on every exit path.
     pub(crate) call_setup: bool,
+    /// Counts the reservations: a start that gave its up (`call::glare::withdraw`) and is
+    /// still winding down must not release the next one's.
+    pub(crate) call_setup_seq: u64,
+    /// Who the 1:1 call being set up is for, from the moment the button was pressed (the
+    /// reservation is a 1:1 start's). `None` for a group call's.
+    pub(crate) dialing: Option<String>,
     /// A connected 1:1 call whose media leg died without a terminal control (network
     /// drop), waiting for a v2 silent resume. Never persisted; cleared by resume,
     /// terminal, timeout, or lock.
@@ -280,15 +294,17 @@ pub(crate) struct Session {
     /// A device-linking ceremony in progress on THIS (new) device: the freshly created
     /// account + the link request it generated, held until the user completes linking.
     pub(crate) pending_link: Option<(Account, client_core::multidevice::LinkRequest)>,
-    /// Attribution quarantine: inbound events from a device key we can't attribute yet
-    /// while their claimed username IS a pinned contact (they linked a new device, or
-    /// their key rotated). Held per claimed username until a KT roster re-resolve
-    /// settles it (`runtime::resolve_attr_and_replay`); in-memory only — the frames
-    /// were acked, so a crash before resolution loses them (same as the silent drop
-    /// this replaces, but recoverable in every live path).
+    /// The unlock whose group look is running (`group_look`), if one is.
+    pub(crate) group_look: Option<u64>,
+    /// Attribution quarantine (`attr_heal`): inbound events from a device key we can't
+    /// attribute yet while their claimed username IS a pinned contact's, held per claimed
+    /// username until a KT roster re-resolve settles it. In memory only — the frames were
+    /// acked, so a crash before that loses them.
     pub(crate) pending_attr: std::collections::HashMap<String, Vec<client_core::InboundEvent>>,
     /// Usernames with a roster re-resolve already in flight (dedup for the spawn).
     pub(crate) attr_inflight: std::collections::HashSet<String>,
+    /// Counts the connections that had what waits there looked at again (`attr_heal::look_again`).
+    pub(crate) attr_looks: u64,
 }
 
 /// An answered-but-locked call, waiting for the vault (`internal/CALL_PLAN.md` §3.3).
@@ -535,40 +551,6 @@ pub(crate) struct PendingOffer {
     pub(crate) caps: Vec<String>,
 }
 
-/// An outbound call between "the offers are posted" and "the media room is up" (E-6).
-///
-/// It exists for one reason: a claim that arrives in that window must not be lost. The
-/// claim is **buffered raw** and replayed through the ordinary handler once `s.call` is
-/// installed, so every check that handler makes — the peer's identity key, the answering
-/// device against the verified roster, the reply mailbox derivation, the arbiter — is made
-/// exactly once, against real call state, and none of it is duplicated here. Buffering is
-/// deliberately not deciding: this type never picks a winner.
-pub(crate) struct OutgoingSetup {
-    pub(crate) call_instance_id: String,
-    pub(crate) offer_id: String,
-    /// Claims that landed before the room came up, in arrival order — the arbiter's own
-    /// tie-break still decides, this only preserves what it has to decide between.
-    pub(crate) claims: Vec<BufferedClaim>,
-}
-
-/// Bounded, so a peer that floods claims for a call it was offered cannot grow this
-/// without limit while the room comes up. Far above any real fan-out: one claim per
-/// callee device, and the roster itself caps that at `MAX_SCREEN_DEVICES`-scale numbers.
-pub(crate) const MAX_BUFFERED_CLAIMS: usize = 16;
-
-/// One `CallAnswerClaimedV2` held verbatim for replay. Nothing is trusted here — these are
-/// the wire fields, checked by the handler when it replays them.
-pub(crate) struct BufferedClaim {
-    pub(crate) sender_identity_key: String,
-    pub(crate) call_instance_id: String,
-    pub(crate) offer_id: String,
-    pub(crate) claim_nonce: String,
-    pub(crate) answering_device_id: String,
-    pub(crate) reply_to_mailbox: String,
-    pub(crate) caps: Vec<String>,
-    pub(crate) expires_at: u64,
-}
-
 /// An accepted offer waiting for the caller to name this device as winner.
 pub(crate) struct PendingClaim {
     pub(crate) offer: PendingOffer,
@@ -634,6 +616,8 @@ pub(crate) struct GroupCallCtl {
     /// Members (by username) who deliberately left/declined (v2 terminal). A dead
     /// leg to them is NOT re-offered; their own fresh offer clears the entry (rejoin).
     pub(crate) departed: std::collections::HashSet<String>,
+    /// Those of them who are on their way back in and not heard yet (their fresh offer is in).
+    pub(crate) returning: std::collections::HashSet<String>,
     /// Offers of a dropped pair's way back that reached the relay, per member, since the
     /// pair was last heard or they last asked — at most [`MAX_LEG_REOFFERS`] (a peer that
     /// crashed without a terminal must not be offered rooms forever).
@@ -839,62 +823,4 @@ impl Session {
         self.call_store_dirty
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-
-    /// Re-seal the vault and the history and put both on the disk. No-op if locked. After any
-    /// command that changed either; no KDF runs, but both are written whole and flushed.
-    pub(crate) fn persist(&self) -> Result<(), String> {
-        let Some(account) = &self.account else {
-            return Ok(());
-        };
-        let vault = account.reseal().map_err(|e| e.to_string())?;
-        let hist = self.history.seal(&account.data_key());
-        // The vault first: a ratchet ahead of the history wastes a key, one behind it would
-        // use a key twice.
-        let files = [(self.vault_path(), vault), (self.history_path(), hist)];
-        crate::privfile::replace_private(&files).map_err(|e| e.to_string())?;
-        self.outbox_behind.caught_up();
-        // The call-control store rides along whenever it changed, so a tombstone written
-        // by the encrypted signalling path survives a restart exactly like one written by
-        // a capsule. The helper clears the dirty flag, which is what stops every later
-        // persist re-sealing and re-`fsync`ing the store for nothing.
-        crate::call::store::save_call_store(self);
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// Device key (unchanged): binds the vault to this device when a key store is present.
-// ---------------------------------------------------------------------------------------
-
-// READ-ONLY device-key fetch — never mints a key. Every unlock / re-seal / availability
-// path uses this: a locked or not-yet-ready keyring returns None (→ a recoverable failed
-// unlock) instead of regenerating the key and destroying the device-bound vault it protects.
-// Tests never touch the machine's own key store: a locked one would hold them on a prompt.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn device_key() -> Option<[u8; DEVICE_KEY_LEN]> {
-    if cfg!(test) {
-        return None;
-    }
-    let store = client_core::devicekey::OsKeyring::default();
-    store.get().ok().flatten()
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn device_key() -> Option<[u8; DEVICE_KEY_LEN]> {
-    client_core::devicekey::AndroidKeystore.get().ok().flatten()
-}
-
-// Mint-if-absent variant — ONLY for account creation / device linking, never on unlock.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn device_key_or_create() -> Option<[u8; DEVICE_KEY_LEN]> {
-    if cfg!(test) {
-        return None;
-    }
-    let store = client_core::devicekey::OsKeyring::default();
-    store.get_or_create().ok()
-}
-
-#[cfg(target_os = "android")]
-pub(crate) fn device_key_or_create() -> Option<[u8; DEVICE_KEY_LEN]> {
-    client_core::devicekey::AndroidKeystore.get_or_create().ok()
 }

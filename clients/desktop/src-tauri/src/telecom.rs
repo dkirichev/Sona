@@ -10,24 +10,19 @@
 //! call paths can call them unconditionally and the desktop keeps its own ring.
 
 /// `android.telecom.DisconnectCause` codes, named at the one boundary that uses them so a
-/// bare integer never travels through the call paths.
+/// bare integer never travels through the call paths. These four are all there are: a call
+/// may be ended with no other (`CallControl.disconnect` throws, and the call stays).
 #[allow(dead_code)]
 pub(crate) mod cause {
-    /// Something went wrong (audio would not start, transport failed).
-    pub(crate) const ERROR: i32 = 1;
-    /// This side hung up — including a decline.
+    /// This side hung up, or could not go on with the call.
     pub(crate) const LOCAL: i32 = 2;
-    /// The peer hung up, or the caller cancelled.
+    /// It ended somewhere else: the peer hung up, was busy or cancelled, or another device
+    /// of ours took the call or declined it.
     pub(crate) const REMOTE: i32 = 3;
     /// Rang out unanswered.
     pub(crate) const MISSED: i32 = 5;
     /// Declined here.
     pub(crate) const REJECTED: i32 = 6;
-    /// Another call owns the device.
-    pub(crate) const BUSY: i32 = 7;
-    /// Answered on another device — Telecom has no word for it; "other" keeps the system
-    /// log honest rather than claiming this device rejected the call.
-    pub(crate) const ANSWERED_ELSEWHERE: i32 = 11;
 }
 
 #[cfg(target_os = "android")]

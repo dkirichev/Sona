@@ -34,6 +34,10 @@ pub(crate) async fn handle_call_signal(
         super::group_offer::handle_group_call_offer(inner, client, event).await;
         return;
     }
+    // Somebody we are calling right now: one of the two calls goes (`glare`).
+    if super::glare::meets_ours(inner, client, &event).await {
+        return;
+    }
     match event {
         InboundEvent::CallOfferedV2 {
             sender_identity_key,
@@ -275,6 +279,7 @@ pub(crate) async fn handle_call_signal(
             if !eng().on_screen() {
                 eng().show_ring(&ring_handle, &ring_name, false);
             }
+            super::ring_kept::started(&mut s);
             // This device already accepted the platform's answer and was waiting for the
             // vault; the offer it needs has just arrived.
             resume_unlock_for(inner, &s, &call_instance_id);
@@ -349,6 +354,7 @@ pub(crate) async fn handle_call_signal(
                 return;
             }
             super::busy_ring::answered(&mut s, &sender_identity_key, &call_instance_id, &offer_id);
+            super::ring_kept::answered(&mut s, &sender_identity_key, &call_instance_id, &offer_id);
             let my_device_id = s.history.self_device_id();
             let Some(origin) = s
                 .claiming
@@ -468,7 +474,7 @@ pub(crate) async fn handle_call_signal(
                         client_core::callstate::CallTerminalReason::TransportError,
                     );
                     drop(s);
-                    eng().end_system_call(&ring_handle, telecom::cause::ERROR);
+                    eng().end_system_call(&ring_handle, telecom::cause::LOCAL);
                     eng().emit("call", serde_json::json!({ "kind": "ended" }));
                     return;
                 }
@@ -495,10 +501,7 @@ pub(crate) async fn handle_call_signal(
                     .claiming
                     .take_if(|pending| pending.offer.call_instance_id == call_instance_id)
                 {
-                    eng().end_system_call(
-                        &pending.offer.ring_handle,
-                        telecom::cause::ANSWERED_ELSEWHERE,
-                    );
+                    eng().end_system_call(&pending.offer.ring_handle, telecom::cause::REMOTE);
                 }
                 record_call_terminal(
                     &mut s,
@@ -515,68 +518,7 @@ pub(crate) async fn handle_call_signal(
                 );
             }
         }
-        InboundEvent::CallBusyV2 {
-            sender_identity_key,
-            call_instance_id,
-            offer_id,
-            device_id,
-            expires_at,
-            ..
-        } => {
-            let mut s = inner.lock().await;
-            if !client_core::callstate::valid_control_expiry(expires_at, now_secs()) {
-                return;
-            }
-            let Some((peer_username, peer_key)) = s
-                .call
-                .as_ref()
-                .filter(|call| call.call_instance_id == call_instance_id)
-                .map(|call| (call.peer_username.clone(), call.peer_key.clone()))
-            else {
-                return;
-            };
-            if !same_peer(&s.history, &sender_identity_key, &peer_key)
-                || !verified_sender_device(
-                    &s.history,
-                    &peer_username,
-                    &sender_identity_key,
-                    &device_id,
-                )
-            {
-                return;
-            }
-            let end_ring = s
-                .call
-                .as_mut()
-                .filter(|call| {
-                    call.caller
-                        && call.call_instance_id == call_instance_id
-                        && call.offer_id == offer_id
-                        && !call.connected.load(std::sync::atomic::Ordering::Relaxed)
-                })
-                .is_some_and(|call| {
-                    if call.busy_devices.insert(device_id) {
-                        call.ring_fanout = call.ring_fanout.saturating_sub(1);
-                    }
-                    call.ring_fanout == 0
-                });
-            if end_ring {
-                if let Some(call) = s
-                    .call
-                    .take_if(|call| call.call_instance_id == call_instance_id)
-                {
-                    let _ = call.stop.send(true);
-                    record_call_terminal(
-                        &mut s,
-                        &call_instance_id,
-                        &offer_id,
-                        client_core::callstate::CallTerminalReason::Busy,
-                    );
-                    log_call_end(&mut s, &call.peer_key, true, &call.clock);
-                    eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
-                }
-            }
-        }
+        busy @ InboundEvent::CallBusyV2 { .. } => super::ring_out::device_busy(inner, busy).await,
         InboundEvent::CallTerminalV2 {
             sender_identity_key,
             sender_username,
@@ -665,6 +607,7 @@ pub(crate) fn end_local_call_state(
 ) {
     use client_core::callstate::CallTerminalReason::TransportError;
     super::busy_ring::over(s, call_instance_id, terminal);
+    super::glare::over(s, call_instance_id);
     // A call ending logged **nothing**, anywhere, which is the hole the 2026-08-01 round
     // fell into: the caller's own log went silent between placing a call and refusing the
     // answer to it, so "who ended this, and which of my states was holding it" could not be
@@ -703,18 +646,25 @@ pub(crate) fn end_local_call_state(
         .incoming
         .take_if(|offer| offer.call_instance_id == call_instance_id)
     {
-        let name = ring_title(s, &offer.username);
-        eng().cancel_ring(&offer.ring_handle, &name);
         // The caller hung up, its ring ran out (`expired`: it reaches a device still ringing
         // whose own timer is behind the caller's), or its call failed while it rang
         // (`transport_error`) — each a ring nobody here answered, the same missed call this
-        // device's own ring timer records (and `cancel_ring` has just posted).
-        if matches!(
+        // device's own ring timer records, notification included. Any other end is not one: it
+        // was taken or turned down elsewhere, or the caller gave it up for our own call to them
+        // (`busy`: `glare`).
+        let missed = matches!(
             terminal,
             client_core::callstate::CallTerminalReason::CallerCancelled
                 | client_core::callstate::CallTerminalReason::Expired
                 | client_core::callstate::CallTerminalReason::TransportError
-        ) {
+        );
+        let name = if missed {
+            ring_title(s, &offer.username)
+        } else {
+            String::new()
+        };
+        eng().cancel_ring(&offer.ring_handle, &name);
+        if missed {
             log_call_event(s, &offer.peer_key, "📞 Missed call");
             eng().emit("call", serde_json::json!({ "kind": "missed" }));
         } else {

@@ -379,7 +379,7 @@ pub(crate) async fn resume_pending_unlock(inner: &Arc<Mutex<Session>>) -> bool {
         call_accept_inner(inner).await
     };
     if answered.is_err() {
-        eng().end_system_call(&pending.ring_handle, telecom::cause::ERROR);
+        eng().end_system_call(&pending.ring_handle, telecom::cause::LOCAL);
     }
     answered.is_ok()
 }

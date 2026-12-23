@@ -12,6 +12,18 @@
 #                       # to build a publishable release: publish-updates.sh matches
 #                       # artifacts against tauri.conf's version, and separate runs
 #                       # would bump past each other.
+#   ./build.sh --check release   # only say whether that build could start; writes nothing
+#   ./build.sh --old-base deb    # (also pkg, all, release) compile the .deb in an Ubuntu 22.04
+#                       # container: it then starts on glibc 2.35 and newer (Ubuntu 22.04,
+#                       # Mint 21, Debian 12) and not only from this machine's glibc on.
+#                       # Needs docker; off unless asked for. packaging/deb/check-package.sh
+#                       # installs and starts a .deb on each of those systems.
+#
+# Everything that can be known beforehand is checked before the version bump: the arguments,
+# a clean git tree (what is built is what the bump commit says), the tools. A run that is
+# refused has changed nothing.
+#   SONA_NO_BUMP=1    build the version already committed (after a build that failed)
+#   SONA_DIRTY_OK=1   build with uncommitted changes in the tree, for a try-out
 #
 # Artifacts are copied to ~/Desktop/ at the end, and their in-tree paths printed.
 #
@@ -29,7 +41,30 @@
 #     --check reads as "MISSING"; pin it to literal "false" so cleartext stays off + check passes.
 set -euo pipefail
 
-MODE="${1:-all}"
+usage() { echo "usage: build.sh [--check] [--old-base] [deb|pkg|apk|exe|all|release]   (default: all; --help says more)"; }
+CHECK_ONLY="" OLD_BASE="" MODE=""
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) sed -n '2,/^# WHY/{/^# WHY/d; s/^# \{0,1\}//; p}' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --check) CHECK_ONLY=1 ;;
+    --old-base) OLD_BASE=1 ;;
+    deb | pkg | apk | exe | all | release)
+      [ -z "$MODE" ] || { echo "error: one build at a time: '$MODE' or '$arg'" >&2; usage >&2; exit 64; }
+      MODE="$arg" ;;
+    *) echo "error: unknown argument '$arg'" >&2; usage >&2; exit 64 ;;
+  esac
+done
+MODE="${MODE:-all}"
+builds() { # builds <deb|pkg|apk|exe>: does this mode make one?
+  case "$MODE:$1" in
+    release:* | all:deb | all:apk | pkg:deb) return 0 ;;
+    *) [ "$MODE" = "$1" ] ;;
+  esac
+}
+if [ -n "$OLD_BASE" ] && ! builds deb; then
+  echo "error: --old-base is about the .deb, which '$MODE' does not build" >&2; usage >&2; exit 64
+fi
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 DESKTOP="$REPO/clients/desktop"
 DEST="${SONA_DIST_DIR:-$HOME/Desktop}"
@@ -104,6 +139,56 @@ ensure_linux_prereqs() {
   log "using ALSA headers unpacked in $SYSDEV"
 }
 
+# ---- what can be known before anything is written --------------------------------------
+# Read-only. Says everything that is missing, not only the first thing.
+preflight() {
+  local bad=() dirty ndk t
+  need() { for t in "$@"; do command -v "$t" >/dev/null || bad+=("$t not found"); done; }
+  need git cargo cargo-tauri
+  dirty="$(git -C "$REPO" status --porcelain 2>&1)" || bad+=("not a git checkout: $REPO")
+  if [ -n "$dirty" ] && [ -z "${SONA_DIRTY_OK:-}" ]; then
+    bad+=("uncommitted changes: commit them, or SONA_DIRTY_OK=1 to build with them
+$(head -10 <<< "$dirty" | sed 's/^/        /')")
+  fi
+  grep -qE '"version": *"[0-9]+\.[0-9]+\.[0-9]+"' "$TAURI_CONF" || bad+=("no version in $TAURI_CONF")
+  if [ -e "$DEST" ]; then [ -d "$DEST" ] && [ -w "$DEST" ]; else [ -w "$(dirname "$DEST")" ]; fi \
+    || bad+=("cannot write to $DEST")
+  pick_cmake >/dev/null || bad+=("no usable cmake found")
+  if builds deb && [ -n "$OLD_BASE" ]; then
+    need docker
+    docker info >/dev/null 2>&1 || bad+=("docker does not answer")
+  elif builds deb; then
+    need pkg-config cc
+    for t in gtk+-3.0 webkit2gtk-4.1; do
+      pkg-config --exists "$t" 2>/dev/null || bad+=("$t: no development files (pkg-config)")
+    done
+    pkg-config --exists alsa 2>/dev/null || [ -f "$SYSDEV/pkgconfig/alsa.pc" ] || need apt-get dpkg-deb
+  fi
+  if builds deb; then
+    [ -z "${SONA_APT_KEYRING:-}" ] || [ -f "$SONA_APT_KEYRING" ] \
+      || bad+=("SONA_APT_KEYRING names a file that is not there: $SONA_APT_KEYRING (the .deb would not enroll the apt repository)")
+  fi
+  if builds pkg; then need dpkg-deb readelf python3 zstd; fi
+  if builds apk || builds exe; then
+    ndk="$(pick_ndk)" || true
+    [ -d "${ndk:-/nonexistent}" ] || bad+=("no Android NDK found (for the exe too: its LLVM is the compiler)")
+  fi
+  if builds apk; then
+    need unzip
+    pick_jdk >/dev/null || bad+=("no JDK 17/21 found (JDK 25 breaks Gradle/AGP)")
+    # Without it the APK builds, unsigned: no phone installs that over the last release.
+    [ "$MODE" != release ] || [ -f "${SONA_KEYSTORE_PROPS:-$HOME/.config/sona-release/android-keystore.properties}" ] \
+      || bad+=("no Android signing configuration (SONA_KEYSTORE_PROPS): the APK would be unsigned")
+  fi
+  if builds exe; then
+    need rustup bwrap
+    [ -x "$HOME/.local/bin/ninja" ] || command -v ninja >/dev/null || command -v pip >/dev/null \
+      || command -v uv >/dev/null || bad+=("ninja missing and neither pip nor uv is available to install it")
+    [ -x "$NSIS_PREFIX/usr/bin/makensis" ] || need apt-get dpkg-deb
+  fi
+  [ ${#bad[@]} -eq 0 ] || { printf 'error: cannot build "%s"; nothing was changed\n' "$MODE"; printf '  - %s\n' "${bad[@]}"; exit 1; } >&2
+}
+
 # ---- version bump: every build run gets a fresh, strictly increasing patch number ----
 # Single source of truth is tauri.conf.json (Android's versionCode derives from it:
 # major*1e6 + minor*1e3 + patch, so patch bumps keep upgrade installs working). The
@@ -121,8 +206,11 @@ bump_version() {
   fi
   next="${cur%.*}.$(( ${cur##*.} + 1 ))"
   sed -i "s|\"version\": \"$cur\"|\"version\": \"$next\"|" "$TAURI_CONF"
-  ( cd "$REPO" && git add "$TAURI_CONF" && git commit -q -m "chore(release): v$next" ) \
-    || die "version bump commit failed (dirty tauri.conf.json?)"
+  # Only this file, whatever else is staged.
+  git -C "$REPO" commit -q -m "chore(release): v$next" -- "$TAURI_CONF" || {
+    sed -i "s|\"version\": \"$next\"|\"version\": \"$cur\"|" "$TAURI_CONF"
+    die "the version bump could not be committed; the version is $cur again"
+  }
   log "version: $cur -> $next (committed)"
   VERSION="$next"
 }
@@ -187,7 +275,14 @@ ensure_exe_prereqs() {
   ndkbin="$(ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin 2>/dev/null | sort -V | tail -1)"
   [ -n "$ndkbin" ] || die "no Android NDK LLVM found (source of clang-cl for the cross-build)"
   mkdir -p "$XWIN_TOOLS"
-  printf '#!/bin/sh\nexec "%s/clang" --driver-mode=cl "$@"\n' "$ndkbin" > "$XWIN_TOOLS/clang-cl"
+  # libwebp (stickers) keeps the code for each instruction set in files of its own and picks
+  # one when it runs. Microsoft's compiler takes them as they are; clang wants to be told what
+  # each may use, and the crate that builds them can only tell all files or none.
+  {
+    printf '#!/bin/sh\ncase "$* " in\n'
+    printf '  *_sse41.c\\ *) set -- -msse4.1 "$@" ;;\n  *_avx2.c\\ *) set -- -mavx2 "$@" ;;\nesac\n'
+    printf 'exec "%s/clang" --driver-mode=cl "$@"\n' "$ndkbin"
+  } > "$XWIN_TOOLS/clang-cl"
   chmod +x "$XWIN_TOOLS/clang-cl"
   ln -sf "$ndkbin/lld-link" "$XWIN_TOOLS/lld-link"
   ln -sf "$ndkbin/llvm-lib" "$XWIN_TOOLS/llvm-lib"
@@ -262,6 +357,42 @@ pick_fresh() { # pick_fresh <stamp-file> <what> <glob...>
   printf '%s\n' "$f"
 }
 
+# ---- the .deb on an older system (--old-base) ------------------------------------------
+# A binary needs at least the glibc it was linked against, and this machine's is newer than
+# what Ubuntu 22.04 and Debian 12 have. So compile where it is old. The tree is mounted at its
+# own path and the build runs as this user; its target directory is its own, because cargo
+# cannot tell that C code compiled against another glibc must not be linked in.
+OLD_BASE_CACHE="${SONA_OLD_BASE_CACHE:-$HOME/.cache/sona-old-base}"
+old_base_versions() {
+  RUST_PIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/rust-toolchain.toml")"
+  TAURI_PIN="$(cargo tauri --version | awk '{print $2}')"
+  OLD_BASE_IMAGE="sona-deb-base:rust$RUST_PIN-tauri$TAURI_PIN"
+}
+ensure_old_base() {
+  old_base_versions
+  [ -n "$RUST_PIN" ] && [ -n "$TAURI_PIN" ] || die "cannot tell the Rust or the tauri-cli version to build with"
+  mkdir -p "$OLD_BASE_CACHE"
+  docker image inspect "$OLD_BASE_IMAGE" >/dev/null 2>&1 && return
+  log "building the image $OLD_BASE_IMAGE (once; it compiles the tauri CLI)"
+  docker build --build-arg RUST_VERSION="$RUST_PIN" --build-arg TAURI_CLI_VERSION="$TAURI_PIN" \
+    ${CARGO_BUILD_JOBS:+--build-arg CARGO_BUILD_JOBS} \
+    -t "$OLD_BASE_IMAGE" "$REPO/packaging/deb" 1>&2 || die "no image to build in"
+}
+deb_in_old_base() {
+  old_base_versions
+  local target="$DESKTOP/src-tauri/target/old-base" out="$DESKTOP/src-tauri/target/release/bundle/deb" pass=() v
+  # The update channel's settings are compiled in.
+  while IFS= read -r v; do pass+=(-e "$v"); done < <(compgen -e SONA_)
+  rm -rf "$target/release/bundle/deb"
+  docker run --rm --init --name "sona-deb-build-$$" --user "$(id -u):$(id -g)" \
+    -v "$REPO:$REPO" -v "$OLD_BASE_CACHE:$OLD_BASE_CACHE" -w "$DESKTOP" \
+    --cpus "${SONA_OLD_BASE_CPUS:-$(nproc)}" "${pass[@]}" -e HOME="$OLD_BASE_CACHE" -e CARGO_HOME="$OLD_BASE_CACHE/cargo" \
+    -e RUSTUP_TOOLCHAIN="$RUST_PIN" -e CARGO_TARGET_DIR="$target" -e CARGO_BUILD_JOBS \
+    "$OLD_BASE_IMAGE" cargo tauri build --bundles deb || return 1
+  mkdir -p "$out"
+  cp "$target"/release/bundle/deb/*.deb "$out/"
+}
+
 build_deb() {
   log "building desktop .deb"
   # Self-enrolling deb (Chrome/VS Code model): ship the apt source + archive keyring so
@@ -294,15 +425,24 @@ EOF
   else
     log "no SONA_UPDATE_BASE/SONA_APT_KEYRING — plain deb (no apt enrollment)"
   fi
+  local stamp; stamp="$(mktemp)"
+  if [ -n "$OLD_BASE" ]; then
+    deb_in_old_base 1>&2 || die ".deb build failed (in the container)"
+    deliver_deb "$stamp"
+    return
+  fi
   # opusic-sys builds Opus via cmake here too. Bare `cmake` on this box resolves to the
   # broken ~/.local/bin pip shim (missing module) — point $CMAKE at the same working
   # bundled binary the apk build uses, or the deb dies before it starts.
   local CMAKE_BIN; CMAKE_BIN="$(pick_cmake)" || die "no usable cmake found"
   ensure_linux_prereqs 1>&2
-  local stamp; stamp="$(mktemp)"
   ( cd "$DESKTOP" && CMAKE="$CMAKE_BIN" cargo tauri build --bundles deb ) 1>&2 || die ".deb build failed"
+  deliver_deb "$stamp"
+}
+
+deliver_deb() { # deliver_deb <stamp-file>
   local deb
-  deb="$(pick_fresh "$stamp" ".deb" "$DESKTOP"/src-tauri/target/release/bundle/deb/*.deb)"
+  deb="$(pick_fresh "$1" ".deb" "$DESKTOP"/src-tauri/target/release/bundle/deb/*.deb)"
   cp "$deb" "$DEST/"
   echo "$deb"
 }
@@ -310,7 +450,7 @@ EOF
 # The Arch package is the .deb's files under a pacman header: no second compile, no docker
 # (packaging/arch/build-package.sh says why). It fails on a library no Arch package has been
 # named for, which is why it comes right after the deb: name it in packaging/arch/sonames
-# and run again with SONA_NO_BUMP=1.
+# (commit that) and run again with SONA_NO_BUMP=1.
 build_pkg() { # build_pkg <deb>
   log "building Arch package"
   local pkg
@@ -335,6 +475,10 @@ check_16k_pages() { # check_16k_pages <apk> <ndk>
   unzip -q -o "$apk" 'lib/*' -d "$tmp" || die "cannot unpack $apk to check its libraries"
   local align
   while IFS= read -r lib; do
+    # Not a reason to refuse the APK: it works, it is only some 18 MB bigger.
+    if "$readelf" -SW "$lib" | grep -q '\.symtab'; then
+      log "WARNING: ships with its symbols (gradle did not strip it): ${lib#"$tmp"/}"
+    fi
     # The last column of each LOAD line is the segment's alignment, in hex. Compared in
     # the shell: `strtonum` is gawk-only and this box's awk is mawk.
     while IFS= read -r align; do
@@ -443,8 +587,13 @@ built() { # built <variable> <step> [argument...]
   printf -v "$var" '%s' "$out"
 }
 
-mkdir -p "$DEST"
 load_update_env
+preflight
+[ -z "$CHECK_ONLY" ] || { log "nothing in the way of: build.sh $MODE"; exit 0; }
+mkdir -p "$DEST"
+# What a build fetches or unpacks for itself comes before the bump as well.
+if [ -n "$OLD_BASE" ]; then ensure_old_base; elif builds deb; then ( ensure_linux_prereqs ) 1>&2; fi
+if builds exe; then ensure_exe_prereqs 1>&2; fi
 bump_version
 DEB_OUT="" PKG_OUT="" APK_OUT="" EXE_OUT=""
 case "$MODE" in
@@ -459,7 +608,6 @@ case "$MODE" in
     built APK_OUT build_apk
     built EXE_OUT build_exe
     ;;
-  *)   die "usage: build.sh [deb|pkg|apk|exe|all|release]" ;;
 esac
 
 echo

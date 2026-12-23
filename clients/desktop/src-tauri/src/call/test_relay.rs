@@ -46,6 +46,8 @@ pub(crate) struct Asked {
     /// Capability probes answered, and one-time-key batches accepted.
     pub(crate) capabilities: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) key_uploads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Key proofs handed in.
+    pub(crate) key_proofs: Arc<std::sync::atomic::AtomicUsize>,
     /// Push (un)registrations accepted.
     pub(crate) push_posts: Arc<std::sync::atomic::AtomicUsize>,
     /// Posts still to refuse as over the rate budget (`429`, `Retry-After: 1`), and how
@@ -63,6 +65,13 @@ pub(crate) struct Asked {
     /// The same for KT reads (`/v1/kt/*`).
     refuse_kt: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) kt_refused: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, KT reads get no answer (the connection closed: a transport error).
+    pub(crate) kt_silent: Arc<std::sync::atomic::AtomicBool>,
+    /// The account whose KT reads are held (see [`Asked::hold_kt_reads`]), and how many are.
+    hold_kt: Arc<StdMutex<Option<String>>>,
+    pub(crate) kt_holding: Arc<std::sync::atomic::AtomicUsize>,
+    /// The device's own mailbox, handed out over its delivery socket.
+    pub(crate) mail: super::test_mail::Mail,
 }
 
 impl Asked {
@@ -129,6 +138,12 @@ impl Asked {
     /// `400`), or stop doing so.
     pub(crate) fn answer_to(&self, mailbox: Option<(&str, u16)>) {
         *self.answer_to.lock().unwrap() = mailbox.map(|(m, status)| (m.to_string(), status));
+    }
+
+    /// Hold the KT reads about the account `name` on their way in, as on a slow path, until this
+    /// is called with `None`.
+    pub(crate) fn hold_kt_reads(&self, name: Option<&str>) {
+        *self.hold_kt.lock().unwrap() = name.map(crate::identity_hash_for);
     }
 
     /// Refuse the next `n` KT reads for rate, the same way.
@@ -270,6 +285,21 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
         return;
     }
     if method == "GET" && path.starts_with("/v1/kt/") {
+        let held = || {
+            let of = seen.hold_kt.lock().unwrap();
+            of.as_ref().is_some_and(|of| path.contains(of))
+        };
+        if held() {
+            seen.kt_holding.fetch_add(1, Ordering::SeqCst);
+            while held() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            seen.kt_holding.fetch_sub(1, Ordering::SeqCst);
+        }
+        if seen.kt_silent.load(Ordering::SeqCst) {
+            seen.kt_refused.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
         let refuse = seen
             .refuse_kt
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
@@ -311,6 +341,10 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
                 seen.push_posts.fetch_add(1, Ordering::SeqCst);
                 Some("{}".to_string())
             }
+            ("POST", "/v1/kt/key-proofs") => {
+                seen.key_proofs.fetch_add(1, Ordering::SeqCst);
+                Some("{\"results\":[\"stored\"]}".to_string())
+            }
             ("POST", "/v1/onetimekeys") => {
                 seen.key_uploads.fetch_add(1, Ordering::SeqCst);
                 Some("{}".to_string())
@@ -325,6 +359,14 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
                 )
                 .as_bytes(),
             );
+            return;
+        }
+    }
+    if path == "/v1/ws" && seen.mail.is_open() {
+        if let Some(key) = header("sec-websocket-key") {
+            if upgrade(&mut conn, &key) {
+                seen.mail.serve(conn, || seen.net() != Net::Up);
+            }
             return;
         }
     }
@@ -344,9 +386,8 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
         conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
 
-/// The relay admitting a member to a room: the upgrade, `joined`, and the socket held open
-/// until the member leaves (or the device's network goes).
-fn admit(mut conn: std::net::TcpStream, key: &str) {
+/// Answer a WebSocket upgrade.
+fn upgrade(conn: &mut std::net::TcpStream, key: &str) -> bool {
     let accept = base64::engine::general_purpose::STANDARD.encode(sha1(
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
     ));
@@ -354,7 +395,13 @@ fn admit(mut conn: std::net::TcpStream, key: &str) {
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    if conn.write_all(upgrade.as_bytes()).is_err() {
+    conn.write_all(upgrade.as_bytes()).is_ok()
+}
+
+/// The relay admitting a member to a room: the upgrade, `joined`, and the socket held open
+/// until the member leaves (or the device's network goes).
+fn admit(mut conn: std::net::TcpStream, key: &str) {
+    if !upgrade(&mut conn, key) {
         return;
     }
     let joined = br#"{"type":"joined","peers":1,"media":1}"#;

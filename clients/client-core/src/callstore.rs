@@ -15,6 +15,8 @@
 //! * the ordering state and terminal tombstones, as the same
 //!   [`CallRegistry`](crate::callstate::CallRegistry) the live paths use, so there is no
 //!   second state machine to disagree with the first;
+//! * the ring a process ended under ([`crate::keptring`]), so that the next one can say
+//!   that somebody called;
 //! * a bounded outbox of sealed capsules, so a decline sent while locked survives the
 //!   process that sent it.
 //!
@@ -34,6 +36,7 @@ use crate::callstate::{
     valid_call_id, valid_device_id, CallRegistry, CallTerminalReason, OfferDecision,
     TerminalDecision, MAX_CALL_RECORDS,
 };
+use crate::keptring::{KeptRing, MAX_KEPT_RINGS};
 
 /// Most rings held at once. One call slot is the product rule; the rest of the headroom
 /// is for a phone that woke to a backlog of capsules for calls that have since ended.
@@ -205,6 +208,10 @@ pub struct CallStore {
     /// Ordering, duplicate suppression, and terminal tombstones.
     pub registry: CallRegistry,
     pub outbox: VecDeque<OutboxEntry>,
+    /// Rings a process ended under, until it is known how their calls ended. (In the file, the
+    /// ring that is up now as well: see [`CallStore::seal_with`].)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<KeptRing>,
 }
 
 impl CallStore {
@@ -239,6 +246,18 @@ impl CallStore {
         crypto_core::callkey::seal_call_store(store_key, &plain)
     }
 
+    /// [`seal`](Self::seal) with the ring that is up in this process, which the next one finds
+    /// among [`kept`](Self::kept) if this one ends without another word.
+    pub fn seal_with(&self, up: Option<KeptRing>, store_key: &[u8; 32]) -> Vec<u8> {
+        let mut store = self.clone();
+        // One that could not be read back must not cost the store: everything here is opened
+        // together, or not at all.
+        store.kept.extend(up.filter(KeptRing::well_formed));
+        let excess = store.kept.len().saturating_sub(MAX_KEPT_RINGS);
+        store.kept.drain(..excess);
+        store.seal(store_key)
+    }
+
     /// Every bound and shape, checked before this store is used for anything.
     fn validated(self) -> Option<Self> {
         let bounded = self.rings.len() <= MAX_PENDING_RINGS
@@ -248,6 +267,8 @@ impl CallStore {
             && self.username.len() <= 64
             && valid_device_id(&self.device_id)
             && self.rings.iter().all(PendingRing::well_formed)
+            && self.kept.len() <= MAX_KEPT_RINGS
+            && self.kept.iter().all(KeptRing::well_formed)
             && self.outbox.iter().all(|entry| {
                 valid_call_id(&entry.id)
                     && entry.attempts <= MAX_OUTBOX_ATTEMPTS
@@ -785,6 +806,44 @@ mod tests {
         wrong_device.device_id = "not-a-device-id".into();
         assert!(CallStore::open(&store_key(), &wrong_device.seal(&store_key())).is_none());
         assert!(CallStore::open(&store_key(), &vec![0u8; MAX_STORE_BYTES + 1]).is_none());
+    }
+
+    /// The ring that is up goes to disk without being part of the store in memory; a build that
+    /// does not know it reads the rest, and what such a build wrote opens here.
+    #[test]
+    fn the_ring_that_is_up_is_written_beside_the_store() {
+        let up = KeptRing {
+            call_instance_id: random_call_id(),
+            offer_id: random_call_id(),
+            ring_handle: random_call_id(),
+            convo: "bob's key".into(),
+            group: false,
+            from: "bob".into(),
+            name: "bob".into(),
+            rang_at: NOW,
+            ring_expires_at: NOW + CALL_RING_TIMEOUT_SECS,
+        };
+        let store = stored();
+        let blob = store.seal_with(Some(up.clone()), &store_key());
+        let read = CallStore::open(&store_key(), &blob).unwrap();
+        assert_eq!(read.kept, std::slice::from_ref(&up));
+        assert!(store.kept.is_empty());
+        // Nothing up: as an older build writes it.
+        let blob = store.seal_with(None, &store_key());
+        assert_eq!(CallStore::open(&store_key(), &blob).unwrap(), store);
+        let json = serde_json::to_value(&store).unwrap();
+        assert!(json.get("kept").is_none());
+        // One that would not be read back is left out, and never more than are read back.
+        let mut bad = up.clone();
+        bad.name = "x".repeat(10_000);
+        let blob = store.seal_with(Some(bad), &store_key());
+        assert_eq!(CallStore::open(&store_key(), &blob).unwrap(), store);
+        let mut full = stored();
+        full.kept = vec![up.clone(); MAX_KEPT_RINGS];
+        full.kept[0].name = "the oldest".into();
+        let read = CallStore::open(&store_key(), &full.seal_with(Some(up), &store_key())).unwrap();
+        assert_eq!(read.kept.len(), MAX_KEPT_RINGS);
+        assert!(read.kept.iter().all(|r| r.name == "bob"));
     }
 
     /// A store written by another account or another device id is not ours to act on.

@@ -49,13 +49,19 @@ async fn username_change_re_registers_renames_at_peers_and_keeps_old_mailbox() {
     );
     let bob_c = client_core::contact_for("bob", &bob_contact.identity_key);
     client
-        .send_rename(&mut alice, &bob_c, "alicia")
+        .send_rename(&mut alice, &History::new(), &bob_c, "alicia")
         .await
         .unwrap();
 
-    // Bob receives the rename and his address book moves the pin, key unchanged.
+    // Bob receives the rename. Once the new name is found to be bound to her key, his address book
+    // moves the pin, key unchanged.
     for e in client.fetch_inbox(&mut bob).await.unwrap() {
         bob_history.apply(&e);
+    }
+    assert_eq!(bob_history.pinned_contact_key("alicia"), None);
+    for name in bob_history.names_to_remember() {
+        let found = client.look_up_name(&name).await.unwrap().expect("in use");
+        assert!(bob_history.remember_name(&name, &found));
     }
     assert_eq!(bob_history.pinned_contact_key("alice"), None);
     assert_eq!(

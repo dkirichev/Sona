@@ -42,6 +42,19 @@ cpal = "0.18"
 minisign-verify = "0.2"
 sha2 = "0.10"
 hex = "0.4"
+# Stickers (cutout). libwebp's encoder, built from the C sources in the crate and linked in:
+# at the size of a message, image-webp's own lossy encoder needs twice the bytes for the same
+# picture. libwebp only ever encodes pictures made here; pictures from others are read by
+# image-webp, which is memory-safe. Without the `parallel` feature (it only splits this one
+# small build) and without `sse41` and `avx2`, which would compile all of it for newer CPUs.
+libwebp-sys = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
+# The network that finds a sticker's subject: a pure-Rust runtime that picks its instruction
+# set when it runs. Only what loading an ONNX file takes; the operators are chosen in code.
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
+# Unpacks the network's file. In the build many times over.
+miniz_oxide = "0.8"
 
 # Video calls: camera capture (V4L2 / AVFoundation / MSMF) → I420 for the engine.
 # Android gets frames from the Kotlin bridges over JNI instead.
@@ -157,6 +170,28 @@ opt-level = 3
 [profile.dev.package.sonora-simd]
 opt-level = 3
 [profile.dev.package.sonora-common-audio]
+opt-level = 3
+# The same for making stickers: the network multiplies matrices for a second when optimised,
+# for a minute when not, and the picture codec is not ours to step through.
+[profile.dev.package.rten]
+opt-level = 3
+[profile.dev.package.rten-gemm]
+opt-level = 3
+[profile.dev.package.rten-simd]
+opt-level = 3
+[profile.dev.package.rten-tensor]
+opt-level = 3
+[profile.dev.package.rten-vecmath]
+opt-level = 3
+[profile.dev.package.rten-base]
+opt-level = 3
+[profile.dev.package.rten-parallel]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.libwebp-sys]
+opt-level = 3
+[profile.dev.package.image-webp]
 opt-level = 3
 
 # Crash capture (crash::windows): the exception handlers, the mapped sentinel page, the

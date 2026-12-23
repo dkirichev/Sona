@@ -229,6 +229,22 @@ pub(crate) async fn handle_group_call_offer(
                 // A device that left beside another of its member's is back.
                 gc.takeover.left.remove(&sender_identity_key);
                 let was_departed = gc.departed.remove(&username);
+                if was_departed {
+                    gc.returning.insert(username.clone());
+                }
+                // Somebody not heard yet has a tile from now on: the page asks who is here.
+                if !gc
+                    .connected
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|n| *n == username)
+                {
+                    eng().emit(
+                        "group_call",
+                        serde_json::json!({ "kind": "coming", "username": username }),
+                    );
+                }
                 // A member's word since we came back: the call runs (`group_rejoin`).
                 if let Some(rejoin) = gc.rejoin.as_mut() {
                     rejoin.evidence = true;
@@ -342,6 +358,32 @@ pub(crate) async fn handle_group_call_offer(
                     .insert(sender_identity_key, (username, call_id, key_b64));
                 return;
             }
+            let peer_caps = client_core::groupshare::PeerCaps::default();
+            peer_caps.learn(&sender_identity_key, &caps);
+            let ring = PendingGroupOffer {
+                call_instance: call_instance.clone(),
+                ring_id: ring_id.clone(),
+                ring_handle: adopted.unwrap_or_else(client_core::callstate::random_call_id),
+                group_id: group_id.clone(),
+                group_name: group.name.clone(),
+                rang_by_username: username.clone(),
+                coordinator: GroupCoordinator {
+                    username: coordinator_username.clone(),
+                    identity_key: coordinator_identity_key.clone(),
+                    device_id: coordinator_device_id.clone(),
+                    reply_to_mailbox: coordinator_reply_to_mailbox,
+                },
+                deadline: GroupRingDeadline {
+                    created_at,
+                    ring_expires_at,
+                    expires_at,
+                },
+                offers: std::collections::HashMap::from([(
+                    sender_identity_key.clone(),
+                    (username.clone(), call_id, key_b64),
+                )]),
+                peer_caps,
+            };
             // Busy with anything else, or the sender is blocked: silent decline for
             // this instance only (mirrors the 1:1 auto-decline).
             if !call_slot_free(&s) || s.history.peer_blocked(&sender_identity_key) {
@@ -353,7 +395,7 @@ pub(crate) async fn handle_group_call_offer(
                     let Some(account) = sess.account.as_mut() else {
                         return;
                     };
-                    let contact = contact_for(&username, &sender_identity_key);
+                    let contact = sess.history.device_contact(&username, &sender_identity_key);
                     client
                         .prepare_group_call_terminal_v2(
                             account,
@@ -388,37 +430,16 @@ pub(crate) async fn handle_group_call_offer(
                         coordinator_device: &coordinator_device_id,
                     },
                 );
+                // And it leaves the trace a ring nobody took leaves, as a 1:1 call does.
+                super::busy_ring::group_told_busy(inner, &mut s, ring);
                 return;
             }
             // Fresh ring.
-            let group_name = group.name.clone();
-            let ring_handle = adopted.unwrap_or_else(client_core::callstate::random_call_id);
-            let peer_caps = client_core::groupshare::PeerCaps::default();
-            peer_caps.learn(&sender_identity_key, &caps);
-            s.group_incoming = Some(PendingGroupOffer {
-                call_instance: call_instance.clone(),
-                ring_id: ring_id.clone(),
-                ring_handle: ring_handle.clone(),
-                group_id,
-                group_name: group_name.clone(),
-                rang_by_username: username.clone(),
-                coordinator: GroupCoordinator {
-                    username: coordinator_username,
-                    identity_key: coordinator_identity_key,
-                    device_id: coordinator_device_id,
-                    reply_to_mailbox: coordinator_reply_to_mailbox,
-                },
-                deadline: GroupRingDeadline {
-                    created_at,
-                    ring_expires_at,
-                    expires_at,
-                },
-                offers: std::collections::HashMap::from([(
-                    sender_identity_key,
-                    (username.clone(), call_id, key_b64),
-                )]),
-                peer_caps,
-            });
+            let (group_name, ring_handle) = (group.name.clone(), ring.ring_handle.clone());
+            // (Told busy before, it rings after all: how it ends is this ring's to say.)
+            s.busy_group_rings
+                .retain(|told| told.call_instance != ring.call_instance);
+            s.group_incoming = Some(ring);
             eng().emit(
                 "group_call",
                 serde_json::json!({ "kind": "incoming", "name": group_name, "from": username }),
@@ -431,6 +452,7 @@ pub(crate) async fn handle_group_call_offer(
             if !eng().on_screen() {
                 eng().show_ring(&ring_handle, &ring_name, true);
             }
+            super::ring_kept::started(&mut s);
             let inner = inner.clone();
             eng().spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(
@@ -524,7 +546,8 @@ pub(crate) fn tell_caps(s: &mut Session, call_instance: &str, peer_key: &str, us
     let _ = s.persist();
     crate::diag!("[group] {username}: told we can see shares (their room, no offer of ours)");
     eng().spawn(async move {
-        let _ = tokio::time::timeout(post, client.post_envelopes_concurrent(&offers)).await;
+        let inner = eng().session.clone();
+        let _ = tokio::time::timeout(post, post_offers(&inner, &client, &offers)).await;
     });
 }
 

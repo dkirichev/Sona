@@ -409,6 +409,23 @@ impl AppState {
             }
         }
 
+        // The key proofs beside it, checked again as well: only what verifies is served.
+        if let Ok(proofs) = db.load_key_proofs() {
+            for proof in proofs.iter().filter_map(kt_log::KeyProof::verify) {
+                kt.pairs_mut().hold(&proof);
+            }
+        }
+        // Numbers only.
+        let pairs = kt.pairs().stats();
+        println!(
+            "[KT] {} records; {} identity keys, {} with a key proof, {} inconsistent, {} unreadable",
+            kt.size(),
+            pairs.keys,
+            pairs.proven,
+            pairs.contradicting,
+            pairs.unreadable
+        );
+
         let mut directory = HashMap::new();
         if let Ok(rows) = db.load_directory() {
             for (hash, entry) in rows {

@@ -75,8 +75,8 @@ pub async fn message_requests(
                     .rev()
                     .find(|m| !m.system)
                     .map(|m| {
-                        let mut p: String = m.body.chars().take(90).collect();
-                        if m.body.chars().count() > 90 {
+                        let mut p: String = m.text().chars().take(90).collect();
+                        if m.text().chars().count() > 90 {
                             p.push('…');
                         }
                         p
@@ -124,34 +124,67 @@ pub async fn accept_msg_request(
     state: tauri::State<'_, AppState>,
     key: String,
 ) -> Result<String, String> {
-    let mut s = state.inner.lock().await;
-    let key = key.trim();
+    accept_inner(&state.inner, key.trim()).await
+}
+
+/// How long accepting waits to hear whose device a request came from.
+const ACCEPT_LOOK: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(crate) async fn accept_inner(inner: &Arc<Mutex<Session>>, key: &str) -> Result<String, String> {
     // The name the row will be filed under once accepted — read before the accept,
     // since the row moves from its identity-key slot to that name (SP-02).
-    let username = s
-        .history
-        .pending_requests()
-        .into_iter()
-        .find(|(k, _)| k == key)
-        .map(|(k, pin)| History::display_name(&k, &pin))
-        .ok_or("no such request")?;
-    if !s.history.accept_request(key) {
-        return Err(format!(
-            "can't accept: “{username}” is already another contact — rename or remove them first"
-        ));
-    }
-    let peer = s
-        .history
-        .pinned_contact_key(&username)
-        .map(str::to_string)
-        .unwrap_or_default();
+    let named = |s: &Session| {
+        let mut rows = s.history.pending_requests().into_iter();
+        rows.find(|(k, _)| k == key)
+            .map(|(k, pin)| History::display_name(&k, &pin))
+            .ok_or("no such request")
+    };
+    let (username, client) = {
+        let s = inner.lock().await;
+        (named(&s)?, s.client.clone())
+    };
+    // It may have come from their laptop: what is accepted is the account. (If the relay
+    // cannot say, the request is accepted as it came.)
+    let found = match &client {
+        Some(client) => {
+            let look = client.fetch_account_devices(&username);
+            tokio::time::timeout(ACCEPT_LOOK, look).await
+        }
+        None => Ok(Err(client_core::ClientError::Protocol("no relay".into()))),
+    };
+    let found = found.ok().and_then(Result::ok);
+    let mut s = inner.lock().await;
+    named(&s)?;
+    let account = found.and_then(|(resolved, update)| {
+        s.history
+            .apply_resolved(&username, &resolved, &update)
+            .ok()?;
+        s.history.device_owner(key).map(str::to_string)
+    });
+    let account = account.unwrap_or_else(|| key.to_string());
+    let peer = match s.history.move_request(key, &account) {
+        Some(row) => {
+            if !s.history.accept_request(&row) {
+                return Err(format!(
+                    "can't accept: “{username}” is already another contact — rename or remove \
+                     them first"
+                ));
+            }
+            s.history
+                .pinned_contact_key(&username)
+                .map(str::to_string)
+                .unwrap_or_default()
+        }
+        // A contact already, under another name: their conversation has it now.
+        None => account,
+    };
     s.persist()?;
     // An accepted requester may now ring this device while it is locked.
     refresh_call_screen(&mut s);
     drop(s);
     // Accepting made them a full contact — they messaged us, so a session exists: send
     // them our profile picture right away (they never saw our pre-existing one).
-    cmd::contacts::spawn_profile_reconcile(state.inner.clone(), username);
+    cmd::contacts::spawn_profile_reconcile(inner.clone(), username);
     Ok(peer)
 }
 
@@ -216,6 +249,10 @@ pub async fn send_chat_request(
     state: tauri::State<'_, AppState>,
     username: String,
 ) -> Result<(), String> {
+    let known = |s: &Session| s.history.pinned_contact_key(username.trim()).is_some();
+    if !known(&*state.inner.lock().await) {
+        crate::attr_heal::published_key_is_free(&state.inner, username.trim()).await?;
+    }
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     let contact = resolve_send_contact(&mut s, &client, username.trim()).await?;

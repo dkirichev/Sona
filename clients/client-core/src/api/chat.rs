@@ -53,6 +53,7 @@ impl Client {
             reply,
             expire_secs,
             fwd: forwarded,
+            sticker: None,
         };
         let envelope = build_envelope(account, contact, &payload)?;
         let msg_id = envelope.msg_id.clone();
@@ -98,23 +99,6 @@ impl Client {
             .await
             .map(|_| ())
     }
-    /// Seal an edit of one of our previously sent messages for the peer's side (pair with a
-    /// local history edit), without sending it. The recipient only applies it to messages we
-    /// sent — and only if it has the message, so it must not get there first
-    /// ([`Client::in_order`], or the durable outbox).
-    pub fn prepare_edit(
-        &self,
-        account: &mut Account,
-        contact: &Contact,
-        msg_id: &str,
-        body: &str,
-    ) -> Result<Envelope> {
-        let payload = ChatPayload::Edit {
-            msg_id: msg_id.to_string(),
-            body: body.to_string(),
-        };
-        build_envelope(account, contact, &payload)
-    }
     /// Pin (or unpin) a message in this 1:1 conversation on the peer's side (pair with
     /// [`History::set_msg_pinned`]). Either side may pin — shared metadata.
     pub async fn send_pin_msg(
@@ -134,26 +118,6 @@ impl Client {
         )
         .await
         .map(|_| ())
-    }
-    /// Seal the deletion of one of our previously sent messages on the peer's side ("for
-    /// everyone"), without sending it. Not before the message itself, as an edit.
-    pub fn prepare_delete_msg(
-        &self,
-        account: &mut Account,
-        contact: &Contact,
-        msg_id: &str,
-    ) -> Result<Envelope> {
-        let payload = ChatPayload::DeleteMsg {
-            msg_id: msg_id.to_string(),
-        };
-        build_envelope(account, contact, &payload)
-    }
-    /// Ask the peer to delete the conversation on their side too ("delete for both").
-    /// The caller wipes its own local copy separately.
-    pub async fn send_delete_chat(&self, account: &mut Account, contact: &Contact) -> Result<()> {
-        self.send_payload(account, contact, &ChatPayload::DeleteChat {})
-            .await
-            .map(|_| ())
     }
     /// Toggle a 1:1 emoji reaction on the peer's side (pair with a local
     /// [`History::react`]). `add` sets it, `!add` removes it.

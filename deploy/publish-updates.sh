@@ -245,8 +245,9 @@ log "pruning VPS channel to the $KEEP newest versions"
 ssh "$SONA_SSH_HOST" "WWW='$WWW_DIR' KEEP='$KEEP' bash -s" <<'PRUNE'
 set -eu
 cd "$WWW"
-prune() { ls -t $1 2>/dev/null | tail -n "+$((KEEP + 1))" | xargs -r rm -f; }
-prune 'apt/pool/main/s/sona/sona_*.deb'
+# Newest by version, not by date: the names of a family differ in nothing else.
+prune() { ls -d $1 2>/dev/null | sort -rV | tail -n "+$((KEEP + 1))" | xargs -r rm -fv; }
+prune 'apt/pool/main/s/sona/Sona_*_amd64.deb'
 prune 'updates/Sona_*_x64-setup.exe'
 prune 'updates/Sona-*-arm64.apk'
 prune 'updates/sona-messenger-*-x86_64.pkg.tar.zst'

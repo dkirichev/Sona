@@ -1,0 +1,246 @@
+//! A ring whose process ended while it rang.
+//!
+//! The offer behind a ring is in this process's memory. On Android the process ends with the
+//! app's screen, so swiping Sona out of recents while it rings ends the ring and everything
+//! known of it; the process the system starts next could only be silent about a call the user
+//! may not even have seen. The sealed call store therefore always names the ring that is up
+//! ([`up`], written with every start and end of one), and the next unlock settles what it
+//! finds there: "Missed call" in the conversation and as a notification — unless the call was
+//! taken or declined on another of our devices.
+//!
+//! Like a call that came while this device was busy (`busy_ring`), it is missed when the caller
+//! gives up or the ring runs out, and not before: until then somebody may answer it. And only
+//! if this device could have been told otherwise: word that another of our devices took the
+//! call lives a minute, so a vault opened later, or a device without a connection, cannot
+//! know. Then the line says only that a call came in ([`Outcome::Unknown`]).
+
+use std::time::Duration;
+
+use client_core::callstate::{
+    CallPhase, CallRecordState, CallTerminalReason, CALL_SIGNAL_TTL_SECS,
+};
+use client_core::keptring::KeptRing;
+
+use crate::*;
+
+/// How long past the ring's end another of our devices' answer may take to be told here.
+const OUTCOME_SECS: u64 = super::ring_out::RING_ANSWER_GRACE_SECS + 5;
+
+/// How long the connection must have been up to have brought what waited in our mailbox, and
+/// how long past the ring's end one is waited for.
+const MAILBOX_READ: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const NO_CONNECTION_SECS: u64 = 60;
+#[cfg(test)]
+const NO_CONNECTION_SECS: u64 = 1;
+
+/// What can be said of a kept ring that nobody has said anything about.
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Missed,
+    /// Perhaps taken on another of our devices.
+    Unknown,
+}
+
+/// The ring that is up on this device, as the next process would need it.
+pub(crate) fn up(s: &Session) -> Option<KeptRing> {
+    let ring = if let Some(o) = &s.incoming {
+        KeptRing {
+            call_instance_id: o.call_instance_id.clone(),
+            offer_id: o.offer_id.clone(),
+            ring_handle: o.ring_handle.clone(),
+            convo: o.peer_key.clone(),
+            group: false,
+            from: o.username.clone(),
+            name: o.username.clone(),
+            rang_at: 0,
+            ring_expires_at: 0,
+        }
+    } else {
+        let o = s.group_incoming.as_ref()?;
+        KeptRing {
+            call_instance_id: o.call_instance.clone(),
+            offer_id: o.ring_id.clone(),
+            ring_handle: o.ring_handle.clone(),
+            convo: o.group_id.clone(),
+            group: true,
+            from: o.rang_by_username.clone(),
+            name: o.group_name.clone(),
+            rang_at: 0,
+            ring_expires_at: 0,
+        }
+    };
+    let mut records = s.call_store.registry.records().iter();
+    let record = records
+        .find(|r| r.call_instance_id == ring.call_instance_id)
+        .filter(|r| matches!(r.state, CallRecordState::Live { .. }))?; // else just over
+    Some(KeptRing {
+        rang_at: record.updated_at,
+        ring_expires_at: record.expires_at,
+        ..ring
+    })
+}
+
+/// A ring starts in this process, with its state in `s`: have it on disk now, before anything
+/// else happens. If it is one of ours come again (a group's ring does, when another member
+/// joins), this process has it from here: its end is written down like any ring's.
+pub(crate) fn started(s: &mut Session) {
+    if let Some(ring) = up(s) {
+        known_here(s, &ring.call_instance_id);
+    }
+    s.mark_calls_dirty(); // whatever the ring's record has been saved as before
+    save_call_store(s);
+}
+
+/// The offer of this call has come to this process too, which writes its end down: once.
+pub(super) fn known_here(s: &mut Session, call_instance_id: &str) {
+    let kept = &mut s.call_store.kept;
+    kept.retain(|r| r.call_instance_id != call_instance_id);
+}
+
+/// The store was just read from disk: drop what needs no word from us. A call that was being
+/// answered here, or that is known to have been taken or declined, is none; one the caller is
+/// known to have given up is (a locked device is told that too).
+pub(crate) fn read_back(s: &mut Session) {
+    let store = &mut s.call_store;
+    let registry = &store.registry;
+    store.kept.retain(|ring| {
+        registry.records().iter().any(|r| {
+            r.call_instance_id == ring.call_instance_id
+                && match r.state {
+                    CallRecordState::Live { phase } => phase <= CallPhase::Ringing,
+                    CallRecordState::Terminal { reason, .. } => nobody_took_it(reason),
+                }
+        })
+    });
+}
+
+fn nobody_took_it(reason: CallTerminalReason) -> bool {
+    use CallTerminalReason as R;
+    match reason {
+        R::AnsweredHere | R::AnsweredElsewhere | R::DeclinedHere | R::DeclinedElsewhere => false,
+        // The caller gave it up for a call of ours to them (`glare`).
+        R::Busy => false,
+        R::CallerCancelled | R::Expired | R::TransportError => true,
+    }
+}
+
+/// The vault is open and `s` holds the store: wait for the outcome of each kept ring.
+pub(crate) fn settle(inner: &Arc<Mutex<Session>>, s: &Session) {
+    let others = super::busy_ring::others_ring(s);
+    for ring in &s.call_store.kept {
+        crate::diag!("[call] a ring was up when the process ended: waiting for its outcome");
+        // (`Expired` may be this device's own clock speaking.)
+        let given_up = s
+            .call_store
+            .registry
+            .terminal_reason(&ring.call_instance_id)
+            .is_some_and(|reason| reason != CallTerminalReason::Expired);
+        let (ring, inner) = (ring.clone(), inner.clone());
+        eng().spawn(async move {
+            let outcome = if given_up {
+                Outcome::Missed
+            } else {
+                wait_for_outcome(&ring, others).await
+            };
+            let mut s = inner.lock().await;
+            // Locked meanwhile: the next unlock settles it.
+            if s.account.is_some() {
+                if let Some(ring) = take(&mut s, &ring.call_instance_id, &ring.offer_id) {
+                    write_down(&mut s, &ring, outcome);
+                }
+            }
+        });
+    }
+}
+
+/// Until nothing more can be said about `ring`, and what that means. (Whoever does say
+/// something ends the ring there and then: [`ended`].)
+async fn wait_for_outcome(ring: &KeptRing, others: bool) -> Outcome {
+    let until = |at: u64| Duration::from_secs(at.saturating_sub(now_secs()));
+    if !others {
+        tokio::time::sleep(until(ring.ring_expires_at)).await;
+        return Outcome::Missed;
+    }
+    let ends = ring.ring_expires_at + OUTCOME_SECS;
+    let connected = async {
+        while !matches!(eng().conn_state(), notifier::ConnState::Connected) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        now_secs()
+    };
+    let connected = tokio::time::timeout(until(ends + NO_CONNECTION_SECS), connected).await;
+    let Ok(at) = connected else {
+        return Outcome::Unknown;
+    };
+    tokio::time::sleep(until(ends).max(MAILBOX_READ)).await;
+    // The earliest word there can have been, sent as it began to ring, was still to be had.
+    if at < ring.rang_at + CALL_SIGNAL_TTL_SECS {
+        Outcome::Missed
+    } else {
+        Outcome::Unknown
+    }
+}
+
+fn take(s: &mut Session, call_instance_id: &str, offer_id: &str) -> Option<KeptRing> {
+    let kept = &mut s.call_store.kept;
+    let at = kept
+        .iter()
+        .position(|r| r.call_instance_id == call_instance_id && r.offer_id == offer_id)?;
+    let ring = kept.remove(at);
+    s.mark_calls_dirty();
+    Some(ring)
+}
+
+/// The call `call_instance_id` ended with `reason`, whoever said so. Nothing for a call that
+/// is not kept here.
+pub(crate) fn ended(
+    s: &mut Session,
+    call_instance_id: &str,
+    offer_id: &str,
+    reason: CallTerminalReason,
+) {
+    let Some(ring) = take(s, call_instance_id, offer_id) else {
+        return;
+    };
+    if nobody_took_it(reason) {
+        write_down(s, &ring, Outcome::Missed);
+    } else {
+        save_call_store(s);
+    }
+}
+
+/// The caller's device `caller_key` named another of our devices the winner: it says so as it
+/// takes the answer, that device itself only once it is in the call (as `busy_ring::answered`).
+pub(crate) fn answered(s: &mut Session, caller_key: &str, call_instance_id: &str, offer_id: &str) {
+    let kept = &s.call_store.kept;
+    if kept.iter().any(|r| !r.group && r.convo == caller_key) {
+        let reason = CallTerminalReason::AnsweredElsewhere;
+        ended(s, call_instance_id, offer_id, reason);
+    }
+}
+
+/// A line in the conversation, at the time it rang — and for a missed call what a ring that
+/// ran out here leaves as well, the notification.
+fn write_down(s: &mut Session, ring: &KeptRing, outcome: Outcome) {
+    let (what, name) = match outcome {
+        Outcome::Missed => ("Missed", ring_title(s, &ring.name)),
+        Outcome::Unknown => ("Incoming", String::new()),
+    };
+    crate::diag!("[call] the call that rang as the process ended: {what}");
+    eng().cancel_ring(&ring.ring_handle, &name);
+    let (call, offer) = (&ring.call_instance_id, &ring.offer_id);
+    record_call_terminal(s, call, offer, CallTerminalReason::Expired);
+    let line = match ring.group {
+        true => format!("📞 {what} group call from {}", ring.from),
+        false => format!("📞 {what} call"),
+    };
+    let convo = match ring.group {
+        true => ring.convo.clone(),
+        false => s.history.attribute_device(&ring.convo), // they may have called from another device
+    };
+    s.history
+        .record_past_call(&convo, ring.group, &line, ring.rang_at);
+    let _ = s.persist();
+    eng().emit("sync", ());
+}

@@ -48,7 +48,12 @@ pub(crate) fn capsule_signing_keys(s: &Session) -> impl Fn(&CallCapsule) -> Opti
             .filter(|(_, pin)| !pin.blocked && pin.request.is_none())
             .map(|(username, _)| username),
     ) {
-        let Some(pin) = s.history.pinned_roster(&username) else {
+        // A contact's own, not that of a new owner of their name (`History::contact_roster`).
+        let pin = match me {
+            Some(me) if me == username => s.history.pinned_roster(&username),
+            _ => s.history.contact_roster(&username),
+        };
+        let Some(pin) = pin else {
             continue;
         };
         for device in &pin.devices {
@@ -410,6 +415,26 @@ mod tests {
             },
             |payload| account.ratchet_ref().sign(payload),
         )
+    }
+
+    /// A contact's name that has a new owner: what the owner signs is not the contact's.
+    #[test]
+    fn a_names_new_owner_signs_nothing_as_the_contact() {
+        let mut s = Session::default();
+        s.history.pin_contact("bob", "bob-key", true);
+        let id = random_call_id();
+        let from_bob = capsule(CapsuleKind::Offer, &id, &id, None);
+        for (binding_seq, key, signs) in [(0, "bob-key", Some("bob-key")), (2, "zoe-key", None)] {
+            let device = client_core::history::RosterDevice {
+                device_id: "0".into(),
+                identity_key: key.into(),
+                signing_key: key.into(),
+            };
+            s.history
+                .pin_roster("bob", binding_seq, 0, key, vec![device])
+                .unwrap();
+            assert_eq!(capsule_signing_keys(&s)(&from_bob).as_deref(), signs);
+        }
     }
 
     /// The capsule layer arriving first must not consume the ring: the encrypted offer

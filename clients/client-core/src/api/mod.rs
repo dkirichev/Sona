@@ -5,5 +5,6 @@ mod chat;
 mod contacts;
 mod files;
 mod groups;
+pub(crate) mod keyproof;
 mod kt;
 mod misc;

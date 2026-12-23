@@ -1,4 +1,6 @@
+use super::keyproofs::{hold_proofs, proofs_about, refused_keys};
 use super::*;
+use kt_log::KeyProof;
 
 // ─────────────────────────── Key Transparency ───────────────────────────
 
@@ -30,6 +32,9 @@ struct KtProofResponse {
     /// Base64 RFC 6962 inclusion proof (decode with `kt_log::inclusion_from_b64`).
     proof_b64: String,
     sth: SignedTreeHead,
+    /// The key proof held for the entry's identity key, if there is one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    key_proofs: Vec<KeyProof>,
 }
 
 /// The latest binding for a username plus a proof it is in the log, and the head to
@@ -51,6 +56,7 @@ pub(crate) async fn kt_proof(
         return (StatusCode::INTERNAL_SERVER_ERROR, "proof unavailable").into_response();
     };
     let sth = inner.kt.sth(now());
+    let key_proofs = inner.kt.pairs().proofs_for([entry.identity_key.as_str()]);
     (
         StatusCode::OK,
         Json(KtProofResponse {
@@ -58,6 +64,7 @@ pub(crate) async fn kt_proof(
             index: index as u64,
             proof_b64: kt_log::inclusion_to_b64(&proof),
             sth,
+            key_proofs,
         }),
     )
         .into_response()
@@ -103,6 +110,16 @@ pub(crate) async fn kt_consistency(
 
 // ─────────────────────────── Multi-device: capabilities + roster + sync ──────────────
 
+/// A roster to publish, with key proofs for the devices in it beside its own fields. Older
+/// clients send the roster alone.
+#[derive(Deserialize)]
+pub struct RosterRequest {
+    #[serde(flatten)]
+    pub roster: KtRosterEntry,
+    #[serde(default)]
+    pub key_proofs: Vec<KeyProof>,
+}
+
 /// Publish a device-roster epoch. Self-authenticating like `/register`: the KT log
 /// validates the account signature, every device proof-of-possession, and epoch
 /// continuity before appending — the relay cannot forge or reorder rosters, it can only
@@ -113,7 +130,7 @@ pub(crate) async fn kt_consistency(
 pub(crate) async fn publish_roster(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(roster): Json<KtRosterEntry>,
+    Json(RosterRequest { roster, key_proofs }): Json<RosterRequest>,
 ) -> Response {
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
@@ -123,14 +140,28 @@ pub(crate) async fn publish_roster(
         return (StatusCode::BAD_REQUEST, "malformed username_hash").into_response();
     }
 
-    let mut inner = state.lock_inner();
-    // Roster appends grow the permanent public log — same strict budget as /register,
-    // and the same permanent-growth backstop (SP-11).
-    if let Err(wait) = inner.auth_rate.admit(&format!("roster:{key}"), now()) {
-        return rate_limited(wait);
+    {
+        let mut inner = state.lock_inner();
+        // Roster appends grow the permanent public log — same strict budget as /register,
+        // and the same permanent-growth backstop (SP-11).
+        if let Err(wait) = inner.auth_rate.admit(&format!("roster:{key}"), now()) {
+            return rate_limited(wait);
+        }
+        if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
+            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        }
     }
-    if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+    // As for a binding: the devices' keys and the proofs of them, off the lock; then no key
+    // under another signing key than its own.
+    let keys = match kt_log::keys_of_roster(&roster) {
+        Ok(keys) => keys,
+        Err(refused) => return refused_keys(refused),
+    };
+    let proofs = proofs_about(&key_proofs, &keys);
+
+    let mut inner = state.lock_inner();
+    if let Err(refused) = inner.kt.pairs().check(&keys, &proofs) {
+        return refused_keys(refused);
     }
 
     // Device set of the previous epoch (id + key), to diff for directory add/remove.
@@ -253,6 +284,7 @@ pub(crate) async fn publish_roster(
     if let Some(db) = db {
         let _ = db.append_kt_roster(&accepted);
     }
+    hold_proofs(&mut inner, &proofs);
     StatusCode::OK.into_response()
 }
 
@@ -263,6 +295,9 @@ struct KtRosterResponse {
     /// Base64 RFC 6962 inclusion proof over the roster leaf.
     proof_b64: String,
     sth: SignedTreeHead,
+    /// The key proofs held for the devices' identity keys.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    key_proofs: Vec<KeyProof>,
 }
 
 /// The latest device roster for an account plus its inclusion proof. The client must
@@ -285,6 +320,8 @@ pub(crate) async fn kt_roster(
         return (StatusCode::INTERNAL_SERVER_ERROR, "proof unavailable").into_response();
     };
     let sth = inner.kt.sth(now());
+    let named = roster.devices.iter().map(|d| d.identity_key.as_str());
+    let key_proofs = inner.kt.pairs().proofs_for(named);
     (
         StatusCode::OK,
         Json(KtRosterResponse {
@@ -292,6 +329,7 @@ pub(crate) async fn kt_roster(
             index: index as u64,
             proof_b64: kt_log::inclusion_to_b64(&proof),
             sth,
+            key_proofs,
         }),
     )
         .into_response()

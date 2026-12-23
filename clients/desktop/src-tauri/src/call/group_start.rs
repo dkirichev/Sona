@@ -180,6 +180,39 @@ pub(crate) fn end_start(
     log_group_call_event(s, &start.group_id, "📞 Unanswered group call");
 }
 
+/// The relay turned every offer of the start away for rate: wait until it takes them, the start
+/// still in the session meanwhile — so a hang-up, Telecom's End and a lock find it, and end the
+/// wait with it. Then the start is let go without a word (it rang nobody) for a new ring of its
+/// own to replace it. `Err` if it was ended, or the relay is busy past `give_up`.
+pub(super) async fn wait_to_ring(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+    give_up: tokio::time::Instant,
+) -> Result<(), String> {
+    let (client, call_instance) = {
+        let s = inner.lock().await;
+        let start = s.group_starting.as_ref();
+        let start = start.filter(|start| start.group_id == group_id);
+        let call_instance = start.map(|start| start.call_instance.clone());
+        (
+            s.client.clone().ok_or("not configured")?,
+            call_instance.ok_or("the call was given up while it waited to ring")?,
+        )
+    };
+    let there = |s: &Session| {
+        s.group_starting
+            .as_ref()
+            .is_some_and(|start| start.call_instance == call_instance)
+    };
+    let wanted = || async { there(&*inner.lock().await) };
+    let waited = super::relay_busy::wait(&client, "group_call", give_up, wanted).await;
+    let mut s = inner.lock().await;
+    if there(&s) {
+        s.group_starting = None;
+    }
+    waited
+}
+
 /// The start of `call_instance` failed after its offers went out (the room, the audio — on
 /// Android the microphone permission refused): end it for everyone, unless something else
 /// already did (a hang-up or the vault locking took the start, and dealt with it).

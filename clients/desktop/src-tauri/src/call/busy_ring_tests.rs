@@ -10,7 +10,10 @@ use client_core::callstate::{
     random_call_id, CallTerminalReason, CALL_RING_TIMEOUT_SECS, CALL_SIGNAL_TTL_SECS,
 };
 
-use super::group_test_mesh::{real_pair, Device, Pair};
+use super::group_test_mesh::{
+    device, group, nothing_rang, offer, real_pair, ring_by, terminal, ticket, Device, Group, Pair,
+    BOB, CAROL,
+};
 use super::ring_out_tests::{chips, deliver_controls, place_call};
 use super::self_signal::handle_self_call_terminal;
 use crate::engine::observed;
@@ -240,4 +243,156 @@ async fn a_blocked_callers_call_leaves_nothing() {
     }
     b.rings().await;
     assert!(b.missed().await.is_empty());
+}
+
+// ── A group's ring ──────────────────────────────────────────────────────────────────
+
+/// Bob in a 1:1 call when Alice rings the group; `linked`: Bob has a second device.
+async fn busy_member(ring_left: u64, linked: bool) -> (Group, Device) {
+    let g = group(ring_left);
+    let bob = device(&g, "bob", BOB);
+    {
+        let mut s = bob.inner.lock().await;
+        let call = crate::call::system::tests::a_call(&random_call_id(), OTHER_ROOM);
+        s.call = Some(call);
+        s.history.set_self_primary_key(BOB);
+        if linked {
+            let device = |id: &str, key: &str| client_core::history::RosterDevice {
+                device_id: id.into(),
+                identity_key: key.into(),
+                signing_key: String::new(),
+            };
+            s.multi_device = true;
+            let devices = vec![device("0", BOB), device(&"aa".repeat(16), SIBLING)];
+            s.history.pin_roster("bob", 1, 1, BOB, devices).unwrap();
+        }
+    }
+    (g, bob)
+}
+
+async fn alice_rings(g: &Group, bob: &Device) {
+    bob.deliver(offer(
+        &g.group_id,
+        &g.ring,
+        "alice",
+        &g.alice_key,
+        &ticket(),
+    ))
+    .await;
+}
+
+async fn group_chips(g: &Group, at: &Device) -> Vec<String> {
+    let s = at.inner.lock().await;
+    let messages = &s.history.group(&g.group_id).unwrap().messages;
+    messages
+        .iter()
+        .filter(|m| m.system && m.body.starts_with("📞"))
+        .map(|m| m.body.clone())
+        .collect()
+}
+
+const GROUP_MISSED: [&str; 1] = ["📞 Missed group call from alice"];
+
+/// No other device: missed at once, once — also when a member who joined offers its leg — and
+/// the group's button joins the call.
+#[tokio::test]
+async fn a_group_ring_during_a_call_is_a_missed_group_call() {
+    let _device = crate::test_device::share().await;
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, false).await;
+    observed::take();
+    alice_rings(&g, &bob).await;
+    nothing_rang();
+    assert_eq!(group_chips(&g, &bob).await, GROUP_MISSED);
+    bob.deliver(offer(&g.group_id, &g.ring, "carol", CAROL, &ticket()))
+        .await;
+    assert_eq!(group_chips(&g, &bob).await, GROUP_MISSED);
+    let s = bob.inner.lock().await;
+    assert_eq!(s.call.as_ref().unwrap().call_id, OTHER_ROOM);
+    let running = super::group_seen::running(&s, &g.group_id).expect("joinable");
+    assert_eq!(running.call_instance, g.ring.call_instance);
+    assert_eq!(running.present.len(), 2);
+}
+
+/// Another device of ours rings on: missed when the starter gives up, not when it was answered
+/// or turned down there.
+#[tokio::test]
+async fn a_group_ring_another_device_may_take_waits_for_its_outcome() {
+    let _device = crate::test_device::share().await;
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, true).await;
+    alice_rings(&g, &bob).await;
+    assert!(group_chips(&g, &bob).await.is_empty(), "it still rings");
+    let over = terminal(&g, &g.alice_key, CallTerminalReason::CallerCancelled);
+    handle_call_signal(&bob.inner, &bob.client, over).await;
+    assert_eq!(group_chips(&g, &bob).await, GROUP_MISSED);
+    assert!(super::group_seen::running(&*bob.inner.lock().await, &g.group_id).is_none());
+    for (reason, joinable) in [
+        (CallTerminalReason::AnsweredElsewhere, true),
+        (CallTerminalReason::DeclinedElsewhere, true),
+    ] {
+        let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, true).await;
+        alice_rings(&g, &bob).await;
+        let event = InboundEvent::SelfCallTerminalV2 {
+            sender_identity_key: SIBLING.into(),
+            call_instance_id: g.ring.call_instance.clone(),
+            offer_id: g.ring.ring_id.clone(),
+            reason,
+            actor_device_id: "aa".repeat(16),
+            expires_at: now_secs() + CALL_SIGNAL_TTL_SECS,
+        };
+        handle_self_call_terminal(&bob.inner, event).await;
+        let s = bob.inner.lock().await;
+        assert!(s.busy_group_rings.is_empty());
+        let running = super::group_seen::running(&s, &g.group_id).is_some();
+        assert_eq!(running, joinable, "{reason:?}");
+        drop(s);
+        assert!(group_chips(&g, &bob).await.is_empty(), "{reason:?}");
+    }
+}
+
+/// In a call of the same group, whoever rings a new one is shown into it: nothing was missed.
+/// Nor does a blocked member's ring leave anything.
+#[tokio::test]
+async fn a_group_ring_into_its_own_running_call_leaves_nothing() {
+    let _device = crate::test_device::share().await;
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, false).await;
+    bob.inner.lock().await.call = None;
+    bob.in_call(&g, &ring_by("carol", CAROL, 20)).await;
+    alice_rings(&g, &bob).await;
+    assert!(group_chips(&g, &bob).await.is_empty());
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, false).await;
+    {
+        let mut s = bob.inner.lock().await;
+        assert!(s.history.with_contact_mut("alice", |c| c.blocked = true));
+    }
+    alice_rings(&g, &bob).await;
+    assert!(group_chips(&g, &bob).await.is_empty());
+}
+
+/// Told busy, and then our call ended and the ring came here after all (a member who joined
+/// offers its leg): how it ends is that ring's to say, not the first word's, later.
+#[tokio::test]
+async fn a_group_ring_told_busy_that_rings_after_all_is_not_missed_twice() {
+    let _device = crate::test_device::share().await;
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, true).await;
+    alice_rings(&g, &bob).await;
+    assert_eq!(bob.inner.lock().await.busy_group_rings.len(), 1);
+    bob.inner.lock().await.call = None;
+    bob.deliver(offer(&g.group_id, &g.ring, "carol", CAROL, &ticket()))
+        .await;
+    {
+        let s = bob.inner.lock().await;
+        assert!(s.group_incoming.is_some() && s.busy_group_rings.is_empty());
+    }
+    group_call_decline_inner(&bob.inner).await.unwrap();
+    assert_eq!(group_chips(&g, &bob).await, ["📞 Declined group call"]);
+    // In the group's call by its button when the time is up.
+    let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, true).await;
+    alice_rings(&g, &bob).await;
+    bob.inner.lock().await.call = None;
+    bob.in_call(&g, &g.ring).await;
+    let mut s = bob.inner.lock().await;
+    super::busy_ring::over(&mut s, &g.ring.call_instance, CallTerminalReason::Expired);
+    assert!(s.busy_group_rings.is_empty());
+    drop(s);
+    assert!(group_chips(&g, &bob).await.is_empty());
 }

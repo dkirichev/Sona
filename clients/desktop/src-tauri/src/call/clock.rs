@@ -184,6 +184,20 @@ impl CallClock {
         measure(&self.span(), Stamp::now())
     }
 
+    /// How long it has been connected so far, for a page that shows the running time, in
+    /// milliseconds: what the chip will say of it, if a drop being bridged right now is. `None`
+    /// while nobody was heard, or if it cannot be known.
+    pub(crate) fn connected_ms(&self) -> Option<u64> {
+        let now = Stamp::now();
+        let span = self.span();
+        let lost = span
+            .lost
+            .filter(|lost| now.awake.saturating_sub(lost.awake) > GAP_COUNTS_UP_TO);
+        measure_exact(&span, lost.unwrap_or(now), now)
+            .ok()
+            .map(|connected| connected.as_millis() as u64)
+    }
+
     /// The call is over: how long it was connected — once. `None` if its chip was already
     /// written by another ending.
     pub(crate) fn settle(&self) -> Option<Connected> {
@@ -242,24 +256,31 @@ pub(crate) fn back(stamp: Stamp, awake: u64, wall: u64) -> Stamp {
 
 /// The rule in the module's doc, at `now`.
 fn measure(span: &Span, now: Stamp) -> Connected {
+    match measure_exact(span, span.lost.unwrap_or(now), now) {
+        Ok(connected) => Connected::For(connected.as_secs()),
+        Err(why) => why,
+    }
+}
+
+/// The time connected until `end`, not cut to whole seconds; the error is what there is to say
+/// without a length.
+fn measure_exact(span: &Span, end: Stamp, now: Stamp) -> Result<Duration, Connected> {
     let Some(first) = span.first else {
-        return Connected::Never;
+        return Err(Connected::Never);
     };
-    let end = span.lost.unwrap_or(now);
     let Some(connected) = end
         .awake
         .checked_sub(first.awake)
         .and_then(|span_of_it| span_of_it.checked_sub(span.excluded))
     else {
-        return Connected::Unknown;
+        return Err(Connected::Unknown);
     };
-    let connected = connected.as_secs();
     // Never longer than the wall clock says this device has had the call at all.
     let had_it = now.wall.saturating_sub(span.began.wall);
-    if connected > had_it.saturating_add(CLOCKS_AGREE_WITHIN) {
-        return Connected::Unknown;
+    if connected.as_secs() > had_it.saturating_add(CLOCKS_AGREE_WITHIN) {
+        return Err(Connected::Unknown);
     }
-    Connected::For(connected)
+    Ok(connected)
 }
 
 /// Outcome label for a call WE were part of when it ended: a connected call shows how long

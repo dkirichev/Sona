@@ -1,4 +1,6 @@
 use super::*;
+use crate::history::{Change, Upto};
+use crate::sticker::Sticker;
 
 /// The plaintext that actually travels inside the ratchet ciphertext. The server never
 /// sees this — it's the end-to-end payload. A conversation carries messages, control
@@ -29,13 +31,34 @@ pub(crate) enum ChatPayload {
         /// "Forwarded" tag). Old clients ignore the unknown field.
         #[serde(default)]
         fwd: bool,
+        /// A sticker's picture ([`crate::sticker`]); `body` is then what a client that does
+        /// not know the field shows. Left off the wire when there is none.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::sticker::lenient"
+        )]
+        sticker: Option<Sticker>,
     },
     /// Replace the body of a message this sender previously sent (client-enforced
     /// send window; the recipient applies it only to messages from this sender).
-    Edit { msg_id: String, body: String },
+    Edit {
+        msg_id: String,
+        body: String,
+        /// The sender's username, from a sender that addresses every device of the
+        /// recipient's itself. Without it only the primary device got this, and passes it on
+        /// ([`ChatPayload::SelfChange`]).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
+    },
     /// Delete a message this sender previously sent, on both sides ("delete for
     /// everyone"). Recipients only honor it for messages from this sender.
-    DeleteMsg { msg_id: String },
+    DeleteMsg {
+        msg_id: String,
+        /// See [`ChatPayload::Edit::from`].
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
+    },
     /// A disappearing-messages timer change for this conversation. `None` = off.
     /// Applying it on both sides keeps the timer synchronized end-to-end.
     Timer { secs: Option<u64> },
@@ -55,7 +78,14 @@ pub(crate) enum ChatPayload {
     /// The sender deleted the conversation on their side and asks ours to do the same
     /// ("delete for both"). Honored because both parties already hold the plaintext —
     /// this is cooperative hygiene, not a security boundary.
-    DeleteChat {},
+    DeleteChat {
+        /// See [`ChatPayload::Edit::from`].
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
+        /// How far: what is written while this is on its way stays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upto: Option<Upto>,
+    },
     /// An explicit chat request ("knock"): no content, just "I'd like to chat". The
     /// recipient's request gate surfaces a pending-request row exactly as if a first
     /// message had arrived — without the sender having to compose one. A knock to an
@@ -97,6 +127,13 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (see [`ChatPayload::Text::fwd`]).
         #[serde(default)]
         fwd: bool,
+        /// As in [`ChatPayload::Text::sticker`].
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::sticker::lenient"
+        )]
+        sticker: Option<Sticker>,
         /// Only in the copies to the sender's own other devices: the message this one
         /// followed on the sending device (see [`ChatPayload::SelfText::after`]). Never
         /// sent to other members.
@@ -308,6 +345,13 @@ pub(crate) enum ChatPayload {
         /// Forwarded from another conversation (mirrored so every device shows the tag).
         #[serde(default)]
         fwd: bool,
+        /// As in [`ChatPayload::Text::sticker`].
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::sticker::lenient"
+        )]
+        sticker: Option<Sticker>,
         /// The `msg_id` of the message this one followed in the sending device's thread
         /// when it was sent (system chips, which are each device's own, skipped). The
         /// copy is jittered and can arrive late; this is what puts it in the same place
@@ -384,6 +428,13 @@ pub(crate) enum ChatPayload {
         /// passed through so the forwarded copy expires like the original.
         #[serde(default)]
         expire_secs: Option<u64>,
+        /// As in [`ChatPayload::Text::sticker`].
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::sticker::lenient"
+        )]
+        sticker: Option<Sticker>,
     },
     /// Toggle an emoji reaction on one of the peer's (or our own) messages in this 1:1
     /// conversation. `add` sets the reaction, `!add` removes it. The reactor is the
@@ -408,6 +459,15 @@ pub(crate) enum ChatPayload {
     /// conversation (mirrors it to our own other devices so every device stamps the same
     /// `delete_at` on subsequent messages). Honored only from a verified own device.
     SelfTimer { peer_key: String, secs: Option<u64> },
+    /// Multi-device self-sync of an edit or a deletion in the `peer_key` conversation: one WE
+    /// made, of a message of ours — or (`theirs`) one the peer made of theirs, which only the
+    /// device passing it on was sent. Honored only from a verified own device.
+    SelfChange {
+        peer_key: String,
+        change: Change,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        theirs: bool,
+    },
     /// Multi-device self-sync of OUR OWN profile picture (mirrors a change made on one of our
     /// devices to all the others so every device shows the same picture in its own settings).
     /// Bounded + format-checked, and applied only from a verified own device — a peer forging
@@ -762,6 +822,7 @@ mod clock_tests {
             reply: None,
             expire_secs: Some(3_600),
             fwd: false,
+            sticker: None,
         };
         assert!(text.in_relay_time(90).is_none());
         assert!(!text.rebase_call_times(90));
@@ -780,6 +841,8 @@ mod clock_tests {
     }
 }
 
+#[cfg(test)]
+mod change_compat_tests;
 #[cfg(test)]
 mod compat_tests;
 mod decode;

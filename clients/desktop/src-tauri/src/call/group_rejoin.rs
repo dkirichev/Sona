@@ -138,7 +138,7 @@ pub(crate) async fn rejoin_group_call(
         let others: Vec<String> = group
             .members
             .iter()
-            .filter(|m| m.username != me)
+            .filter(|m| !s.history.is_me(m, &me))
             .map(|m| m.username.clone())
             .collect();
         (client, me, my_key, group.name.clone(), others)
@@ -155,6 +155,7 @@ pub(crate) async fn rejoin_group_call(
             warm_call_routes(inner, &client, member).await;
         }
         warm_call_routes(inner, &client, &me).await;
+        check_group_names(inner, &client, &seen.group_id).await;
     })
     .await;
     if warmed.is_err() {
@@ -314,7 +315,7 @@ pub(crate) async fn begin(
             .unwrap_or_default();
         let plan: Vec<(String, Way)> = members
             .iter()
-            .filter(|m| m.username != me)
+            .filter(|m| !s.history.is_me(m, &me))
             .map(|m| (m.username.clone(), ways(&s, &seen, &my_key, m)))
             .collect();
         let Some(gc) = s
@@ -394,11 +395,11 @@ pub(crate) async fn begin(
         }
         if !sealed.is_empty() {
             let _ = s.persist();
-            let client = client.clone();
+            let (inner, client) = (inner.clone(), client.clone());
             eng().spawn(async move {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(8),
-                    client.post_envelopes_concurrent(&sealed),
+                    post_offers(&inner, &client, &sealed),
                 )
                 .await;
             });
@@ -529,14 +530,7 @@ fn give_up(
         },
     );
     let _ = gc.stop.send(true);
-    eng().end_system_call(
-        &gc.ring_handle,
-        if over {
-            telecom::cause::LOCAL
-        } else {
-            telecom::cause::ERROR
-        },
-    );
+    eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     // A member who took a room of ours, or is offering one, stops waiting for us. Never the
     // coordinator's terminal, even when we are its device: that would end the call for all.
     if is_current(s, client) {

@@ -356,7 +356,7 @@ pub(crate) fn join_failed(
     tell_coordinator(client, s, &claim, reason);
     let _ = record_call_terminal(s, call_instance, &claim.offer.ring_id, reason);
     super::group_seen::ring_over(s, &claim.offer, false);
-    eng().end_system_call(&claim.offer.ring_handle, telecom::cause::ERROR);
+    eng().end_system_call(&claim.offer.ring_handle, telecom::cause::LOCAL);
     eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
     true
 }

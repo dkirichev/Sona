@@ -52,16 +52,14 @@ impl History {
     }
 
     /// The username a group we are in (not left) lists `key` under — its own key, or the
-    /// account a verified roster attributes it to. `None` when no group lists it, or two
+    /// member it speaks for there ([`History::member_speaking`]). `None` when no group lists it, or two
     /// disagree. Naming only: who may do what in a group is checked against its members.
     pub fn group_member_username(&self, key: &str) -> Option<String> {
-        let account = self.attribute_device(key);
         let mut names = self
             .groups
             .values()
             .filter(|group| !group.left)
-            .flat_map(|group| group.members.iter())
-            .filter(|member| member.identity_key == key || member.identity_key == account)
+            .filter_map(|group| self.member_speaking(group, key))
             .map(|member| member.username.as_str());
         let first = names.next()?;
         names.all(|name| name == first).then(|| first.to_string())

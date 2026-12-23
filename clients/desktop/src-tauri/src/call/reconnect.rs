@@ -111,7 +111,7 @@ fn take_resume(s: &mut Session, old_call_id: &str) -> Option<PendingReconnect> {
 pub(crate) fn expire_resume(client: &Arc<Client>, s: &mut Session, old_call_id: &str) -> bool {
     let rc = match take_resume(s, old_call_id) {
         Some(rc) => {
-            end_resume(s, &rc, telecom::cause::ERROR, true);
+            end_resume(s, &rc, telecom::cause::LOCAL, true);
             rc
         }
         None => {
@@ -135,7 +135,7 @@ pub(crate) fn end_unjoined_resume(s: &mut Session, call: CallCtl) -> PendingReco
     let of = call.unjoined_resume().cloned().expect("an unjoined resume");
     let _ = call.stop.send(true);
     let rc = PendingReconnect::again(&call, &of);
-    end_resume(s, &rc, telecom::cause::ERROR, true);
+    end_resume(s, &rc, telecom::cause::LOCAL, true);
     rc
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn resume_did_not_join(client: &Arc<Client>, s: &mut Session, call_id
         s.reconnect = Some(r.rc);
         return;
     }
-    end_resume(s, &r.rc, telecom::cause::ERROR, true);
+    end_resume(s, &r.rc, telecom::cause::LOCAL, true);
     tell_peer_resume_failed(client, s, &r.rc);
 }
 

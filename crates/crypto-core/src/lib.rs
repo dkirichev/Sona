@@ -9,6 +9,7 @@
 //! inside this same crate.
 
 pub mod callkey;
+pub mod keyproof;
 pub mod kt;
 pub mod localbox;
 pub mod quick;

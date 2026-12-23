@@ -13,7 +13,8 @@ use std::future::Future;
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::Reuse;
+use crate::history::{LeftOut, WhyLeftOut};
+use crate::{GroupMember, Reuse};
 
 /// The KT-verified rosters for one fan-out — the recipients' (one contact, or the members of a
 /// group) and our own — fetched without the account.
@@ -24,6 +25,18 @@ pub struct FanRoutes {
     pub(super) me: (ResolvedDevices, RosterUpdate),
     /// One of them is a resolve made earlier and reused (see [`Client::fetch_fan_routes`]).
     reused: bool,
+    /// For a message to a group (see `members`).
+    group: Option<OfGroup>,
+}
+
+/// What a group's routes know besides the rosters.
+#[derive(Debug, Clone, Default)]
+struct OfGroup {
+    /// The members reached.
+    members: Vec<GroupMember>,
+    /// The names (theirs, or ours) whose roster is an earlier resolve.
+    reused: Vec<String>,
+    left_out: Vec<LeftOut>,
 }
 
 impl Client {
@@ -98,11 +111,108 @@ impl Client {
             my_username: my_username.to_string(),
             me,
             reused,
+            group: None,
         })
     }
 }
 
 impl FanRoutes {
+    /// A group's, with no member yet.
+    pub(super) fn of_group(
+        my_username: &str,
+        me: (ResolvedDevices, RosterUpdate),
+        reused: bool,
+    ) -> Self {
+        Self {
+            theirs: Vec::new(),
+            my_username: my_username.to_string(),
+            me,
+            reused,
+            group: Some(OfGroup {
+                reused: reused
+                    .then(|| my_username.to_string())
+                    .into_iter()
+                    .collect(),
+                ..OfGroup::default()
+            }),
+        }
+    }
+
+    pub(super) fn add_member(
+        &mut self,
+        member: &GroupMember,
+        answer: (ResolvedDevices, RosterUpdate),
+        reused: bool,
+    ) {
+        let group = self.group.get_or_insert_default();
+        group.members.push(member.clone());
+        if reused {
+            group.reused.push(member.username.clone());
+            self.reused = true;
+        }
+        self.theirs.push((member.username.clone(), answer));
+    }
+
+    pub(super) fn leave_out(&mut self, member: &GroupMember, why: WhyLeftOut) {
+        let group = self.group.get_or_insert_default();
+        group.left_out.push(LeftOut::new(member, why));
+    }
+
+    /// The members of the group that nothing goes to, and why.
+    pub fn left_out(&self) -> &[LeftOut] {
+        self.group.as_ref().map_or(&[], |g| &g.left_out)
+    }
+
+    /// Is a member left out for a reason that may pass (nothing to be learnt of their name now),
+    /// and not because the name is somebody else's?
+    pub(super) fn may_come_back(&self) -> bool {
+        let passes = |l: &LeftOut| matches!(l.why, WhyLeftOut::Unknown | WhyLeftOut::Refused);
+        self.left_out().iter().any(passes)
+    }
+
+    /// Is this for a group none of whose members can be reached?
+    pub fn reaches_nobody(&self) -> bool {
+        self.theirs.is_empty() && !self.left_out().is_empty()
+    }
+
+    /// Say in the thread of `group_id` whom this does not reach, where that is news
+    /// ([`History::note_left_out`]).
+    pub fn note_left_out(&self, history: &mut History, group_id: &str, at: u64) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|g| history.note_left_out(group_id, &g.left_out, &g.members, at))
+    }
+
+    /// [`pin`](Self::pin), for a group: a member whose roster is refused is left out instead of
+    /// failing the rest. One that was only an earlier resolve is no reason yet: those are
+    /// returned, to be asked for again ([`Client::forget_reused_route`]).
+    pub fn pin_members(&mut self, history: &mut History) -> Result<Vec<String>> {
+        let group = self.group.get_or_insert_default();
+        let mut again = Vec::new();
+        match history.apply_resolved(&self.my_username, &self.me.0, &self.me.1) {
+            Ok(()) => {}
+            Err(_) if group.reused.contains(&self.my_username) => {
+                again.push(self.my_username.clone());
+            }
+            Err(refused) => return Err(refused.into()),
+        }
+        self.theirs.retain(|(name, (devices, update))| {
+            if history.apply_resolved(name, devices, update).is_ok() {
+                return true;
+            }
+            if group.reused.contains(name) {
+                again.push(name.clone());
+            } else {
+                let refused = group.members.iter().filter(|m| m.username == *name);
+                let refused = refused.map(|m| LeftOut::new(m, WhyLeftOut::Refused));
+                group.left_out.extend(refused.collect::<Vec<_>>());
+            }
+            group.members.retain(|m| m.username != *name);
+            false
+        });
+        Ok(again)
+    }
+
     /// The devices the fan-out would seal to and has no session with yet: the recipients', and
     /// ours other than `my_device_id`. Fetch their bundles without the account
     /// ([`Client::fetch_device_bundles`]) and install them with it
@@ -113,31 +223,39 @@ impl FanRoutes {
         account: &Account,
         my_device_id: &str,
     ) -> Vec<DeviceRoute> {
-        self.missing_of(client, account, my_device_id)
-            .into_iter()
-            .map(|(_, device)| device)
+        let theirs = self.theirs.iter().flat_map(|(name, (devices, _))| {
+            client.missing_device_sessions(account, name, devices)
+        });
+        let ours = client.missing_device_sessions(account, &self.my_username, &self.me.0);
+        theirs
+            .chain(ours.into_iter().filter(|d| d.device_id != my_device_id))
             .collect()
     }
 
-    /// [`missing`](Self::missing), each with the username of the account it is a device of.
-    pub fn missing_of(
-        &self,
-        client: &Client,
-        account: &Account,
-        my_device_id: &str,
-    ) -> Vec<(&str, DeviceRoute)> {
-        let of = |name, devices| {
-            let missing = client.missing_device_sessions(account, name, devices);
-            missing.into_iter().map(move |device| (name, device))
-        };
+    /// The recipients no copy can be sealed for: accounts with devices, and a session with none
+    /// of them. (One without a session among others that have one is owed its copy; see
+    /// [`crate::history::Owed`].)
+    pub fn unreachable(&self, account: &Account) -> Vec<&str> {
+        let has =
+            |d: &crate::history::RosterDevice| account.ratchet_ref().has_session(&d.identity_key);
         self.theirs
             .iter()
-            .flat_map(|(name, (devices, _))| of(name.as_str(), devices))
-            .chain(
-                of(self.my_username.as_str(), &self.me.0)
-                    .filter(|(_, device)| device.device_id != my_device_id),
-            )
+            .filter(|(_, (r, _))| !r.devices.is_empty() && !r.devices.iter().any(has))
+            .map(|(name, _)| name.as_str())
             .collect()
+    }
+
+    /// The same rosters for a fan-out of what a device without keys does without (a tick): only
+    /// the devices there is a session with are sealed for. What is pinned is as before.
+    pub fn with_sessions(mut self, account: &Account) -> Self {
+        let has =
+            |d: &crate::history::RosterDevice| account.ratchet_ref().has_session(&d.identity_key);
+        let me = account.ratchet_ref().identity_key();
+        for (_, (resolved, _)) in &mut self.theirs {
+            resolved.devices.retain(has);
+        }
+        self.me.0.devices.retain(|d| d.identity_key == me || has(d));
+        self
     }
 
     /// Pin the rosters against the live history now (fail-closed on rollback), as the

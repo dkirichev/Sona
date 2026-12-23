@@ -89,6 +89,7 @@ clients ── https://your.relay.domain ─▶ YOUR.VPS.IP   (DNS-only / grey c
 ## Publishing a client release
 
 ```sh
+bash .claude/skills/sona-build/build.sh --check release   # can it start? writes nothing
 bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb + Arch package + apk + exe
 ./deploy/publish-updates.sh                   # sign + assemble apt repo & manifest, rsync
 ```
@@ -98,8 +99,8 @@ Clients then update via Settings → "Check for updates" (Windows/Android/Arch L
 
 The Arch package is made from the deb's own files by `packaging/arch/build-package.sh`: no
 docker, no network. It stops the build when the binary is linked against a library that
-`packaging/arch/sonames` has no Arch package for; add the line and build again with
-`SONA_NO_BUMP=1`. After such a change, or any other to what the app needs, prove it on a
+`packaging/arch/sonames` has no Arch package for; add the line, commit it and build again
+with `SONA_NO_BUMP=1`. After such a change, or any other to what the app needs, prove it on a
 real Arch system: `./packaging/arch/check-package.sh --container <package>` (needs docker).
 
 A release published without one of the artifacts is still a release for the others: the

@@ -135,7 +135,7 @@ pub(super) async fn reoffer(inner: Arc<Mutex<Session>>, client: Arc<Client>, old
                 crate::diag!("[call] the call ended here: its resume offer in flight is abandoned");
                 return;
             }
-            results = tokio::time::timeout(POST_TIMEOUT, client.post_envelopes_concurrent(&offers)) => {
+            results = tokio::time::timeout(POST_TIMEOUT, post_offers(&inner, &client, &offers)) => {
                 results.is_ok_and(|results| results.iter().any(Result::is_ok))
             }
         };
@@ -227,7 +227,9 @@ fn seal(
     let ring_expires_at = created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS);
     let expires_at = created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
     let caller_device_id = s.history.self_device_id();
-    let contact = contact_for(&owner.peer_username, &owner.peer_key);
+    let contact = s
+        .history
+        .device_contact(&owner.peer_username, &owner.peer_key);
     let multi = s.multi_device;
     let sess = &mut *s;
     let account = sess.account.as_mut()?;

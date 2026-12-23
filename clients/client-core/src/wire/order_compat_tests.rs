@@ -39,6 +39,7 @@ fn copy(after: Option<&str>) -> ChatPayload {
         reply: None,
         expire_secs: Some(0),
         fwd: false,
+        sticker: None,
         after: after.map(str::to_string),
     }
 }
@@ -88,6 +89,7 @@ fn what_group_members_get_has_no_place_in_it() {
         expire_secs: Some(0),
         reply: None,
         fwd: false,
+        sticker: None,
         after: None,
     };
     assert!(!serde_json::to_string(&text).unwrap().contains("after"));

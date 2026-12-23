@@ -344,7 +344,7 @@ fn hand_over(s: &mut Session) {
     let close = move || {
         let _ = gc.stop.send(true);
         gc.media.end_capture(); // before the platform hears the call is over
-        eng().end_system_call(&gc.ring_handle, telecom::cause::ANSWERED_ELSEWHERE);
+        eng().end_system_call(&gc.ring_handle, telecom::cause::REMOTE);
     };
     if sharing {
         // The viewers see the share end ("stopped"), not a member drop out mid-share.

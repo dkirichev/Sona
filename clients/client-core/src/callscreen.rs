@@ -55,7 +55,8 @@ pub struct ScreenIndex {
 impl ScreenIndex {
     /// Build the index from verified state: our own account, then every pinned contact
     /// that is not blocked, is not a pending message request, and whose KT-verified
-    /// roster we hold.
+    /// roster we hold — theirs, not a new owner's of their name
+    /// ([`History::contact_roster`]).
     ///
     /// `me` is this account's username. It is indexed **first**, so that the entry which
     /// stops a ring can never be the one `MAX_SCREEN_CALLERS` truncates away, and it is
@@ -81,6 +82,10 @@ impl ScreenIndex {
                 break;
             }
             if pin.blocked || pin.request.is_some() || Some(username.as_str()) == me {
+                continue;
+            }
+            // Only under the key they were accepted with: the name may have a new owner.
+            if history.contact_roster(&username).is_none() {
                 continue;
             }
             if let Some(entry) = Self::entry_for(store_key, history, &username, None) {
@@ -286,6 +291,40 @@ mod tests {
             index.signing_key(&key, "me", "0").as_deref(),
             Some("my-signing-key")
         );
+    }
+
+    /// A name that was given up and has a new owner rings no locked phone as the contact who
+    /// had it: its roster names other keys than the one the contact was accepted under, until
+    /// the user accepts the change. A contact whose primary role moved is still on theirs.
+    #[test]
+    fn a_names_new_owner_is_not_screened_as_the_contact() {
+        let key = store_key();
+        let theirs = |id: &str, key: &str| RosterDevice {
+            device_id: id.to_string(),
+            identity_key: key.to_string(),
+            signing_key: format!("{key}-signs"),
+        };
+        let mut history = History::new();
+        history.pin_contact("alice", "alice-key", true);
+        let screened = |history: &History| {
+            ScreenIndex::build(&key, history, None).signing_key(&key, "alice", "0")
+        };
+        let linked = "a".repeat(32);
+        let both = vec![theirs("0", "alice-key"), theirs(&linked, "alice-laptop")];
+        history
+            .pin_roster("alice", 0, 0, "alice-key", both)
+            .unwrap();
+        assert_eq!(screened(&history).as_deref(), Some("alice-key-signs"));
+        let moved = vec![theirs("0", "alice-laptop"), theirs(&linked, "alice-key")];
+        history
+            .pin_roster("alice", 1, 1, "alice-laptop", moved)
+            .unwrap();
+        assert_eq!(screened(&history).as_deref(), Some("alice-laptop-signs"));
+        let taken = vec![theirs("0", "zoe-key")];
+        history.pin_roster("alice", 3, 0, "zoe-key", taken).unwrap();
+        assert_eq!(screened(&history), None);
+        history.pin_contact("alice", "zoe-key", false);
+        assert_eq!(screened(&history).as_deref(), Some("zoe-key-signs"));
     }
 
     #[test]

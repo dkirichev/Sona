@@ -42,6 +42,8 @@ pub(crate) struct ConvView {
     pub(crate) verified: bool,
     pub(crate) timer_secs: Option<u64>,
     pub(crate) has_messages: bool,
+    /// A message of ours here was not sent and waits for the user: sent again, or deleted.
+    pub(crate) not_sent: bool,
     /// Incoming messages not yet seen (drives the chat-list unread badge).
     pub(crate) unread: usize,
     /// The last message is an attachment (the UI shows "Sent an image/file", not the name).
@@ -107,6 +109,31 @@ pub(crate) struct MsgView {
     pub(crate) pinned: bool,
     /// Forwarded from another conversation (drives the "Forwarded" tag).
     pub(crate) forwarded: bool,
+    /// The sticker it is (`body` then only names it).
+    pub(crate) sticker: Option<StickerView>,
+}
+
+/// A sticker to show: `sticker_image` hands out its picture.
+#[derive(Serialize, Clone)]
+pub(crate) struct StickerView {
+    pub(crate) id: String,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+}
+
+impl From<&client_core::sticker::StickerRef> for StickerView {
+    fn from(s: &client_core::sticker::StickerRef) -> Self {
+        Self {
+            id: s.hash.clone(),
+            w: s.w,
+            h: s.h,
+        }
+    }
+}
+
+/// The line a reply quotes, as it is shown.
+pub(crate) fn quoted(r: &client_core::ReplyRef) -> String {
+    client_core::sticker::shown(&r.preview).to_string()
 }
 
 /// One emoji reaction group for the UI: the emoji, how many reacted with it, and whether
@@ -173,7 +200,7 @@ impl From<&StoredMessage> for MsgView {
                 Direction::Outgoing => "outgoing",
                 Direction::Incoming => "incoming",
             },
-            body: m.body.clone(),
+            body: m.text().to_string(),
             sent_at: m.shown_at(),
             delete_at: m.delete_at,
             attachment: m.attachment.is_some(),
@@ -184,7 +211,7 @@ impl From<&StoredMessage> for MsgView {
             in_doubt: false,
             edited: m.edited,
             reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(|r| r.preview.clone()),
+            reply_preview: m.reply.as_ref().map(quoted),
             reactions: group_reactions(&m.reactions),
             caption: m.attachment.as_ref().and_then(|a| a.caption.clone()),
             peaks: m
@@ -196,6 +223,7 @@ impl From<&StoredMessage> for MsgView {
             unread: matches!(m.direction, Direction::Incoming) && !m.seen_receipted && !m.system,
             pinned: m.pinned,
             forwarded: m.forwarded,
+            sticker: m.sticker.as_ref().map(Into::into),
         }
     }
 }
@@ -206,7 +234,7 @@ impl From<&client_core::Unsent> for MsgView {
         let mut view = MsgView {
             msg_id: m.msg_id.clone(),
             direction: "outgoing",
-            body: m.body.clone(),
+            body: m.text().to_string(),
             sent_at: m.typed_at,
             // Its time starts when it goes.
             delete_at: None,
@@ -218,7 +246,7 @@ impl From<&client_core::Unsent> for MsgView {
             in_doubt: false,
             edited: false,
             reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(|r| r.preview.clone()),
+            reply_preview: m.reply.as_ref().map(quoted),
             reactions: Vec::new(),
             caption: m.attachment.as_ref().and_then(|a| a.caption.clone()),
             peaks: m
@@ -230,6 +258,7 @@ impl From<&client_core::Unsent> for MsgView {
             unread: false,
             pinned: false,
             forwarded: m.forwarded,
+            sticker: m.sticker.as_ref().map(Into::into),
         };
         view.not_out(m);
         view
@@ -259,10 +288,14 @@ impl ConvView {
     /// The last thing said here may be a message that is only typed: it is not in the thread
     /// the rest of this row was read from.
     pub(crate) fn with_unsent(mut self, history: &History) -> Self {
+        self.not_sent = history
+            .unsent()
+            .iter()
+            .any(|m| m.convo == self.peer && m.failed.is_some());
         // (Not one that failed and was left there while the conversation went on.)
         let last = history.unsealed(&self.peer).last();
         if let Some(m) = last.filter(|m| m.typed_at >= self.last_arrived) {
-            self.last_body = m.body.clone();
+            self.last_body = m.text().to_string();
             self.last_ts = m.typed_at;
             self.last_arrived = m.typed_at;
             self.last_outgoing = true;
@@ -272,6 +305,69 @@ impl ConvView {
         }
         self
     }
+}
+
+/// One of ours that is only typed ([`History::unsealed`]), as a thread shows it.
+pub(crate) struct Typed<T> {
+    pub(crate) typed_at: u64,
+    pub(crate) failed: bool,
+    pub(crate) row: T,
+}
+
+/// How far above the end of a thread its window is stretched for a failed message.
+const FAILED_WITHIN: usize = 500;
+
+/// The first message of `all` that a window must show for the thread's oldest failed message to
+/// be in it: the chat list says there is one, so it is there to be found. `None` without one, or
+/// if it is too far up to load everything since.
+pub(crate) fn first_for_failed(
+    history: &History,
+    convo: &str,
+    all: &[StoredMessage],
+) -> Option<usize> {
+    let failed = history.unsealed(convo).filter(|m| m.failed.is_some());
+    let typed_at = failed.map(|m| m.typed_at).min()?;
+    let later = all.iter().rev().take_while(|m| m.arrived_at() > typed_at);
+    let above = all.len() - later.count();
+    (all.len() - above <= FAILED_WITHIN).then(|| above.saturating_sub(1))
+}
+
+/// Put what is only typed among `rows`, the shown messages of a thread (`shown`, and `more`
+/// above them). One still waiting to go comes after everything: that is where it will be once
+/// it is out. One that failed stays where the user wrote it — the conversation goes on below
+/// it — and, like any message, is not in a window that begins after its place.
+pub(crate) fn place_typed<T>(
+    rows: Vec<T>,
+    shown: &[StoredMessage],
+    more: bool,
+    typed: impl Iterator<Item = Typed<T>>,
+) -> Vec<T> {
+    let mut waiting = Vec::new();
+    // Each with the number of shown messages above it.
+    let mut failed: Vec<(usize, T)> = Vec::new();
+    for t in typed {
+        if !t.failed {
+            waiting.push(t.row);
+            continue;
+        }
+        let later = shown.iter().rev();
+        let above = shown.len() - later.take_while(|m| m.arrived_at() > t.typed_at).count();
+        if above > 0 || !more {
+            failed.push((above, t.row));
+        }
+    }
+    failed.sort_by_key(|(above, _)| *above); // stable: as they were sent
+    let mut failed = failed.into_iter().peekable();
+    let mut out = Vec::with_capacity(rows.len() + failed.len() + waiting.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        while let Some((_, f)) = failed.next_if(|(above, _)| *above == i) {
+            out.push(f);
+        }
+        out.push(row);
+    }
+    out.extend(failed.map(|(_, f)| f));
+    out.extend(waiting);
+    out
 }
 
 /// Refuse to open/send/call a conversation with ourselves. Checked by name (cheap,
@@ -357,6 +453,8 @@ pub(crate) struct GroupMsgView {
     pub(crate) pinned: bool,
     /// Forwarded from another conversation ("Forwarded" tag).
     pub(crate) forwarded: bool,
+    /// As in [`MsgView::sticker`].
+    pub(crate) sticker: Option<StickerView>,
 }
 
 #[derive(Serialize)]

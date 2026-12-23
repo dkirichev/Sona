@@ -43,6 +43,7 @@ class SonaApp : Application() {
     // (no telecom service, permission missing) is reported rather than thrown.
     TelecomBridge.register()
     initFirebase()
+    CaptureFiles.remove(this)
     // UnifiedPush distributors expect re-registration after boot/app update; it is an
     // idempotent upsert on their side and a no-op when none was ever chosen.
     //

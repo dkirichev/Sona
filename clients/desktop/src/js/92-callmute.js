@@ -80,7 +80,9 @@ function paintPeerMuted() {
     if (on && el.textContent !== callUi.username) el.textContent = callUi.username;
   }
   $('#call-avmuted').hidden = !on;
-  $('#cm-muted').hidden = !on;
+  $('#cm-muted').hidden = !on; // (a group call's says who: 92-people.js, below)
+  $('#cm-muted').lastElementChild.textContent = 'Muted';
+  $('#cm-muted').title = '';
   $('#cm-awaymuted').hidden = !on;
   if (callUi.group) paintMembers();
 }

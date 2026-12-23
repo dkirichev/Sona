@@ -100,6 +100,9 @@ pub(crate) struct KtProofResponse {
     pub(crate) index: u64,
     pub(crate) proof_b64: String,
     pub(crate) sth: SignedTreeHead,
+    /// Proofs the relay holds for the entry's identity key (none from an older relay).
+    #[serde(default)]
+    pub(crate) key_proofs: Vec<KeyProof>,
 }
 
 /// Header carrying a private relay's shared access token (`ACCESS_MODE=token/stealth`

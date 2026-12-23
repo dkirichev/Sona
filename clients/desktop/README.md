@@ -21,7 +21,8 @@ mobile-shaped, dependency-free (no npm) single-column messenger: onboarding (rel
 pin), account create/unlock, chat list (unread badges, per-contact avatar colors,
 disappearing-timer badge), threads with message bubbles and send/delivered/seen ticks,
 E2E-encrypted attachments (inline image previews, save-to-Downloads), groups, voice
-notes with waveforms, an emoji/GIF composer, global search, and a per-chat
+notes with waveforms, an emoji/GIF/sticker composer with a sticker maker (the subject of a
+photo is found and cut out on the device), global search, and a per-chat
 settings sheet (safety-number verification + disappearing-messages picker). Calls get a
 Signal-style full-screen surface that collapses into a draggable bubble so the rest of
 the app stays usable mid-call. The sealed

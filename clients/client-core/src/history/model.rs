@@ -213,9 +213,21 @@ pub struct StoredMessage {
     /// Forwarded from another conversation (drives the "Forwarded" tag).
     #[serde(default)]
     pub forwarded: bool,
+    /// The picture this message shows instead of its `body`, which is then the fallback for
+    /// a build that does not know this field ([`crate::sticker`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<StickerRef>,
 }
 
 impl StoredMessage {
+    /// What this message says, in a line of text.
+    pub fn text(&self) -> &str {
+        match self.sticker {
+            Some(_) => crate::sticker::LABEL,
+            None => &self.body,
+        }
+    }
+
     /// The time to print for this message: the sender's own time, but never later than it
     /// reached this device — a sender whose clock runs ahead must not show a message from
     /// the future. (A clock that runs behind still shows its earlier time: that is what
@@ -271,12 +283,12 @@ pub struct HeldInvite {
 /// bloat the sealed history by spraying invites. Newest wins (deduped by group id).
 pub const MAX_HELD_INVITES: usize = 8;
 
-/// One quarantined group-content event: content whose sender is not (yet) a member of the
-/// group it addresses. It never renders while quarantined. If a signed roster epoch soon
-/// proves the sender WAS legitimately added (the classic race: the admin's epoch and the
-/// newcomer's first message ride different mailboxes, so either may arrive first), the
-/// event replays losslessly in arrival order; otherwise it expires unseen — which is how a
-/// kicked member's post-kick spam dies.
+/// One quarantined group event: its device speaks for no member of the group it addresses
+/// (yet). It never renders while quarantined. If a signed roster epoch soon proves the sender
+/// WAS legitimately added (the admin's epoch and the newcomer's first message ride different
+/// mailboxes, so either may arrive first), or the device turns out to be a member's (one linked
+/// since we last looked at them), the event is applied in arrival order; otherwise it expires
+/// unseen — which is how a kicked member's post-kick spam dies. See `history::held`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeldGroupEvent {
     /// The attributed sender (account primary key) at hold time.
@@ -284,10 +296,53 @@ pub struct HeldGroupEvent {
     /// OUR receive time (unix secs) — TTL anchor, so relay queueing never eats the window.
     pub received_at: u64,
     pub content: HeldGroupContent,
-    /// The sending device's identity key, so a released message keeps that device's
-    /// order against its later ones (`None` when held by an older build).
+    /// The sending device's identity key: what it turns out to be decides (see `held`).
+    /// `None` when held by an older build.
     #[serde(default)]
     pub device: Option<String>,
+    /// A change to the group instead of content. `content` is then a deletion of no message,
+    /// which is what a version that does not know this field reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "if_known"
+    )]
+    pub change: Option<HeldGroupChange>,
+    /// How much room it takes in the history, once that was asked for. (It does not change.)
+    #[serde(skip)]
+    pub(super) room: std::sync::OnceLock<usize>,
+}
+
+/// A kind this version does not know (a later one wrote it) is nothing here. An error would
+/// cost the whole history.
+fn if_known<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<serde_json::Value>::deserialize(from)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// [`if_known`] for each of a list.
+fn those_known<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Vec::<serde_json::Value>::deserialize(from)?;
+    let known = values.into_iter().map(serde_json::from_value);
+    Ok(known.filter_map(Result::ok).collect())
+}
+
+/// A change to a group that can sit in quarantine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeldGroupChange {
+    Renamed { name: String },
+    Left,
+    Timer { secs: Option<u64> },
+    Avatar { avatar: Option<String> },
+    Pinned { msg_id: String, pin: bool },
 }
 
 /// The content shapes that can sit in quarantine (mirrors the group content arms of
@@ -301,6 +356,8 @@ pub enum HeldGroupContent {
         expire_secs: Option<u64>,
         reply: Option<crate::ReplyRef>,
         forwarded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sticker: Option<StickerRef>,
     },
     Attachment {
         msg_id: String,
@@ -323,18 +380,25 @@ pub enum HeldGroupContent {
     },
 }
 
-/// Quarantine TTL for a group we already KNOW: the add-race it insures against resolves in
-/// seconds (the epoch is fanned in the same breath as the add), so anything older is a
-/// non-member talking into a group they're not in — let it die. Short enough that a kicked
-/// member re-added much later does not resurrect their out-of-roster backlog.
+/// Quarantine TTL for a group we already KNOW, once every member's devices were looked at: the
+/// add-race it insures against resolves in seconds (the epoch is fanned in the same breath as
+/// the add), so anything older is a non-member talking into a group they're not in — let it
+/// die. Short enough that a kicked member re-added much later does not resurrect their
+/// out-of-roster backlog.
 pub const HELD_GROUP_CONTENT_TTL_SECS: u64 = 600;
-/// Quarantine TTL for an UNKNOWN group: the creating epoch may sit behind a pending
-/// message request until the user accepts, so match the patience of a held invite
-/// (days, not minutes) — accepting then replays the first messages instead of losing them.
+/// Quarantine TTL while nothing is known: the creating epoch of an UNKNOWN group may sit
+/// behind a pending message request until the user accepts, so match the patience of a held
+/// invite (days, not minutes) — accepting then replays the first messages instead of losing
+/// them. The same for a device nobody could be asked about yet.
 pub const HELD_GROUP_CONTENT_UNKNOWN_TTL_SECS: u64 = 7 * 24 * 3600;
 /// Per-group quarantine cap (oldest evicted first) — bounds what a spammer with a live
-/// session can park in the sealed history.
-pub const MAX_HELD_GROUP_EVENTS: usize = 64;
+/// session can park in the sealed history, together with [`MAX_HELD_GROUP_BYTES`]. A member's
+/// new device can have written a weekend's worth before this one is online again.
+pub const MAX_HELD_GROUP_EVENTS: usize = 256;
+/// The same in bytes, as they are kept.
+pub const MAX_HELD_GROUP_BYTES: usize = 1024 * 1024;
+/// The same over all groups, with the pictures of stickers.
+pub const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
 /// Cap on how many distinct groups may hold quarantined content at once (stalest-activity
 /// group evicted) — bounds group_id spraying.
 pub const MAX_HELD_GROUP_CONTENT_GROUPS: usize = 32;
@@ -569,6 +633,14 @@ pub struct GroupRecord {
     /// [`kt_log::GroupEpoch`] (see [`History::adopt_group_epoch`]).
     #[serde(default)]
     pub admin: Option<GroupAdmin>,
+    /// Members whom what is sent here does not reach, as the thread was told (see
+    /// `history::members`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "those_known"
+    )]
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Pinned admin/epoch state for one admin-model group. Mirrors the anti-rollback pin in
@@ -595,6 +667,9 @@ pub struct GroupAdmin {
 pub struct OutboxItem {
     pub envelope: protocol_types::Envelope,
     pub due_at: u64,
+    /// For an edit or a deletion of one message of ours: that message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 /// One short-lived call-control delivery attempt. Unlike the general history outbox,

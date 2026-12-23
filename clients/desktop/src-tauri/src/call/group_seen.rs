@@ -160,7 +160,7 @@ impl SeenCalls {
 }
 
 /// Whether this device is in, joining, ringing or starting a call of `group_id`.
-fn busy_with(s: &Session, group_id: &str) -> bool {
+pub(super) fn busy_with(s: &Session, group_id: &str) -> bool {
     s.group_call
         .as_ref()
         .is_some_and(|c| c.group_id == group_id)

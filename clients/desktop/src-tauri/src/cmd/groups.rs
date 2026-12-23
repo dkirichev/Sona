@@ -220,7 +220,7 @@ pub async fn group_thread(
         let waiting = s.history.unsent_by_id(&m.msg_id);
         GroupMsgView {
             msg_id: m.msg_id.clone(),
-            body: m.body.clone(),
+            body: m.text().to_string(),
             sent_at: m.shown_at(),
             delete_at: m.delete_at,
             sender_name: name_of(&sender),
@@ -241,16 +241,17 @@ pub async fn group_thread(
                 .unwrap_or_default(),
             edited: m.edited,
             reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(|r| r.preview.clone()),
+            reply_preview: m.reply.as_ref().map(quoted),
             unread: !mine && !m.seen_receipted && !m.system,
             pinned: m.pinned,
             forwarded: m.forwarded,
+            sticker: m.sticker.as_ref().map(Into::into),
         }
     };
-    // Ours that are only typed yet: after everything else, as in a 1:1 thread.
+    // Ours that are only typed yet: placed as in a 1:1 thread.
     let typed = s.history.unsealed(&group_id).map(|m| {
         let row = MsgView::from(m);
-        GroupMsgView {
+        let row = GroupMsgView {
             msg_id: row.msg_id,
             body: row.body,
             sent_at: row.sent_at,
@@ -273,6 +274,12 @@ pub async fn group_thread(
             unread: false,
             pinned: false,
             forwarded: row.forwarded,
+            sticker: row.sticker,
+        };
+        Typed {
+            typed_at: m.typed_at,
+            failed: m.failed.is_some(),
+            row,
         }
     });
     let total = g.messages.len();
@@ -286,6 +293,8 @@ pub async fn group_thread(
             .as_ref()
             .and_then(|a| g.messages.iter().position(|m| &m.msg_id == a)),
     );
+    let start =
+        first_for_failed(&s.history, &group_id, &g.messages).map_or(start, |i| start.min(i));
     // Admin-model groups: resolve the admin's display name and whether THIS device is it.
     let admin = g.admin.as_ref().and_then(|a| {
         g.members
@@ -300,11 +309,12 @@ pub async fn group_thread(
     Ok(GroupThreadView {
         name: g.name.clone(),
         members: g.members.iter().map(|m| m.username.clone()).collect(),
-        messages: g.messages[start..]
-            .iter()
-            .map(to_view)
-            .chain(typed)
-            .collect(),
+        messages: place_typed(
+            g.messages[start..].iter().map(to_view).collect(),
+            &g.messages[start..],
+            start > 0,
+            typed,
+        ),
         timer_secs: g.disappearing_secs,
         avatar: g.avatar.clone(),
         left: g.left,
@@ -352,6 +362,7 @@ pub(crate) async fn send_group_inner(
         body: text,
         reply_to,
         attachment: None,
+        sticker: None,
         forwarded: false,
     };
     send_to_group(inner, draft).await
@@ -374,11 +385,13 @@ pub(crate) async fn send_to_group(
     ensure_in_group(g)?;
     let group = group_from_record(&group_id, g);
     if s.multi_device {
-        let m = cmd::queue::enqueue(&mut s, draft)?;
+        let recorded = cmd::queue::enqueue(&mut s, draft)?;
         s.history.mark_group_seen(&group_id);
         drop(s);
-        cmd::queue::kick(inner, &group_id, true);
-        return Ok(MsgView::from(&m));
+        return Ok(MsgView::from(&recorded.on_its_way(inner).await?));
+    }
+    if draft.sticker.is_some() {
+        return Err("this relay cannot carry stickers to a group".into());
     }
     let mut m = cmd::queue::prepare(&s, draft)?;
     let expire = Some(s.history.group_timer(&group_id).unwrap_or(0));
@@ -442,6 +455,7 @@ pub async fn edit_group_message(
     if text.is_empty() {
         return Err("empty message".into());
     }
+    cmd::checks::ensure_fits(&text)?;
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     // Nobody has it yet: it goes out as it reads now.
@@ -457,6 +471,9 @@ pub async fn edit_group_message(
             .history
             .group_message(&group_id, msg_id.trim())
             .ok_or("no such message")?;
+        if m.sticker.is_some() {
+            return Err(cmd::stickers::NO_WORDS.into());
+        }
         if now_secs().saturating_sub(m.sent_at) > EDIT_WINDOW_SECS {
             return Err("edit window (5 min) has passed".into());
         }

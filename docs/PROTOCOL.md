@@ -258,6 +258,21 @@ only the ciphertext is uploaded to `/v1/blobs` (opaque to the server), and the k
 reference travel inside the ratchet. The recipient downloads the blob, checks its SHA-256
 against the reference, then decrypts. The server never sees the file or the key.
 
+**Stickers** are not attachments: the picture is inside the message. `text`, `group_text`,
+`self_text` and `forward_incoming` may carry `"sticker": { "v": 1, "w": 512, "h": 384,
+"webp": "<b64>" }` — one still WebP picture, at most 512 pixels a side and 24,000 bytes
+(this client makes them no larger than 15,800, about 40 KB as a request to the relay). The
+relay sees one more sealed message, in a larger size bucket, and has no copy once it is
+delivered. `body` is what a client that does not know the field shows. A recipient decodes
+the picture before it keeps it, and takes anything else in the field for no sticker: the
+message is then its `body`. The history names the picture by its SHA-256; the pictures, and
+the user's own collection, are files of their own beside it, sealed under the same
+`data_key` (XChaCha20-Poly1305) and deleted once no message and no collection entry needs
+them. The collection never leaves the device; a chat handed to a linked device names its
+stickers without bringing them. A client spends at most 3.2 MB a minute on envelopes this
+large, so that a burst of them to a large group does not use up what the relay allows an
+address, and with it the room for everybody else's messages and for calls.
+
 **Edits/deletes are sender-scoped:** a recipient applies `edit` / `delete_msg` /
 `delete_chat` only to messages *from that authenticated sender* — no one can edit or
 delete your copy of your own messages. `text` may carry `reply: {msg_id, preview}` for
@@ -338,6 +353,18 @@ Four identifiers, none of which may double as another's capability:
 writes a bounded tombstone; the late offer is then acknowledged and never rings. State is
 monotonic and every transition idempotent, so duplicates, retries and reordering
 converge instead of producing a second ring or extending a deadline.
+
+**Two people calling each other at the same moment** end up in one call, not in two that
+both find the other busy. The call placed by the account with the lexicographically smaller
+identity key goes on; both sides compute this for themselves when the other's offer arrives
+while their own call rings out. The other side withdraws its call — a `busy` terminal to every
+device it rang: the caller turned out to be in a call, so a device stops ringing without
+recording a missed call — and rings for the one that goes on. The side whose call goes on
+answers nothing to the crossing offer and keeps it until the terminal comes; if its own call
+ends first (turned down, hung up), an offer not withdrawn by then rings. A device that keeps
+this rule says so in its offers (`caps`: `glare1`, 0.1.74 and later). Towards one that does
+not, and while no offer of the own call has left yet, a device always withdraws: the other
+call is then the only one that can be answered.
 
 **Expiry is explicit at every layer.** Offers, claims, winners and terminals all carry an
 absolute deadline, and the envelope carries a call-scale TTL rather than the relay's

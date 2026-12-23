@@ -14,6 +14,11 @@
 //! resuming the call — showed "reconnecting…" until its window closed, minutes after this
 //! end was reachable again.
 //!
+//! **Round the queue, not past what it holds.** What is sealed for a device normally goes behind
+//! what waits for it (`chat_outbox`). A call cannot wait behind eighty messages, so its signals
+//! go round them — as far as the device can still open every one of those afterwards
+//! ([`may_pass`]).
+//!
 //! Only the relay **answering** counts toward a control's attempts: a refusal backs off and
 //! gives up as before (`History::call_outbox_settle`); not getting through does not use up
 //! anything — it is bounded by the control's own expiry.
@@ -30,6 +35,69 @@ const POST_TIMEOUT: Duration = Duration::from_secs(8);
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
 /// At most this many attempts at one control out at once.
 const MAX_OUT: usize = 3;
+
+/// How long a call's signal waits for the next of the queued envelopes that are to go first, and
+/// for them all (see [`may_pass`]).
+const GIVE_WAY: Duration = Duration::from_secs(5);
+const GIVE_WAY_IN_ALL: Duration = Duration::from_secs(20);
+
+/// Wait until `envelope`, a call's, may go round what is queued for its device.
+///
+/// A receiving ratchet keeps the keys of a bounded number of messages it was passed over for: a
+/// signal sealed after more than that, and there first, would make the oldest of them unopenable
+/// for good. Up to there it goes at once, which is nearly always. Beyond, what has to be in
+/// before it goes now — copies that were only sitting out their jitter included — and the signal
+/// right behind that, not behind the whole queue. Nor is anything held back for its size while a
+/// signal waits for it (`large_posts`). Not for ever: a queue that does not move, or takes most
+/// of a ring's time, does not keep a phone from ringing.
+pub(crate) async fn may_pass(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    envelope: &client_core::Envelope,
+) {
+    let mailbox = envelope.to.as_str();
+    let since = tokio::time::Instant::now();
+    let (mut left, mut moved) = (usize::MAX, since);
+    let mut wanted = None;
+    loop {
+        {
+            let mut s = inner.lock().await;
+            let waiting = chat_outbox::waiting_for(&s, client, mailbox);
+            if !client_core::sealorder::strands(envelope, &waiting) {
+                return;
+            }
+            if waiting.len() < left {
+                (left, moved) = (waiting.len(), tokio::time::Instant::now());
+            }
+            if moved.elapsed() >= GIVE_WAY || since.elapsed() >= GIVE_WAY_IN_ALL {
+                crate::diag!(
+                    "[call] a signal goes round {left} envelopes after {} ms: the oldest may not \
+                     open there any more",
+                    since.elapsed().as_millis()
+                );
+                return;
+            }
+            if s.account.is_some() {
+                s.history.outbox_hurry(Some(mailbox), now_secs());
+            }
+        }
+        if wanted.is_none() {
+            wanted = Some(crate::large_posts::Wanted::new(client, mailbox));
+            spawn_outbox_drain(inner.clone(), client.clone(), 0);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Post a call's offers, all at once, each as soon as it [`may_pass`].
+pub(crate) async fn post_offers(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    offers: &[client_core::Envelope],
+) -> Vec<client_core::Result<()>> {
+    let ready = |envelope| async move { may_pass(inner, client, &envelope).await };
+    client.post_envelopes_when(offers, ready).await
+}
 
 /// The controls being pursued right now (msg id, recipient mailbox): a drain that finds one
 /// leaves it to its pursuit.
@@ -157,6 +225,7 @@ async fn pursue(
 ) {
     let key = control_key(envelope);
     let handed = || handed_over().lock().unwrap().contains(&key);
+    may_pass(inner, client, envelope).await;
     let mut out = tokio::task::JoinSet::new();
     let mut last: Option<tokio::time::Instant> = None;
     loop {

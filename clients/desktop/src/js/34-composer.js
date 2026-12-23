@@ -134,7 +134,7 @@ $('#th-camera').onclick = () => openCamera();
 // No camera stack (old desktop webview): the button would be a dead end.
 if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) $('#th-camera').hidden = true;
 
-// ── Emoji / GIF panel ───────────────────────────────────────────────────────────
+// ── Emoji / GIF / sticker panel ───────────────────────────────────────────────────────────
 // Docks under the composer (where the keyboard sits), Signal-style: the emoji
 // button becomes a keyboard button while it's open, tapping the input swaps the
 // panel back for the keyboard.
@@ -160,7 +160,7 @@ function closeCmpPanel(focus) {
 }
 $('#th-emoji').onclick = () => {
   if (cmpPanelOpen()) closeCmpPanel(true);
-  else openCmpPanel('emoji');
+  else openCmpPanel(cmpTab === 'stickers' ? 'stickers' : 'emoji'); // whoever sends stickers sends more
 };
 // Tapping the input while the panel is up = "give me the keyboard back".
 $('#th-input').addEventListener('focus', () => closeCmpPanel());
@@ -169,8 +169,10 @@ function setCmpTab(tab) {
   cmpTab = tab;
   $('#cpt-emoji').classList.toggle('sel', tab === 'emoji');
   $('#cpt-gif').classList.toggle('sel', tab === 'gif');
+  $('#cpt-stickers').classList.toggle('sel', tab === 'stickers');
   $('#cpp-emoji').hidden = tab !== 'emoji';
   $('#cpp-gif').hidden = tab !== 'gif';
+  $('#cpp-stickers').hidden = tab !== 'stickers';
   if (tab === 'emoji') {
     openEmojiPicker({
       mount: $('#cpp-emoji'),
@@ -180,10 +182,13 @@ function setCmpTab(tab) {
         if (!TOUCH_UI) $('#th-input').focus();
       },
     });
-  } else {
+  } else if (tab === 'gif') {
     gifPaneShow();
+  } else {
+    stickerPaneShow(); // 95-stickers.js
   }
 }
+$('#cpt-stickers').onclick = () => setCmpTab('stickers');
 $('#cpt-emoji').onclick = () => setCmpTab('emoji');
 $('#cpt-gif').onclick = () => setCmpTab('gif');
 

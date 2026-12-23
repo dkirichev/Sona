@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt as _;
 
 impl Client {
     /// Open the delivery socket and authenticate (signed challenge). Shared by the one-shot
@@ -349,6 +350,26 @@ impl Subscription {
                 }
             }
         }
+    }
+
+    /// The next frame, if one has arrived already: never waits.
+    pub fn arrived(&mut self) -> Option<Result<Option<String>>> {
+        self.next_frame().now_or_never()
+    }
+
+    /// [`ack`](Self::ack) several at once.
+    pub async fn ack_all(&mut self, msg_ids: &[String]) -> Result<()> {
+        if msg_ids.is_empty() {
+            return Ok(());
+        }
+        self.last_send = tokio::time::Instant::now();
+        let sent = async {
+            for id in msg_ids {
+                self.ws.feed(WsMessage::Text(ack_frame(id))).await?;
+            }
+            self.ws.flush().await
+        };
+        sent.await.map_err(|e| ClientError::Ws(e.to_string()))
     }
 
     /// Send a delivery receipt (ack) for a message id — the server deletes it from the

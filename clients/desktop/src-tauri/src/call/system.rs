@@ -24,13 +24,13 @@ pub(crate) fn disconnect_cause(reason: client_core::callstate::CallTerminalReaso
     use client_core::callstate::CallTerminalReason as R;
     match reason {
         R::AnsweredHere => telecom::cause::LOCAL,
-        R::AnsweredElsewhere => telecom::cause::ANSWERED_ELSEWHERE,
         R::DeclinedHere => telecom::cause::REJECTED,
-        R::DeclinedElsewhere => telecom::cause::ANSWERED_ELSEWHERE,
-        R::CallerCancelled => telecom::cause::REMOTE,
         R::Expired => telecom::cause::MISSED,
-        R::Busy => telecom::cause::BUSY,
-        R::TransportError => telecom::cause::ERROR,
+        // The system has no word for these three that it would take from us: they ended
+        // somewhere else.
+        R::AnsweredElsewhere | R::DeclinedElsewhere | R::Busy => telecom::cause::REMOTE,
+        R::CallerCancelled => telecom::cause::REMOTE,
+        R::TransportError => telecom::cause::LOCAL,
     }
 }
 
@@ -48,7 +48,11 @@ pub(crate) async fn handle_telecom_event(inner: &Arc<Mutex<Session>>, json: &str
         "answer" => answered(inner, &ring).await,
         // Telecom ended the call: the shade's Decline, a hang-up from a headset or watch,
         // or the platform taking the call away.
-        "disconnect" => disconnected(inner, &ring).await,
+        "disconnect" => {
+            if !ended_in_setup(inner, &ring).await {
+                disconnected(inner, &ring).await;
+            }
+        }
         // Another call took the audio (a cellular call). Mute rather than tear down: the
         // call is still ours, and `active` brings it back.
         "inactive" => set_muted(inner, &ring, true).await,
@@ -68,7 +72,10 @@ pub(crate) async fn handle_telecom_event(inner: &Arc<Mutex<Session>>, json: &str
         "error" => match value["op"].as_str().unwrap_or_default() {
             "add" | "answer" => disconnected(inner, &ring).await,
             "route" => route_changed("unknown"),
-            _ => {}
+            op => eprintln!(
+                "[telecom] {op} refused: {}",
+                value["reason"].as_str().unwrap_or("?")
+            ),
         },
         _ => {}
     }
@@ -88,12 +95,12 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
     match plan {
         AnswerPlan::Direct => {
             if call_accept_inner(inner).await.is_err() {
-                eng().end_system_call(ring, telecom::cause::ERROR);
+                eng().end_system_call(ring, telecom::cause::LOCAL);
             }
         }
         AnswerPlan::Group => {
             if group_call_accept_inner(inner).await.is_err() {
-                eng().end_system_call(ring, telecom::cause::ERROR);
+                eng().end_system_call(ring, telecom::cause::LOCAL);
             }
         }
         AnswerPlan::Unlock {
@@ -140,12 +147,29 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
     }
 }
 
-/// Telecom ended the call. Map it onto the same paths the UI buttons use: decline while
-/// ringing, hang up when live.
-async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
-    let (incoming, group_incoming, live, group_live, claiming, group_claiming) = {
+/// The user ended, from the system's surfaces, a 1:1 call we are still setting up. (A system
+/// that only refuses to *add* that call does not end it: it comes up without the system's.)
+async fn ended_in_setup(inner: &Arc<Mutex<Session>>, ring: &str) -> bool {
+    let ours = {
         let s = inner.lock().await;
-        (
+        let setup = s.outgoing_setup.as_ref();
+        s.call.is_none() && setup.is_some_and(|setup| setup.ring_handle == ring)
+    };
+    if ours {
+        let _ = call_hangup_inner(inner).await;
+        eng().emit("call", serde_json::json!({ "kind": "ended" }));
+    }
+    ours
+}
+
+/// Telecom ended the call. Map it onto the same paths the UI buttons use: decline while
+/// ringing, hang up when live. Those buttons take the call off the page themselves; here nobody
+/// has, so the page is told, before anything else can ring there. (Of a group call that is not
+/// up yet the hang-up path says so.)
+async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
+    let (incoming, group_incoming, live, group_live, claiming, group_not_up) = {
+        let s = inner.lock().await;
+        let found = (
             s.incoming.as_ref().is_some_and(|o| o.ring_handle == ring),
             s.group_incoming
                 .as_ref()
@@ -157,18 +181,27 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
                 || s.resuming
                     .as_ref()
                     .is_some_and(|r| r.rc.ring_handle == ring),
-            s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring)
-                || s.group_starting
-                    .as_ref()
-                    .is_some_and(|start| start.ring_handle == ring),
+            s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring),
             s.claiming
                 .as_ref()
                 .or(s.answering.as_ref())
                 .is_some_and(|p| p.offer.ring_handle == ring),
             s.group_claiming
                 .as_ref()
-                .is_some_and(|p| p.offer.ring_handle == ring),
-        )
+                .is_some_and(|p| p.offer.ring_handle == ring)
+                || s.group_starting
+                    .as_ref()
+                    .is_some_and(|start| start.ring_handle == ring),
+        );
+        let page = |event, kind: &str| eng().emit(event, serde_json::json!({ "kind": kind }));
+        match found {
+            (true, ..) => page("call", "declined"),
+            (_, true, ..) => page("group_call", "ended"),
+            (_, _, true, ..) | (_, _, _, _, true, _) => page("call", "ended"),
+            (_, _, _, true, ..) => page("group_call", "ended"),
+            _ => {}
+        }
+        found
     };
     if incoming {
         let _ = call_decline_inner(inner).await;
@@ -179,7 +212,7 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
     // system UI is not a dead end.
     } else if live || claiming {
         let _ = call_hangup_inner(inner).await;
-    } else if group_live || group_claiming {
+    } else if group_live || group_not_up {
         let _ = group_call_hangup_inner(inner).await;
     }
 }
@@ -765,20 +798,21 @@ pub(crate) mod tests {
     /// this phone rejected, and a caller who hung up is not a local hangup.
     #[test]
     fn every_terminal_reason_maps_to_an_honest_disconnect_cause() {
-        assert_eq!(
-            disconnect_cause(R::AnsweredElsewhere),
-            telecom::cause::ANSWERED_ELSEWHERE
-        );
-        assert_eq!(
-            disconnect_cause(R::DeclinedElsewhere),
-            telecom::cause::ANSWERED_ELSEWHERE
-        );
-        assert_eq!(disconnect_cause(R::DeclinedHere), telecom::cause::REJECTED);
-        assert_eq!(disconnect_cause(R::CallerCancelled), telecom::cause::REMOTE);
-        assert_eq!(disconnect_cause(R::Expired), telecom::cause::MISSED);
-        assert_eq!(disconnect_cause(R::Busy), telecom::cause::BUSY);
-        assert_eq!(disconnect_cause(R::TransportError), telecom::cause::ERROR);
-        assert_eq!(disconnect_cause(R::AnsweredHere), telecom::cause::LOCAL);
+        use telecom::cause::{LOCAL, MISSED, REJECTED, REMOTE};
+        for (reason, cause) in [
+            (R::AnsweredHere, LOCAL),
+            (R::AnsweredElsewhere, REMOTE),
+            (R::DeclinedHere, REJECTED),
+            (R::DeclinedElsewhere, REMOTE),
+            (R::CallerCancelled, REMOTE),
+            (R::Expired, MISSED),
+            (R::Busy, REMOTE),
+            (R::TransportError, LOCAL),
+        ] {
+            assert_eq!(disconnect_cause(reason), cause, "{reason:?}");
+            // Any other code and the system keeps the call.
+            assert!([2, 3, 5, 6].contains(&cause));
+        }
     }
 }
 

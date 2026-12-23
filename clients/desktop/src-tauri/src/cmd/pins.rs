@@ -17,6 +17,7 @@ pub async fn set_msg_pinned(
     pin: bool,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
+    cmd::checks::ensure_out(&s, msg_id.trim())?;
     let was = s
         .history
         .message(peer.trim(), msg_id.trim())
@@ -89,6 +90,7 @@ pub async fn set_group_msg_pinned(
     pin: bool,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
+    cmd::checks::ensure_out(&s, msg_id.trim())?;
     let client = s.client.clone().ok_or("not configured")?;
     let g = s.history.group(&group_id).ok_or("no such group")?;
     crate::cmd::groups::ensure_in_group(g)?;

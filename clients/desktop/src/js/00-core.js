@@ -179,12 +179,12 @@ function clampSafe(left, top, w, h) {
 
 // ── Toast ────────────────────────────────────────────────────────────────────
 let toastTimer;
-function toast(msg, kind = '') {
+function toast(msg, kind = '', ms = 2600) {
   const t = $('#toast');
   t.textContent = noUrl(msg);
   t.className = 'toast show ' + kind;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = 'toast ' + kind), 2600);
+  toastTimer = setTimeout(() => (t.className = 'toast ' + kind), ms);
 }
 // A request that did not get through names itself and the relay's address: all it means to
 // the reader is that there is no connection, whatever was being done ("Reaction failed: …").
@@ -236,7 +236,8 @@ function closeModal() {
 $('#modal').addEventListener('click', (e) => { if (e.target === $('#modal')) closeModal(); });
 // Focus trap: Tab cycles within the modal card; Esc closes it.
 $('#modal').addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { e.preventDefault(); closeModal(); return; }
+  // (Only the modal: the same key must not also close what is under it.)
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(); return; }
   if (e.key !== 'Tab') return;
   const items = $$('#modal-card').flatMap((c) => $$('a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])', c));
   if (!items.length) return;
@@ -493,6 +494,12 @@ $$('[data-goto]').forEach((el) => (el.onclick = () => show(el.dataset.goto)));
 function routeBack() {
   const epk = $('#emojipk');
   if (epk && !epk.hidden) { closeEmojiPicker(); return true; }
+  if (stickerMakerOpen()) {
+    // What it asked lies over it, and goes first.
+    if (!$('#modal').hidden) closeModal(); else leaveStickerMaker();
+    return true;
+  }
+  if (stickerViewOpen()) { closeStickerView(); return true; }
   if (!$('#camui').hidden) { closeCamera(); return true; }
   if (!$('#msel').hidden) { closeMsel(); return true; }
   if (cmpPanelOpen()) { closeCmpPanel(); return true; }

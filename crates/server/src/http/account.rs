@@ -1,4 +1,6 @@
+use super::keyproofs::{hold_proofs, proofs_about, refused_keys};
 use super::*;
+use kt_log::KeyProof;
 
 // ─────────────────────────── REST: register ───────────────────────────
 
@@ -12,6 +14,9 @@ pub struct RegisterRequest {
     /// Reusable last-resort pre-key (base64), served when one-time keys run out.
     #[serde(default)]
     pub fallback_key: Option<String>,
+    /// The entry's identity key vouching for its signing key. Absent from older clients.
+    #[serde(default)]
+    pub key_proof: Option<KeyProof>,
 }
 
 pub(crate) async fn register(
@@ -41,16 +46,27 @@ pub(crate) async fn register(
         return (StatusCode::BAD_REQUEST, "entry timestamp in the future").into_response();
     }
 
+    {
+        let mut inner = state.lock_inner();
+        if let Err(wait) = inner.auth_rate.admit(&format!("register:{key}"), now()) {
+            return rate_limited(wait);
+        }
+        // Permanent-growth backstop on top of the per-minute limiter (SP-11): every accepted
+        // leaf is replayed and re-verified at every boot, so a per-minute rate cannot bound
+        // what only ever grows.
+        if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
+            return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+        }
+    }
+    // The keys themselves, and the proof of them: checked within the budgets above, and off
+    // the lock.
+    let keys = match kt_log::keys_of_binding(&req.entry) {
+        Ok(keys) => [keys],
+        Err(refused) => return refused_keys(refused),
+    };
+    let proofs = proofs_about(req.key_proof.as_slice(), &keys);
+
     let mut inner = state.lock_inner();
-    if let Err(wait) = inner.auth_rate.admit(&format!("register:{key}"), now()) {
-        return rate_limited(wait);
-    }
-    // Permanent-growth backstop on top of the per-minute limiter (SP-11): every accepted
-    // leaf is replayed and re-verified at every boot, so a per-minute rate cannot bound
-    // what only ever grows.
-    if !inner.kt_growth_rate.check(&format!("kt:{key}"), now()) {
-        return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-    }
     // Username-change backstop: a release is the rename's signature move, so cap
     // releases per key and rolling week. Budget is keyed by the key that SIGNED the
     // entry (the authorizing/previous key) and the signature is verified before any
@@ -108,6 +124,15 @@ pub(crate) async fn register(
             }
         }
     }
+    // An identity key the log has goes with its own signing key only, and a name is handed on
+    // only to a device of its own account. Asked before the entry is appended or the invite
+    // code used up.
+    if let Err(refused) = inner.kt.pairs().check(&keys, &proofs) {
+        return refused_keys(refused);
+    }
+    if !inner.kt.keys_agree(&req.entry) {
+        return refused_keys(kt_log::KeysRefused::Taken);
+    }
     // Append to the Key Transparency log. This is the single source of truth for the
     // binding: it validates the signature and the rotation-continuity chain (including
     // release/takeover rules). A forged or hijacking entry is rejected here, fail-closed.
@@ -145,6 +170,7 @@ pub(crate) async fn register(
     if let Some(db) = &inner.db {
         let _ = db.append_kt_entry(&entry_for_db);
     }
+    hold_proofs(&mut inner, &proofs);
     // A release changes only the log: the owner keeps the mailbox (and its one-time-key
     // stock) through the grace period, so peers who missed the rename can still reach
     // them and start sessions.

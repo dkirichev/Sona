@@ -49,7 +49,8 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// cut history does not parse and opens as a fresh one — every chat gone — and an empty vault
 /// is the account gone. It also left the vault and the history one write apart, so that a kill
 /// between the two could keep a ratchet that had moved on without the message it moved for.
-/// What is left of that gap is two renames.
+/// What is left of that gap is two renames, and a kill between them leaves the second file
+/// beside its place, complete: whoever reads the two finishes that (`Session::read_history`).
 ///
 /// **On the disk, not only written**: a rename may reach it before the bytes of the file it
 /// names, and the power going in between would leave an empty file under the real name. The
@@ -99,13 +100,7 @@ fn replace<D: Disk, P: AsRef<Path>, B: AsRef<[u8]>>(disk: &D, files: &[(P, B)]) 
     for (path, bytes) in files {
         let path = path.as_ref();
         let new = beside(path);
-        let moved = (1..=RENAME_TRIES).any(|n| {
-            if n > 1 {
-                std::thread::sleep(RENAME_PAUSE);
-            }
-            disk.rename(&new, path).is_ok()
-        });
-        if !moved {
+        if !put_in_place(disk, path) {
             // It cannot be replaced, but it can perhaps still be written, as it always was. The
             // file beside it stays until that is on the disk.
             disk.write(path, bytes.as_ref())
@@ -123,6 +118,26 @@ fn replace<D: Disk, P: AsRef<Path>, B: AsRef<[u8]>>(disk: &D, files: &[(P, B)]) 
     Ok(())
 }
 
+/// What was written beside `path` takes its place. False if the system will not have it.
+fn put_in_place<D: Disk>(disk: &D, path: &Path) -> bool {
+    let new = beside(path);
+    (1..=RENAME_TRIES).any(|n| {
+        if n > 1 {
+            std::thread::sleep(RENAME_PAUSE);
+        }
+        disk.rename(&new, path).is_ok()
+    })
+}
+
+/// Put `path`'s next contents in place: a write that was cut short had them on the disk.
+pub(crate) fn finish(path: &Path) {
+    if put_in_place(&Os, path) {
+        if let Some(dir) = path.parent() {
+            Os.sync_dir(dir);
+        }
+    }
+}
+
 /// The real one.
 struct Os;
 
@@ -130,6 +145,8 @@ impl Disk for Os {
     type Open = File;
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<File> {
+        #[cfg(test)]
+        steps::before(path);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -150,6 +167,8 @@ impl Disk for Os {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(test)]
+        steps::before(to);
         std::fs::rename(from, to)
     }
 
@@ -163,6 +182,35 @@ impl Disk for Os {
         #[cfg(unix)]
         if let Ok(dir) = File::open(_dir) {
             let _ = dir.sync_all();
+        }
+    }
+}
+
+/// What a test wants to see of a directory's files each time one of them is about to change: the
+/// moments a kill can come at.
+#[cfg(test)]
+pub(crate) mod steps {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    type Look = Arc<dyn Fn() + Send + Sync>;
+    static LOOKS: Mutex<Option<HashMap<PathBuf, Look>>> = Mutex::new(None);
+
+    pub(crate) fn look(dir: &Path, look: impl Fn() + Send + Sync + 'static) {
+        let mut looks = LOOKS.lock().unwrap();
+        looks
+            .get_or_insert_default()
+            .insert(dir.to_path_buf(), Arc::new(look));
+    }
+
+    pub(super) fn before(path: &Path) {
+        let look = path.parent().and_then(|dir| {
+            let looks = LOOKS.lock().unwrap();
+            looks.as_ref()?.get(dir).cloned()
+        });
+        if let Some(look) = look {
+            look();
         }
     }
 }

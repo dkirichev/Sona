@@ -21,6 +21,15 @@ pub fn set_background_delivery(on: bool) {
     }
 }
 
+/// The process is about to end with the app's screen: have the service brought back soon
+/// (`DeliveryService.processEnding`; nothing if it is not running).
+#[cfg(target_os = "android")]
+pub fn process_ending() {
+    if let Err(e) = imp::call("processEnding") {
+        crate::diag!("[delivery-service] {e}");
+    }
+}
+
 #[cfg(target_os = "android")]
 mod imp {
     use jni::objects::{JClass, JObject, JValue};

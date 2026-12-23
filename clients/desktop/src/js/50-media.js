@@ -54,6 +54,10 @@ function b64ToBytes(b64) {
 (() => {
   const overlay = $('#th-drop');
   const hideDrop = () => { overlay.hidden = true; };
+  const showDrop = () => {
+    overlay.querySelector('span').textContent = stickerTabOpen() ? 'Drop to attach, or onto your stickers to make one' : 'Drop to attach';
+    overlay.hidden = false;
+  };
   // A conversation is open and it is the screen being looked at (not Settings, not
   // the lock screen — locking clears `cur`).
   const threadOpen = () => current === 'thread' && !!cur.peer;
@@ -66,7 +70,7 @@ function b64ToBytes(b64) {
   const isWebLink = (p) => typeof p === 'string' && /^https?:\/\/\S+$/i.test(p);
   const baseName = (p) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'file';
 
-  async function attachDropped(paths) {
+  async function attachDropped(paths, at) {
     if (!threadOpen()) {
       // Signed in but no chat open: say where it goes. Anywhere else (locked,
       // onboarding) a drop is simply not for us.
@@ -87,18 +91,21 @@ function b64ToBytes(b64) {
       }
     }
     // The reads were async — only queue into the conversation they were dropped on.
-    if (files.length && threadOpen() && draftKey() === into) enqueueFiles(files);
+    if (files.length && threadOpen() && draftKey() === into && !stickerTakes(files, at)) enqueueFiles(files);
   }
 
   listen('tauri://drag-enter', (ev) => {
-    if (((ev.payload && ev.payload.paths) || []).some(isFilePath) && canAttach()) overlay.hidden = false;
+    if (((ev.payload && ev.payload.paths) || []).some(isFilePath) && canAttach()) showDrop();
   });
   listen('tauri://drag-leave', hideDrop);
   listen('tauri://drag-drop', (ev) => {
     hideDrop();
     const dropped = (ev.payload && ev.payload.paths) || [];
     const paths = dropped.filter(isFilePath);
-    if (paths.length) { attachDropped(paths); return; }
+    // (Where, in this page's own pixels: GTK says it in those already.)
+    const pos = ev.payload && ev.payload.position, k = /Linux/.test(navigator.userAgent) ? 1 : devicePixelRatio;
+    const at = pos && { x: pos.x / k, y: pos.y / k };
+    if (paths.length) { attachDropped(paths, at); return; }
     // A link dragged in from a browser: the native handler swallowed the drop, so put
     // the address where the webview would have — in the message being written.
     const links = dropped.filter(isWebLink);
@@ -120,7 +127,7 @@ function b64ToBytes(b64) {
     if (!hasFiles(e)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = canAttach() ? 'copy' : 'none';
-    if (canAttach()) overlay.hidden = false;
+    if (canAttach()) showDrop();
   });
   window.addEventListener('dragleave', (e) => {
     if (hasFiles(e) && !e.relatedTarget) hideDrop(); // left the window, not just an element
@@ -130,7 +137,7 @@ function b64ToBytes(b64) {
     e.preventDefault(); hideDrop();
     if (!canAttach()) return;
     const files = [...((e.dataTransfer && e.dataTransfer.files) || [])];
-    if (files.length) enqueueFiles(files);
+    if (files.length && !stickerTakes(files, { x: e.clientX, y: e.clientY })) enqueueFiles(files);
   });
   window.addEventListener('dragend', hideDrop);
 })();
@@ -174,6 +181,7 @@ async function readClipboardImages() {
 function acceptPastedFiles(files) {
   if (cur.keyChanged) { toast('Verify the new key first', 'err'); return; }
   if (cur.left) { toast("You're no longer in this group", 'err'); return; }
+  if (stickerTakes(files)) return;
   enqueueFiles(files);
 }
 // Android tier-3: the WebView never exposes clipboard images to JS in a textarea
@@ -188,7 +196,7 @@ async function nativeClipboardImage() {
   } catch (_) { return []; }
 }
 function handleClipboardPaste(e) {
-  if (!cur.peer) return; // no thread open
+  if (!cur.peer || stickerMakerOpen()) return; // no thread open, or one covered by the maker
   const files = filesFromClipboardEvent(e);
   if (files.length) {
     e.preventDefault();
@@ -257,6 +265,7 @@ $('#th-form').onsubmit = async (e) => {
   e.preventDefault();
   const text = input.value.trim();
   if (!text && !attachQueue.length) return;
+  if (await tooLong(text) || input.value.trim() !== text) return; // it stays where it was written
   // Attachments queued? Send them (with this text as caption) instead of a plain message.
   if (attachQueue.length) { input.value = ''; input.style.height = 'auto'; stopTyping(); return sendQueue(text); }
   if (!text) return;

@@ -18,7 +18,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use client_core::devicekey::DeviceKeyProvider;
 use client_core::multidevice::{self, FanRoutes, LinkRequest, RevocationCheck, RosterAudit};
 use client_core::{
     contact_for, identity_hash_for, Client, Contact, ContactOutcome, DeliveryStatus, Direction,
@@ -26,7 +25,7 @@ use client_core::{
 };
 use crypto_core::{
     check_password, create_account_with_username_bound, quick, unlock_bound, unlock_with_seal_key,
-    vault::SealKey, Account, DEVICE_KEY_LEN,
+    vault::SealKey, Account,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Manager;
@@ -49,10 +48,14 @@ mod callwin;
 mod cmd;
 // Crash capture, kept on this machine (desktop; only `crumb!` and stubs on Android).
 mod crash;
+// Making stickers.
+mod cutout;
 mod delivery_link;
 mod delivery_service;
+mod device_key;
 mod diag;
 pub(crate) mod engine;
+mod group_look;
 mod hw_attest;
 // Hardware H.264 encoding, desktop only. Android has none: its camera and screen frames
 // go to the engine's software encoder.
@@ -61,6 +64,7 @@ mod chat_outbox;
 mod hwenc;
 #[cfg(target_os = "android")]
 mod jni_entry;
+mod large_posts;
 mod media_shell;
 mod notif;
 pub(crate) mod notifier;
@@ -68,11 +72,15 @@ mod opened;
 mod outbox;
 mod privfile;
 mod push;
+mod receive;
 mod runtime;
+mod saving;
 mod state;
+mod stickers;
 mod telecom;
 #[cfg(test)]
 mod test_device;
+mod typing;
 mod update;
 mod views;
 pub(crate) use attr_heal::*;
@@ -105,15 +113,15 @@ pub(crate) use cmd::groups::*;
 pub(crate) use cmd::security::*;
 pub(crate) use cmd::setup::*;
 pub(crate) use cmd::unlock_steps::detect_capabilities;
+pub(crate) use device_key::{device_key, device_key_or_create};
 pub(crate) use notif::*;
 pub(crate) use outbox::*;
 pub(crate) use push::*;
 pub(crate) use runtime::*;
 pub(crate) use state::{
-    device_key, device_key_or_create, eng, AppState, BufferedClaim, CallBindings, CallCtl,
-    GroupCallCtl, GroupCoordinator, GroupRingDeadline, OutgoingSetup, PendingClaim,
-    PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect, PendingUnlock, Prefs,
-    RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS, MAX_BUFFERED_CLAIMS,
+    eng, AppState, CallBindings, CallCtl, GroupCallCtl, GroupCoordinator, GroupRingDeadline,
+    PendingClaim, PendingGroupClaim, PendingGroupOffer, PendingOffer, PendingReconnect,
+    PendingUnlock, Prefs, RelayConfig, Resuming, Session, LEG_REOFFER_DELAY_MS,
     MAX_GROUP_CALL_MEMBERS, MAX_LEG_REOFFERS, MAX_PIN_ATTEMPTS, PRESENCE_WINDOW_SECS,
     RECONNECT_GRACE_MS, UNLOCK_TO_ANSWER_SECS,
 };
@@ -179,6 +187,7 @@ async fn send_group_attachment(
         body: attachment.filename.clone(),
         reply_to: None,
         attachment: Some(attachment),
+        sticker: None,
         forwarded: false,
     };
     cmd::groups::send_to_group(&state.inner, draft).await
@@ -608,6 +617,7 @@ pub fn run() {
             cmd::chat::mark_verified,
             cmd::chat::mark_seen,
             cmd::chat::send,
+            cmd::checks::text_too_long,
             cmd::queue::retry_send,
             cmd::files::send_file,
             cmd::files::send_voice,
@@ -650,6 +660,14 @@ pub fn run() {
             cmd::files::gif_trending,
             cmd::files::gif_preview,
             cmd::files::send_gif,
+            cmd::stickers::stickers,
+            cmd::stickers::sticker_image,
+            cmd::stickers::sticker_find,
+            cmd::stickers::sticker_save,
+            cmd::stickers::sticker_add,
+            cmd::stickers::sticker_front,
+            cmd::stickers::sticker_delete,
+            cmd::stickers::send_sticker,
             cmd::contacts::delete_chat,
             cmd::groups::create_group,
             cmd::groups::add_to_group,
@@ -821,6 +839,7 @@ pub fn run() {
             // separate-process engine (`android:process`), not an exit hook.
             #[cfg(target_os = "android")]
             if let tauri::RunEvent::ExitRequested { .. } = &_event {
+                delivery_service::process_ending();
                 unsafe { libc::_exit(0) };
             }
         });

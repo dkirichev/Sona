@@ -256,6 +256,7 @@ pub(crate) fn a_group_call(
         my_tickets: Default::default(),
         used_call_ids: Default::default(),
         departed: Default::default(),
+        returning: Default::default(),
         reoffer_attempts: Default::default(),
         held_reoffers: Default::default(),
         recovering: Default::default(),
@@ -570,5 +571,69 @@ fn a_won_claim(ring_handle: &str) -> PendingClaim {
         },
         claim_nonce: client_core::callstate::random_call_id(),
         answering_device_id: "0".into(),
+    }
+}
+
+/// The user ends a call from the system's surfaces — a headset, a watch, the car — while the
+/// page shows it, up or still ringing: the page is told, once, and what it is told closes it.
+#[tokio::test]
+async fn the_page_hears_of_a_call_ended_from_the_system() {
+    use crate::engine::observed;
+    type Put = fn(&mut Session, &str);
+    let up: Put = |s, ring| s.call = Some(a_call(ring, "room"));
+    let reconnecting: Put = |s, ring| {
+        s.reconnect = Some(PendingReconnect::of(&a_call(ring, "room")));
+    };
+    let joining: Put = |s, ring| s.answering = Some(a_won_claim(ring));
+    let rings: Put = |s, ring| s.incoming = Some(a_won_claim(ring).offer);
+    let group = |ring: &str| {
+        a_won_group_claim(ring, crate::call::switches::CallMedia::inert().mute.clone())
+    };
+    let cases: [(&str, Put, &str); 4] = [
+        ("up", up, r#"emit call {"kind":"ended"}"#),
+        (
+            "reconnecting",
+            reconnecting,
+            r#"emit call {"kind":"ended"}"#,
+        ),
+        ("joining", joining, r#"emit call {"kind":"ended"}"#),
+        ("ringing", rings, r#"emit call {"kind":"declined"}"#),
+    ];
+    let said = || {
+        let seen = observed::take().into_iter();
+        seen.filter(|e| e.starts_with("emit call ") || e.starts_with("emit group_call "))
+            .collect::<Vec<_>>()
+    };
+    for (what, put, told) in cases {
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        put(&mut *inner.lock().await, &ring);
+        said();
+        disconnected(&inner, "another call's").await;
+        assert!(said().is_empty(), "{what}");
+        disconnected(&inner, &ring).await;
+        assert_eq!(said(), [told], "{what}");
+        assert!(call_slot_free(&*inner.lock().await), "{what}");
+        assert!(inner.lock().await.incoming.is_none(), "{what}");
+    }
+    for what in ["up", "ringing", "joining"] {
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        let ring = client_core::callstate::random_call_id();
+        {
+            let mut s = inner.lock().await;
+            match what {
+                "up" => {
+                    let media = crate::call::switches::CallMedia::inert();
+                    s.group_call = Some(a_group_call(&ring, media));
+                }
+                "ringing" => s.group_incoming = Some(group(&ring).offer),
+                _ => s.group_claiming = Some(group(&ring)),
+            }
+        }
+        said();
+        disconnected(&inner, &ring).await;
+        assert_eq!(said(), [r#"emit group_call {"kind":"ended"}"#], "{what}");
+        let s = inner.lock().await;
+        assert!(call_slot_free(&s) && s.group_incoming.is_none(), "{what}");
     }
 }

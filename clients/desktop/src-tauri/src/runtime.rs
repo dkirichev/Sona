@@ -315,6 +315,9 @@ pub(crate) fn spawn_delivery_loop(
             };
             backoff.reset();
             emit_conn(&alias, true);
+            if alias.is_none() {
+                crate::attr_heal::look_again(&inner, &client);
+            }
 
             // The relay's clock, for the call deadlines in the frames to come (`call/route.rs`).
             sync_clock_on_connect(&client, drain, alias.is_none()).await;
@@ -324,391 +327,152 @@ pub(crate) fn spawn_delivery_loop(
             // window starts once the flush is done).
             let drain_idle = Duration::from_secs(15);
 
+            // Read and not taken yet: what a call's signal ended a batch before.
+            let mut frames = std::collections::VecDeque::new();
+            // How the socket ended, while more was read from it: told once that is handled.
+            let mut ended = None;
+            let mut unacked = crate::receive::Unacked::new();
+            let mut idle_from = tokio::time::Instant::now();
             loop {
-                // Wait for a frame with NO lock held (cancel-safe, so select is fine —
-                // and the drain-idle timeout below can only ever cancel the WAIT, never
-                // a decrypted-but-unacked frame).
-                let frame = tokio::select! {
-                    f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &inner) => f,
-                    _ = tokio::time::sleep(drain_idle), if drain => {
-                        // Backlog flushed and nothing new: this wake is served.
-                        sub.close().await;
-                        break 'reconnect;
-                    }
-                    _ = stop_rx.changed() => {
-                        sub.close().await;
-                        break 'reconnect;
-                    }
-                };
-                let text = match frame {
-                    Ok(Some(t)) => t,
-                    // Clean close or socket error: reconnect (a drain gives up — the
-                    // next wake re-drains).
-                    _ => {
-                        if drain {
+                if frames.is_empty() {
+                    // Wait for a frame with NO lock held (cancel-safe, so select is fine —
+                    // and the timeouts below can only ever cancel the WAIT, never a
+                    // decrypted-but-unacked frame).
+                    let frame = tokio::select! {
+                        f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &inner),
+                            if ended.is_none() => f,
+                        _ = std::future::ready(()), if ended.is_some() => {
+                            ended.take().unwrap_or(Ok(None))
+                        }
+                        _ = tokio::time::sleep_until(unacked.by), if !unacked.is_empty() => {
+                            // Nothing else came along to save it with.
+                            if unacked.settle(&inner, &client, &mut sub).await.is_err() {
+                                emit_conn(&alias, false);
+                                continue 'reconnect;
+                            }
+                            continue;
+                        }
+                        _ = tokio::time::sleep_until(idle_from + drain_idle), if drain => {
+                            // Backlog flushed and nothing new: this wake is served.
+                            unacked.last(&client, &mut sub).await;
+                            sub.close().await;
                             break 'reconnect;
                         }
-                        emit_conn(&alias, false);
-                        tokio::select! {
-                            _ = eng().backoff_sleep(backoff.next_delay()) => continue 'reconnect,
-                            _ = stop_rx.changed() => break 'reconnect,
+                        _ = stop_rx.changed() => {
+                            unacked.last(&client, &mut sub).await;
+                            sub.close().await;
+                            break 'reconnect;
+                        }
+                    };
+                    match frame {
+                        Ok(Some(t)) => frames.push_back(t),
+                        // Clean close or socket error: reconnect (a drain gives up — the
+                        // next wake re-drains).
+                        _ => {
+                            if drain {
+                                break 'reconnect;
+                            }
+                            emit_conn(&alias, false);
+                            tokio::select! {
+                                _ = eng().backoff_sleep(backoff.next_delay()) => continue 'reconnect,
+                                _ = stop_rx.changed() => break 'reconnect,
+                            }
                         }
                     }
-                };
+                }
+                // Whatever else has arrived already goes with it.
+                while frames.len() < crate::receive::BATCH && ended.is_none() {
+                    match sub.arrived() {
+                        Some(Ok(Some(t))) => frames.push_back(t),
+                        Some(end) => ended = Some(end),
+                        None => break,
+                    }
+                }
 
                 // A stepped wall clock or a sleep makes that reading stale mid-connection.
                 refresh_stale_clock(&client, !drain && alias.is_none()).await;
 
-                // Short critical section: decrypt, apply, prepare the receipt, re-seal.
-                let mut ack_id: Option<String> = None;
-                let mut receipt = None;
-                let mut got_event = false;
-                let mut notif: Option<NotifPlan> = None;
-                // (peer key, optional group id, typing?) — emitted to the UI after the lock.
-                let mut typing_evt: Option<(String, Option<String>, bool, Option<String>)> = None;
-                // Primary→linked forwarding of legacy-sender traffic (posted after unlock).
-                let mut forward_out = Vec::new();
-                // Call signaling is handled after the lock is released (it may need the
-                // network and its own session mutations).
-                let mut call_sig: Option<InboundEvent> = None;
-                // A linked device's history re-export request (primary only): surface it to
-                // the UI so the user can approve it with their password.
-                let mut resync_req: Option<(String, String, String)> = None;
-                // A primary-ownership transfer offered to this device: surface to the UI
-                // for the password-gated accept.
-                let mut promotion_offered = false;
-                // Terminal revocation: this mailbox no longer exists on the relay.
-                let mut revoked = false;
-                // A username whose roster needs a KT re-resolve (attribution quarantine).
-                let mut attr_resolve: Option<String> = None;
-                // A real message frame arrived that we could not decrypt (desynced ratchet).
-                let mut undecryptable = false;
-                let auth_failed = {
+                // Short critical section: decrypt, apply, prepare the receipts.
+                let taken = {
                     let mut s = inner.lock().await;
-                    let Some(account) = s.account.as_mut() else {
-                        sub.close().await;
-                        break 'reconnect;
-                    };
-                    match client_core::decode_frame(&text, account) {
-                        client_core::Decoded::Event { event, ack_msg_id } => {
-                            crate::opened::note(&ack_msg_id);
-                            // Blocked peer: drop silently (no record, no receipt) but ack
-                            // so the relay doesn't keep redelivering it.
-                            if s.history.peer_blocked(event.sender_identity_key()) {
-                                let _ = s.persist(); // ratchet advanced during decrypt
-                                ack_id = Some(ack_msg_id);
-                                false
-                            } else if let Some(resolve) =
-                                // Attribution self-heal: an event from an unattributed
-                                // device key claiming a name we know is quarantined and
-                                // the claimed account re-resolved (KT-verified); replay
-                                // happens on success. The frame is acked — we own
-                                // delivery of the quarantined copy now (`attr_heal`).
-                                crate::attr_heal::quarantine(&mut s, &event)
-                            {
-                                attr_resolve = resolve;
-                                let _ = s.persist(); // ratchet advanced during decrypt
-                                ack_id = Some(ack_msg_id);
-                                false
-                            } else {
-                                // Message-request gate for rings: a fresh 1:1 offer
-                                // from a stranger/pending sender must never reach the
-                                // call pipeline — it folds into their request instead.
-                                // Reconnect offers pass (they only ever resume a call
-                                // this device is already in), and answers/hangups only
-                                // touch existing call state.
-                                let ring_ok = match &event {
-                                    InboundEvent::CallOfferedV2 {
-                                        sender_identity_key,
-                                        sender_username,
-                                        resume_of,
-                                        ..
-                                    } if resume_of.is_empty() => s.history.screen_call_offer(
-                                        sender_identity_key,
-                                        sender_username,
-                                        now_secs(),
-                                    ),
-                                    _ => true,
-                                };
-                                if ring_ok && event.is_call_signal() {
-                                    call_sig = Some(event.clone());
-                                }
-                                if let InboundEvent::SyncRequested {
-                                    sender_identity_key,
-                                    provisioning_id,
-                                    link_secret_b64,
-                                } = &event
-                                {
-                                    if s.history.is_own_device(sender_identity_key) {
-                                        resync_req = Some((
-                                            sender_identity_key.clone(),
-                                            provisioning_id.clone(),
-                                            link_secret_b64.clone(),
-                                        ));
-                                    }
-                                }
-                                // A primary-transfer offer is honored only on a linked
-                                // device and only from the ratchet-authenticated key we
-                                // know as our account's current primary.
-                                if let InboundEvent::PrimaryTransferOffered {
-                                    sender_identity_key,
-                                    entry,
-                                    demoted,
-                                } = &event
-                                {
-                                    if !s.history.is_primary_device()
-                                        && s.history.self_primary_key()
-                                            == Some(sender_identity_key.as_str())
-                                    {
-                                        // Persisted (sealed) with history: if the accept
-                                        // later dies between publishing the rotation and
-                                        // the roster, this survives the restart and the
-                                        // retry completes the transfer — the old primary
-                                        // can no longer re-send it.
-                                        s.history
-                                            .set_pending_promotion(entry.clone(), demoted.clone());
-                                        promotion_offered = true;
-                                    }
-                                }
-                                // Poison-DoS insurance: no panic is reachable in `apply`
-                                // today, but a crafted event must never crash the delivery
-                                // loop for good. Catch and continue — the event is still
-                                // acked below, so it isn't redelivered and re-panicked.
-                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                    || s.history.apply(&event),
-                                ))
-                                .is_err()
-                                {
-                                    crate::diag!(
-                                        "client: history.apply panicked on an inbound event; dropping it"
-                                    );
-                                }
-                                let me = s
-                                    .account
-                                    .as_ref()
-                                    .map(|a| a.account_id().to_string())
-                                    .unwrap_or_default();
-                                // Pending sender: normal notifications stay silent —
-                                // ONE "message request" notification per request
-                                // lifecycle instead (the history latch is one-shot).
-                                let sender_convo =
-                                    s.history.attribute_device(event.sender_identity_key());
-                                notif = if s.history.request_pending_for_key(&sender_convo) {
-                                    s.history.request_needs_notify(&sender_convo).then(|| {
-                                        request_notif_plan(
-                                            &s.history,
-                                            &sender_convo,
-                                            &s.prefs.notif_level,
-                                        )
-                                    })
-                                } else {
-                                    // Notify only what the timeline actually shows —
-                                    // apply() may have dropped the event (spoof rule); a
-                                    // content notification for an invisible message is a
-                                    // lie (same gating the delivery receipt gets below).
-                                    let visible = match &event {
-                                        InboundEvent::Message { msg_id, .. }
-                                        | InboundEvent::Attachment { msg_id, .. } => {
-                                            s.history.message(&sender_convo, msg_id).is_some()
-                                        }
-                                        _ => true,
-                                    };
-                                    if visible {
-                                        notif_for_event(
-                                            &s.history,
-                                            &event,
-                                            &s.prefs.notif_level,
-                                            &me,
-                                        )
-                                    } else {
-                                        crate::diag!(
-                                            "client: inbound message dropped by apply(); notification suppressed"
-                                        );
-                                        None
-                                    }
-                                };
-                                // Surface ephemeral reaction/typing to the UI so the open
-                                // thread can update live (typing is never persisted).
-                                match &event {
-                                    InboundEvent::Typing {
-                                        sender_identity_key,
-                                        typing,
-                                    } => {
-                                        typing_evt = Some((
-                                            s.history.attribute_device(sender_identity_key),
-                                            None,
-                                            *typing,
-                                            None,
-                                        ));
-                                    }
-                                    InboundEvent::GroupTyping {
-                                        sender_identity_key,
-                                        group_id,
-                                        typing,
-                                    } => {
-                                        // Resolve the typist's roster name so the group
-                                        // thread can say WHO is typing (many senders).
-                                        // No roster name = not a current member: suppress
-                                        // (same roster gate as group content in apply()).
-                                        let key = s.history.attribute_device(sender_identity_key);
-                                        let who = s.history.group(group_id).and_then(|g| {
-                                            g.members
-                                                .iter()
-                                                .find(|m| m.identity_key == key)
-                                                .map(|m| m.username.clone())
-                                        });
-                                        if who.is_some() {
-                                            typing_evt =
-                                                Some((key, Some(group_id.clone()), *typing, who));
-                                        }
-                                    }
-                                    // The peer changed the disappearing timer — drop a local
-                                    // system chip so the change is visible in the transcript.
-                                    InboundEvent::TimerUpdate {
-                                        sender_identity_key,
-                                        disappearing_secs,
-                                    } => {
-                                        let peer = s.history.attribute_device(sender_identity_key);
-                                        let label = timer_label(*disappearing_secs);
-                                        s.history.record_system(&peer, &label, now_secs());
-                                    }
-                                    // WE changed the timer on another of our own devices —
-                                    // same chip here (the timer itself was adopted by
-                                    // History::apply, gated on a verified own device).
-                                    InboundEvent::SelfTimerUpdate {
-                                        sender_identity_key,
-                                        peer_key,
-                                        disappearing_secs,
-                                    } => {
-                                        if s.history.is_own_device(sender_identity_key) {
-                                            let label = timer_label(*disappearing_secs);
-                                            s.history.record_system(peer_key, &label, now_secs());
-                                        }
-                                    }
-                                    // A member changed a group's timer — chip in the group
-                                    // thread. Only for a group we actually belong to.
-                                    InboundEvent::GroupTimerUpdate {
-                                        group_id,
-                                        disappearing_secs,
-                                        ..
-                                    } => {
-                                        if s.history.group(group_id).is_some() {
-                                            let label = timer_label(*disappearing_secs);
-                                            s.history.record_group_system(
-                                                group_id,
-                                                &label,
-                                                now_secs(),
-                                            );
-                                        }
-                                    }
-                                    // (Kick/re-add detection lives in History::apply — the
-                                    // self primary key is seeded at unlock even for
-                                    // single-device accounts, so no backstop is needed.)
-                                    _ => {}
-                                }
-                                // "Delivered" receipt for anything with timeline presence —
-                                // texts and attachments alike.
-                                let deliverable = match &event {
-                                    InboundEvent::Message {
-                                        sender_identity_key,
-                                        sender_username,
-                                        msg_id,
-                                        ..
-                                    }
-                                    | InboundEvent::Attachment {
-                                        sender_identity_key,
-                                        sender_username,
-                                        msg_id,
-                                        ..
-                                    } if !sender_username.is_empty() => Some((
-                                        sender_username.clone(),
-                                        sender_identity_key.clone(),
-                                        msg_id.clone(),
-                                    )),
-                                    _ => None,
-                                };
-                                if let Some((username, key, msg_id)) = deliverable {
-                                    // Only receipt what actually landed in the timeline:
-                                    // a message the request gate withheld (or that is
-                                    // held behind a pending request) must not leak a
-                                    // "delivered" signal back to its sender.
-                                    let convo = s.history.attribute_device(&key);
-                                    let recorded = s.history.message(&convo, &msg_id).is_some();
-                                    let pending = s.history.request_pending_for_key(&convo);
-                                    if recorded && !pending {
-                                        // Address the DEVICE that sent this, not the account
-                                        // mailbox — see `prepare_receipt_to_sender`.
-                                        let sess = &mut *s;
-                                        if let Some(account) = sess.account.as_mut() {
-                                            receipt = client
-                                                .prepare_receipt_to_sender(
-                                                    account,
-                                                    &sess.history,
-                                                    &username,
-                                                    &key,
-                                                    vec![msg_id],
-                                                    false,
-                                                )
-                                                .ok()
-                                                .flatten()
-                                                // Behind a message of ours still on its way
-                                                // to that device, and before the next.
-                                                .map(|receipt| {
-                                                    client.place(&mut sess.history, vec![receipt])
-                                                });
-                                        }
-                                    }
-                                }
-                                // Multi-device primary: forward a legacy sender's message
-                                // to our linked devices (no-network sync path; only devices
-                                // we already share a session with — see the link-time hello).
-                                if s.multi_device && s.history.is_primary_device() {
-                                    let sess = &mut *s;
-                                    if let Some(account) = sess.account.as_mut() {
-                                        forward_out = client
-                                            .forward_inbound_sync(account, &sess.history, &event)
-                                            .unwrap_or_default();
-                                        // Durable: a crash/kill between ack and post must
-                                        // not lose the linked devices' copy for good.
-                                        if !forward_out.is_empty() {
-                                            sess.history
-                                                .outbox_push(forward_out.clone(), 0);
-                                        }
-                                    }
-                                }
-                                let _ = s.persist();
-                                ack_id = Some(ack_msg_id);
-                                got_event = true;
-                                false
-                            }
-                        }
-                        // Permanently undecryptable: ack it out of the mailbox so it
-                        // cannot poison delivery; persist any ratchet state change.
-                        client_core::Decoded::Ignore {
-                            ack_msg_id,
-                            dropped,
-                        } => {
-                            // Never drop it SILENTLY: see `opened::warn_of_dropped`.
-                            undecryptable |= crate::opened::warn_of_dropped(
-                                &s.history,
-                                ack_msg_id.as_deref(),
-                                dropped.as_ref(),
-                            );
-                            let _ = s.persist();
-                            ack_id = ack_msg_id;
-                            false
-                        }
-                        client_core::Decoded::Ready => false,
-                        client_core::Decoded::AuthFailed => true,
-                        client_core::Decoded::Revoked => {
-                            // Server-asserted claim — verified below, after the lock is
-                            // released. Never persist a lockout from the frame alone.
-                            revoked = true;
-                            false
-                        }
+                    let taken = crate::receive::take(&mut s, &client, &mut frames);
+                    if taken.as_ref().is_some_and(|t| t.news) {
+                        crate::group_look::kick(&inner, &client, &mut s);
                     }
+                    taken
                 };
-                if revoked {
+                let Some(mut taken) = taken else {
+                    sub.close().await;
+                    break 'reconnect;
+                };
+                // Before the message that ends it is painted.
+                for t in taken.after.iter_mut().filter_map(|a| a.typing.take()) {
+                    eng().emit(
+                        "typing",
+                        serde_json::json!({
+                            "peer": t.peer, "group": t.group, "typing": t.typing, "who": t.who,
+                        }),
+                    );
+                }
+                // It shows at once…
+                if taken.news {
+                    eng().emit("sync", ());
+                }
+                // Something addressed to us arrived that we could not open. Surface it so a
+                // silently-dead conversation is diagnosable instead of looking like silence.
+                if taken.undecryptable {
+                    eng().emit("undecryptable", ());
+                }
+                // …and is acknowledged, and answered, once it is on the disk.
+                unacked.add(&mut taken);
+                let mut alive = true;
+                if taken.at_once || unacked.overdue() {
+                    alive = unacked.settle(&inner, &client, &mut sub).await.is_ok();
+                }
+                // Forwards, and receipts behind something else, were queued above; a drain posts
+                // them (and any other due outbox traffic) once they are on the disk — a failure
+                // leaves them for the next pass. Spawned: its posts may wait out a refusal, the
+                // next frame must not.
+                if taken.queued {
+                    spawn_outbox_drain(inner.clone(), client.clone(), 0);
+                }
+                for (convo, group) in &taken.owed {
+                    cmd::queue::kick(&inner, convo, *group);
+                }
+                if taken.untold {
+                    cmd::changes::kick(&inner);
+                }
+                crate::attr_heal::file_renamed(&inner, &client, taken.new_names);
+                for after in taken.after {
+                    if let Some(plan) = after.notif {
+                        notify_now(&plan);
+                    }
+                    if let Some((sender_key, provisioning_id, link_secret_b64)) = after.resync {
+                        eng().emit(
+                            "resync_request",
+                            serde_json::json!({
+                                "sender_key": sender_key,
+                                "provisioning_id": provisioning_id,
+                                "link_secret_b64": link_secret_b64,
+                            }),
+                        );
+                    }
+                    if after.promotion_offered {
+                        // Content stays in Rust; the UI only needs to prompt for the accept.
+                        eng().emit("primary_transfer", ());
+                    }
+                    if let Some(uname) = after.attr_resolve {
+                        let inner2 = inner.clone();
+                        let client2 = client.clone();
+                        tokio::spawn(async move {
+                            resolve_attr_and_replay(&inner2, &client2, &uname).await;
+                        });
+                    }
+                    if let Some(sig) = after.call_signal {
+                        handle_call_signal(&inner, &client, sig).await;
+                    }
+                }
+                if taken.end == Some(crate::receive::End::Revoked) {
                     sub.close().await;
                     // A former-username drain just stops (mailbox gone), a push drain
                     // gives up (the next full start verifies), and a superseded loop
@@ -739,7 +503,7 @@ pub(crate) fn spawn_delivery_loop(
                         }
                     }
                 }
-                if auth_failed {
+                if taken.end == Some(crate::receive::End::AuthFailed) {
                     // A former-username drain that stops authenticating usually means
                     // the released name's grace ran out and someone else claimed it —
                     // its directory record now carries their keys. Confirm against the
@@ -785,69 +549,12 @@ pub(crate) fn spawn_delivery_loop(
                     }
                 }
 
-                // Network I/O with the lock released: ack + delivered receipt + UI nudge.
-                if let Some(id) = ack_id {
-                    if sub.ack(&id).await.is_err() {
-                        emit_conn(&alias, false);
-                        continue 'reconnect;
-                    }
+                if !alive {
+                    // Not acknowledged as far as we know: it comes again, and is known then.
+                    emit_conn(&alias, false);
+                    continue 'reconnect;
                 }
-                let queued_behind = receipt.as_ref().is_some_and(|placed| placed.queued);
-                if let Some(placed) = receipt {
-                    // Refused for rate, it goes again once the relay admits us — without
-                    // holding up the next frame.
-                    let client = client.clone();
-                    eng().spawn(async move {
-                        let _ = client.post_placed(placed).await;
-                    });
-                }
-                // Forwards were queued durably above; a drain posts + acks them (and any
-                // other due outbox traffic) — a failure leaves them for the next pass.
-                // Spawned: its posts may wait out a refusal, the next frame must not.
-                if !forward_out.is_empty() || queued_behind {
-                    spawn_outbox_drain(inner.clone(), client.clone(), 0);
-                }
-                if let Some(sig) = call_sig {
-                    handle_call_signal(&inner, &client, sig).await;
-                }
-                if let Some((sender_key, provisioning_id, link_secret_b64)) = resync_req {
-                    eng().emit(
-                        "resync_request",
-                        serde_json::json!({
-                            "sender_key": sender_key,
-                            "provisioning_id": provisioning_id,
-                            "link_secret_b64": link_secret_b64,
-                        }),
-                    );
-                }
-                if promotion_offered {
-                    // Content stays in Rust; the UI only needs to prompt for the accept.
-                    eng().emit("primary_transfer", ());
-                }
-                if got_event {
-                    eng().emit("sync", ());
-                }
-                // Something addressed to us arrived that we could not open. Surface it so a
-                // silently-dead conversation is diagnosable instead of looking like silence.
-                if undecryptable {
-                    eng().emit("undecryptable", ());
-                }
-                if let Some((peer, group, typing, who)) = typing_evt {
-                    eng().emit(
-                        "typing",
-                        serde_json::json!({ "peer": peer, "group": group, "typing": typing, "who": who }),
-                    );
-                }
-                if let Some(plan) = notif {
-                    notify_now(&plan);
-                }
-                if let Some(uname) = attr_resolve {
-                    let inner2 = inner.clone();
-                    let client2 = client.clone();
-                    tokio::spawn(async move {
-                        resolve_attr_and_replay(&inner2, &client2, &uname).await;
-                    });
-                }
+                idle_from = tokio::time::Instant::now();
             }
         }
         emit_conn(&alias, false);

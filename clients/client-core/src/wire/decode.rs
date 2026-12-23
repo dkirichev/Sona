@@ -110,6 +110,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     fwd,
+                    sticker,
                 }) => InboundEvent::Message {
                     sender_identity_key: sender,
                     sender_username: from,
@@ -119,19 +120,32 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     forwarded: fwd,
+                    sticker,
                 },
                 Some(ChatPayload::Knock { from }) => InboundEvent::Knock {
                     sender_identity_key: sender,
                     sender_username: from,
                 },
-                Some(ChatPayload::Edit { msg_id, body }) => InboundEvent::MessageEdited {
+                Some(ChatPayload::Edit { msg_id, body, from }) => InboundEvent::MessageEdited {
                     sender_identity_key: sender,
+                    sender_username: from,
                     msg_id,
                     body,
                 },
-                Some(ChatPayload::DeleteMsg { msg_id }) => InboundEvent::MessageDeleted {
+                Some(ChatPayload::DeleteMsg { msg_id, from }) => InboundEvent::MessageDeleted {
                     sender_identity_key: sender,
+                    sender_username: from,
                     msg_id,
+                },
+                Some(ChatPayload::SelfChange {
+                    peer_key,
+                    change,
+                    theirs,
+                }) => InboundEvent::SelfChanged {
+                    sender_identity_key: sender,
+                    peer_key,
+                    change,
+                    theirs,
                 },
                 Some(ChatPayload::Timer { secs }) => InboundEvent::TimerUpdate {
                     sender_identity_key: sender,
@@ -154,8 +168,10 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                         forwarded: fwd,
                     }
                 }
-                Some(ChatPayload::DeleteChat {}) => InboundEvent::ChatDeleted {
+                Some(ChatPayload::DeleteChat { from, upto }) => InboundEvent::ChatDeleted {
                     sender_identity_key: sender,
+                    sender_username: from,
+                    upto,
                 },
                 Some(ChatPayload::Receipt { ids, seen }) => InboundEvent::Receipt {
                     sender_identity_key: sender,
@@ -185,6 +201,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     expire_secs,
                     reply,
                     fwd,
+                    sticker,
                     after,
                 }) => InboundEvent::GroupMessage {
                     sender_identity_key: sender,
@@ -195,6 +212,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     expire_secs,
                     reply,
                     forwarded: fwd,
+                    sticker,
                     after,
                 },
                 Some(ChatPayload::GroupEdit {
@@ -453,6 +471,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     fwd,
+                    sticker,
                     after,
                 }) => InboundEvent::SelfSentText {
                     sender_identity_key: sender,
@@ -464,6 +483,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     expire_secs,
                     forwarded: fwd,
+                    sticker,
                     after,
                 },
                 Some(ChatPayload::SelfFile {
@@ -527,6 +547,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     attachment,
                     expire_secs,
+                    sticker,
                 }) => InboundEvent::ForwardedIncoming {
                     sender_identity_key: sender,
                     from_key,
@@ -537,6 +558,7 @@ pub fn decode_frame(text: &str, account: &mut Account) -> Decoded {
                     reply,
                     attachment,
                     expire_secs,
+                    sticker,
                 },
                 Some(ChatPayload::Reaction {
                     target_msg_id,
@@ -695,6 +717,7 @@ mod wire_tests {
             reply: None,
             expire_secs: None,
             fwd: false,
+            sticker: None,
         };
         assert_eq!(wake_class_for(&text), WakeClass::Normal);
         let offer = |resume_of: &str| ChatPayload::CallOfferV2 {

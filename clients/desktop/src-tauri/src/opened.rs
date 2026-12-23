@@ -1,59 +1,4 @@
-//! Message ids this device opened lately.
-//!
-//! A sealed message opens once: its keys are spent by the opening. A second copy of one is a
-//! repeat — a sender's retry that reached the relay after the first copy had been delivered
-//! and taken (the relay keeps one copy only while it holds it): a post written into a
-//! connection that died with the network still goes out when the network comes back, beside
-//! the attempt that got through. That copy fails to open like a message from a desynced
-//! session, and must not be reported as one ("a message arrived that could not be
-//! decrypted… reset secure session") — the session is fine, and resetting it would break it.
-
-use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
-
-/// How many ids are remembered (oldest forgotten first). Repeats arrive within seconds to
-/// minutes of the first copy.
-const KEPT: usize = 2048;
-
-struct Opened {
-    order: VecDeque<String>,
-    ids: HashSet<String>,
-}
-
-fn opened() -> &'static Mutex<Opened> {
-    static OPENED: std::sync::OnceLock<Mutex<Opened>> = std::sync::OnceLock::new();
-    OPENED.get_or_init(|| {
-        Mutex::new(Opened {
-            order: VecDeque::new(),
-            ids: HashSet::new(),
-        })
-    })
-}
-
-/// A message with this id was opened.
-pub(crate) fn note(id: &str) {
-    let mut o = opened()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !o.ids.insert(id.to_string()) {
-        return;
-    }
-    o.order.push_back(id.to_string());
-    if o.order.len() > KEPT {
-        if let Some(old) = o.order.pop_front() {
-            o.ids.remove(&old);
-        }
-    }
-}
-
-/// Was a message with this id opened here lately?
-pub(crate) fn seen(id: &str) -> bool {
-    opened()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ids
-        .contains(id)
-}
+//! What a message frame that did not open says to the user, if anything.
 
 /// A message frame was dropped unopened or unread (`Decoded::Ignore`). Notes what it was,
 /// and says whether the user should be warned that a session may be desynced.
@@ -61,7 +6,7 @@ pub(crate) fn seen(id: &str) -> bool {
 /// Never silently: a desynced ratchet makes every message from that peer vanish while both
 /// ends still report "connected", and only the sender can heal it (`Client::
 /// reset_sessions_with`). But only a message that failed to *open* can mean that. A repeat
-/// of one opened here is not one (see the module doc); nor is one that opened into a kind
+/// of one opened here is not one (`History::has_opened`); nor is one that opened into a kind
 /// this version does not read (a newer peer's), nor a frame that is not a message at all.
 /// The line carries no content, no key and no full id: the envelope's kind and wake class,
 /// whether it opens a session, why it was dropped, whose device it names (a pre-key
@@ -73,7 +18,7 @@ pub(crate) fn warn_of_dropped(
     dropped: Option<&client_core::Dropped>,
 ) -> bool {
     let Some(id) = id else { return false };
-    if seen(id) {
+    if history.has_opened(id) {
         crate::diag!("[delivery] a repeat of a message already opened: dropped");
         return false;
     }
@@ -114,16 +59,14 @@ pub(crate) fn warn_of_dropped(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_repeat_is_known_and_the_oldest_are_forgotten() {
-        let first = format!("opened-test-{}", std::process::id());
-        assert!(!seen(&first));
-        note(&first);
-        assert!(seen(&first));
-        for k in 0..KEPT {
-            note(&format!("opened-test-filler-{k}"));
+    fn dropped(why: client_core::DropReason) -> client_core::Dropped {
+        client_core::Dropped {
+            kind: None,
+            wake: None,
+            prekey: Some(false),
+            why,
+            sender_key: None,
         }
-        assert!(!seen(&first), "kept past its bound");
     }
 
     /// The id is the sender's: one cut mid-character must not panic (it would kill the
@@ -131,20 +74,24 @@ mod tests {
     #[test]
     fn a_dropped_message_with_any_id_is_noted() {
         let history = client_core::History::new();
-        let dropped = client_core::Dropped {
-            kind: None,
-            wake: None,
-            prekey: Some(false),
-            why: client_core::DropReason::NoSession,
-            sender_key: None,
-        };
+        let lost = dropped(client_core::DropReason::NoSession);
         for id in ["€€€€€€", "ab", "0123456789abcdef", ""] {
-            assert!(warn_of_dropped(&history, Some(id), Some(&dropped)));
+            assert!(warn_of_dropped(&history, Some(id), Some(&lost)));
         }
-        let unread = client_core::Dropped {
-            why: client_core::DropReason::UnknownPayload,
-            ..dropped
-        };
+        let unread = dropped(client_core::DropReason::UnknownPayload);
         assert!(!warn_of_dropped(&history, Some("x€y"), Some(&unread)));
+    }
+
+    /// A second copy of a message that was opened is no sign of a broken session — nor when it
+    /// comes after a restart, to a history read from the disk.
+    #[test]
+    fn a_repeat_is_not_warned_about() {
+        let mut history = client_core::History::new();
+        let lost = dropped(client_core::DropReason::NoSession);
+        assert!(warn_of_dropped(&history, Some("again"), Some(&lost)));
+        history.note_opened("again");
+        assert!(!warn_of_dropped(&history, Some("again"), Some(&lost)));
+        let restarted = client_core::History::open(&[1; 32], &history.seal(&[1; 32]));
+        assert!(!warn_of_dropped(&restarted, Some("again"), Some(&lost)));
     }
 }

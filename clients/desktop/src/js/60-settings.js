@@ -274,10 +274,10 @@ $('#se-proxy').onclick = async () => {
 
 // ── Storage: session media cache (RAM only; see clearMediaCaches in 30-thread) ───
 function mediaCacheLabel() {
-  const items = imgCache.map.size + vidCache.map.size + voiceCache.map.size;
+  const items = imgCache.map.size + vidCache.map.size + voiceCache.map.size + stickerCache.map.size;
   if (!items) return 'empty';
-  // Only imgCache tracks byte cost (data URLs); video/voice are a few bounded blobs.
-  const mb = imgCache.spent / (1024 * 1024);
+  // Only the data URLs track their byte cost; video/voice are a few bounded blobs.
+  const mb = (imgCache.spent + stickerCache.spent) / (1024 * 1024);
   return mb >= 0.1 ? `≈${mb.toFixed(1)} MB · ${items} items` : `${items} items`;
 }
 $('#se-clearmedia').onclick = () => {

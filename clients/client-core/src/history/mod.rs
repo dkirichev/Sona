@@ -10,30 +10,61 @@
 //! message) and the sender's timestamp travels inside the ciphertext, both sides compute
 //! the **same** delete time and drop the message together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kt_log::{DeviceRecord, GroupEpoch, GroupEpochError, KtEntry, SignedTreeHead};
 use serde::{Deserialize, Serialize};
 
+use crate::sticker::{Sticker, StickerRef};
 use crate::{GroupMember, InboundEvent};
 
 mod attribution;
 #[cfg(test)]
 mod attribution_tests;
+mod changes;
+#[cfg(test)]
+mod changes_tests;
+mod claims;
+#[cfg(test)]
+mod claims_flow_tests;
+#[cfg(test)]
+mod claims_tests;
 mod early;
+mod held;
+#[cfg(test)]
+mod held_tests;
+mod members;
+#[cfg(test)]
+mod members_tests;
+mod missed;
 mod model;
+mod names;
+mod opened;
 mod order;
 #[cfg(test)]
 mod order_tests;
+mod owed;
 mod posts;
+mod proven;
+#[cfg(test)]
+mod proven_tests;
 mod running_calls;
+mod saved;
+#[cfg(test)]
+mod sticker_tests;
+mod stickers;
 mod unsent;
 #[cfg(test)]
 mod unsent_tests;
 pub use attribution::KT_BINDING_TTL;
+pub use changes::{Change, PendingChange, Upto};
+pub use claims::PinRefused;
+pub use held::Look;
+pub use members::{KeyChange, LeftOut, Listed, WhyLeftOut};
 pub use model::*;
 use order::{insert_arrived, Arrival};
+pub use owed::Owed;
 pub use posts::Posts;
 pub use running_calls::{RunningCall, RunningCallStarter, RUNNING_CALLS_KEPT_SECS};
 pub use unsent::{Renewed, Sealed, SealedCopies, Settled, Unsent, RECHECK_SECS};
@@ -50,6 +81,13 @@ pub enum GroupEpochOutcome {
     /// Refused: bad signature, malformed structure, rollback/replay, or a broken chain. No
     /// state changed. Carries the specific reason.
     Refused(GroupEpochError),
+}
+
+/// What an invite carries beside the membership epoch.
+struct GroupMeta<'a> {
+    name: &'a str,
+    avatar: &'a Option<String>,
+    disappearing_secs: Option<u64>,
 }
 
 /// Convert an epoch's member entries to the display [`GroupMember`] roster.
@@ -105,10 +143,32 @@ pub struct History {
     /// memory only (see `attribution`).
     #[serde(skip)]
     kt_bindings: HashMap<String, attribution::KtBinding>,
+    /// The key pairs key transparency bound each username we resolved to, the last one last
+    /// (see `claims`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    bound_keys: HashMap<String, Vec<claims::BoundKeys>>,
+    /// The name a known device gave itself over its own session, by its identity key (see
+    /// `claims`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    introduced: HashMap<String, String>,
+    /// Key pairs that came with a proof: identity key to signing key (see `proven`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    proven: HashMap<String, String>,
+    /// Accounts whose key changed by their own hand: the key they were known by here (a contact's,
+    /// a group member's) to the one they have now (see `members`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    handed_on: HashMap<String, String>,
+    /// Names `claims` asked key transparency about lately, and when. In memory only.
+    #[serde(skip)]
+    settle_asked: HashMap<String, std::time::Instant>,
     /// This account's own primary (KT-bound) identity key, so a self-sync from one of our
     /// own devices can be authenticated as ours. Set once we know our roster.
     #[serde(default)]
     self_primary_key: Option<String>,
+    /// The signing key that belongs to it: whoever pairs our key with another does not speak
+    /// for us (see `claims`). `None` until this version has unlocked once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    self_signing_key: Option<String>,
     /// Set on the old primary while a primary-ownership transfer it offered is pending
     /// (see [`PendingDemotion`]). Cleared when the transfer is observed complete.
     #[serde(default)]
@@ -135,6 +195,15 @@ pub struct History {
     /// Receipts that came before the message they are for (see `early`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     early_receipts: Vec<early::EarlyReceipt>,
+    /// Edits and deletions made here that some device may be without (see `changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<PendingChange>,
+    /// Edits and deletions that came before the message they are for (see `changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    early_changes: Vec<changes::Early>,
+    /// Messages deleted here, which are not to be recorded again (see `changes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gone: Vec<changes::Gone>,
     /// What this device last published as its call-control key, so a later unlock can
     /// tell "already published" from "must publish", and so a fresh publication always
     /// carries a `created_at` the relay will accept as newer (its shelf is monotonic).
@@ -162,16 +231,26 @@ pub struct History {
     /// request only — content is withheld, only the request row exists.
     #[serde(default)]
     request_text_allowed: bool,
-    /// Quarantined group content by group_id: events whose sender the roster does not
-    /// (yet) vouch for. Never rendered; replayed by [`replay_held_group_content`]
-    /// (Self::replay_held_group_content) when an adopted epoch proves the sender was
-    /// added, expired otherwise (see [`HeldGroupEvent`]).
+    /// Quarantined group events by group_id: their device speaks for no member (yet). Never
+    /// rendered; applied once it does, expired otherwise (see `held`).
     #[serde(default)]
     held_group_content: HashMap<String, Vec<HeldGroupEvent>>,
+    /// The looks made for them. In memory only.
+    #[serde(skip)]
+    looks: held::Looks,
     /// Group calls that were running without this device when the vault locked, for the
     /// unlock to take back (see [`RunningCall`]). `None` while unlocked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     running_calls: Option<running_calls::KeptCalls>,
+    /// Messages that went out without a device that had no keys yet (see `owed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    owed: Vec<Owed>,
+    /// The messages this device opened lately (see `opened`).
+    #[serde(default, skip_serializing_if = "opened::Opened::is_empty")]
+    opened: opened::Opened,
+    /// The vault this was written with, as read from the disk (see `saved`).
+    #[serde(default, skip_serializing)]
+    written_with: Option<String>,
 }
 
 /// Dead-session self-heal thresholds (see [`History::session_looks_dead`]). Tuned so a
@@ -257,6 +336,29 @@ impl History {
             reply,
             expire_secs,
             here,
+            None,
+        );
+    }
+
+    /// Record a note-to-self that is a sticker (any other message of ours is recorded as it
+    /// is sealed: see `unsent`).
+    pub fn record_sticker_note(
+        &mut self,
+        msg_id: &str,
+        sticker: StickerRef,
+        sent_at: u64,
+        reply: Option<crate::ReplyRef>,
+    ) {
+        self.record_text(
+            crate::NOTE_TO_SELF_PEER,
+            Direction::Outgoing,
+            msg_id,
+            crate::sticker::FALLBACK,
+            sent_at,
+            reply,
+            None,
+            Arrival::sent_here(sent_at),
+            Some(sticker),
         );
     }
 
@@ -271,6 +373,7 @@ impl History {
         reply: Option<crate::ReplyRef>,
         expire_secs: Option<u64>,
         arrival: Arrival,
+        sticker: Option<StickerRef>,
     ) {
         let convo = self.conversations.entry(peer.to_string()).or_default();
         if convo.messages.iter().any(|m| m.msg_id == msg_id) {
@@ -297,10 +400,12 @@ impl History {
                 system: false,
                 pinned: false,
                 forwarded: false,
+                sticker,
             },
             arrival,
         );
         self.apply_early_receipts();
+        self.apply_early_changes_to(msg_id);
     }
 
     /// Record a local, centered system-event chip in a conversation (disappearing-timer
@@ -334,6 +439,7 @@ impl History {
             system: true,
             pinned: false,
             forwarded: false,
+            sticker: None,
         });
     }
 
@@ -360,6 +466,7 @@ impl History {
             system: true,
             pinned: false,
             forwarded: false,
+            sticker: None,
         });
     }
 
@@ -386,6 +493,7 @@ impl History {
             system: true,
             pinned: false,
             forwarded: false,
+            sticker: None,
         });
     }
 
@@ -443,6 +551,7 @@ impl History {
 
     /// Pin (or unpin) a group message (any member may — roster trust model).
     pub fn set_group_msg_pinned(&mut self, group_id: &str, msg_id: &str, pin: bool) -> bool {
+        self.note_setting(group_id, held::Setting::Pin(msg_id.to_string()));
         if let Some(g) = self.groups.get_mut(group_id) {
             if let Some(m) = g.messages.iter_mut().find(|m| m.msg_id == msg_id) {
                 m.pinned = pin;
@@ -475,7 +584,7 @@ impl History {
         self.messages(peer).iter().find(|m| m.msg_id == msg_id)
     }
 
-    /// Locally edit an *outgoing* message (pair with [`crate::Client::prepare_edit`]).
+    /// Locally edit an *outgoing* message (pair with [`crate::Client::say_change`]).
     pub fn edit_local(&mut self, peer: &str, msg_id: &str, body: &str) -> bool {
         if let Some(c) = self.conversations.get_mut(peer) {
             if let Some(m) = c
@@ -485,6 +594,7 @@ impl History {
             {
                 m.body = body.to_string();
                 m.edited = true;
+                m.sticker = None; // the words replace it
                 self.edit_sealed(msg_id, body);
                 return true;
             }
@@ -492,39 +602,28 @@ impl History {
         false
     }
 
-    /// Apply an inbound edit: only messages the *sender* sent (Incoming on our side).
-    pub fn apply_incoming_edit(&mut self, peer: &str, msg_id: &str, body: &str) {
-        if let Some(c) = self.conversations.get_mut(peer) {
-            if let Some(m) = c
-                .messages
-                .iter_mut()
-                .find(|m| m.msg_id == msg_id && m.direction == Direction::Incoming)
-            {
-                m.body = body.to_string();
-                m.edited = true;
-            }
-        }
-    }
-
     /// Delete one message locally (either direction — "delete for me"). One still waiting to
     /// go out does not go.
     pub fn delete_message(&mut self, peer: &str, msg_id: &str) {
+        // Another of our devices may still pass it on.
+        let theirs = |m: &StoredMessage| m.direction == Direction::Incoming && !m.system;
+        if self.has_other_devices() && self.message(peer, msg_id).is_some_and(theirs) {
+            self.remember_gone(peer, msg_id, true, true, unix_now());
+        }
         self.cancel_unsent(msg_id);
         self.delete_from_thread(peer, msg_id);
+    }
+
+    /// Delete one of our own messages here, for everyone (pair with
+    /// [`crate::Client::say_change`]): no copy of it brings it back.
+    pub fn delete_message_for_everyone(&mut self, peer: &str, msg_id: &str) {
+        self.remember_gone(peer, msg_id, false, false, unix_now());
+        self.delete_message(peer, msg_id);
     }
 
     fn delete_from_thread(&mut self, peer: &str, msg_id: &str) {
         if let Some(c) = self.conversations.get_mut(peer) {
             c.messages.retain(|m| m.msg_id != msg_id);
-        }
-    }
-
-    /// Apply an inbound "delete for everyone": only the sender's own messages
-    /// (Incoming on our side) can be deleted by them.
-    pub fn apply_incoming_delete(&mut self, peer: &str, msg_id: &str) {
-        if let Some(c) = self.conversations.get_mut(peer) {
-            c.messages
-                .retain(|m| !(m.msg_id == msg_id && m.direction == Direction::Incoming));
         }
     }
 
@@ -537,6 +636,7 @@ impl History {
     /// group. The caller fans the matching `GroupTimer` control message out to the
     /// members so everyone agrees.
     pub fn set_group_timer(&mut self, group_id: &str, secs: Option<u64>) -> bool {
+        self.note_setting(group_id, held::Setting::Timer);
         match self.groups.get_mut(group_id) {
             Some(g) => {
                 g.disappearing_secs = secs;
@@ -584,18 +684,28 @@ impl History {
         if p.blocked || p.request.is_some() {
             return false;
         }
-        let fp = self.my_avatar_fingerprint();
-        if fp.is_empty() && p.profile_sent.is_none() {
+        if self.my_avatar.is_none() && p.profile_sent.is_none() {
             return false;
         }
-        p.profile_sent.as_deref() != Some(fp.as_str())
+        p.profile_sent != Some(self.profile_stamp(username))
+    }
+
+    /// What our current picture sent to all of this contact's devices is recorded as: its
+    /// fingerprint and, for a contact with several devices, the epoch of their roster. A device
+    /// linked since has not been sent it.
+    fn profile_stamp(&self, username: &str) -> String {
+        let fp = self.my_avatar_fingerprint();
+        match self.pinned_roster(username) {
+            Some(pin) if pin.devices.len() > 1 => format!("{fp}@{}", pin.seq),
+            _ => fp,
+        }
     }
 
     /// Record that this contact was successfully sent our current picture.
     pub fn mark_profile_sent(&mut self, username: &str) {
-        let fp = self.my_avatar_fingerprint();
+        let stamp = self.profile_stamp(username);
         if let Some(p) = self.contacts.get_mut(username) {
-            p.profile_sent = Some(fp);
+            p.profile_sent = Some(stamp);
         }
     }
 
@@ -632,6 +742,7 @@ impl History {
     /// Set (or clear) a group's picture. Sanitized; a no-op for an unknown group.
     pub fn set_group_avatar(&mut self, group_id: &str, avatar: Option<String>) -> bool {
         let clean = sanitize_avatar(avatar);
+        self.note_setting(group_id, held::Setting::Avatar);
         match self.groups.get_mut(group_id) {
             Some(g) => {
                 g.avatar = clean;
@@ -712,10 +823,12 @@ impl History {
                 system: false,
                 pinned: false,
                 forwarded: false,
+                sticker: None,
             },
             arrival,
         );
         self.apply_early_receipts();
+        self.apply_early_changes_to(msg_id);
     }
 
     /// The pinned admin/epoch state for a group (`None` = an unknown group).
@@ -756,6 +869,26 @@ impl History {
     /// (and admin pin) are updated to the epoch's. Never touches name/avatar/timer — those
     /// stay egalitarian and are handled by the caller/their own events.
     pub fn adopt_group_epoch(&mut self, epoch: &GroupEpoch) -> GroupEpochOutcome {
+        self.adopt_epoch(epoch, None)
+    }
+
+    /// (Not as a change made now: what waited for the group is newer than its invite.)
+    fn set_group_meta(&mut self, group_id: &str, meta: &GroupMeta) {
+        self.set_group_name(group_id, meta.name);
+        let Some(g) = self.groups.get_mut(group_id) else {
+            return;
+        };
+        if let Some(a) = meta.avatar {
+            g.avatar = sanitize_avatar(Some(a.clone()));
+        }
+        if let Some(secs) = meta.disappearing_secs {
+            g.disappearing_secs = (secs > 0).then_some(secs);
+        }
+    }
+
+    /// [`adopt_group_epoch`](Self::adopt_group_epoch), with what an invite says of a group that
+    /// is new here: in place before what waited for the group is applied, which is newer.
+    fn adopt_epoch(&mut self, epoch: &GroupEpoch, meta: Option<&GroupMeta>) -> GroupEpochOutcome {
         let members: Vec<GroupMember> = epoch
             .members
             .iter()
@@ -776,7 +909,7 @@ impl History {
                 }
                 let creator = pin.creator_admin_key.clone();
                 let g = self.groups.get_mut(&epoch.group_id).expect("group present");
-                g.members = members;
+                let before = std::mem::replace(&mut g.members, members);
                 g.admin = Some(GroupAdmin {
                     epoch_seq: epoch.seq,
                     admin_key: epoch.admin_key.clone(),
@@ -785,7 +918,7 @@ impl History {
                 });
                 // The roster just changed: any quarantined content whose sender it now
                 // vouches for (the add-race) replays losslessly.
-                self.replay_held_group_content(&epoch.group_id, unix_now());
+                self.release_after_epoch(&epoch.group_id, Some(&before), unix_now());
                 GroupEpochOutcome::Advanced
             }
             // Brand-new group: adopt this epoch as the baseline.
@@ -804,7 +937,10 @@ impl History {
                 });
                 // First messages may have beaten the creating epoch here (or sat out a
                 // pending message request) — replay them now that the roster exists.
-                self.replay_held_group_content(&epoch.group_id, unix_now());
+                if let Some(meta) = meta {
+                    self.set_group_meta(&epoch.group_id, meta);
+                }
+                self.release_after_epoch(&epoch.group_id, None, unix_now());
                 GroupEpochOutcome::Created
             }
         }
@@ -837,6 +973,7 @@ impl History {
             expire_secs,
             reply,
             here,
+            None,
         );
     }
 
@@ -851,6 +988,7 @@ impl History {
         expire_secs: Option<u64>,
         reply: Option<crate::ReplyRef>,
         arrival: Arrival,
+        sticker: Option<StickerRef>,
     ) {
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
@@ -879,6 +1017,7 @@ impl History {
                 system: false,
                 pinned: false,
                 forwarded: false,
+                sticker,
             },
             arrival,
         );
@@ -900,6 +1039,7 @@ impl History {
             if let Some(m) = g.messages.iter_mut().find(|m| m.msg_id == msg_id) {
                 m.body = body.to_string();
                 m.edited = true;
+                m.sticker = None; // the words replace it
                 self.edit_sealed(msg_id, body);
                 return true;
             }
@@ -924,6 +1064,7 @@ impl History {
             {
                 m.body = body.to_string();
                 m.edited = true;
+                m.sticker = None; // the words replace it
             }
         }
     }
@@ -952,6 +1093,7 @@ impl History {
 
     /// Rename a group. Returns false for an unknown group.
     pub fn rename_group(&mut self, group_id: &str, name: &str) -> bool {
+        self.note_setting(group_id, held::Setting::Name);
         match self.groups.get_mut(group_id) {
             Some(g) if !name.trim().is_empty() => {
                 g.name = name.trim().to_string();
@@ -1084,6 +1226,7 @@ impl History {
                 system: false,
                 pinned: false,
                 forwarded: false,
+                sticker: None,
             },
             arrival,
         );
@@ -1119,6 +1262,7 @@ impl History {
             system: true,
             pinned: false,
             forwarded: false,
+            sticker: None,
         });
     }
 
@@ -1142,145 +1286,6 @@ impl History {
             .map(|m| m.username.clone())
     }
 
-    /// Quarantine one group-content event from a sender the roster does not (yet) vouch
-    /// for — never rendered, replayed only if an adopted epoch proves the sender was
-    /// added (see [`HeldGroupEvent`]). Bounded per group and across groups.
-    fn hold_group_content(
-        &mut self,
-        group_id: &str,
-        sender: &str,
-        device: &str,
-        content: HeldGroupContent,
-        now: u64,
-    ) {
-        self.prune_held_group_content(now);
-        let held = self
-            .held_group_content
-            .entry(group_id.to_string())
-            .or_default();
-        if held.len() >= MAX_HELD_GROUP_EVENTS {
-            held.remove(0);
-        }
-        held.push(HeldGroupEvent {
-            sender: sender.to_string(),
-            received_at: now,
-            content,
-            device: Some(device.to_string()),
-        });
-        if self.held_group_content.len() > MAX_HELD_GROUP_CONTENT_GROUPS {
-            if let Some(stalest) = self
-                .held_group_content
-                .iter()
-                .min_by_key(|(_, v)| v.last().map(|h| h.received_at).unwrap_or(0))
-                .map(|(k, _)| k.clone())
-            {
-                self.held_group_content.remove(&stalest);
-            }
-        }
-    }
-
-    /// Drop quarantined events past their TTL: short for a group we know (the add-race it
-    /// insures against resolves in seconds), long for an unknown group (its creating epoch
-    /// may sit behind a pending message request until the user accepts).
-    fn prune_held_group_content(&mut self, now: u64) {
-        let groups = &self.groups;
-        self.held_group_content.retain(|gid, held| {
-            let ttl = if groups.contains_key(gid) {
-                HELD_GROUP_CONTENT_TTL_SECS
-            } else {
-                HELD_GROUP_CONTENT_UNKNOWN_TTL_SECS
-            };
-            held.retain(|h| now.saturating_sub(h.received_at) <= ttl);
-            !held.is_empty()
-        });
-    }
-
-    /// Replay quarantined content whose sender the (just-updated) roster now vouches for,
-    /// in arrival order — called after every successful epoch adoption, so the add-race
-    /// (newcomer's first message beats the admin's epoch) is lossless. Unexpired events
-    /// from senders the epoch did NOT add stay quarantined.
-    fn replay_held_group_content(&mut self, group_id: &str, now: u64) {
-        self.prune_held_group_content(now);
-        let Some(held) = self.held_group_content.remove(group_id) else {
-            return;
-        };
-        let mut keep = Vec::new();
-        for h in held {
-            if self.group_member_label(group_id, &h.sender).is_none() {
-                keep.push(h);
-                continue;
-            }
-            let HeldGroupEvent {
-                sender,
-                content,
-                device,
-                ..
-            } = h;
-            // Never shown before: placed as if it arrived now, where the user first sees it.
-            let held = Arrival::released(device.as_deref(), now);
-            match content {
-                HeldGroupContent::Message {
-                    msg_id,
-                    body,
-                    sent_at,
-                    expire_secs,
-                    reply,
-                    forwarded,
-                } => {
-                    self.record_group_text(
-                        group_id,
-                        &sender,
-                        &msg_id,
-                        &body,
-                        sent_at,
-                        expire_secs,
-                        reply,
-                        held,
-                    );
-                    if forwarded {
-                        self.set_group_forwarded(group_id, &msg_id);
-                    }
-                }
-                HeldGroupContent::Attachment {
-                    msg_id,
-                    attachment,
-                    sent_at,
-                    expire_secs,
-                    forwarded,
-                } => {
-                    self.record_group_file(
-                        group_id,
-                        &sender,
-                        &msg_id,
-                        attachment,
-                        sent_at,
-                        expire_secs,
-                        held,
-                    );
-                    if forwarded {
-                        self.set_group_forwarded(group_id, &msg_id);
-                    }
-                }
-                HeldGroupContent::Reaction {
-                    target_msg_id,
-                    emoji,
-                    add,
-                } => {
-                    self.react_group(group_id, &target_msg_id, &sender, &emoji, add);
-                }
-                HeldGroupContent::Edit { msg_id, body } => {
-                    self.apply_incoming_group_edit(group_id, &msg_id, &body, &sender);
-                }
-                HeldGroupContent::Delete { msg_id } => {
-                    self.apply_incoming_group_delete(group_id, &msg_id, &sender);
-                }
-            }
-        }
-        if !keep.is_empty() {
-            self.held_group_content.insert(group_id.to_string(), keep);
-        }
-    }
-
     /// Apply a decrypted inbound event: append a message/attachment, or adopt a timer
     /// change. Peer events are **attributed device→account**: a message from any of a
     /// contact's linked devices is filed under the contact's stable primary key (a verified
@@ -1300,6 +1305,23 @@ impl History {
     /// message from another of our devices goes back to where it was sent (see
     /// `history::order`).
     pub fn apply_at(&mut self, event: &InboundEvent, now: u64) {
+        if let Some((device, name)) = event.attribution_claim() {
+            self.note_introduction(device, name);
+        }
+        if self.brings_back_gone(event) {
+            return;
+        }
+        // Group content is roster-gated: a sender the members list doesn't vouch for is
+        // QUARANTINED, not rendered — and not dropped either, so the add-race (their
+        // membership epoch is still in flight) and a member's device we have not heard of yet
+        // lose nothing, while a kicked member's post-kick spam expires unseen (`held`).
+        if !self.hold_group_event(event, now) {
+            self.apply_placed(event, now, None);
+        }
+    }
+
+    /// [`apply_at`](Self::apply_at) for an event that need not wait, or has: since `waited`.
+    fn apply_placed(&mut self, event: &InboundEvent, now: u64, waited: Option<u64>) {
         match event {
             InboundEvent::Message {
                 sender_identity_key,
@@ -1310,6 +1332,7 @@ impl History {
                 reply,
                 expire_secs,
                 forwarded,
+                sticker,
             } => {
                 let convo = self.attribute_device(sender_identity_key);
                 // The message-request gate first: a stranger's text either rides along
@@ -1333,26 +1356,30 @@ impl History {
                     reply.clone(),
                     *expire_secs,
                     Arrival::from_device(sender_identity_key, now),
+                    sticker.as_ref().map(Sticker::reference),
                 );
                 if *forwarded {
                     self.set_forwarded(&convo, msg_id);
                 }
             }
+            // Only ever of what the sender's own account sent (see `changes`).
             InboundEvent::MessageEdited {
                 sender_identity_key,
                 msg_id,
                 body,
-            } => {
-                let convo = self.attribute_device(sender_identity_key);
-                self.apply_incoming_edit(&convo, msg_id, body)
-            }
+                ..
+            } => self.change_from_peer(sender_identity_key, &Change::edit(msg_id, body), now),
             InboundEvent::MessageDeleted {
                 sender_identity_key,
                 msg_id,
-            } => {
-                let convo = self.attribute_device(sender_identity_key);
-                self.apply_incoming_delete(&convo, msg_id)
-            }
+                ..
+            } => self.change_from_peer(sender_identity_key, &Change::delete(msg_id), now),
+            InboundEvent::SelfChanged {
+                sender_identity_key,
+                peer_key,
+                change,
+                theirs,
+            } => self.change_from_own_device(sender_identity_key, peer_key, change, *theirs, now),
             InboundEvent::TimerUpdate {
                 sender_identity_key,
                 disappearing_secs,
@@ -1406,9 +1433,11 @@ impl History {
             }
             InboundEvent::ChatDeleted {
                 sender_identity_key,
+                upto,
+                ..
             } => {
-                let convo = self.attribute_device(sender_identity_key);
-                self.conversation_deleted_by_peer(&convo)
+                let change = Change::delete_conversation(upto.clone());
+                self.change_from_peer(sender_identity_key, &change, now)
             }
             // An explicit chat request: surface the pending-request row (no content).
             InboundEvent::Knock {
@@ -1432,8 +1461,10 @@ impl History {
                 expire_secs,
                 forwarded,
                 after,
+                sticker,
             } => {
                 if self.is_own_device(sender_identity_key) {
+                    let peer_key = &self.thread_of(peer_key);
                     // WE replied to this peer from another device — that is consent:
                     // any pending request they had clears everywhere.
                     self.accept_request_for_key(peer_key);
@@ -1449,6 +1480,7 @@ impl History {
                         reply.clone(),
                         *expire_secs,
                         Arrival::own_copy(sender_identity_key, now, after.as_deref()),
+                        sticker.as_ref().map(Sticker::reference),
                     );
                     if *forwarded {
                         self.set_forwarded(peer_key, msg_id);
@@ -1466,6 +1498,7 @@ impl History {
                 after,
             } => {
                 if self.is_own_device(sender_identity_key) {
+                    let peer_key = &self.thread_of(peer_key);
                     // Same consent rule as SelfSentText.
                     self.accept_request_for_key(peer_key);
                     if !peer_username.is_empty() {
@@ -1492,7 +1525,7 @@ impl History {
                 ids,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.mark_seen_receipted(peer_key, ids);
+                    self.mark_seen_receipted(&self.thread_of(peer_key), ids);
                 }
             }
             // Our primary forwarded a legacy sender's message to us; record it as incoming
@@ -1508,6 +1541,7 @@ impl History {
                 reply,
                 attachment,
                 expire_secs,
+                sticker,
             } => {
                 if self.is_own_device(sender_identity_key) {
                     let convo = self.attribute_device(from_key);
@@ -1541,6 +1575,7 @@ impl History {
                             reply.clone(),
                             *expire_secs,
                             arrival,
+                            sticker.as_ref().map(Sticker::reference),
                         ),
                     }
                 }
@@ -1580,25 +1615,16 @@ impl History {
                     .map(str::to_string)
                     .zip(self.groups.get(&epoch.group_id))
                     .is_some_and(|(me, g)| g.members.iter().any(|m| m.identity_key == me));
-                match self.adopt_group_epoch(epoch) {
-                    // Brand-new admin-model group: adopt the carried meta so a newcomer sees
+                let meta = GroupMeta {
+                    name,
+                    avatar,
+                    disappearing_secs: *disappearing_secs,
+                };
+                match self.adopt_epoch(epoch, Some(&meta)) {
+                    // Brand-new admin-model group: it has the carried meta, so a newcomer sees
                     // the group fully (name/avatar/timer are egalitarian and travel here only
                     // on creation, never on a later membership advance).
-                    GroupEpochOutcome::Created => {
-                        self.set_group_name(&epoch.group_id, name);
-                        if let Some(a) = avatar {
-                            self.set_group_avatar(&epoch.group_id, Some(a.clone()));
-                        }
-                        match disappearing_secs {
-                            None => {}
-                            Some(0) => {
-                                self.set_group_timer(&epoch.group_id, None);
-                            }
-                            Some(n) => {
-                                self.set_group_timer(&epoch.group_id, Some(*n));
-                            }
-                        }
-                    }
+                    GroupEpochOutcome::Created => {}
                     // The chain advanced. If WE are no longer in the roster, the admin kicked
                     // us: keep the thread readable but block sends. The pin still advanced,
                     // so a relay replay of the old epoch cannot silently un-remove us. The
@@ -1630,10 +1656,6 @@ impl History {
                     GroupEpochOutcome::Refused(_) => {}
                 }
             }
-            // Group content is roster-gated: a sender the members list doesn't vouch for is
-            // QUARANTINED, not rendered — and not dropped either, so the add-race (their
-            // membership epoch is still in flight) replays losslessly on adoption while a
-            // kicked member's post-kick spam expires unseen.
             InboundEvent::GroupMessage {
                 sender_identity_key,
                 group_id,
@@ -1644,31 +1666,11 @@ impl History {
                 reply,
                 forwarded,
                 after,
+                sticker,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_none() {
-                    self.hold_group_content(
-                        group_id,
-                        &sender,
-                        sender_identity_key,
-                        HeldGroupContent::Message {
-                            msg_id: msg_id.clone(),
-                            body: body.clone(),
-                            sent_at: *sent_at,
-                            expire_secs: *expire_secs,
-                            reply: reply.clone(),
-                            forwarded: *forwarded,
-                        },
-                        now,
-                    );
-                    return;
-                }
-                // Ours from another of our devices: it may say where it goes.
-                let arrival = if self.is_own_device(sender_identity_key) {
-                    Arrival::own_copy(sender_identity_key, now, after.as_deref())
-                } else {
-                    Arrival::from_device(sender_identity_key, now)
-                };
+                let sender = self.group_sender(group_id, sender_identity_key);
+                let arrival =
+                    self.group_arrival(sender_identity_key, after.as_deref(), now, waited);
                 self.record_group_text(
                     group_id,
                     &sender,
@@ -1678,6 +1680,7 @@ impl History {
                     *expire_secs,
                     reply.clone(),
                     arrival,
+                    sticker.as_ref().map(Sticker::reference),
                 );
                 if *forwarded {
                     self.set_group_forwarded(group_id, msg_id);
@@ -1685,28 +1688,14 @@ impl History {
             }
             // A member edited/deleted one of THEIR OWN group messages — the stored-sender
             // match inside the apply_* helpers is the ownership check (a member can never
-            // rewrite or remove someone else's message). Non-members quarantine like any
-            // other content (their target may itself still be in quarantine).
+            // rewrite or remove someone else's message).
             InboundEvent::GroupMessageEdited {
                 sender_identity_key,
                 group_id,
                 msg_id,
                 body,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_none() {
-                    self.hold_group_content(
-                        group_id,
-                        &sender,
-                        sender_identity_key,
-                        HeldGroupContent::Edit {
-                            msg_id: msg_id.clone(),
-                            body: body.clone(),
-                        },
-                        now,
-                    );
-                    return;
-                }
+                let sender = self.group_sender(group_id, sender_identity_key);
                 self.apply_incoming_group_edit(group_id, msg_id, body, &sender);
             }
             InboundEvent::GroupMessageDeleted {
@@ -1714,19 +1703,7 @@ impl History {
                 group_id,
                 msg_id,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_none() {
-                    self.hold_group_content(
-                        group_id,
-                        &sender,
-                        sender_identity_key,
-                        HeldGroupContent::Delete {
-                            msg_id: msg_id.clone(),
-                        },
-                        now,
-                    );
-                    return;
-                }
+                let sender = self.group_sender(group_id, sender_identity_key);
                 self.apply_incoming_group_delete(group_id, msg_id, &sender);
             }
             // Roster/name changes: honored only from a current member (same egalitarian
@@ -1737,7 +1714,7 @@ impl History {
                 group_id,
                 name,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
+                let sender = self.group_sender(group_id, sender_identity_key);
                 let who = self.group_member_label(group_id, &sender);
                 let (Some(who), false) = (who, name.trim().is_empty()) else {
                     return;
@@ -1751,7 +1728,7 @@ impl History {
                 sender_identity_key,
                 group_id,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
+                let sender = self.group_sender(group_id, sender_identity_key);
                 let Some(who) = self.group_member_label(group_id, &sender) else {
                     return;
                 };
@@ -1773,29 +1750,9 @@ impl History {
                 forwarded,
                 after,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_none() {
-                    self.hold_group_content(
-                        group_id,
-                        &sender,
-                        sender_identity_key,
-                        HeldGroupContent::Attachment {
-                            msg_id: msg_id.clone(),
-                            attachment: attachment.clone(),
-                            sent_at: *sent_at,
-                            expire_secs: *expire_secs,
-                            forwarded: *forwarded,
-                        },
-                        now,
-                    );
-                    return;
-                }
-                // Ours from another of our devices: it may say where it goes.
-                let arrival = if self.is_own_device(sender_identity_key) {
-                    Arrival::own_copy(sender_identity_key, now, after.as_deref())
-                } else {
-                    Arrival::from_device(sender_identity_key, now)
-                };
+                let sender = self.group_sender(group_id, sender_identity_key);
+                let arrival =
+                    self.group_arrival(sender_identity_key, after.as_deref(), now, waited);
                 self.record_group_file(
                     group_id,
                     &sender,
@@ -1817,7 +1774,7 @@ impl History {
                 group_id,
                 disappearing_secs,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
+                let sender = self.group_sender(group_id, sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_some() {
                     self.set_group_timer(group_id, *disappearing_secs);
                 }
@@ -1826,9 +1783,30 @@ impl History {
                 sender_identity_key,
                 new_username,
             } => {
+                // Their word for it is not enough to take the name: it is looked up first
+                // (`names_to_remember`), unless that was done already.
+                let name = new_username.trim();
+                self.note_introduction(sender_identity_key, name);
                 let sender = self.attribute_device(sender_identity_key);
-                if !new_username.trim().is_empty() {
-                    self.rename_contact(&sender, new_username.trim());
+                // One whose request still waits is asked for under the name they have now, if a
+                // stranger may give it.
+                let free = !self.claimed_name_unavailable(name);
+                let waiting = self.contacts.values_mut().find_map(|pin| {
+                    let theirs =
+                        pin.identity_key == sender || pin.identity_key == *sender_identity_key;
+                    pin.request.as_mut().filter(|_| theirs)
+                });
+                if let Some(request) = waiting {
+                    if free {
+                        request.claimed = name.to_string();
+                    }
+                    return;
+                }
+                for key in [sender.as_str(), sender_identity_key] {
+                    if self.name_bound_to(name, key) {
+                        self.take_name(&sender, key, name);
+                        break;
+                    }
                 }
             }
             // A reaction from the peer: attribute the reactor to their account and toggle.
@@ -1851,7 +1829,7 @@ impl History {
                 disappearing_secs,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.set_timer(peer_key, *disappearing_secs);
+                    self.set_timer(&self.thread_of(peer_key), *disappearing_secs);
                 }
             }
             // Self-sync of a reaction WE made from another of our devices — stored as ours
@@ -1864,12 +1842,11 @@ impl History {
                 add,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.react(peer_key, target_msg_id, "", emoji, *add);
+                    self.react(&self.thread_of(peer_key), target_msg_id, "", emoji, *add);
                 }
             }
             // A group reaction: ours (from another own device) is stored as ours; anyone
-            // else's is keyed by their attributed account — and roster-gated like every
-            // other piece of group content (quarantined, not dropped).
+            // else's is keyed by the member it comes from.
             InboundEvent::GroupReaction {
                 sender_identity_key,
                 group_id,
@@ -1881,21 +1858,7 @@ impl History {
                     self.react_group(group_id, target_msg_id, "", emoji, *add);
                     return;
                 }
-                let sender = self.attribute_device(sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_none() {
-                    self.hold_group_content(
-                        group_id,
-                        &sender,
-                        sender_identity_key,
-                        HeldGroupContent::Reaction {
-                            target_msg_id: target_msg_id.clone(),
-                            emoji: emoji.clone(),
-                            add: *add,
-                        },
-                        now,
-                    );
-                    return;
-                }
+                let sender = self.group_sender(group_id, sender_identity_key);
                 self.react_group(group_id, target_msg_id, &sender, emoji, *add);
             }
             // A peer broadcast a new (or cleared) profile picture — store it against their
@@ -1915,7 +1878,7 @@ impl History {
                 group_id,
                 avatar,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
+                let sender = self.group_sender(group_id, sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_some() {
                     self.set_group_avatar(group_id, avatar.clone());
                 }
@@ -1952,7 +1915,7 @@ impl History {
                 pin,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.set_msg_pinned(peer_key, msg_id, *pin);
+                    self.set_msg_pinned(&self.thread_of(peer_key), msg_id, *pin);
                 }
             }
             // A group pin: honored only from a current member (roster trust model).
@@ -1962,7 +1925,7 @@ impl History {
                 msg_id,
                 pin,
             } => {
-                let sender = self.attribute_device(sender_identity_key);
+                let sender = self.group_sender(group_id, sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_some() {
                     self.set_group_msg_pinned(group_id, msg_id, *pin);
                 }
@@ -1988,6 +1951,22 @@ impl History {
         }
     }
 
+    /// How a group message from `device` arrived. Ours from another of our devices may say
+    /// where it goes (`after`).
+    fn group_arrival<'a>(
+        &self,
+        device: &'a str,
+        after: Option<&'a str>,
+        now: u64,
+        waited: Option<u64>,
+    ) -> Arrival<'a> {
+        match waited {
+            Some(since) => Arrival::released(device, since, now),
+            None if self.is_own_device(device) => Arrival::own_copy(device, now, after),
+            None => Arrival::from_device(device, now),
+        }
+    }
+
     /// Delete every message whose delete time has passed — 1:1 conversations AND group
     /// threads. Returns how many were removed. Call periodically (a reaper tick) and on
     /// load.
@@ -1999,8 +1978,8 @@ impl History {
     /// identity keys / group ids) — the notification pipeline uses this to pull the
     /// expired content out of the OS shade so it never outlives its timer there.
     pub fn reap_with_chats(&mut self, now: u64) -> (usize, Vec<String>) {
-        // One still on its way out stays until it is out: it must not vanish unsent.
-        let sending = self.on_their_way();
+        // One not out yet stays until it is: it must not vanish unsent.
+        let sending = self.not_out_yet();
         let expired = |m: &StoredMessage| {
             matches!(m.delete_at, Some(t) if t <= now) && !sending.contains(&m.msg_id)
         };
@@ -2228,6 +2207,14 @@ impl History {
     /// name is unverified attacker-chosen text (SP-02). Callers use this to *address*
     /// someone — reply, receipt, ring — none of which a stranger should get.
     pub fn username_for_peer(&self, peer: &str) -> Option<String> {
+        // Two names on one key: the one its holder goes by.
+        let said = self.introduced.get(peer).and_then(|name| {
+            let pin = self.contacts.get(name)?;
+            (pin.identity_key == peer && pin.request.is_none()).then(|| name.clone())
+        });
+        if said.is_some() {
+            return said;
+        }
         self.contacts
             .iter()
             .find(|(_, p)| p.identity_key == peer && p.request.is_none())
@@ -2279,6 +2266,16 @@ impl History {
         // change that must not overwrite the pin or its verified flag. First sighting of a
         // name: pin unverified.
         if self.contacts.contains_key(username) {
+            return;
+        }
+        // An accepted contact is on file already. One who goes by another name now moves to it
+        // once key transparency says it is theirs (`names_to_remember`), and takes no second
+        // name meanwhile: whoever it belongs to could not reach us under it.
+        if self
+            .contacts
+            .values()
+            .any(|p| p.identity_key == identity_key && p.request.is_none())
+        {
             return;
         }
         // A pending requester is already on file, keyed by their identity key (SP-02).
@@ -2584,31 +2581,65 @@ impl History {
         pin.request = None;
         let peer = pin.identity_key.clone();
         self.contacts.insert(name, pin);
-        for inv in req.invites {
+        self.take_invites(req.invites);
+        self.record_system(&peer, "You accepted the message request", unix_now());
+        true
+    }
+
+    /// Join the groups that `invites`, held with a request, are for.
+    fn take_invites(&mut self, invites: Vec<HeldInvite>) {
+        for inv in invites {
             // Validate + adopt the signed epoch (the chain is checked on replay too —
             // accepting a request never bypasses membership authority). A refused epoch never
             // surfaces the group.
-            match self.adopt_group_epoch(&inv.epoch) {
-                GroupEpochOutcome::Refused(_) => continue,
-                GroupEpochOutcome::Created | GroupEpochOutcome::Advanced => {
-                    self.set_group_name(&inv.group_id, &inv.name)
-                }
-            }
-            if let Some(a) = inv.avatar {
-                self.set_group_avatar(&inv.group_id, Some(a));
-            }
-            match inv.disappearing_secs {
-                None => {}
-                Some(0) => {
-                    self.set_group_timer(&inv.group_id, None);
-                }
-                Some(n) => {
-                    self.set_group_timer(&inv.group_id, Some(n));
-                }
+            let meta = GroupMeta {
+                name: &inv.name,
+                avatar: &inv.avatar,
+                disappearing_secs: inv.disappearing_secs,
+            };
+            if self.adopt_epoch(&inv.epoch, Some(&meta)) == GroupEpochOutcome::Advanced {
+                self.set_group_meta(&inv.group_id, &meta);
             }
         }
-        self.record_system(&peer, "You accepted the message request", unix_now());
-        true
+    }
+
+    /// The pending request filed under `key` came from a device of `account`, as its verified
+    /// roster says: it becomes the account's, with what was written. Returns the contacts-map
+    /// key to accept it by, or `None` if there is nothing left to accept (the account is a
+    /// contact already).
+    pub fn move_request(&mut self, key: &str, account: &str) -> Option<String> {
+        if key == account || !self.is_request_pending(key) {
+            return Some(key.to_string());
+        }
+        let mut pin = self.contacts.remove(key)?;
+        if let Some(theirs) = self.conversations.remove(key) {
+            self.join_conversation(account, theirs);
+        }
+        let invites = pin.request.as_mut().map(|r| std::mem::take(&mut r.invites));
+        let invites = invites.unwrap_or_default();
+        let known = self
+            .contacts
+            .iter_mut()
+            .find(|(_, p)| p.identity_key == account);
+        if let Some((row, known)) = known {
+            let row = row.clone();
+            let Some(waiting) = known.request.as_mut() else {
+                self.take_invites(invites);
+                return None;
+            };
+            // Both their devices wrote: one request, with the invites of both.
+            for invite in invites {
+                let known = |i: &HeldInvite| i.group_id == invite.group_id;
+                if !waiting.invites.iter().any(known) {
+                    waiting.invites.push(invite);
+                }
+            }
+            return Some(row);
+        }
+        pin.request.as_mut().expect("it is pending").invites = invites;
+        pin.identity_key = account.to_string();
+        self.contacts.insert(account.to_string(), pin);
+        Some(account.to_string())
     }
 
     /// Accept by conversation key — replying from any of our devices is consent (the
@@ -2826,8 +2857,17 @@ impl History {
         }
     }
 
-    /// Is the peer with this identity key blocked?
+    /// Is the peer with this identity key blocked, or whose device it is?
     pub fn peer_blocked(&self, identity_key: &str) -> bool {
+        self.key_blocked(identity_key)
+            || self
+                .account_of(identity_key)
+                .is_some_and(|account| self.key_blocked(account))
+    }
+
+    /// Is a contact with exactly this key blocked? For a device that may still turn out to be
+    /// somebody else's than its roster says (it is looked up by the name it gives).
+    pub fn key_blocked(&self, identity_key: &str) -> bool {
         self.contacts
             .values()
             .any(|p| p.identity_key == identity_key && p.blocked)
@@ -2837,14 +2877,8 @@ impl History {
     /// preferences) stays, so the chat can restart cleanly.
     pub fn delete_conversation(&mut self, peer: &str) {
         self.drop_unsent(peer);
-        self.conversations.remove(peer);
-    }
-
-    /// The peer deleted the conversation for both of us. What we were still sending them is
-    /// not part of what they deleted: it goes out as a new conversation.
-    fn conversation_deleted_by_peer(&mut self, peer: &str) {
-        for id in self.contact_unsent(peer) {
-            self.unseal_or_finish(&id);
+        if self.has_other_devices() {
+            self.remember_conversation_gone(peer);
         }
         self.conversations.remove(peer);
     }
@@ -2915,15 +2949,21 @@ impl History {
         self.self_primary_key.as_deref()
     }
 
+    /// [`set_self_keys`](Self::set_self_keys) with the signing key left as it is if the key is
+    /// the one we have, and unknown otherwise.
     pub fn set_self_primary_key(&mut self, key: &str) {
+        if self.self_primary_key.as_deref() != Some(key) {
+            self.self_signing_key = None;
+        }
         self.self_primary_key = Some(key.to_string());
     }
 
-    /// Is `device_key` one of our OWN account's devices (per the verified self roster)?
+    /// Is `device_key` one of our OWN account's devices (per the verified self roster — a
+    /// roster of anybody else's that names our key is not one, see `claims`)?
     /// Used to authenticate self-sync messages before honoring them.
     pub fn is_own_device(&self, device_key: &str) -> bool {
         match &self.self_primary_key {
-            Some(pk) => self.device_owner.get(device_key).map(String::as_str) == Some(pk.as_str()),
+            Some(pk) => self.account_of(device_key) == Some(pk.as_str()),
             None => false,
         }
     }
@@ -2999,11 +3039,22 @@ impl History {
     /// The caller persists; the drain loop posts them and [`Self::outbox_ack`]s each
     /// accepted one. Oldest entries drop first past the cap.
     pub fn outbox_push(&mut self, envelopes: Vec<protocol_types::Envelope>, due_at: u64) {
-        self.outbox.extend(
-            envelopes
-                .into_iter()
-                .map(|envelope| OutboxItem { envelope, due_at }),
-        );
+        self.outbox_push_about(envelopes, due_at, None);
+    }
+
+    /// [`outbox_push`](Self::outbox_push) for what changes our message `about`.
+    pub(crate) fn outbox_push_about(
+        &mut self,
+        envelopes: Vec<protocol_types::Envelope>,
+        due_at: u64,
+        about: Option<&str>,
+    ) {
+        self.outbox
+            .extend(envelopes.into_iter().map(|envelope| OutboxItem {
+                envelope,
+                due_at,
+                about: about.map(str::to_string),
+            }));
         self.trim_outbox(MAX_OUTBOX);
     }
 
@@ -3179,9 +3230,7 @@ impl History {
     /// binding advanced to a new key with no roster yet) — never on relay say-so.
     pub fn clear_pinned_roster(&mut self, username: &str) {
         if let Some(pin) = self.contact_rosters.remove(username) {
-            for d in &pin.devices {
-                self.device_owner.remove(&d.identity_key);
-            }
+            self.unmap_devices(username, &pin.primary_key, &pin.devices);
         }
     }
 
@@ -3195,7 +3244,8 @@ impl History {
     ///   view back to a previous key era, because that era's binding sits lower on the
     ///   (KT-verified) chain.
     ///
-    /// Also refreshes the device→account attribution map.
+    /// Also refreshes the device→account attribution map. What the map says counts only while
+    /// the roster behind it is believed about the keys it names (see `claims`).
     pub fn pin_roster(
         &mut self,
         username: &str,
@@ -3218,16 +3268,16 @@ impl History {
                 });
             }
             // Drop attribution for devices that left the previous roster.
-            for old in &existing.devices {
-                if !devices.iter().any(|d| d.identity_key == old.identity_key) {
-                    self.device_owner.remove(&old.identity_key);
-                }
-            }
+            let account = existing.primary_key.clone();
+            let gone: Vec<RosterDevice> = existing
+                .devices
+                .iter()
+                .filter(|old| !devices.iter().any(|d| d.identity_key == old.identity_key))
+                .cloned()
+                .collect();
+            self.unmap_devices(username, &account, &gone);
         }
-        for d in &devices {
-            self.device_owner
-                .insert(d.identity_key.clone(), primary_key.to_string());
-        }
+        self.map_devices(username, primary_key, &devices);
         self.contact_rosters.insert(
             username.to_string(),
             RosterPin {
@@ -3238,13 +3288,15 @@ impl History {
             },
         );
         self.apply_early_receipts();
+        self.apply_early_changes(|_| true);
         Ok(())
     }
 
     /// The account primary identity key a device identity key belongs to, if known from a
-    /// verified roster. `None` = attribute the device to itself (single-device / unknown).
+    /// verified roster. `None` = attribute the device to itself (single-device / unknown, or
+    /// a roster that is not believed about it — see `claims`).
     pub fn device_owner(&self, device_key: &str) -> Option<&str> {
-        self.device_owner.get(device_key).map(String::as_str)
+        self.account_of(device_key)
     }
 
     /// A silent drop that a KT roster refresh could repair: `sender_key` is completely
@@ -3258,7 +3310,7 @@ impl History {
     /// no roster, whose key nothing else attributes (`attribution`).
     pub fn device_resolution_candidate(&self, sender_key: &str, claimed: &str) -> Option<String> {
         if claimed.is_empty()
-            || self.device_owner.contains_key(sender_key)
+            || self.account_of(sender_key).is_some()
             || self.contacts.values().any(|p| p.identity_key == sender_key)
             || self.kt_bound(sender_key, claimed)
         {
@@ -3277,7 +3329,8 @@ impl History {
                         .members
                         .iter()
                         .any(|member| member.username == claimed)
-            });
+            })
+            || self.contact_says(claimed);
         known_account.then(|| claimed.to_string())
     }
 
@@ -3285,10 +3338,9 @@ impl History {
     /// account's primary key when known, else the device key itself (unchanged legacy
     /// behavior).
     pub fn attribute_device(&self, device_key: &str) -> String {
-        self.device_owner
-            .get(device_key)
-            .cloned()
-            .unwrap_or_else(|| device_key.to_string())
+        self.account_of(device_key)
+            .unwrap_or(device_key)
+            .to_string()
     }
 
     /// Encrypt the whole history under the account's `data_key` (see [`crypto_core::localbox`]).
@@ -3300,12 +3352,17 @@ impl History {
     /// Decrypt history sealed by [`seal`](Self::seal). Returns an empty history if the
     /// blob is absent/corrupt so the UI never breaks (fail-soft on load).
     pub fn open(data_key: &[u8; 32], blob: &[u8]) -> Self {
-        let mut h: Self = crypto_core::localbox::open(data_key, blob)
-            .and_then(|plain| serde_json::from_slice(&plain).ok())
-            .unwrap_or_default();
+        Self::read(data_key, blob).unwrap_or_default()
+    }
+
+    /// [`open`](Self::open), or `None` if there is no history in `blob`.
+    fn read(data_key: &[u8; 32], blob: &[u8]) -> Option<Self> {
+        let plain = crypto_core::localbox::open(data_key, blob)?;
+        let mut h: Self = serde_json::from_slice(&plain).ok()?;
         h.migrate_requests_to_key_addressing();
+        h.keep_pinned_pairs();
         h.unsent_reopened();
-        h
+        Some(h)
     }
 
     /// One-time migration for vaults written before SP-02: pending-request rows were
@@ -3358,8 +3415,10 @@ impl History {
         shared.self_device = None;
         shared.self_roster_seq = None;
         shared.self_primary_key = None;
+        shared.self_signing_key = None;
         shared.contact_rosters.clear();
         shared.device_owner.clear();
+        shared.introduced.clear();
         // Device-local transfer state must never travel to another device.
         shared.pending_demotion = None;
         shared.pending_promotion = None;
@@ -3375,14 +3434,19 @@ impl History {
         Some(h)
     }
 
-    /// Forget what this device still has to send: it is this device's to send and nobody
-    /// else's. A device that took it over with the history would post it too — also what the
+    /// Forget what this device still has to send (and what it opened): it is this device's to
+    /// send and nobody else's. A device that took it over with the history would post it too — also what the
     /// user deletes here before it goes out.
     fn drop_own_sending(&mut self) {
         self.unsent.clear();
         self.outbox.clear();
         self.call_outbox.clear();
         self.early_receipts.clear();
+        self.owed.clear();
+        self.opened = opened::Opened::default();
+        self.changes.clear();
+        self.early_changes.clear();
+        self.gone.clear();
     }
 
     /// Merge another history (e.g. imported from a linked device) into this one without
@@ -3407,6 +3471,9 @@ impl History {
         for (id, g) in &other.groups {
             self.groups.entry(id.clone()).or_insert_with(|| g.clone());
         }
+        self.merge_bound_keys(other);
+        self.merge_proven(other);
+        self.drop_gone();
     }
 }
 
@@ -4194,6 +4261,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         h.apply(&InboundEvent::GroupReaction {
@@ -4268,6 +4336,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         assert!(h.group_message("g1", "b1").is_some());
@@ -4300,6 +4369,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         h.apply(&InboundEvent::GroupMessageEdited {
@@ -4310,7 +4380,10 @@ mod tests {
         });
         assert!(h.group_message("g1", "b2").is_none());
         assert_eq!(h.group_message("g1", "b1").unwrap().body, "pre-kick");
-        // The quarantine expires on the periodic sweep; a much-later re-add replays nothing.
+        // The members were looked at: none of them has this device. The quarantine expires on
+        // the periodic sweep; a much-later re-add replays nothing.
+        let look = h.next_look().unwrap();
+        assert!(h.conclude_look(&look, Some(&[]), unix_now()).is_empty());
         h.reap(unix_now() + HELD_GROUP_CONTENT_TTL_SECS + 5);
         let g2 = GroupEpoch::next(
             2,
@@ -4351,6 +4424,7 @@ mod tests {
             expire_secs: None,
             reply: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         assert!(h.group("g1").is_none());
@@ -4389,6 +4463,7 @@ mod tests {
                 expire_secs: None,
                 reply: None,
                 forwarded: false,
+                sticker: None,
                 after: None,
             });
         }
@@ -4414,6 +4489,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: true,
+            sticker: None,
         });
         assert!(h.message("alicekey", "m1").unwrap().forwarded);
     }
@@ -4473,6 +4549,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         assert_eq!(h.timer("alice"), Some(30));
         assert_eq!(h.messages("alice")[0].delete_at, Some(530));
@@ -4519,11 +4596,15 @@ mod tests {
         assert_eq!(h.pinned_contact_key("robert"), Some("bobkey"));
         // Unknown key renames nothing.
         assert!(!h.rename_contact("nokey", "whoever"));
-        // Applying the inbound event does the same thing.
-        h.apply(&InboundEvent::Renamed {
+        // Applying the inbound event does the same thing, once the name is known to be theirs.
+        let renamed = InboundEvent::Renamed {
             sender_identity_key: "carolkey".into(),
             new_username: "caroline".into(),
-        });
+        };
+        h.apply(&renamed);
+        assert_eq!(h.pinned_contact_key("caroline"), None);
+        h.remember_kt_binding("caroline", "carolkey");
+        h.apply(&renamed);
         assert_eq!(h.pinned_contact_key("caroline"), Some("carolkey"));
     }
 
@@ -4542,6 +4623,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         // The verified pin is untouched: still alice's real key, still verified.
         assert_eq!(h.pinned_contact_key("alice"), Some("alice-real-key"));
@@ -4560,6 +4642,7 @@ mod tests {
                 reply: None,
                 expire_secs: None,
                 forwarded: false,
+                sticker: None,
             });
         };
         // Open mode: a new name is pinned so the chat is visible, never auto-verified.
@@ -4780,6 +4863,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         let msgs = h.messages("bobkey");
@@ -4797,6 +4881,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         assert_eq!(
@@ -4911,6 +4996,7 @@ mod tests {
             reply: None,
             expire_secs: Some(60),
             forwarded: false,
+            sticker: None,
         });
         assert_eq!(h.messages("alice")[0].delete_at, Some(1060));
 
@@ -4925,6 +5011,7 @@ mod tests {
             reply: None,
             expire_secs: Some(0),
             forwarded: false,
+            sticker: None,
         });
         assert_eq!(h.message("alice", "m2").unwrap().delete_at, None);
 
@@ -4938,6 +5025,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         assert_eq!(h.message("alice", "m3").unwrap().delete_at, Some(3030));
     }
@@ -5118,6 +5206,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         // It is filed under Bob's stable account (primary) key, not the device key.
         assert!(h
@@ -5291,6 +5380,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         }
     }
 
@@ -5481,6 +5571,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         assert!(h.messages("evilkey").is_empty());
         assert_eq!(h.request_count(), 0);
@@ -5496,6 +5587,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         assert!(h.messages("ghostkey").is_empty());
         assert_eq!(h.request_count(), 0);
@@ -5516,6 +5608,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         };
         let mut h = History::new();
         h.set_request_prefs(true, true);
@@ -5561,6 +5654,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
         });
         assert_eq!(h.request_count(), 0);
         assert!(h.messages("evilkey").is_empty());
@@ -5649,6 +5743,7 @@ mod tests {
             reply: None,
             expire_secs: None,
             forwarded: false,
+            sticker: None,
             after: None,
         });
         assert!(!h.is_request_pending("strangerkey"));

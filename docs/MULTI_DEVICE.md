@@ -261,12 +261,22 @@ none, a changed account key stops the message until the user has accepted it. De
 message that is still on its way withdraws what has not gone. What fails is what waiting
 cannot cure, and the thread says why.
 
+**A device that has no keys yet** — it is in its account's roster from the moment its link is
+approved, and uploads its first keys when its user has finished the link there — holds up
+nobody. The message goes to every other device at once, and the copy the new one is owed is
+noted in the sealed history (`History::owed`) and sealed for it once a session can be opened:
+when it is heard from, or when its keys are found at the relay (looked for after 30 s, then
+ever more rarely, down to twice an hour, for a month). Only a recipient with no keys for *any*
+device is waited for, and the message fails after four minutes of the relay saying so.
+
 **Durable outbox:** everything sealed that must reach a device in order — messages, their
 self-sync copies (after their jitter), edits, reactions, a primary's forwards of
 legacy-sender traffic, and any receipt sealed while something for the same device waits — is
 persisted in the sealed history (`History::outbox`, capped; a copy of a message still being
 sent is never evicted) *before* it hits the network. Each mailbox's queue is posted in the
-order it was sealed, one envelope at a time. An in-memory jitter timer alone silently lost
+order it was sealed, one envelope at a time. A call's signals do not wait behind it: they go
+round what is queued for their device, but never round so much that the device's ratchet would
+no longer open it (`sealorder::strands`) — then the oldest of the queue goes first. An in-memory jitter timer alone silently lost
 the copy whenever the app closed or Android killed the process inside the jitter window —
 which is exactly how linked devices' histories drifted apart.
 

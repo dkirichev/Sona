@@ -390,12 +390,15 @@ pub async fn change_password(
     let mut s = state.inner.lock().await;
     s.account.as_ref().ok_or("locked")?;
     ceremony_gate(&mut s, &current_password, &pin)?;
+    // The vault is replaced alone below: nothing that is not in the history on the disk yet may
+    // be in it.
+    s.persist()?;
     let dk = device_key();
     let account = s.account.as_mut().ok_or("locked")?;
     let new_blob = account
         .rekey(&new_password, dk.as_ref())
         .map_err(|e| e.to_string())?;
-    crate::privfile::replace_private(&[(s.vault_path(), new_blob)]).map_err(|e| e.to_string())?;
+    s.replace_vault(new_blob)?;
 
     // Every quick-unlock blob wrapped the OLD seal key — rotate them now.
     let account = s.account.as_ref().ok_or("locked")?;
@@ -551,7 +554,8 @@ pub async fn change_username(
         .is_err();
     s.history.note_own_rename(&old_username, &new_username);
     s.history.note_rename_time(now_secs());
-    let account = s.account.as_mut().ok_or("locked")?;
+    let sess = &mut *s;
+    let account = sess.account.as_mut().ok_or("locked")?;
     let mut failed = 0usize;
     for (username, key) in &notify {
         if !account.ratchet_ref().has_session(key) {
@@ -559,7 +563,7 @@ pub async fn change_username(
         }
         let contact = contact_for(username, key);
         if client
-            .send_rename(account, &contact, &new_username)
+            .send_rename(account, &sess.history, &contact, &new_username)
             .await
             .is_err()
         {
@@ -592,13 +596,14 @@ pub async fn change_username(
 /// dead push endpoint / unlock blobs). The relay config stays: it is the pinned trust
 /// anchor for the relay itself, not for any account, and the user lands on the
 /// account-creation screen for the same relay.
-fn wipe_local_account(s: &mut Session) {
+pub(super) fn wipe_local_account(s: &mut Session) {
     // Stop delivery first — a live subscriber must not observe (and react to) the
     // account state being torn down under it.
     if let Some(stop) = s.stop.take() {
         let _ = stop.send(true);
     }
     delivery_service::set_background_delivery(false);
+    s.stop_saving();
     for path in [
         s.vault_path(),
         s.history_path(),
@@ -609,6 +614,8 @@ fn wipe_local_account(s: &mut Session) {
         let _ = std::fs::remove_file(crate::privfile::beside(&path));
         let _ = std::fs::remove_file(path);
     }
+    s.stickers.close();
+    crate::stickers::wipe(&s.stickers_dir());
     // The call-control identity is not in the vault, so it needs its own erasure.
     wipe_call_identity(s);
     s.prefs = Prefs::default();
@@ -616,6 +623,7 @@ fn wipe_local_account(s: &mut Session) {
     // `Account` zeroizes its secrets on drop.
     s.account = None;
     s.history = History::new();
+    crate::attr_heal::forget(s);
     // Every presentation handle this account handed the platform comes back: an account
     // that no longer exists must not leave a system call the user cannot end.
     for ring_handle in eng().system_calls() {
@@ -629,6 +637,8 @@ fn wipe_local_account(s: &mut Session) {
     }
     s.incoming = None;
     s.busy_rings.clear();
+    s.busy_group_rings.clear();
+    s.held_offers.clear();
     s.claiming = None;
     s.answering = None;
     s.reconnect = None;

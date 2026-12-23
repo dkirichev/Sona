@@ -51,6 +51,7 @@ pub(crate) async fn send_attachment_inner(
     let caption = caption
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty());
+    cmd::checks::ensure_fits(caption.as_deref().unwrap_or_default())?;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let data = STANDARD
         .decode(data_b64.trim())
@@ -110,6 +111,7 @@ pub(crate) async fn send_attachment_inner(
         body: attachment.filename.clone(),
         reply_to: None,
         attachment: Some(attachment),
+        sticker: None,
         forwarded: false,
     };
     cmd::chat::send_to_contact(&state.inner, &contact.username, draft).await

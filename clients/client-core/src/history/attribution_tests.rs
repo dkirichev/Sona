@@ -40,6 +40,7 @@ fn single(key: &str) -> (ResolvedDevices, RosterUpdate) {
                 identity_key: key.into(),
                 signing_key: String::new(),
             }],
+            proven: Vec::new(),
         },
         RosterUpdate::Absent {
             primary_key: key.into(),
@@ -150,4 +151,21 @@ fn a_group_member_is_named_by_the_group() {
     assert_eq!(h.group_member_username("carol-key"), None);
     h.groups.get_mut("other").unwrap().left = true;
     assert_eq!(h.group_member_username("carol-key"), Some("carol".into()));
+}
+
+/// What only our own devices send comes from one nobody knows: on a linked device it may be one
+/// linked since. Not a contact's, not again once a look did not find it, and never on the
+/// primary device, which links them.
+#[test]
+fn an_unknown_device_may_be_ours_until_it_was_looked_for() {
+    let mut h = theos();
+    h.set_self_device("laptop", false);
+    h.set_self_primary_key("phone-key");
+    assert!(h.may_be_ours("tablet-key"));
+    assert!(!h.may_be_ours("maya-key"));
+    h.note_not_ours("mallory-key");
+    assert!(!h.may_be_ours("mallory-key"));
+    assert!(h.may_be_ours("tablet-key"));
+    h.set_self_device(crate::PRIMARY_DEVICE_ID, true);
+    assert!(!h.may_be_ours("tablet-key"));
 }

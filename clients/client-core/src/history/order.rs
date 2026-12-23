@@ -79,9 +79,9 @@ pub(crate) enum Source<'a> {
         /// For our own copy: the message it followed on the device that sent it.
         after: Option<&'a str>,
     },
-    /// From a device that was not kept (content released from the group quarantine by
-    /// an older build): it goes in at the end.
-    Unknown,
+    /// Shown only now: it waited in the group quarantine since it reached this device from
+    /// the one with this identity key.
+    Released { key: &'a str, since: u64 },
 }
 
 /// How a message being recorded reached this device.
@@ -126,15 +126,13 @@ impl<'a> Arrival<'a> {
         }
     }
 
-    /// Content released from the group quarantine at `at` (it was never shown, so it is
-    /// placed as if it arrived now), from `device` if that was kept.
-    pub(crate) fn released(device: Option<&'a str>, at: u64) -> Self {
-        match device {
-            Some(key) => Self::from_device(key, at),
-            None => Self {
-                at,
-                source: Source::Unknown,
-            },
+    /// Content released from the group quarantine at `at`, which came from `device` at
+    /// `since`. It was never shown, so it is placed as if it arrived now, but above what the
+    /// same device sent after it.
+    pub(crate) fn released(device: &'a str, since: u64, at: u64) -> Self {
+        Self {
+            at,
+            source: Source::Released { key: device, since },
         }
     }
 }
@@ -143,8 +141,8 @@ impl<'a> Arrival<'a> {
 pub(crate) fn insert_arrived(msgs: &mut Vec<StoredMessage>, mut m: StoredMessage, a: Arrival) {
     m.received_at = a.at;
     m.from_device = match a.source {
-        Source::Device { key, .. } => Some(device_tag(key)),
-        Source::Here | Source::Unknown => None,
+        Source::Device { key, .. } | Source::Released { key, .. } => Some(device_tag(key)),
+        Source::Here => None,
     };
     let at = place(msgs, &m, a.source);
     msgs.insert(at, m);
@@ -170,7 +168,17 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
     let floor = len.saturating_sub(PLACEMENT_SCAN);
     let mut pos = len;
     let (tag, own_copy, after) = match source {
-        Source::Unknown => return len,
+        Source::Released { key, since } => {
+            let tag = device_tag(key);
+            // (What was released with it, a moment before, has this very arrival time.)
+            let after = |p: &StoredMessage| {
+                p.from_device.as_deref() == Some(tag.as_str())
+                    && p.received_at >= since
+                    && (p.sent_at > m.sent_at
+                        || (p.sent_at == m.sent_at && p.received_at < m.received_at))
+            };
+            return (floor..len).find(|i| after(&msgs[*i])).unwrap_or(len);
+        }
         Source::Here => {
             // Above what arrived while it was being posted (both times on this clock).
             while pos > floor {
@@ -220,8 +228,17 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
         while at < len && same_device(&msgs[at]) && msgs[at].sent_at <= m.sent_at {
             at += 1;
         }
-        // But never above what it sent before: what it names may have reached the two devices
-        // in another order than the messages around it (several people writing at once).
+        // `pos` is above what that device's clock puts later. If the place it names is itself
+        // one of those, or the last of them before that place is later by more than copies ever
+        // overtake each other by, the clock was set back between: the place it names stands.
+        let last = msgs[..=i].iter().rev().find(|p| same_device(p));
+        let ahead = last.map_or(0, |p| p.sent_at.saturating_sub(m.sent_at));
+        let stepped = same_device(&msgs[i]) || ahead > OWN_COPY_PROMPT_SECS;
+        if i >= pos && stepped {
+            return at;
+        }
+        // Otherwise never above what it sent before: what it names may have reached the two
+        // devices in another order than the messages around it (several people writing at once).
         return at.max(below).min(pos);
     }
     // One that does not, but arrived promptly: also above what reached this device after
@@ -236,6 +253,32 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
         }
     }
     pos
+}
+
+/// Two threads this device kept apart that turned out to be one conversation: together, in the
+/// order their messages reached it.
+pub(crate) fn join_threads(
+    one: Vec<StoredMessage>,
+    other: Vec<StoredMessage>,
+) -> Vec<StoredMessage> {
+    let came = |m: &StoredMessage| match m.received_at {
+        0 => m.sent_at, // kept by a version that did not note it
+        at => at,
+    };
+    let known: HashSet<String> = one.iter().map(|m| m.msg_id.clone()).collect();
+    let mut other = other.into_iter().filter(|m| !known.contains(&m.msg_id));
+    let mut next = other.next();
+    let mut out = Vec::with_capacity(one.len());
+    for m in one {
+        while next.as_ref().is_some_and(|n| came(n) < came(&m)) {
+            out.extend(next.take());
+            next = other.next();
+        }
+        out.push(m);
+    }
+    out.extend(next);
+    out.extend(other);
+    out
 }
 
 /// Fold `src`'s messages that `dst` lacks into `dst` without moving anything `dst` already

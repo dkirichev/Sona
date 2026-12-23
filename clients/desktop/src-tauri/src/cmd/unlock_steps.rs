@@ -144,6 +144,7 @@ struct Done {
     capabilities: bool,
     binding: bool,
     keys: bool,
+    proof: bool,
 }
 
 pub(crate) async fn run(inner: &Arc<Mutex<Session>>, unlock: u64) {
@@ -172,7 +173,14 @@ pub(crate) async fn run(inner: &Arc<Mutex<Session>>, unlock: u64) {
             };
             done.keys = keys(inner, unlock, &who, &mut batch).await;
         }
-        if done.capabilities && done.binding && done.keys {
+        // After the binding: the relay takes a proof only for a key in its log.
+        if !done.proof {
+            let Some(who) = who(inner, unlock).await else {
+                return;
+            };
+            done.proof = key_proof(inner, unlock, &who).await;
+        }
+        if done.capabilities && done.binding && done.keys && done.proof {
             if round > 1 {
                 crate::diag!("[unlock] the relay steps finished (round {round})");
                 // The network came back after the unlock: what the unlock started once and
@@ -233,6 +241,40 @@ async fn binding(inner: &Arc<Mutex<Session>>, unlock: u64, who: &Who) -> bool {
         Ok(Err(_)) => false,
         Err(_) => {
             unlock_step_late("self-audit");
+            false
+        }
+    }
+}
+
+/// Hand the relay this device's key proof (its identity key vouching for its signing key), for
+/// peers to check that the two belong together. A no-op at a relay that has it; one that does
+/// not know key proofs is left alone until the next unlock.
+async fn key_proof(inner: &Arc<Mutex<Session>>, unlock: u64, who: &Who) -> bool {
+    let proof = {
+        let s = inner.lock().await;
+        let Some(account) = s.account.as_ref().filter(|_| current(&s, unlock)) else {
+            return true;
+        };
+        match account.ratchet_ref().key_proof() {
+            Ok(proof) => proof,
+            Err(e) => {
+                crate::diag!("[unlock] no key proof: {e}");
+                return true;
+            }
+        }
+    };
+    match tokio::time::timeout(UNLOCK_STEP, who.client.publish_key_proof(&proof)).await {
+        Ok(Ok(client_core::KeyProofState::NotTaken)) => {
+            crate::diag!("[unlock] the relay did not take our key proof");
+            true
+        }
+        Ok(Ok(_)) => true,
+        // Not reached, or not now. Any other answer would be the same in a minute.
+        Ok(Err(client_core::ClientError::Http(e))) if !e.is_decode() => false,
+        Ok(Err(client_core::ClientError::Status(429))) => false,
+        Ok(Err(_)) => true,
+        Err(_) => {
+            unlock_step_late("key proof");
             false
         }
     }

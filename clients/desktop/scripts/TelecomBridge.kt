@@ -3,6 +3,7 @@ package app.sona.messenger
 import android.net.Uri
 import android.telecom.DisconnectCause
 import androidx.core.telecom.CallAttributesCompat
+import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
 import androidx.core.telecom.CallsManager
@@ -187,7 +188,7 @@ object TelecomBridge {
 
   /// End the call in the system. `cause` uses `android.telecom.DisconnectCause` codes:
   /// LOCAL (2) for our own hangup, REMOTE (3) for the peer's, REJECTED (6) for a decline,
-  /// MISSED (5) for an unanswered ring, ERROR (1) for a transport failure.
+  /// MISSED (5) for an unanswered ring. The platform takes no other here (see [end]).
   ///
   /// The bookkeeping is dropped **after** the disconnect completes, never beside it:
   /// `forget` cancels the coroutine that owns this call's session, and cancelling it while
@@ -210,14 +211,7 @@ object TelecomBridge {
           // Give the session a moment to appear, then disconnect it properly.
           repeat(20) {
             controls[ringId]?.let { live ->
-              try {
-                live.disconnect(DisconnectCause(cause))
-              } catch (t: Throwable) {
-                event(ringId, "error") {
-                  it.put("op", "disconnect")
-                  it.put("reason", t.javaClass.simpleName)
-                }
-              }
+              end(ringId, live, cause)
               forget(ringId)
               return@launch
             }
@@ -232,14 +226,28 @@ object TelecomBridge {
     }
     scope.launch {
       try {
-        scopeForCall.disconnect(DisconnectCause(cause))
-      } catch (t: Throwable) {
-        event(ringId, "error") {
-          it.put("op", "disconnect")
-          it.put("reason", t.javaClass.simpleName)
-        }
+        end(ringId, scopeForCall, cause)
       } finally {
         forget(ringId)
+      }
+    }
+  }
+
+  /// A call the platform did not end stands in the system until this process goes, and in the
+  /// way of the next one. It refuses every cause but the four above by throwing: so whatever it
+  /// says to `cause`, a plain local hang-up is asked for before the call is let go of.
+  private suspend fun end(ringId: String, live: CallControlScope, cause: Int) {
+    for (code in listOf(cause, DisconnectCause.LOCAL).distinct()) {
+      val reason = try {
+        val result = live.disconnect(DisconnectCause(code))
+        if (result !is CallControlResult.Error) return
+        "code ${result.errorCode}"
+      } catch (t: Throwable) {
+        t.javaClass.simpleName
+      }
+      event(ringId, "error") {
+        it.put("op", "disconnect")
+        it.put("reason", "cause $code: $reason")
       }
     }
   }

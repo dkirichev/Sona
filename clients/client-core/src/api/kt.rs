@@ -1,3 +1,4 @@
+use super::keyproof::proven_pairs;
 use crate::*;
 
 impl Client {
@@ -167,12 +168,12 @@ impl Client {
     }
 
     /// [`fetch_verified_entry_with`](Self::fetch_verified_entry_with), with the verified tree
-    /// head it was proved against.
+    /// head it was proved against, and what the relay's key proof for its key shows.
     pub(crate) async fn fetch_verified_entry_headed(
         &self,
         hash: &str,
         patient: bool,
-    ) -> Result<(KtEntry, SignedTreeHead)> {
+    ) -> Result<(KtEntry, SignedTreeHead, Vec<ProvenPair>)> {
         let resp = self
             .kt_get(&format!("{}/v1/kt/proof/{hash}", self.base_url), patient)
             .await?;
@@ -189,7 +190,8 @@ impl Client {
         if proof.entry.username_hash != hash {
             return Err(ClientError::KtVerification(KtCheck::WrongUsername));
         }
-        Ok((proof.entry, proof.sth))
+        let proven = proven_pairs(&proof.key_proofs, [proof.entry.identity_key.as_str()]);
+        Ok((proof.entry, proof.sth, proven))
     }
 
     /// Does the relay's log hold a binding for `hash` at all? `false` only when it answers

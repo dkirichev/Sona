@@ -160,7 +160,8 @@ function openMsgSheet(m, el, items) {
   hideCtx();
   const react = !notOut(m); // nobody has it: nothing to react to yet
   const ov = $('#msheet');
-  ov.innerHTML = '';
+  const top = $('#msheet-top'); // over the bubble; `ov`, the dim layer, is under it
+  top.innerHTML = '';
   const row = document.createElement('div');
   row.className = 'react-picker msheet-emoji';
   for (const e of quickReactionEmoji()) {
@@ -172,7 +173,7 @@ function openMsgSheet(m, el, items) {
   }
   row.appendChild(reactMoreButton(m, closeMsgSheet));
   row.hidden = !react;
-  ov.appendChild(row);
+  top.appendChild(row);
   let menu = null;
   if (items && items.length) {
     menu = document.createElement('div');
@@ -184,9 +185,9 @@ function openMsgSheet(m, el, items) {
       b.onclick = (ev) => { ev.stopPropagation(); closeMsgSheet(); it.fn(); };
       menu.appendChild(b);
     }
-    ov.appendChild(menu);
+    top.appendChild(menu);
   }
-  ov.hidden = false;
+  ov.hidden = top.hidden = false;
   el.classList.add('msg-focus');
   msheetEl = el;
   // Anchor around the pressed bubble, clamped so nothing ever leaves the *usable* viewport
@@ -194,22 +195,29 @@ function openMsgSheet(m, el, items) {
   const a = el.getBoundingClientRect();
   const out = el.classList.contains('out');
   const rw = row.getBoundingClientRect();
-  const place = (node, w, h, top) => {
-    const at = clampSafe(out ? a.right - w : a.left, top, w, h);
+  const place = (node, w, h, y) => {
+    const at = clampSafe(out ? a.right - w : a.left, y, w, h);
     node.style.left = at.left + 'px';
     node.style.top = at.top + 'px';
   };
-  place(row, rw.width, rw.height, a.top - rw.height - 10);
-  if (menu) {
-    const mw = menu.getBoundingClientRect();
-    place(menu, mw.width, mw.height, a.bottom + 10);
-  }
+  const mw = menu ? menu.getBoundingClientRect() : { width: 0, height: 0 };
+  // The bubble moves as far as the two need: up for the actions under a message at the end of
+  // the thread, down for the emoji over one at the top (never under the bar: the thread clips
+  // it there). One too tall for that stays, and they stand on its ends.
+  const from = Math.max(clampSafe(0, -Infinity, 0, 0).top + (rw.height ? rw.height + 10 : 0),
+    $('#th-thread').getBoundingClientRect().top + 4);
+  const to = clampSafe(0, Infinity, 0, 0).top - (mw.height ? mw.height + 10 : 0);
+  const shift = a.height > to - from ? 0 : a.bottom > to ? to - a.bottom : Math.max(0, from - a.top);
+  if (shift) el.style.transform = `translateY(${shift}px)`;
+  place(row, rw.width, rw.height, a.top + shift - rw.height - 10);
+  if (menu) place(menu, mw.width, mw.height, a.bottom + shift + 10);
   ov.onclick = closeMsgSheet;
 }
 function closeMsgSheet() {
   const ov = $('#msheet');
-  ov.hidden = true; ov.innerHTML = '';
-  if (msheetEl) { msheetEl.classList.remove('msg-focus'); msheetEl = null; }
+  const top = $('#msheet-top');
+  ov.hidden = top.hidden = true; top.innerHTML = '';
+  if (msheetEl) { msheetEl.classList.remove('msg-focus'); msheetEl.style.transform = ''; msheetEl = null; }
 }
 
 // Touch-first UI (no hover): long-press opens the focused message sheet; the hover
@@ -323,7 +331,7 @@ function msgMenu(m, anchorEl, skipReact) {
     },
   };
   if (notOut(m)) { // not out: ours to change or take back, nothing else
-    if (!m.attachment) items.push(copy, { label: 'Edit', icon: 'edit', fn: () => editModal(m) });
+    if (!m.attachment && !m.sticker) items.push(copy, { label: 'Edit', icon: 'edit', fn: () => editModal(m) });
     items.push({ label: 'Delete', icon: 'trash', danger: true, fn: () => deleteNotOut(m) });
     return items;
   }
@@ -331,7 +339,7 @@ function msgMenu(m, anchorEl, skipReact) {
     items.push({ label: 'React…', icon: 'check', fn: () => openReactionPicker(window.innerWidth / 2, window.innerHeight / 2, m, anchorEl) });
   }
   if (canSend) items.push({ label: 'Reply', icon: 'back', fn: () => startReply(m) });
-  if (!m.attachment) items.push(copy);
+  if (!m.attachment && !m.sticker) items.push(copy);
   // Forward works for text AND attachments (the original blob is re-referenced —
   // nothing re-uploads); targets are chats, groups and note-to-self.
   items.push({ label: 'Forward…', icon: 'send', fn: () => forwardModal(m) });
@@ -352,7 +360,8 @@ function msgMenu(m, anchorEl, skipReact) {
   if (m.attachment) {
     items.push({ label: 'Save as…', icon: 'down', fn: () => saveAtt(cur.peer, m.msg_id) });
   }
-  if (mine && canSend && !m.attachment && Math.floor(Date.now() / 1000) - m.sent_at <= 300) {
+  items.push(...stickerMsgItems(m));
+  if (mine && canSend && !m.attachment && !m.sticker && Math.floor(Date.now() / 1000) - m.sent_at <= 300) {
     items.push({ label: 'Edit', icon: 'edit', fn: () => editModal(m) });
   }
   items.push({
@@ -389,6 +398,7 @@ function editModal(m) {
   const { peer, username } = cur;
   const save = async () => {
     const text = inputEl.value.trim();
+    if (await tooLong(text)) return;
     closeModal();
     if (!text || text === m.body) return;
     try {
@@ -410,7 +420,7 @@ function deleteMsgModal(m) {
   const repaint = () => { if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer); loadChats(); };
   const card = openModal(
     `<h3>Delete message?</h3>
-     <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'their device (their client cooperates — it already holds the text)'}.` : 'Removed from this device only.'}</p>
+     <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'your other devices, and from theirs (their clients cooperate — they already hold the text)'}.` : 'Removed from this device only.'}</p>
      <button class="btn btn-danger" id="mo-me">Delete for me</button>
      ${mine ? '<button class="btn btn-danger" id="mo-all">Delete for everyone</button>' : ''}
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);

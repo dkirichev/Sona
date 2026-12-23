@@ -1,5 +1,6 @@
 package app.sona.messenger
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 
 // SONA-DELIVERY — foreground service that keeps the app process (and with it the Rust
@@ -41,12 +43,17 @@ class DeliveryService : Service() {
 
     @JvmStatic
     fun start(ctx: Context) {
-      val i = Intent(ctx, DeliveryService::class.java)
-      if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+      startOnly(ctx)
       if (!askedBattery) {
         askedBattery = true
         requestUnrestrictedBattery(ctx)
       }
+    }
+
+    /// Without asking for anything: nobody is looking.
+    fun startOnly(ctx: Context) {
+      val i = Intent(ctx, DeliveryService::class.java)
+      if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
     }
 
     /// The notification goes with the service: Android removes it as it takes the service
@@ -74,6 +81,67 @@ class DeliveryService : Service() {
         if (running) manager(ctx).notify(NOTIF_ID, buildNotification(ctx))
       }
     }
+
+    /// The process is about to end although the service is meant to run: its activity was
+    /// destroyed (a swipe out of recents), and the process goes with it. Called last thing.
+    ///
+    /// The system restarts the service by itself, after a second. But each end within a minute
+    /// of the last start makes it wait four times as long — 4 s, 16 s, 64 s, 17 minutes — with
+    /// nothing in the shade meanwhile: it takes the notification of a dead service down.
+    /// The wait is for the *service*. The moment any component of the app starts its process,
+    /// the system restarts the services that wait in it, whatever their time
+    /// (`ActiveServices.attachApplicationLocked`). So does a push that arrives meanwhile, and so
+    /// does this: one alarm, addressed to [BootReceiver].
+    ///
+    /// Only for an end the user caused. After a crash the growing wait is what it is meant to
+    /// be, and nothing here shortens it.
+    ///
+    /// An alarm can be late (Doze, a phone that restricts the app), and a dead app can say
+    /// nothing then. So what is true for as long as it takes is said now.
+    @JvmStatic
+    fun processEnding(ctx: Context) {
+      if (!running) return
+      try {
+        val alarms = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        // Under ten seconds an inexact alarm is not batched with others, and it needs no
+        // permission; five is the shortest the system accepts.
+        alarms.setAndAllowWhileIdle(
+          AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 5_000, comeBack(ctx)
+        )
+      } catch (t: Throwable) {
+        android.util.Log.w("SonaDelivery", "no alarm to come back by", t)
+      }
+      try {
+        // (With the vault closed what the shade says is as true without a process.)
+        val text = if (status == 2 || status == 4) statusText() else CLOSED_TEXT
+        manager(ctx).notify(CLOSED_ID, notification(ctx, text).setAutoCancel(true).build())
+      } catch (_: Throwable) {
+        // Not said, then: the service is back in seconds on most phones.
+      }
+    }
+
+    private const val CLOSED_ID = 7004
+    private const val CLOSED_TEXT =
+      "Closed — reconnecting in the background. Open Sona to receive messages now."
+
+    /// The service is up again: neither the alarm nor what was said in its place is needed.
+    private fun cameBack(ctx: Context) {
+      try {
+        (ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(comeBack(ctx))
+      } catch (_: Throwable) {
+        // It fires into a running service, which ignores it.
+      }
+      manager(ctx).cancel(CLOSED_ID)
+    }
+
+    private fun comeBack(ctx: Context): PendingIntent = PendingIntent.getBroadcast(
+      ctx, CLOSED_ID,
+      Intent(ctx, BootReceiver::class.java).setAction(BootReceiver.ACTION_COME_BACK),
+      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    /// Is the service up in this process?
+    fun isRunning(): Boolean = running
 
     /// The service is up and its notification is ours to update. Written, and every post
     /// made, under [postLock].
@@ -108,7 +176,10 @@ class DeliveryService : Service() {
       else -> "Reconnecting…"
     }
 
-    private fun buildNotification(ctx: Context): Notification {
+    private fun buildNotification(ctx: Context): Notification =
+      notification(ctx, statusText()).setOngoing(true).build()
+
+    private fun notification(ctx: Context, text: String): Notification.Builder {
       val open = PendingIntent.getActivity(
         ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
       )
@@ -118,10 +189,8 @@ class DeliveryService : Service() {
       return builder
         .setSmallIcon(R.drawable.ic_stat_sona)
         .setContentTitle("Sona")
-        .setContentText(statusText())
-        .setOngoing(true)
+        .setContentText(text)
         .setContentIntent(open)
-        .build()
     }
 
     private fun requestUnrestrictedBattery(ctx: Context) {
@@ -201,6 +270,7 @@ class DeliveryService : Service() {
     } else {
       startForeground(NOTIF_ID, n)
     }
+    cameBack(this)
     // The whole point of v2: a (re)start actually starts delivery. On a normal unlock
     // the engine is already running and this is a cheap no-op; after a sticky restart
     // it boots the engine, auto-unlocks, and reconnects (RC-1 fixed).

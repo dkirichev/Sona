@@ -97,25 +97,47 @@ impl Device {
     }
 }
 
-/// Link another device to Bob's account; its account and its own history.
-async fn link(bob: &mut Device, base: (&str, &str), password: &str) -> (Device, String) {
+/// A device of Bob's whose link he approves, as his phone does; finished by [`finish`].
+async fn approve(bob: &mut Device, base: (&str, &str), password: &str) -> Linking {
     let client = client_for(base.0, base.1).await;
-    let (mut account, _) = create_account_with_username("bob", password).unwrap();
+    let (account, _) = create_account_with_username("bob", password).unwrap();
     let req = client.create_link_request(&account);
     bob.client
         .authorize_link(&bob.account, &mut bob.history, &req, "Bob-Password-456!")
         .await
         .unwrap();
-    let linked = client
-        .complete_link(&mut account, &req, "Bob-Password-456!")
-        .await
-        .unwrap();
-    let device = Device {
+    Linking {
         client,
         account,
+        req,
+    }
+}
+
+struct Linking {
+    client: Client,
+    account: Account,
+    req: client_core::multidevice::LinkRequest,
+}
+
+/// The password is typed on it: it has its keys, and what history there was at the approval.
+async fn finish(mut l: Linking) -> Device {
+    let linked = l
+        .client
+        .complete_link(&mut l.account, &l.req, "Bob-Password-456!")
+        .await
+        .unwrap();
+    Device {
+        client: l.client,
+        account: l.account,
         history: linked.history,
-    };
-    (device, req.device_id)
+    }
+}
+
+/// Link another device to Bob's account; its account and its own history.
+async fn link(bob: &mut Device, base: (&str, &str), password: &str) -> (Device, String) {
+    let linking = approve(bob, base, password).await;
+    let id = linking.req.device_id.clone();
+    (finish(linking).await, id)
 }
 
 #[tokio::test]
@@ -198,4 +220,91 @@ async fn a_waiting_message_reaches_every_device_there_is_when_it_goes_once() {
     let two = vec![("m2".to_string(), "two".to_string())];
     assert_eq!(bob.reads().await, two);
     assert_eq!(laptop.reads().await, two);
+}
+
+/// What is said while Bob is linking a laptop — it is in his roster, and has no keys yet — goes to
+/// his phone at once, and to the laptop when it has them: also what was edited since, not what
+/// was deleted, and each once.
+#[tokio::test]
+async fn a_device_still_being_linked_gets_afterwards_what_it_missed() {
+    let (base, ws, _state) = common::spawn_relay().await;
+    let base = (base.as_str(), ws.as_str());
+    let device = async |name: &str, password: &str| {
+        let client = client_for(base.0, base.1).await;
+        let (mut account, _) = create_account_with_username(name, password).unwrap();
+        client.register(&mut account, 10).await.unwrap();
+        Device {
+            client,
+            account,
+            history: History::new(),
+        }
+    };
+    let mut alice = device("alice", "Alice-Password-123!").await;
+    let mut bob = device("bob", "Bob-Password-456!").await;
+    let contact = alice
+        .client
+        .add_contact(&mut alice.account, "bob")
+        .await
+        .unwrap();
+    let key = contact.identity_key.clone();
+    alice.history.pin_contact("bob", &key, false);
+    let linking = approve(&mut bob, base, "Laptop-Password-99!").await;
+    let laptops = linking.req.record.identity_key.clone();
+    for (id, body) in [("m1", "one"), ("m2", "two"), ("m3", "three")] {
+        alice.history.queue_unsent(typed(id, &key, body));
+    }
+    alice.seal("bob", &key).await;
+    let copies = alice.history.outbox_due(u64::MAX);
+    assert_eq!(copies.len(), 3, "for his phone alone");
+    for env in &copies {
+        assert!(matches!(alice.post(env).await, Some(Settled::Out(_))));
+    }
+    let said = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        let rows = rows.iter();
+        rows.map(|(id, body)| (id.to_string(), body.to_string()))
+            .collect()
+    };
+    let all = said(&[("m1", "one"), ("m2", "two"), ("m3", "three")]);
+    assert_eq!(bob.reads().await, all);
+    assert!(alice.history.owes(&laptops));
+    // Nothing to be done for it yet.
+    assert!(!alice.pay("bob", &key).await);
+    assert!(alice.history.outbox_is_empty() && alice.history.owes(&laptops));
+    assert!(alice.history.edit_local(&key, "m2", "two, edited"));
+    alice.history.delete_message(&key, "m3");
+    let mut laptop = finish(linking).await;
+    assert!(alice.pay("bob", &key).await);
+    assert!(!alice.history.owes(&laptops));
+    let copies = alice.history.outbox_due(u64::MAX);
+    assert_eq!(copies.len(), 2);
+    for env in &copies {
+        assert!(alice.post(env).await.is_none(), "it was out long ago");
+    }
+    let missed = said(&[("m1", "one"), ("m2", "two, edited")]);
+    assert_eq!(laptop.reads().await, missed);
+    assert!(bob.reads().await.is_empty());
+    assert!(!alice.pay("bob", &key).await);
+}
+
+impl Device {
+    /// A round of a shell's for what `peer`'s devices are owed.
+    async fn pay(&mut self, peer: &str, key: &str) -> bool {
+        let me = self.account.account_id().to_string();
+        let routes = self.client.fetch_fan_routes(peer, &me).await.unwrap();
+        let missing = routes.missing(&self.client, &self.account, &self.history.self_device_id());
+        let fetched = self.client.fetch_device_bundles(&missing).await;
+        self.client
+            .install_device_sessions(&mut self.account, &fetched);
+        assert!(routes.unreachable(&self.account).is_empty());
+        self.client
+            .seal_owed(
+                &routes,
+                &mut self.account,
+                &mut self.history,
+                key,
+                peer,
+                |m| m,
+            )
+            .unwrap()
+    }
 }

@@ -249,6 +249,11 @@ textarea { line-height: 1.4; }
 .conv-flags { display: inline-flex; align-items: center; gap: 4px; color: var(--faint); }
 .conv-flags svg { width: 13px; height: 13px; }
 .unread-badge.muted { background: var(--line-2); color: var(--muted); }
+/* A message of ours in this chat did not go out and waits to be sent again or deleted. */
+.conv-notsent {
+  flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--danger); color: #fff;
+  font-size: 12px; font-weight: 800; line-height: 18px; text-align: center;
+}
 .blocked-note {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 10px 16px; border-bottom: 1px solid var(--line); background: rgba(127,29,29,.12);
@@ -867,6 +872,14 @@ textarea { line-height: 1.4; }
   .call-actions { gap: 12px; }
   .call-btn { width: 54px; height: 54px; }
 }
+/* A narrow phone in a 1:1 call with video: their picture and five circles, which at full size
+   are wider than the screen. */
+@media (max-width: 430px) {
+  .call-bar:has(> .barav:not([hidden])), .call-bar:has(> .barav:not([hidden])) .call-actions { gap: clamp(6px, 2.2vw, 12px); }
+  .call-bar:has(> .barav:not([hidden])) .call-btn { width: clamp(42px, 13.3vw, 54px); height: clamp(42px, 13.3vw, 54px); }
+  .call-bar > .barav { margin-right: 4px; }
+  .call-bar > .barav .avatar { width: 40px; height: 40px; }
+}
 
 /* Desktop: the bar floats over the stage as a pill, and hang-up is a labelled
    button — a lone red circle in a wide bar reads as an afterthought. */
@@ -1434,12 +1447,18 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   animation: fadein .14s ease;
 }
 @keyframes fadein { from { opacity: 0; } }
-.msheet .msheet-emoji, .msheet .msheet-menu { position: fixed; z-index: 47; }
-.msheet .msheet-emoji { padding: 6px 8px; }
-.msheet .msheet-emoji button { font-size: 24px; padding: 5px 6px; }
-.msheet .msheet-menu { min-width: 200px; }
-/* The pressed bubble rises above the dim layer (it has position:relative already). */
-.bubble.msg-focus { z-index: 46; }
+/* The pressed bubble rises above the dim layer (it has position:relative already), and is
+   moved to where the emoji row and the actions fit around it. */
+.bubble.msg-focus { z-index: 46; transition: transform .16s ease; }
+/* Emoji row and actions: a layer of their own, over the bubble too — one as tall as the
+   screen leaves them no room beside it. */
+.msheet-top { position: fixed; inset: 0; z-index: 47; pointer-events: none; animation: fadein .14s ease; }
+.msheet-emoji, .msheet-menu { position: fixed; pointer-events: auto; }
+.msheet-emoji { padding: 6px 8px; }
+.msheet-emoji button { font-size: 24px; padding: 5px 6px; }
+.msheet-menu { min-width: 200px; }
+@media (max-width: 380px) { .msheet-emoji button { padding: 5px 4px; } }
+@media (prefers-reduced-motion: reduce) { .bubble.msg-focus { transition: none; } }
 
 /* ── Typing indicator (B) ───────────────────────────────────────────────────── */
 .typing-dots { display: inline-flex; align-items: center; gap: 3px; vertical-align: middle; }
@@ -2072,6 +2091,8 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   position: absolute; left: 6px; bottom: 6px; z-index: 2; pointer-events: none;
   gap: 4px; padding: 2px 8px 2px 6px; font-size: 11px; line-height: 15px;
 }
+.cm-muted { max-width: calc(100% - 12px); }
+.cm-muted > span:last-child { flex: 0 1 auto; display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cm-muted svg { width: 12px; height: 12px; }
 .callmini.reconnecting .cm-muted { display: none; }
 /* On the card of a call in its own window: on the name's line, at its end. */
@@ -2160,6 +2181,8 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   font-size: 13.5px; text-align: left; cursor: pointer;
 }
 .volrow:hover { background: var(--panel); }
+/* Inside the row: the menu's rows are packed, and a ring around one lies on the next. */
+.volrow:focus-visible { outline-offset: -2px; border-radius: 9px; }
 .volrow.danger { color: var(--danger); }
 .volrow svg { width: 16px; height: 16px; flex: none; }
 /* Only the label takes the row's spare width. A bare `.volrow span` here also matched

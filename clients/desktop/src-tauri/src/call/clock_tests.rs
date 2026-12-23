@@ -241,3 +241,24 @@ async fn a_group_call_counts_while_someone_is_heard() {
         .unwrap_or_default();
     assert!(reads(&chip, "Group call", 300), "{chip:?}");
 }
+
+/// What a page opened into a running call starts its timer from: nothing before anyone is
+/// heard, through a drop that is being bridged, and without a longer silence.
+#[test]
+fn a_running_calls_age_is_what_its_chip_would_say() {
+    let clock = CallClock::new();
+    assert_eq!(clock.connected_ms(), None, "still ringing");
+    let clock = heard_ago(800, 800);
+    let age = |clock: &CallClock| clock.connected_ms().expect("connected") / 1000;
+    assert!((800..810).contains(&age(&clock)), "{}", age(&clock));
+    // Lost ten seconds ago, "reconnecting…": it runs on.
+    clock.shift(|s| s.lost = Some(back(Stamp::now(), 10, 10)));
+    assert!((800..810).contains(&age(&clock)), "{}", age(&clock));
+    // Nobody for five minutes: not call time, back or not.
+    clock.shift(|s| s.lost = Some(back(Stamp::now(), 300, 300)));
+    assert!((500..510).contains(&age(&clock)), "{}", age(&clock));
+    clock.heard();
+    assert!((500..510).contains(&age(&clock)), "{}", age(&clock));
+    // The wall clock was set back during the call: its length is not known.
+    assert_eq!(heard_ago(4_000, 10).connected_ms(), None);
+}

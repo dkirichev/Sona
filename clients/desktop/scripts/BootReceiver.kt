@@ -16,9 +16,21 @@ import java.io.File
 //    message wakes the app via FCM, which works from boot on its own).
 // prefs.json is deliberately plaintext (it must be readable before unlock); reading
 // the mode here leaks nothing.
+//
+// It also brings the service back after the app was swiped away (ACTION_COME_BACK, the alarm
+// of DeliveryService.processEnding). That this process exists is most of it: the system
+// restarts a service that waits for its restart along with its process. Asking for it as well
+// is for one the system gave up on, where it lets us (the battery exemption), and it ends the
+// growing wait.
 class BootReceiver : BroadcastReceiver() {
+  companion object {
+    const val ACTION_COME_BACK = "app.sona.messenger.COME_BACK"
+  }
+
   override fun onReceive(context: Context, intent: Intent) {
-    if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+    val comeBack = intent.action == ACTION_COME_BACK
+    if (!comeBack && intent.action != Intent.ACTION_BOOT_COMPLETED) return
+    if (comeBack && DeliveryService.isRunning()) return
     val um = context.getSystemService(Context.USER_SERVICE) as UserManager
     if (!um.isUserUnlocked) return
     val dataDir = context.dataDir
@@ -30,6 +42,12 @@ class BootReceiver : BroadcastReceiver() {
       "c"
     }
     if (mode == "p") return
-    DeliveryService.start(context)
+    if (!comeBack) return DeliveryService.start(context)
+    try {
+      DeliveryService.startOnly(context)
+    } catch (t: Throwable) {
+      // Not allowed from the background here: the system's own restart it is.
+      android.util.Log.i("SonaDelivery", "back by the system's restart: $t")
+    }
   }
 }

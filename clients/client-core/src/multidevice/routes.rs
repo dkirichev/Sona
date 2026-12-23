@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::keyproof::proven_pairs;
 
 /// One device of an account and the mailbox its sealed copies are posted to.
 #[derive(Debug, Clone)]
@@ -42,14 +43,18 @@ impl History {
     /// locally: its roster pinned, fail-closed on rollback ([`apply_roster_update`]
     /// (Self::apply_roster_update)) — and, for an account with no roster, its single
     /// KT-bound key remembered for attribution ([`History::remember_kt_binding`]). Only
-    /// once the pin has been settled: a rollback remembers nothing.
+    /// once the pin has been settled: a rollback remembers nothing. Refused too: keys that do
+    /// not belong together ([`PinRefused::OtherSigner`]).
     pub fn apply_resolved(
         &mut self,
         username: &str,
         resolved: &ResolvedDevices,
         update: &RosterUpdate,
-    ) -> std::result::Result<(), RosterRollback> {
+    ) -> std::result::Result<(), PinRefused> {
+        self.note_proven(&resolved.proven);
+        self.check_signer(username, resolved)?;
         self.apply_roster_update(username, update)?;
+        self.remember_bound_keys(username, resolved);
         if resolved.roster_seq.is_none() {
             self.remember_kt_binding(username, &resolved.primary_key);
         }
@@ -96,6 +101,27 @@ impl History {
     }
 }
 
+impl History {
+    /// The contact to seal for when it is one **device** that is meant: the one of `username`'s
+    /// account that holds `identity_key`, at the mailbox it reads. A linked device has its own;
+    /// [`contact_for`](crate::contact_for) names the account's, which only the primary reads.
+    ///
+    /// Out of the pinned roster, so network-free. A key that is not in it, or an account with
+    /// none pinned: the account's mailbox, as `contact_for`.
+    pub fn device_contact(&self, username: &str, identity_key: &str) -> Contact {
+        let mut contact = crate::contact_for(username, identity_key);
+        let device = self
+            .pinned_roster(username)
+            .and_then(|pin| pin.devices.iter().find(|d| d.identity_key == identity_key));
+        if let Some(mailbox) =
+            device.and_then(|d| device_mailbox_hash(&contact.identity_hash, &d.device_id))
+        {
+            contact.identity_hash = mailbox.as_str().to_string();
+        }
+        contact
+    }
+}
+
 impl Client {
     /// The network half of [`resolve_account_devices`](Client::resolve_account_devices):
     /// fetch and verify the binding and roster, and report what the local pin should
@@ -122,17 +148,21 @@ impl Client {
         patient: bool,
     ) -> Result<((ResolvedDevices, RosterUpdate), crate::patience::LogHead)> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
-        let (entry, sth) = self.fetch_verified_entry_headed(&hash, patient).await?;
+        let (entry, sth, proven) = self.fetch_verified_entry_headed(&hash, patient).await?;
         let head = crate::patience::LogHead::of(&sth);
-        let fetched = self.account_devices_for(&hash, entry, patient).await?;
+        let fetched = self
+            .account_devices_for(&hash, entry, proven, patient)
+            .await?;
         Ok((fetched, head))
     }
 
-    /// The roster half of a resolve, for the binding `entry` of `hash` just verified.
+    /// The roster half of a resolve, for the binding `entry` of `hash` just verified and what
+    /// is `proven` of its key.
     async fn account_devices_for(
         &self,
         hash: &str,
         entry: KtEntry,
+        proven: Vec<ProvenPair>,
         patient: bool,
     ) -> Result<(ResolvedDevices, RosterUpdate)> {
         let primary_key = entry.identity_key.clone();
@@ -144,6 +174,7 @@ impl Client {
             }],
             primary_key,
             roster_seq: None,
+            proven: proven.clone(),
         };
 
         let resp = self
@@ -181,7 +212,13 @@ impl Client {
                 crypto_core::kt::KtCheck::NotInLog,
             ));
         }
-        if roster.validate_against(&entry).is_err() {
+        // A roster lists a device once. One that lists a key twice says two things about it.
+        let twice = |(i, d): (usize, &kt_log::DeviceRecord)| {
+            let earlier = &roster.devices[..i];
+            earlier.iter().any(|e| e.identity_key == d.identity_key)
+        };
+        let ambiguous = roster.devices.iter().enumerate().any(twice);
+        if ambiguous || roster.validate_against(&entry).is_err() {
             return Ok((single(primary_key, entry.signing_key), RosterUpdate::Stale));
         }
 
@@ -194,11 +231,19 @@ impl Client {
                 signing_key: d.signing_key.clone(),
             })
             .collect();
+        let served: Vec<kt_log::KeyProof> =
+            serde_json::from_value(v["key_proofs"].clone()).unwrap_or_default();
+        let named = devices
+            .iter()
+            .map(|d| d.identity_key.as_str())
+            .filter(|key| proven.iter().all(|(identity, _)| identity != key));
+        let also = proven_pairs(&served, named);
         Ok((
             ResolvedDevices {
                 primary_key: primary_key.clone(),
                 roster_seq: Some(roster.seq),
                 devices: devices.clone(),
+                proven: proven.iter().cloned().chain(also).collect(),
             },
             RosterUpdate::Verified {
                 binding_seq: entry.seq,
@@ -218,9 +263,12 @@ impl Client {
         resolved: &ResolvedDevices,
     ) -> Vec<DeviceRoute> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
+        // (In our own roster there is this device: nothing is sealed to itself.)
+        let me = account.ratchet_ref().identity_key();
         resolved
             .devices
             .iter()
+            .filter(|d| d.identity_key != me)
             .filter(|d| !account.ratchet_ref().has_session(&d.identity_key))
             .filter_map(|d| {
                 Some(DeviceRoute {
@@ -278,7 +326,7 @@ impl Client {
     ///
     /// A shell that must not hold its session lock across the network calls the four
     /// steps ([`fetch_account_devices`](Self::fetch_account_devices),
-    /// [`History::apply_roster_update`], [`missing_device_sessions`](Self::missing_device_sessions),
+    /// [`History::apply_resolved`], [`missing_device_sessions`](Self::missing_device_sessions),
     /// [`fetch_device_bundles`](Self::fetch_device_bundles) +
     /// [`install_device_sessions`](Self::install_device_sessions)) itself, taking the lock
     /// only around the two local ones.
@@ -289,9 +337,9 @@ impl Client {
         username: &str,
     ) -> Result<ResolvedDevices> {
         let (resolved, update) = self.fetch_account_devices(username).await?;
-        history.apply_roster_update(username, &update)?;
+        history.apply_resolved(username, &resolved, &update)?;
         if account.account_id() == username {
-            history.set_self_primary_key(&resolved.primary_key);
+            history.adopt_self(&resolved);
         }
         let missing = self.missing_device_sessions(account, username, &resolved);
         if !missing.is_empty() {

@@ -50,7 +50,7 @@ async function editLastOwnMessage() {
     // Editable = own message ≤5 min old — the newest few dozen more than cover it.
     const t = await invoke('thread', { peer: cur.peer, limit: 50 });
     const now = Math.floor(Date.now() / 1000);
-    const m = [...t.messages].reverse().find((x) => x.direction === 'outgoing' && !x.attachment && !x.system && now - x.sent_at <= 300);
+    const m = [...t.messages].reverse().find((x) => x.direction === 'outgoing' && !x.attachment && !x.sticker && !x.system && now - x.sent_at <= 300);
     if (m) editModal(m);
   } catch (_) {}
 }

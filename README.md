@@ -75,7 +75,8 @@ Android** from one Rust codebase:
 
 **Chats** — groups with cryptographic admin control, disappearing messages, message
 requests (strangers knock first), edits, reactions, pins, replies, @mentions,
-forwarding, voice notes, media galleries, GIFs via a privacy proxy, global search.
+forwarding, voice notes, media galleries, GIFs via a privacy proxy, stickers you make from
+your own photos (cut out on your device, kept on your device), global search.
 **Calls** — voice, video, and screen share (with system audio) over blind relay rooms
 (WebSocket + QUIC); in a 1:1 call both people can share their screens at once, and every
 stream is a tile you click to watch, with the rest as thumbnails; a Signal-style call

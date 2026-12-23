@@ -67,18 +67,17 @@ pub(super) fn verified_group_coordinator(
     device_id: &str,
     reply_to_mailbox: &str,
 ) -> bool {
-    let account_key = history.attribute_device(identity_key);
-    group.members.iter().any(|member| {
-        member.username == username
-            && (member.identity_key == account_key || member.identity_key == identity_key)
-    }) && verified_sender_route(
-        client,
-        history,
-        username,
-        identity_key,
-        device_id,
-        reply_to_mailbox,
-    )
+    history
+        .member_speaking(group, identity_key)
+        .is_some_and(|member| member.username == username)
+        && verified_sender_route(
+            client,
+            history,
+            username,
+            identity_key,
+            device_id,
+            reply_to_mailbox,
+        )
 }
 
 pub(super) fn verified_group_member(
@@ -86,11 +85,7 @@ pub(super) fn verified_group_member(
     group: &client_core::history::GroupRecord,
     identity_key: &str,
 ) -> bool {
-    let account_key = history.attribute_device(identity_key);
-    group
-        .members
-        .iter()
-        .any(|member| member.identity_key == account_key || member.identity_key == identity_key)
+    history.member_speaking(group, identity_key).is_some()
 }
 
 pub(super) fn local_group_coordinator(session: &Session, coordinator: &GroupCoordinator) -> bool {

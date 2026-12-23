@@ -13,8 +13,12 @@ use sha2::Sha256;
 
 use crate::entry::KtEntry;
 use crate::head::SignedTreeHead;
+use crate::pairs::KeyPairs;
 use crate::roster::{KtRosterEntry, RosterError};
 use crate::{ConsistencyProof, InclusionProof};
+
+mod chain;
+pub use chain::{KeyPath, MAX_KEY_CHAIN};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AppendError {
@@ -49,6 +53,8 @@ pub struct KtLog {
     by_user: HashMap<String, Vec<usize>>,
     /// username_hash -> roster-leaf indices, in append order (the roster epochs).
     rosters_by_user: HashMap<String, Vec<usize>>,
+    /// Which signing key goes with which identity key, over every record above.
+    pairs: KeyPairs,
     signing_key: SigningKey,
     /// Release grace override ([`RELEASE_GRACE_SECS`] by default; configurable so a test
     /// relay can exercise the reclaim flow without waiting a week).
@@ -63,6 +69,7 @@ impl KtLog {
             records: Vec::new(),
             by_user: HashMap::new(),
             rosters_by_user: HashMap::new(),
+            pairs: KeyPairs::default(),
             signing_key,
             release_grace_secs: RELEASE_GRACE_SECS,
         }
@@ -177,6 +184,7 @@ impl KtLog {
         }
 
         let index = self.records.len();
+        self.pairs.note(&entry.identity_key, &entry.signing_key);
         self.tree.push(entry.leaf_bytes());
         self.by_user
             .entry(entry.username_hash.clone())
@@ -242,6 +250,9 @@ impl KtLog {
         }
 
         let index = self.records.len();
+        for d in &roster.devices {
+            self.pairs.note(&d.identity_key, &d.signing_key);
+        }
         self.tree.push(roster.leaf_bytes());
         self.rosters_by_user
             .entry(roster.username_hash.clone())
@@ -249,6 +260,16 @@ impl KtLog {
             .push(index);
         self.records.push(KtRecord::Roster(roster));
         Ok(index)
+    }
+
+    /// Which signing key goes with which identity key in this log, and the key proofs held.
+    pub fn pairs(&self) -> &KeyPairs {
+        &self.pairs
+    }
+
+    /// See [`pairs`](Self::pairs).
+    pub fn pairs_mut(&mut self) -> &mut KeyPairs {
+        &mut self.pairs
     }
 
     /// A signed head committing to the current tree.

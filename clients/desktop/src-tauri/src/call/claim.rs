@@ -12,6 +12,47 @@
 use super::auth::{same_peer, verified_sender_device};
 use crate::*;
 
+/// An outbound call between "the offers are posted" and "the media room is up" (E-6).
+///
+/// It exists for one reason: a claim that arrives in that window must not be lost. The
+/// claim is **buffered raw** and replayed through the ordinary handler once `s.call` is
+/// installed, so every check that handler makes — the peer's identity key, the answering
+/// device against the verified roster, the reply mailbox derivation, the arbiter — is made
+/// exactly once, against real call state, and none of it is duplicated here. Buffering is
+/// deliberately not deciding: this type never picks a winner.
+pub(crate) struct OutgoingSetup {
+    pub(crate) call_instance_id: String,
+    pub(crate) offer_id: String,
+    /// The presentation handle its system call is (about to be) keyed by.
+    pub(crate) ring_handle: String,
+    /// Who it calls, for whoever ends it before its room is up ([`crate::call::glare`]).
+    pub(crate) peer_username: String,
+    pub(crate) peer_key: String,
+    /// Claims that landed before the room came up, in arrival order — the arbiter's own
+    /// tie-break still decides, this only preserves what it has to decide between.
+    pub(crate) claims: Vec<BufferedClaim>,
+    /// Devices that said busy by then ([`crate::call::ring_out::device_busy`]), held the same way.
+    pub(crate) busy: Vec<InboundEvent>,
+}
+
+/// Bounded, so a peer that floods claims for a call it was offered cannot grow this
+/// without limit while the room comes up. Far above any real fan-out: one claim per
+/// callee device, and the roster itself caps that at `MAX_SCREEN_DEVICES`-scale numbers.
+pub(crate) const MAX_BUFFERED_CLAIMS: usize = 16;
+
+/// One `CallAnswerClaimedV2` held verbatim for replay. Nothing is trusted here — these are
+/// the wire fields, checked by the handler when it replays them.
+pub(crate) struct BufferedClaim {
+    pub(crate) sender_identity_key: String,
+    pub(crate) call_instance_id: String,
+    pub(crate) offer_id: String,
+    pub(crate) claim_nonce: String,
+    pub(crate) answering_device_id: String,
+    pub(crate) reply_to_mailbox: String,
+    pub(crate) caps: Vec<String>,
+    pub(crate) expires_at: u64,
+}
+
 /// One `CallAnswerClaimedV2`, applied to the outbound call it names (§3.5).
 ///
 /// Reached twice for the same claim in the worst case: once when it arrives, and once when
@@ -200,21 +241,24 @@ pub(crate) async fn apply_answer_claim(
     );
 }
 
-/// Replay the claims that arrived while the media room was coming up (E-6).
+/// Replay the claims, and then the refusals, that arrived while the media room was coming up (E-6).
 ///
 /// Called once, immediately after `spawn_call` installs `s.call`, and it always clears the
 /// setup — a claim that cannot be applied now (expired, for a call that has since ended)
 /// must not be held for the next call.
 pub(crate) async fn replay_buffered_claims(inner: &Arc<Mutex<Session>>, client: &Arc<Client>) {
-    let claims = {
+    let (claims, busy) = {
         let mut s = inner.lock().await;
         match s.outgoing_setup.take() {
-            Some(setup) => setup.claims,
+            Some(setup) => (setup.claims, setup.busy),
             None => return,
         }
     };
     for claim in claims {
         apply_answer_claim(inner, client, claim).await;
+    }
+    for said in busy {
+        super::ring_out::device_busy(inner, said).await;
     }
 }
 
@@ -261,7 +305,11 @@ mod tests {
             s.outgoing_setup = Some(OutgoingSetup {
                 call_instance_id: call.clone(),
                 offer_id: offer.clone(),
+                ring_handle: String::new(),
+                peer_username: "bob".into(),
+                peer_key: "bob-key".into(),
                 claims: Vec::new(),
+                busy: Vec::new(),
             });
         }
 
@@ -331,7 +379,11 @@ mod tests {
             s.outgoing_setup = Some(OutgoingSetup {
                 call_instance_id: client_core::callstate::random_call_id(),
                 offer_id: client_core::callstate::random_call_id(),
+                ring_handle: String::new(),
+                peer_username: "bob".into(),
+                peer_key: "bob-key".into(),
                 claims: vec![a_claim("c", "o", "n")],
+                busy: Vec::new(),
             });
         }
         crate::do_lock(&inner).await;

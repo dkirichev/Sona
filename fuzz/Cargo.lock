@@ -299,6 +299,8 @@ dependencies = [
  "argon2",
  "base64 0.22.1",
  "chacha20poly1305 0.10.1",
+ "curve25519-dalek",
+ "ed25519-dalek",
  "hkdf 0.12.4",
  "kt-log",
  "protocol-types",
@@ -618,6 +620,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "ct-merkle",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "rand 0.8.6",
@@ -949,6 +952,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
+ "digest 0.11.3",
  "rand_core 0.10.1",
 ]
 

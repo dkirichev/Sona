@@ -51,7 +51,7 @@ function updateJumpFab() {
   const badge = $('#th-jumpcount');
   if (badge) { badge.hidden = newSinceScroll === 0; badge.textContent = newSinceScroll > 99 ? '99+' : String(newSinceScroll); }
 }
-// Sticky date header reflecting the topmost visible day separator (G).
+// Sticky date header reflecting the topmost visible day separator (G): shown while scrolling.
 function updateStickyDate() {
   const box = $('#th-thread');
   const sticky = $('#th-stickydate');
@@ -63,13 +63,16 @@ function updateStickyDate() {
     if (s.getBoundingClientRect().top - top < 24) label = s.dataset.day || s.textContent;
     else break;
   }
-  if (label) { sticky.textContent = label; sticky.classList.add('show'); }
+  // At the top of the messages, under the bar and whatever is shown below it (a pin, a notice).
+  sticky.style.top = box.offsetTop + 8 + 'px';
+  if (label) sticky.textContent = label;
   else sticky.classList.remove('show');
+  return !!label;
 }
 let stickyHideTimer;
 function onThreadScroll() {
   updateJumpFab();
-  updateStickyDate();
+  if (updateStickyDate()) $('#th-stickydate').classList.add('show');
   if ($('#th-thread').scrollTop < 300) loadEarlier(); // near the top: page older history in
   clearTimeout(stickyHideTimer);
   stickyHideTimer = setTimeout(() => { const s = $('#th-stickydate'); if (s) s.classList.remove('show'); }, 1400);

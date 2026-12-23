@@ -142,7 +142,9 @@
 .pt-col .pt-words { flex-direction: column; align-items: center; max-width: 100%; }
 .pt-col .pt-name { max-width: 100%; font-size: 11.5px; line-height: 15px; }
 .pt-col .pt-mark { display: none; }
-.pt-col.pt-dim .pt-mark { display: flex; max-width: 100%; font-size: 10px; line-height: 12px; }
+.pt-col.pt-dim .pt-mark, .pt-col.pt-live .pt-mark { display: flex; max-width: 100%; font-size: 10px; line-height: 12px; }
+.pt-col.pt-live .pt-mark { gap: 3px; font-size: 11px; }
+.pt-col.pt-live .pt-mark svg { width: 11px; height: 11px; }
 .pt-col .pt-mark .spinner-sm { display: none; } /* no room beside the word */
 .pt-col .pt-menu, .pt-mini .pt-menu { display: none; }
 .pt-col .pt-vol, .pt-mini .pt-vol { display: none; }

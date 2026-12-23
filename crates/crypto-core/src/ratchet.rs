@@ -115,6 +115,12 @@ impl RatchetEngine {
         self.account.sign(message).to_base64()
     }
 
+    /// The account's long-term secrets, for the one signature vodozemac does not make itself
+    /// (see [`crate::keyproof`]).
+    pub(crate) fn account_pickle(&self) -> AccountPickle {
+        self.account.pickle()
+    }
+
     /// Generate `count` one-time keys and mark them published. Returns the public
     /// halves (base64) for upload to the server's bundle store. The private halves
     /// stay in the account so we can answer an inbound pre-key message later.

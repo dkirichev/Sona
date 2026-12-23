@@ -57,6 +57,7 @@ const SIGNING_DOMAINS: &[&str] = &[
     "sona-call-key-v1",          // kt_log::CallKeyBinding::signing_payload
     "sona-group-epoch-v1",       // kt_log::GroupEpoch::signing_payload
     "sona-call-capsule-v1",      // client_core::CallCapsule::signing_payload
+    "sona-key-proof-v1",         // kt_log::keyproof::key_proof_message (by the identity key)
 ];
 
 /// (2) above: no prefix is a prefix of another. This is the property that makes the
@@ -138,6 +139,10 @@ fn every_signing_context_starts_with_its_registered_domain() {
         (
             "sona-ws-auth-v1|",
             ws_auth_signing_message(&hash, "bm9uY2U"),
+        ),
+        (
+            "sona-key-proof-v1",
+            kt_log::keyproof::key_proof_message(&[1; 32], &[2; 32]),
         ),
         (
             "sona-otk-upload-v1|",

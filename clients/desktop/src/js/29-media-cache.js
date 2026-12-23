@@ -2,7 +2,8 @@
 // Session media caches (RAM only, never disk)
 // ═══════════════════════════════════════════════════════════════════════════════
 // Split from 30-thread.js (no-monolith). Shared by the thread, gallery (37), voice
-// (40 — voiceCache lives there, next to its audio plumbing) and settings (60).
+// (40 — voiceCache lives there, next to its audio plumbing) and settings (60). Stickers'
+// pictures are cached beside their code (95).
 
 // Decrypted previews, this session only — LRU-bounded so a heavy image/video chat
 // can't grow memory until the next lock (an evicted entry just re-fetches).
@@ -15,6 +16,7 @@ function purgeMediaCache(msgId) {
   imgCache.delete(msgId);
   vidCache.delete(msgId);
   voiceCache.delete(msgId);
+  forgetStickerPictures(); // known by picture, not by message: all of them, they are quick to ask for
 }
 // Everything at once: chat deletion (ids unknown here) and the settings button.
 function clearMediaCaches() {
@@ -22,4 +24,5 @@ function clearMediaCaches() {
   imgCache.clear();
   vidCache.clear();
   voiceCache.clear();
+  forgetStickerPictures(); // 95-stickers
 }

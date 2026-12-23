@@ -46,7 +46,8 @@ pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
     let here: HashSet<String> = gc.connected.lock().unwrap().values().cloned().collect();
     // Members heard in this call before. One of them not heard now either left, or is being
     // brought back — as the page was told it, so its two sources never disagree: a member
-    // given up on is not shown as coming back, though the pair is still pursued.
+    // given up on is not shown as coming back, though the pair is still pursued. (One who left
+    // and has said since that they are coming back is on their way in like anybody.)
     let heard: HashSet<String> = gc.takeover.heard.keys().filter_map(name_of).collect();
     let back: HashSet<String> = gc.stage.reconnecting().into_iter().collect();
     // Members on their way in: their offer for this call is in, or we sit in a room for
@@ -88,7 +89,7 @@ pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
             Some(Standing::In)
         } else if gc.departed.contains(name) {
             None
-        } else if heard.contains(name) {
+        } else if heard.contains(name) && !gc.returning.contains(name) {
             back.contains(name).then_some(Standing::Reconnecting)
         } else if coming.contains(name) || answered(member) {
             Some(Standing::Connecting)
@@ -98,9 +99,13 @@ pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
             None
         }
     };
+    let is_me = |member: &client_core::GroupMember| {
+        let me = me.as_deref();
+        me.is_some_and(|me| s.history.is_me(member, me))
+    };
     let mut people: Vec<Person> = members
         .iter()
-        .filter(|member| Some(member.username.as_str()) != me.as_deref())
+        .filter(|member| !is_me(member))
         .filter_map(|member| Some(person(s, gc, &member.username, standing(member)?)))
         .collect();
     // Heard, though the group's list here does not name them (they were just added, or
@@ -125,8 +130,11 @@ pub(crate) fn people_joining(s: &Session, offer: &PendingGroupOffer, now: u64) -
         .map(|g| g.members.as_slice())
         .unwrap_or_default()
         .iter()
+        .filter(|member| {
+            let me = me.as_deref();
+            !me.is_some_and(|me| s.history.is_me(member, me))
+        })
         .map(|member| member.username.as_str())
-        .filter(|name| Some(*name) != me.as_deref())
         .filter_map(|name| {
             let state = if there.contains(name) {
                 Standing::Connecting
@@ -190,7 +198,7 @@ fn faces(s: &Session, group_id: &str) -> Result<Faces, String> {
         members: group
             .members
             .iter()
-            .filter(|member| member.username != me)
+            .filter(|member| !s.history.is_me(member, &me))
             .map(|member| Face {
                 username: member.username.clone(),
                 avatar: s.history.avatar_for_peer(&member.identity_key),

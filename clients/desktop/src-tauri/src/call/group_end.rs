@@ -46,7 +46,7 @@ pub(crate) async fn group_call_decline_inner(inner: &Arc<Mutex<Session>>) -> Res
         let mut envelopes = Vec::new();
         if let Some(account) = sess.account.as_mut() {
             for (peer_key, (username, _, _)) in &offer.offers {
-                let contact = contact_for(username, peer_key);
+                let contact = sess.history.device_contact(username, peer_key);
                 if let Ok(envelope) = client.prepare_group_call_terminal_v2(
                     account,
                     &contact,

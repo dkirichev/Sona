@@ -11,6 +11,8 @@ use client_core::NOTE_TO_SELF_PEER;
 struct ForwardSrc {
     body: String,
     attachment: Option<client_core::AttachmentRef>,
+    /// The sticker's id.
+    sticker: Option<String>,
 }
 
 fn snapshot_src(
@@ -31,6 +33,7 @@ fn snapshot_src(
     Ok(ForwardSrc {
         body: m.body.clone(),
         attachment: m.attachment.clone(),
+        sticker: m.sticker.as_ref().map(|s| s.hash.clone()),
     })
 }
 
@@ -59,18 +62,21 @@ pub async fn forward_message(
     match (dst_group, dst_username) {
         // ── Into a group ─────────────────────────────────────────────────────────
         (Some(gid), _) => {
-            let draft = draft(gid, true, src.body, attachment);
+            let draft = draft(gid, true, src.body, attachment, src.sticker);
             cmd::groups::send_to_group(&state.inner, draft).await?;
             Ok(())
         }
         // ── Into a 1:1 chat ──────────────────────────────────────────────────────
         (None, Some(username)) => {
-            let draft = draft(String::new(), false, src.body, attachment);
+            let draft = draft(String::new(), false, src.body, attachment, src.sticker);
             cmd::chat::send_to_contact(&state.inner, username.trim(), draft).await?;
             Ok(())
         }
         // ── Into note-to-self ────────────────────────────────────────────────────
         (None, None) => {
+            if let Some(sticker) = src.sticker {
+                return cmd::stickers::note(&state.inner, &sticker, None, true).await;
+            }
             let mut s = state.inner.lock().await;
             let client = s.client.clone().ok_or("not configured")?;
             let new_id = local_msg_id();
@@ -120,6 +126,7 @@ pub async fn forward_message(
                                     sent_at,
                                     None,
                                     true,
+                                    None,
                                 )
                                 .await
                         }
@@ -145,6 +152,7 @@ fn draft(
     group: bool,
     body: String,
     attachment: Option<client_core::AttachmentRef>,
+    sticker: Option<String>,
 ) -> cmd::queue::Draft {
     cmd::queue::Draft {
         convo,
@@ -153,6 +161,7 @@ fn draft(
         body,
         reply_to: None,
         attachment,
+        sticker,
         forwarded: true,
     }
 }

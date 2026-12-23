@@ -23,6 +23,7 @@ pub async fn react(
         return Err("bad emoji".into());
     }
     let mut s = state.inner.lock().await;
+    cmd::checks::ensure_out(&s, msg_id.trim())?;
     let client = s.client.clone().ok_or("not configured")?;
     // Did this toggle change anything? Needed to undo it exactly if the send below
     // cannot even be prepared — a reaction this device shows and nobody else will ever
@@ -114,6 +115,7 @@ pub async fn react_group(
         return Err("bad emoji".into());
     }
     let mut s = state.inner.lock().await;
+    cmd::checks::ensure_out(&s, msg_id.trim())?;
     let client = s.client.clone().ok_or("not configured")?;
     {
         let g = s.history.group(&group_id).ok_or("no such group")?;

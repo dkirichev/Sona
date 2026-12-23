@@ -553,6 +553,10 @@ function renderQueue() {
   });
   updateCmp(); // queued files count as "composing" — the main button becomes send
 }
+// A file the system gave us and will not let us read, now or later: Android's photo picker does
+// that with the first picture ever chosen on a phone. Chosen again, it is fine.
+const FILE_GONE = 'This file couldn’t be read. Please choose it once more.';
+const fileGone = async (f) => f instanceof Blob && f.slice(0, 1).arrayBuffer().then(() => false, () => true);
 function enqueueFiles(files) {
   for (const f of files) {
     if (f.size > 10 * 1024 * 1024) { toast(`"${f.name}" is over 10 MB`, 'err'); continue; }
@@ -562,8 +566,16 @@ function enqueueFiles(files) {
     // cycled behind the picker) can throw NotReadableError on Android — the
     // content-provider reference behind the File object does not live forever.
     const bytes = f.arrayBuffer();
-    bytes.catch(() => {}); // surfaced at send time; never an unhandled rejection
-    attachQueue.push({ file: f, bytes, name: f.name || 'image.png', isImage, thumb: isImage ? URL.createObjectURL(f) : null });
+    const it = { file: f, bytes, name: f.name || 'image.png', isImage, thumb: isImage ? URL.createObjectURL(f) : null };
+    // Said while it can still be chosen again, not after "send". (Sent already: said there.)
+    bytes.catch(async () => {
+      if (!(await fileGone(f)) || !attachQueue.includes(it)) return;
+      if (it.thumb) URL.revokeObjectURL(it.thumb);
+      attachQueue.splice(attachQueue.indexOf(it), 1);
+      renderQueue();
+      toast(FILE_GONE, 'err');
+    });
+    attachQueue.push(it);
   }
   renderQueue();
   $('#th-input').focus();

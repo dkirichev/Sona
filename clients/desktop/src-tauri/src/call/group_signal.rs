@@ -29,10 +29,7 @@ pub(super) async fn handle_group_answer_signal(
             let Some(group) = s.history.group(&group_id).cloned() else {
                 return;
             };
-            let sender_account = s.history.attribute_device(&sender_identity_key);
-            let Some(member) = group.members.iter().find(|member| {
-                member.identity_key == sender_account || member.identity_key == sender_identity_key
-            }) else {
+            let Some(member) = s.history.member_speaking(&group, &sender_identity_key) else {
                 return;
             };
             let Some(ring_matches) = s
@@ -127,7 +124,7 @@ pub(super) async fn handle_group_answer_signal(
                     arbiters
                 };
                 arbiters
-                    .entry(sender_account)
+                    .entry(member.identity_key.clone())
                     .or_insert_with(|| {
                         client_core::callstate::AnswerArbiter::new(
                             call_instance_id.clone(),
@@ -258,10 +255,7 @@ pub(super) async fn handle_group_answer_signal(
                         && pending.offer.call_instance == call_instance_id
                         && pending.offer.ring_id == ring_id
                 }) {
-                    eng().end_system_call(
-                        &pending.offer.ring_handle,
-                        telecom::cause::ANSWERED_ELSEWHERE,
-                    );
+                    eng().end_system_call(&pending.offer.ring_handle, telecom::cause::REMOTE);
                     super::group_seen::ring_over(&mut s, &pending.offer, true);
                 }
                 let _ = record_call_terminal(
@@ -300,16 +294,13 @@ pub(super) async fn handle_group_answer_signal(
             let Some(group) = s.history.group(&group_id) else {
                 return;
             };
-            let sender_account = s.history.attribute_device(&sender_identity_key);
-            let coordinator_account = s.history.attribute_device(&coordinator_identity_key);
-            let is_member = group.members.iter().any(|member| {
-                member.identity_key == sender_account || member.identity_key == sender_identity_key
-            });
-            let coordinator_is_member = group.members.iter().any(|member| {
-                member.username == coordinator_username
-                    && (member.identity_key == coordinator_account
-                        || member.identity_key == coordinator_identity_key)
-            });
+            let member = s.history.member_speaking(group, &sender_identity_key);
+            let sender_account = member.map(|m| m.identity_key.clone()).unwrap_or_default();
+            let is_member = member.is_some();
+            let coordinator_is_member = s
+                .history
+                .member_speaking(group, &coordinator_identity_key)
+                .is_some_and(|m| m.username == coordinator_username);
             if !client_core::callstate::valid_call_id(&call_instance)
                 || !client_core::callstate::valid_call_id(&ring_id)
                 || !client_core::callstate::valid_control_expiry(expires_at, now_secs())
@@ -355,6 +346,7 @@ pub(super) async fn handle_group_answer_signal(
             // starter's hang-up is still honoured as the end: its v0.1.69 members all end.)
             if coordinator_terminal {
                 super::group_seen::over(&mut s, &call_instance);
+                super::busy_ring::over(&mut s, &call_instance, reason);
             } else if s
                 .group_call
                 .as_ref()
@@ -437,6 +429,7 @@ pub(super) async fn handle_group_answer_signal(
                 );
                 if !sender_username.is_empty() && !still_in {
                     call.departed.insert(sender_username.clone());
+                    call.returning.remove(&sender_username);
                 }
                 // That device's own leave: it is neither brought back nor kept out — a word of
                 // it later is a deliberate return (`group_takeover`).

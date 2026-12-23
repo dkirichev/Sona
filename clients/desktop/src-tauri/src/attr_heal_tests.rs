@@ -51,6 +51,7 @@ fn single(key: &str) -> (ResolvedDevices, RosterUpdate) {
                 identity_key: key.into(),
                 signing_key: String::new(),
             }],
+            proven: Vec::new(),
         },
         RosterUpdate::Absent {
             primary_key: key.into(),
@@ -108,7 +109,7 @@ impl Two {
         s.history
             .apply_resolved(username, &resolved, &update)
             .unwrap();
-        let _ = replay_resolved(&mut s, username, events, &resolved);
+        let _ = replay_resolved(&mut s, username, events, Some(&resolved));
         true
     }
 }
@@ -154,7 +155,7 @@ async fn a_members_call_signals_are_not_held_again_after_a_resolve() {
     s.history
         .apply_resolved("carol", &resolved, &update)
         .unwrap();
-    let _ = replay_resolved(&mut s, "carol", events, &resolved);
+    let _ = replay_resolved(&mut s, "carol", events, Some(&resolved));
     assert_eq!(quarantine(&mut s, &ring()), None, "held again");
     assert!(s.pending_attr.is_empty());
 }
@@ -174,6 +175,7 @@ async fn a_key_claiming_a_members_name_is_still_dropped() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     };
     assert!(
         t.deliver_resolved(spoof, "carol", single(&t.carol.key))
@@ -218,6 +220,7 @@ async fn a_contacts_linked_device_is_attributed_by_its_roster() {
                 primary_key: t.carol.key.clone(),
                 roster_seq: Some(0),
                 devices: devices.clone(),
+                proven: Vec::new(),
             },
             RosterUpdate::Verified {
                 binding_seq: 1,
@@ -236,6 +239,7 @@ async fn a_contacts_linked_device_is_attributed_by_its_roster() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     };
     assert!(
         t.deliver_resolved(from(&laptop, "from my laptop"), "carol", roster())

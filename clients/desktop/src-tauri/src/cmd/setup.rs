@@ -255,11 +255,12 @@ pub async fn create_account(
     }
     let id = account.account_id().to_string();
     let my_key = account.ratchet_ref().identity_key();
-    s.account = Some(account);
-    s.history = History::new();
+    let my_signing_key = account.ratchet_ref().signing_key();
     // A freshly created account is its own primary — seed the self key (see
     // `install_unlocked_account`).
-    s.history.set_self_primary_key(&my_key);
+    let mut history = History::new();
+    history.know_this_device(&my_key, &my_signing_key);
+    begin_here(&mut s, account, history);
     s.persist()?;
     spawn_subscriber(&state.inner, &mut s);
     drop(s);
@@ -275,6 +276,17 @@ pub async fn create_account(
         });
     }
     Ok(id)
+}
+
+/// An account that is new on this device, created or linked, with the history it starts with:
+/// nothing of the one before is left, and calls have their store from the first one on. (An
+/// unlock is what gives them it otherwise: a ring or an ended call of this process would be
+/// written nowhere.)
+pub(crate) fn begin_here(s: &mut Session, account: Account, history: History) {
+    s.account = Some(account);
+    s.history = history;
+    crate::attr_heal::forget(s);
+    load_call_store(s);
 }
 
 /// Shared tail of every unlock path (password / PIN / biometric / auto): load history,
@@ -305,6 +317,8 @@ pub(crate) async fn finish_unlock(
     // while this process was gone from ringing again, and reconciliation takes down a ring
     // this device died holding.
     load_call_store(s);
+    // …and what rang as that process ended is written down as missed, unless it was not.
+    crate::call::ring_kept::settle(inner, s);
     // Make sure this device can be rung while locked: mint/keep its call-control key and
     // put the current one on the relay's shelf. Off-lock, best effort — a device with no
     // key store simply has no capsule identity.
@@ -326,6 +340,7 @@ pub(crate) async fn finish_unlock(
             // Anything the call-control mailbox collected while this device was locked
             // (or down) converges with call state now, before it can ring stale.
             drain_call_capsules(&inner, &client).await;
+            crate::attr_heal::settle_names(&inner, &client).await;
         });
     }
     // An answer this device accepted while locked: now that the vault is open, finish it
@@ -372,17 +387,16 @@ pub(crate) async fn install_unlocked_account(
     account: Account,
 ) -> Result<String, String> {
     // Load encrypted history (fail-soft to empty on a bad/missing blob).
-    let mut history = match std::fs::read(s.history_path()) {
-        Ok(hist_blob) => History::open(&account.data_key(), &hist_blob),
-        Err(_) => History::new(),
-    };
+    let mut history = s.read_history(&account);
     // On the primary (which includes every single-device account) our own identity key IS
     // the account primary key. Seed it so History::apply can recognize "us" in a group
     // epoch (kick/re-add detection) without waiting for a multi-device selfsync to run —
-    // on a single-device account no selfsync ever runs, so this is the only seed.
-    if history.is_primary_device() {
-        history.set_self_primary_key(&account.ratchet_ref().identity_key());
-    }
+    // on a single-device account no selfsync ever runs, so this is the only seed. With the
+    // signing key that goes with it, which is what tells our own roster (`history::claims`).
+    history.know_this_device(
+        &account.ratchet_ref().identity_key(),
+        &account.ratchet_ref().signing_key(),
+    );
     let id = account.account_id().to_string();
     s.account = Some(account);
     s.history = history;
@@ -460,8 +474,13 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     // it: nothing of it is posted a second time at the next unlock.
     crate::outbox::hand_over_at_lock(inner, &mut s);
     crate::chat_outbox::hand_over_at_lock(inner, &mut s);
+    if !s.all_changes().is_on_disk() {
+        let _ = s.persist();
+    }
+    s.stop_saving();
     s.account = None;
     s.history = History::new();
+    s.stickers.close();
     s.last_presence_ok = None;
     // Locking mid-call hangs up: the session keys leave memory, so must the call's.
     if let Some(call) = s.call.take() {
@@ -472,6 +491,8 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
         eng().cancel_ring(&offer.ring_handle, "");
     }
     s.busy_rings.clear();
+    s.busy_group_rings.clear();
+    s.held_offers.clear();
     if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }

@@ -5,6 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::super::outcome::said;
 use super::*;
 use crate::call::group_test_mesh::{real_pair, Asked, Device, Pair};
 use crate::call::test_relay::Net;
@@ -17,7 +18,7 @@ pub(super) fn ids(envelopes: &[serde_json::Value]) -> Vec<String> {
 }
 
 /// Two contacts on a relay that has said it knows nothing of devices.
-async fn pair() -> Pair {
+pub(super) async fn pair() -> Pair {
     let pair = real_pair();
     pair.owner.inner.lock().await.prefs.relay_multi_device = Some(false);
     pair
@@ -28,7 +29,7 @@ fn accepted_ids(device: &Device) -> Vec<String> {
     ids(&device.take_posted())
 }
 
-pub(super) async fn until(what: &str, mut is: impl AsyncFnMut() -> bool) {
+pub(crate) async fn until(what: &str, mut is: impl AsyncFnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     while !is().await {
         assert!(tokio::time::Instant::now() < deadline, "never: {what}");
@@ -52,7 +53,7 @@ pub(super) async fn out(inner: &Arc<Mutex<Session>>, msg_id: &str) {
     assert_eq!(outcome, Outcome::Out);
 }
 
-async fn key_of(inner: &Arc<Mutex<Session>>, name: &str) -> String {
+pub(super) async fn key_of(inner: &Arc<Mutex<Session>>, name: &str) -> String {
     let s = inner.lock().await;
     s.history.pinned_contact_key(name).unwrap().to_string()
 }
@@ -82,7 +83,7 @@ pub(super) fn rows(of: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
 
 /// The process ends here (nothing it has only in memory is written) and starts again: the
 /// account and history from the disk, on the same relay.
-async fn restarted(device: &Device) -> Arc<Mutex<Session>> {
+pub(super) async fn restarted(device: &Device) -> Arc<Mutex<Session>> {
     let was = device.inner.lock().await;
     let mut s = Session {
         data_dir: was.data_dir.clone(),
@@ -93,8 +94,7 @@ async fn restarted(device: &Device) -> Arc<Mutex<Session>> {
     };
     let seal = was.account.as_ref().unwrap().seal_key_bytes();
     let account = unlock_with_seal_key(&seal, &std::fs::read(s.vault_path()).unwrap()).unwrap();
-    let sealed = std::fs::read(s.history_path()).unwrap();
-    s.history = History::open(&account.data_key(), &sealed);
+    s.history = s.read_history(&account);
     s.account = Some(account);
     Arc::new(Mutex::new(s))
 }
@@ -114,7 +114,7 @@ pub(super) async fn came_back(inner: &Arc<Mutex<Session>>) {
 }
 
 /// The old process's session: what is left of its tasks finds nothing to do.
-async fn ended(inner: &Arc<Mutex<Session>>) {
+pub(super) async fn ended(inner: &Arc<Mutex<Session>>) {
     let mut s = inner.lock().await;
     if let Some(client) = s.client.take() {
         client.retire();
@@ -605,6 +605,13 @@ async fn a_message_that_fails_while_its_post_is_out_is_not_called_unsent() {
     block(&owner.inner, pair.peer_name, &peer, true).await;
     let (why, in_doubt) = failure(&owner.inner, &m.msg_id).await.expect("failed");
     assert!(in_doubt && why.contains("may have got it") && why.contains("unblock"));
+    {
+        // (What is said when it happens is what the message shows.)
+        let s = owner.inner.lock().await;
+        let ids = std::slice::from_ref(&m.msg_id);
+        assert_eq!(said(&s.history, ids, "blocked"), (true, why.as_str()));
+        assert_eq!(said(&s.history, &[], "blocked"), (false, "blocked"));
+    }
     assert_eq!(
         shown(&owner.inner, &peer).await,
         rows(&[("oops", "failed")])
@@ -751,10 +758,12 @@ async fn typing_stays_home_while_the_relay_is_refusing() {
     let posted = owner.take_posted();
     assert_eq!(posted.len(), 1, "only the message went: {posted:?}");
 
-    // Once the relay admits us again, typing goes again.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    typing().await.unwrap();
-    assert_eq!(owner.take_posted().len(), 1);
+    // Once the relay admits us again (a second after it refused, by its word), typing goes again.
+    until("typing goes again", async || {
+        typing().await.unwrap();
+        !owner.take_posted().is_empty()
+    })
+    .await;
 }
 
 /// A real sealed envelope to the peer, to stand for a queued copy (only its id matters).

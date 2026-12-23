@@ -24,6 +24,8 @@
 //! that build writes the history. Nothing here may be added to an existing enum or made a
 //! required field: a history that does not parse opens as an empty one.
 
+use std::sync::Arc;
+
 use super::posts::Posts;
 use super::*;
 use protocol_types::Envelope;
@@ -54,6 +56,13 @@ pub struct Unsent {
     pub attachment: Option<crate::AttachmentRef>,
     #[serde(default)]
     pub forwarded: bool,
+    /// The sticker it is; `body` is then the fallback ([`crate::sticker`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<StickerRef>,
+    /// That sticker's picture, for sealing it. Not at rest here: a shell that has it puts it
+    /// in the message it asks to have sealed.
+    #[serde(skip)]
+    pub picture: Option<Arc<Sticker>>,
     /// When the user sent it, on this device's clock.
     pub typed_at: u64,
     #[serde(default)]
@@ -121,6 +130,9 @@ pub struct SealedCopies {
     pub theirs: Vec<(Envelope, String)>,
     /// To our own other devices.
     pub ours: Vec<Envelope>,
+    /// The devices it was not sealed for, theirs and ours: no session with them can be opened
+    /// yet, or something older is to reach them first. They are owed it.
+    pub owed: Vec<Owed>,
 }
 
 impl SealedCopies {
@@ -132,6 +144,7 @@ impl SealedCopies {
             after: None,
             theirs: Vec::new(),
             ours: Vec::new(),
+            owed: Vec::new(),
         }
     }
 }
@@ -165,6 +178,14 @@ fn due(due_at: u64, now: u64) -> bool {
 }
 
 impl Unsent {
+    /// What it says, in a line of text.
+    pub fn text(&self) -> &str {
+        match self.sticker {
+            Some(_) => crate::sticker::LABEL,
+            None => &self.body,
+        }
+    }
+
     /// Is `env` one of this message's copies to its recipient's devices?
     pub(super) fn carries(&self, env: &Envelope) -> bool {
         env.msg_id == self.msg_id
@@ -266,7 +287,7 @@ impl History {
                 .map(|(e, key)| (e.to.as_str().to_string(), key.clone()))
                 .collect(),
             own: own_ids(&copies.ours),
-            after: copies.after,
+            after: copies.after.clone(),
         });
         let mut m = m.clone();
         let (at, expire) = (copies.sent_at, Some(copies.expire_secs));
@@ -274,7 +295,7 @@ impl History {
             a.ts = at;
         }
         match (m.group, m.attachment) {
-            (false, None) => self.record_full(
+            (false, None) => self.record_text(
                 &m.convo,
                 Direction::Outgoing,
                 &m.msg_id,
@@ -282,13 +303,23 @@ impl History {
                 at,
                 m.reply,
                 expire,
+                Arrival::sent_here(at),
+                m.sticker,
             ),
             (false, Some(a)) => {
                 self.record_attachment(&m.convo, Direction::Outgoing, &m.msg_id, a, at, expire)
             }
-            (true, None) => {
-                self.record_group_message(&m.convo, sender, &m.msg_id, &m.body, at, expire, m.reply)
-            }
+            (true, None) => self.record_group_text(
+                &m.convo,
+                sender,
+                &m.msg_id,
+                &m.body,
+                at,
+                expire,
+                m.reply,
+                Arrival::sent_here(at),
+                m.sticker,
+            ),
             (true, Some(a)) => {
                 self.record_group_attachment(&m.convo, sender, &m.msg_id, a, at, expire)
             }
@@ -303,9 +334,19 @@ impl History {
                 self.set_forwarded(&m.convo, &m.msg_id);
             }
         }
+        self.sealed_for(msg_id, &copies);
         self.outbox_push(copies.theirs.into_iter().map(|(e, _)| e).collect(), 0);
         self.outbox_push(copies.ours, ours_due_at);
+        self.owe(copies.owed);
         self.settle_unsent(msg_id)
+    }
+
+    /// Whoever there is a copy of `msg_id` for now is owed none (sealed again, or looked at
+    /// again, once its device had keys).
+    fn sealed_for(&mut self, msg_id: &str, copies: &SealedCopies) {
+        for env in copies.theirs.iter().map(|(e, _)| e).chain(&copies.ours) {
+            self.no_longer_owed(msg_id, env.to.as_str());
+        }
     }
 
     /// The devices of `msg_id`'s recipient were compared at `now`: `gone` mailboxes are no
@@ -341,8 +382,10 @@ impl History {
                     && (was.carries(&i.envelope) || was.is_ours(&i.envelope)))
             });
         }
+        self.sealed_for(msg_id, &added);
         self.outbox_push(added.theirs.into_iter().map(|(e, _)| e).collect(), 0);
         self.outbox_push(added.ours, ours_due_at);
+        self.owe(added.owed);
         self.settle_unsent(msg_id)
     }
 
@@ -423,6 +466,7 @@ impl History {
             return;
         }
         self.withdraw_copies(&m);
+        self.withdraw_changes_of(msg_id);
         if m.group {
             self.delete_from_group_thread(&m.convo, msg_id);
         } else {
@@ -492,8 +536,21 @@ impl History {
             return Renewed::Unsealed;
         }
         self.keep_what_got_in(&m, true);
+        let mut until = None;
         if let Some(sealed) = self.unsent_mut(msg_id).and_then(|m| m.sealed.as_mut()) {
             sealed.at = now;
+            until = Some(now.saturating_add(sealed.expire_secs));
+        }
+        // Here it goes when the last of them loses it.
+        let stored = if m.group {
+            self.groups.get_mut(&m.convo).map(|g| &mut g.messages)
+        } else {
+            self.conversations
+                .get_mut(&m.convo)
+                .map(|c| &mut c.messages)
+        };
+        if let Some(stored) = stored.and_then(|t| t.iter_mut().find(|s| s.msg_id == m.msg_id)) {
+            stored.delete_at = until;
         }
         Renewed::TheRest
     }
@@ -584,7 +641,7 @@ impl History {
     /// The text of a message that is only typed, changed before anyone got it.
     pub fn edit_unsealed(&mut self, msg_id: &str, body: &str) -> bool {
         match self.unsent_mut(msg_id) {
-            Some(m) if m.sealed.is_none() && m.attachment.is_none() => {
+            Some(m) if m.sealed.is_none() && m.attachment.is_none() && m.sticker.is_none() => {
                 m.body = body.to_string();
                 true
             }
@@ -597,6 +654,7 @@ impl History {
     pub(super) fn edit_sealed(&mut self, msg_id: &str, body: &str) {
         if let Some(m) = self.unsent_mut(msg_id) {
             m.body = body.to_string();
+            m.sticker = None;
         }
     }
 
@@ -649,12 +707,13 @@ impl History {
             .any(|m| m.msg_id == msg_id && m.sealed.is_some())
     }
 
-    /// The messages in a thread that are still on their way: their time does not run out
-    /// before they are out.
-    pub(super) fn on_their_way(&self) -> std::collections::HashSet<String> {
+    /// The messages in a thread that are not out: their time does not run out before they are.
+    /// One that failed waits for the user, who may not have seen yet that it did; sent again,
+    /// its time starts anew.
+    pub(super) fn not_out_yet(&self) -> std::collections::HashSet<String> {
         self.unsent
             .iter()
-            .filter(|m| m.sealed.is_some() && m.failed.is_none())
+            .filter(|m| m.sealed.is_some())
             .map(|m| m.msg_id.clone())
             .collect()
     }
@@ -768,9 +827,37 @@ impl History {
             .map(|i| i.envelope.clone())
     }
 
+    /// Everything queued for `mailbox`, due or not, oldest first.
+    pub fn outbox_for(&self, mailbox: &str) -> Vec<Envelope> {
+        self.outbox
+            .iter()
+            .filter(|i| i.envelope.to.as_str() == mailbox)
+            .map(|i| i.envelope.clone())
+            .collect()
+    }
+
+    /// Copies for `mailbox` (`None`: for any) that only sit out their jitter are due now: what is
+    /// to follow them cannot wait. (One held until something else got in stays held.)
+    pub fn outbox_hurry(&mut self, mailbox: Option<&str>, now: u64) {
+        let jitter = now.saturating_add(crate::multidevice::SELF_SYNC_MAX_JITTER_SECS);
+        for i in &mut self.outbox {
+            let theirs = mailbox.is_none_or(|m| i.envelope.to.as_str() == m);
+            if theirs && i.due_at <= jitter {
+                i.due_at = 0;
+            }
+        }
+    }
+
     /// How many envelopes the outbox holds.
     pub fn outbox_len(&self) -> usize {
         self.outbox.len()
+    }
+
+    /// How much the outbox holds: its envelopes, one that is large (a sticker's) counted for
+    /// as many as it is as long as. It is written whole with the history each time.
+    pub fn outbox_load(&self) -> usize {
+        let weight = |i: &OutboxItem| 1 + i.envelope.ciphertext.len() / 8192;
+        self.outbox.iter().map(weight).sum()
     }
 
     /// As if `secs` had passed since every waiting message was sealed and looked at.

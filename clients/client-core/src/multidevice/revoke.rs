@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::keyproof::own_key_proof;
 
 impl Client {
     /// Remove a device from our account: publish a roster epoch without it (revocation).
@@ -32,7 +33,7 @@ impl Client {
             .collect();
         let next_seq = prev.seq + 1;
         let roster = account.kt_roster_entry(next_seq, records.clone(), now());
-        self.publish_roster(&roster).await?;
+        self.publish_own_roster(account, &roster).await?;
 
         let primary_key = account.ratchet_ref().identity_key();
         history.set_self_roster_seq(next_seq);
@@ -224,7 +225,7 @@ impl Client {
                 .iter()
                 .any(|d| d.device_id == PRIMARY_DEVICE_ID && d.identity_key == my_idk)
         {
-            self.adopt_primary_state(history, current.seq, &username, &my_idk, &prev);
+            self.adopt_primary_state(history, current.seq, &username, account, &prev);
             return Ok(prev.seq);
         }
 
@@ -256,18 +257,15 @@ impl Client {
             // and fresh one-time keys (the account mailbox is ours from here on).
             let one_time_keys = account.ratchet().generate_one_time_keys(20);
             let fallback_key = account.ratchet().generate_fallback_key();
-            let resp = self
-                .http
-                .post(format!("{}/v1/register", self.base_url))
-                .json(&serde_json::json!({
-                    "entry": rotation,
-                    "one_time_keys": one_time_keys,
-                    "fallback_key": fallback_key,
-                }))
-                .send()
-                .await?;
-            self.forget_reused_routes();
-            crate::ensure_ok(resp).await?;
+            let proof = own_key_proof(account);
+            self.post_register(
+                rotation,
+                proof.as_ref(),
+                &one_time_keys,
+                &fallback_key,
+                None,
+            )
+            .await?;
         }
 
         // Fresh roster epoch signed by us (now the account key): we become device "0",
@@ -293,10 +291,10 @@ impl Client {
         }
         let next_seq = prev.seq + 1;
         let roster = account.kt_roster_entry(next_seq, records.clone(), now());
-        self.publish_roster(&roster).await?;
+        self.publish_own_roster(account, &roster).await?;
 
         history.set_self_device(PRIMARY_DEVICE_ID, true);
-        history.set_self_primary_key(&my_idk);
+        history.set_self_keys(&my_idk, &my_sgk);
         history.set_self_roster_seq(next_seq);
         let rdevices: Vec<RosterDevice> = records
             .iter()
@@ -314,11 +312,12 @@ impl Client {
         history: &mut History,
         binding_seq: u64,
         username: &str,
-        my_idk: &str,
+        account: &Account,
         roster: &KtRosterEntry,
     ) {
+        let my_idk = account.ratchet_ref().identity_key();
         history.set_self_device(PRIMARY_DEVICE_ID, true);
-        history.set_self_primary_key(my_idk);
+        history.set_self_keys(&my_idk, &account.ratchet_ref().signing_key());
         history.set_self_roster_seq(roster.seq);
         let rdevices: Vec<RosterDevice> = roster
             .devices
@@ -329,7 +328,7 @@ impl Client {
                 signing_key: d.signing_key.clone(),
             })
             .collect();
-        let _ = history.pin_roster(username, binding_seq, roster.seq, my_idk, rdevices);
+        let _ = history.pin_roster(username, binding_seq, roster.seq, &my_idk, rdevices);
     }
     /// Does the KT log still bind the account `username_hash` to `my_identity_key`? The
     /// network half of [`finish_primary_demotion`](Self::finish_primary_demotion)'s usual
@@ -391,7 +390,7 @@ impl Client {
         match me {
             Some(d) => {
                 history.set_self_device(&d.device_id, false);
-                history.set_self_primary_key(&resolved.primary_key);
+                history.adopt_self(&resolved);
                 if let Some(seq) = resolved.roster_seq {
                     history.set_self_roster_seq(seq);
                 }
@@ -427,7 +426,7 @@ impl Client {
             Some(d) => {
                 let is_primary = d.device_id == PRIMARY_DEVICE_ID;
                 history.set_self_device(&d.device_id, is_primary);
-                history.set_self_primary_key(&resolved.primary_key);
+                history.adopt_self(&resolved);
                 if let Some(seq) = resolved.roster_seq {
                     history.set_self_roster_seq(seq);
                 }

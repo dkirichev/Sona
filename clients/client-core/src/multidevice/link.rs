@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::keyproof::own_key_proof;
 
 impl Client {
     /// Resolve an account's devices from its **KT-verified, anti-rollback-pinned** roster.
@@ -65,21 +66,10 @@ impl Client {
         if ids.is_empty() {
             return Ok(None);
         }
-        let account_hash = IdentityHash::from_identifier(username).as_str().to_string();
-        let mailbox = history
-            .pinned_roster(username)
-            .and_then(|pin| {
-                pin.devices
-                    .iter()
-                    .find(|d| d.identity_key == sender_key)
-                    .map(|d| d.device_id.clone())
-            })
-            .and_then(|device_id| device_mailbox_hash(&account_hash, &device_id))
-            .map(|h| h.as_str().to_string())
-            .unwrap_or(account_hash);
+        let sender = history.device_contact(username, sender_key);
         seal_payload_to(
             account,
-            &mailbox,
+            &sender.identity_hash,
             sender_key,
             &ChatPayload::Receipt { ids, seen },
             &random_msg_id(),
@@ -210,6 +200,26 @@ impl Client {
             .buffered(8)
             .collect()
             .await
+    }
+    /// [`post_envelopes_concurrent`](Self::post_envelopes_concurrent), each envelope once
+    /// `ready` says so: one that has to wait holds up none of the others.
+    pub async fn post_envelopes_when<F, Fut>(
+        &self,
+        envelopes: &[Envelope],
+        ready: F,
+    ) -> Vec<Result<()>>
+    where
+        F: Fn(Envelope) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let slots = tokio::sync::Semaphore::new(8);
+        let (slots, ready) = (&slots, &ready);
+        futures_util::future::join_all(envelopes.iter().map(|envelope| async move {
+            ready(envelope.clone()).await;
+            let _slot = slots.acquire().await;
+            self.post_envelope(envelope).await
+        }))
+        .await
     }
     /// A device's mailbox hash. Errors only on a malformed username.
     pub fn device_mailbox(&self, username: &str, device_id: &str) -> Result<String> {
@@ -413,12 +423,12 @@ impl Client {
         }
         records.push(req.record.clone());
         let roster = account.kt_roster_entry(next_seq, records.clone(), now());
-        self.publish_roster(&roster).await?;
+        self.publish_own_roster(account, &roster).await?;
 
         // Update our own multi-device state.
         let primary_key = account.ratchet_ref().identity_key();
         history.set_self_device(PRIMARY_DEVICE_ID, true);
-        history.set_self_primary_key(&primary_key);
+        history.set_self_keys(&primary_key, &account.ratchet_ref().signing_key());
         history.set_self_roster_seq(next_seq);
         let rdevices: Vec<RosterDevice> = records
             .iter()
@@ -519,9 +529,18 @@ impl Client {
         // This device's identity + attribution. Pin our own roster so is_own_device works.
         history.set_self_device(&req.device_id, false);
         history.set_self_primary_key(&prov.primary_key);
-        let _ = self
+        let me = self
             .resolve_account_devices(&mut history, &prov.username)
             .await?;
+        if me.primary_key == prov.primary_key {
+            history.adopt_self(&me);
+        }
+
+        // Our key proof: whoever looks the account up can check this device's keys from now on.
+        // Best effort (an older relay takes none); every unlock looks after it again.
+        if let Some(proof) = own_key_proof(account) {
+            let _ = self.publish_key_proof(&proof).await;
+        }
 
         // Publish our one-time keys on our device mailbox so senders can reach us.
         self.replenish_device_keys(account, &prov.username, &req.device_id, 20)

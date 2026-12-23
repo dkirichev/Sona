@@ -206,3 +206,13 @@ $('#call-share').onclick = async () => {
   if (IS_ANDROID) { await setScreenShare(true); return; }
   await openSharePick();
 };
+
+// The window we were sharing was closed. The backend has already stopped sending it (and
+// will not substitute the desktop); take the track down like a manual stop. A `reason`
+// says when it was something else (e.g. Android's consent declined).
+function shareLost(p) {
+  if (!callUi.screenOn) return;
+  setScreenShare(false);
+  toast(p.reason === 'declined' ? 'Screen share was not allowed'
+    : p.reason ? 'Screen share ended' : 'Screen share ended — the shared window was closed');
+}

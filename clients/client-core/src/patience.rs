@@ -323,6 +323,14 @@ impl Client {
             || self.rate.pressure_until_ms.load(Ordering::Relaxed) > unix_ms()
     }
 
+    /// How long the relay goes on refusing this client for rate, as far as it has said. `None`:
+    /// it is not known to be, or has not said for how long.
+    pub fn rate_refusal_left(&self) -> Option<Duration> {
+        let until = self.rate.pressure_until_ms.load(Ordering::Relaxed);
+        let left = until.checked_sub(unix_ms()).filter(|left| *left > 0)?;
+        Some(Duration::from_millis(left))
+    }
+
     /// Note a rate refusal answered to a request sent without patience, so ephemeral
     /// traffic holds back all the same.
     pub(crate) fn note_rate_refusal(&self, resp: &reqwest::Response) {
@@ -599,7 +607,21 @@ impl Client {
         reuse: Reuse,
         best_effort: bool,
     ) -> Result<Vec<((ResolvedDevices, RosterUpdate), bool)>> {
-        type Answer = ((ResolvedDevices, RosterUpdate), bool);
+        let answers = self
+            .resolve_each(usernames, reuse, &|_: &ClientError| !best_effort)
+            .await?;
+        Ok(answers.into_iter().filter_map(Result::ok).collect())
+    }
+
+    /// [`resolve_patiently`](Self::resolve_patiently) with an answer for every name, in order:
+    /// an error that `stops` ends it all, any other is that name's own answer.
+    pub(crate) async fn resolve_each(
+        &self,
+        usernames: &[&str],
+        reuse: Reuse,
+        stops: &(dyn Fn(&ClientError) -> bool + Send + Sync),
+    ) -> Result<Vec<Result<((ResolvedDevices, RosterUpdate), bool)>>> {
+        type Answer = Result<((ResolvedDevices, RosterUpdate), bool)>;
         let mut out: Vec<Option<Answer>> = usernames.iter().map(|_| None).collect();
         let mut fetched_here = vec![false; usernames.len()];
         // A round: one look at the log, every kept answer confirmed against it at once, then
@@ -613,13 +635,16 @@ impl Client {
                 Reuse::IfUnchanged if usernames.iter().any(|u| self.rate.has_routes(u)) => {
                     match self.current_log_head(true).await {
                         Ok(head) => Some(head),
-                        Err(e) if !best_effort => return Err(e),
+                        Err(e) if stops(&e) => return Err(e),
                         Err(_) => None,
                     }
                 }
                 _ => None,
             };
             for (i, username) in usernames.iter().enumerate() {
+                if matches!(out[i], Some(Err(_))) {
+                    continue;
+                }
                 let kept = match (reuse, &head) {
                     (Reuse::IfUnchanged, Some(head)) => self.rate.routes_at(username, head),
                     (Reuse::IfRecent, _) => {
@@ -627,7 +652,7 @@ impl Client {
                     }
                     _ => None,
                 };
-                out[i] = kept.map(|kept| (kept, !fetched_here[i]));
+                out[i] = kept.map(|kept| Ok((kept, !fetched_here[i])));
             }
             let mut fetched_any = false;
             for (i, username) in usernames.iter().enumerate() {
@@ -639,10 +664,10 @@ impl Client {
                     Ok((fetched, head)) => {
                         self.rate.remember_routes(username, &fetched, head);
                         fetched_here[i] = true;
-                        out[i] = Some((fetched, false));
+                        out[i] = Some(Ok((fetched, false)));
                     }
-                    Err(e) if !best_effort => return Err(e),
-                    Err(_) => {}
+                    Err(e) if stops(&e) => return Err(e),
+                    Err(e) => out[i] = Some(Err(e)),
                 }
             }
             if reuse != Reuse::IfUnchanged || !fetched_any || started.elapsed() < SEALING_REUSE {
@@ -693,7 +718,7 @@ impl Client {
     }
 
     /// Drop one account's reusable resolve (its reuse was refused by the local pin).
-    pub(crate) fn forget_reused_route(&self, username: &str) {
+    pub fn forget_reused_route(&self, username: &str) {
         self.rate.forget_routes(Some(username));
     }
 }
@@ -757,7 +782,8 @@ impl ClientError {
             | ClientError::Crypto(_)
             | ClientError::KtVerification(_)
             | ClientError::DeviceRevoked
-            | ClientError::RosterRollback(_) => false,
+            | ClientError::RosterRollback(_)
+            | ClientError::OtherSigner(_) => false,
         }
     }
 

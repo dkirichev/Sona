@@ -9,7 +9,7 @@ use client_core::NOTE_TO_SELF_PEER;
 
 /// A locally minted id for a note (no envelope exists to donate one). Same shape as the
 /// legacy single-device group path's ids.
-fn note_msg_id() -> String {
+pub(super) fn note_msg_id() -> String {
     format!(
         "n{:x}",
         std::time::SystemTime::now()
@@ -17,6 +17,17 @@ fn note_msg_id() -> String {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     )
+}
+
+/// The reference to the note `id` that a reply quotes.
+pub(super) fn quote(s: &Session, id: Option<String>) -> Option<client_core::ReplyRef> {
+    let msg_id = id?;
+    let text = s.history.message(NOTE_TO_SELF_PEER, &msg_id)?.text();
+    let mut preview: String = text.chars().take(80).collect();
+    if text.chars().count() > 80 {
+        preview.push('…');
+    }
+    Some(client_core::ReplyRef { msg_id, preview })
 }
 
 /// Send a note-to-self text: record locally, then self-sync to our own other devices.
@@ -32,20 +43,10 @@ pub async fn send_note(
     if text.is_empty() {
         return Err("empty message".into());
     }
+    cmd::checks::ensure_fits(&text)?;
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
-    let reply = reply_to.as_deref().and_then(|id| {
-        s.history.message(NOTE_TO_SELF_PEER, id).map(|m| {
-            let mut preview: String = m.body.chars().take(80).collect();
-            if m.body.chars().count() > 80 {
-                preview.push('…');
-            }
-            client_core::ReplyRef {
-                msg_id: id.to_string(),
-                preview,
-            }
-        })
-    });
+    let reply = quote(&s, reply_to);
     let msg_id = note_msg_id();
     let sent_at = now_secs();
     s.history.record_full(
@@ -70,6 +71,7 @@ pub async fn send_note(
                     sent_at,
                     reply,
                     false,
+                    None,
                 )
                 .await
             {
@@ -196,6 +198,7 @@ pub(crate) async fn send_note_attachment(
         unread: false,
         pinned: false,
         forwarded: false,
+        sticker: None,
     };
     s.persist()?;
     drop(s);

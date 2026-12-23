@@ -14,7 +14,11 @@
 //! many went first, on how many newer chains, and whether that is past the receiver's
 //! window (exact for one session; two live sessions between the same pair of devices make
 //! it an upper bound). Envelopes sealed by an earlier run (the durable outbox's) are not
-//! known here and are not checked. Nothing here changes what is sent.
+//! known here and are not checked.
+//!
+//! What may not wait for its turn asks first: a call's signals go to a device round what is
+//! queued for it, and [`strands`] says whether one more of them would take a queued envelope
+//! out of what its device can still open. If so it waits until that one is posted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -25,6 +29,13 @@ use protocol_types::Envelope;
 /// Receiving chains a vodozemac session keeps: an envelope whose chain is this many turns
 /// behind the newest one its device has seen is gone.
 pub const RECEIVING_CHAINS: usize = 5;
+/// Keys a receiving chain keeps for messages it was told of and has not seen: an envelope
+/// with this many sealed after it on its chain and there before it is the last that opens.
+pub const SKIPPED_KEYS: usize = 40;
+/// How close to either bound [`strands`] lets a queued envelope come: signals asked about at
+/// the same moment do not see each other.
+const SPARE_KEYS: usize = 4;
+const SPARE_CHAINS: usize = 1;
 
 /// Envelopes sealed that are remembered, posted or not (oldest forgotten first: most are
 /// posted within seconds, some again after a failed post, and some never — typing held
@@ -43,6 +54,8 @@ struct Sealed {
     /// The sending chain, as a hash of its ratchet key.
     chain: u64,
     at: Instant,
+    /// It was posted (or its post begun).
+    posted: bool,
 }
 
 #[derive(Default)]
@@ -122,6 +135,7 @@ pub(crate) fn sealed(sender: &str, env: &Envelope, chain: Option<String>) {
                 seq,
                 chain: chain_of(chain),
                 at: Instant::now(),
+                posted: false,
             },
         )
         .is_none()
@@ -142,11 +156,12 @@ pub(crate) fn posting(env: &Envelope) -> Option<Overtake> {
     let found = {
         let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
         let book = book.as_mut()?;
-        let sealed = book.sealed.get(&key(env)).map(|s| Sealed {
+        let sealed = book.sealed.get_mut(&key(env)).map(|s| Sealed {
             stream: s.stream.clone(),
             seq: s.seq,
             chain: s.chain,
             at: s.at,
+            posted: std::mem::replace(&mut s.posted, true),
         })?;
         let state = book.streams.entry(sealed.stream.clone()).or_default();
         let later: Vec<&(u64, u64)> = state
@@ -195,6 +210,73 @@ pub(crate) fn posting(env: &Envelope) -> Option<Overtake> {
         ));
     }
     Some(found)
+}
+
+/// Would `env`, posted now, leave one of `waiting` — what is queued for the same mailbox, not
+/// posted yet, oldest first — where its device can no longer open it? (An envelope sealed by an
+/// earlier run is not known here: it is taken to be on `env`'s own chain, sealed before all
+/// that is known.)
+pub fn strands(env: &Envelope, waiting: &[Envelope]) -> bool {
+    let book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(book) = book.as_ref() else {
+        return false;
+    };
+    let Some(me) = book.sealed.get(&key(env)) else {
+        return false;
+    };
+    let posted = book.streams.get(&me.stream).map(|s| &s.posted);
+    let waits: HashSet<(String, String)> = waiting.iter().map(key).collect();
+    // Sealed after `seq` on `chain` and before `env`, and not with the device: each takes the
+    // place of a key it keeps. (Also what will never be posted: a typing signal held back.)
+    let skipped_since = |seq: u64, chain: u64| {
+        book.sealed
+            .iter()
+            .filter(|(k, s)| {
+                s.stream == me.stream
+                    && s.chain == chain
+                    && (seq + 1..me.seq).contains(&s.seq)
+                    && (waits.contains(*k) || !s.posted)
+            })
+            .count()
+    };
+    let newer_chains = |seq: Option<u64>, chain: Option<u64>| {
+        let mut newer: HashSet<u64> = posted
+            .into_iter()
+            .flatten()
+            .filter(|(at, _)| seq.is_none_or(|seq| *at > seq))
+            .map(|(_, c)| *c)
+            .collect();
+        newer.insert(me.chain);
+        if let Some(own) = chain {
+            newer.remove(&own);
+        }
+        newer.len()
+    };
+    let gone = |skipped: usize, newer: usize| {
+        skipped + SPARE_KEYS >= SKIPPED_KEYS || newer + SPARE_CHAINS >= RECEIVING_CHAINS
+    };
+    let mut unknown = 0;
+    for w in waiting.iter().filter(|w| w.to == env.to) {
+        match book.sealed.get(&key(w)) {
+            Some(s) if s.stream != me.stream || s.seq >= me.seq => {}
+            Some(s) => {
+                let skipped = if s.chain == me.chain {
+                    skipped_since(s.seq, s.chain)
+                } else {
+                    0
+                };
+                if gone(skipped, newer_chains(Some(s.seq), Some(s.chain))) {
+                    return true;
+                }
+            }
+            None => unknown += 1,
+        }
+    }
+    unknown > 0
+        && gone(
+            unknown - 1 + skipped_since(0, me.chain),
+            newer_chains(None, None),
+        )
 }
 
 #[cfg(test)]
@@ -319,6 +401,102 @@ mod tests {
             );
             assert_eq!(late.past_window(), !opened, "the check predicts it");
         }
+    }
+
+    /// Whatever [`strands`] lets by leaves everything queued openable, on a real session; and it
+    /// refuses before that is over, not long before.
+    #[test]
+    fn what_may_go_first_leaves_the_queue_openable() {
+        use crate::wire::ChatPayload;
+        let device = || {
+            crypto_core::create_account_with_username("maya", "Test-Password-123!")
+                .unwrap()
+                .0
+        };
+        let opens = |account: &mut crypto_core::Account, env: &Envelope| {
+            let frame = serde_json::json!({ "type": "message", "envelope": env }).to_string();
+            matches!(
+                crate::decode_frame(&frame, account),
+                crate::Decoded::Event { .. }
+            )
+        };
+        let mut let_by = 0;
+        for queued in [1, 20, 34, 35, 36, 37, 39, 40, 41, 60] {
+            let (mut maya, mut carol) = (device(), device());
+            maya.ratchet()
+                .establish_outbound(&carol.ratchet().create_bundle())
+                .unwrap();
+            let key = carol.ratchet_ref().identity_key();
+            let to = "c4".repeat(32);
+            let mut seal = |id: String| {
+                let payload = ChatPayload::Typing { typing: true };
+                crate::seal_payload_to(&mut maya, &to, &key, &payload, &id).unwrap()
+            };
+            assert!(opens(&mut carol, &seal(format!("so-first-{queued}"))));
+            let waiting: Vec<_> = (0..queued)
+                .map(|i| seal(format!("so-wait-{queued}-{i}")))
+                .collect();
+            let signal = seal(format!("so-signal-{queued}"));
+            // As many of the queue first as it takes.
+            let first = (0..queued)
+                .find(|n| !strands(&signal, &waiting[*n..]))
+                .unwrap();
+            for env in &waiting[..first] {
+                posting(env);
+                assert!(opens(&mut carol, env));
+            }
+            assert!(!strands(&signal, &waiting[first..]));
+            posting(&signal);
+            assert!(opens(&mut carol, &signal));
+            for env in &waiting[first..] {
+                assert!(opens(&mut carol, env), "of {queued}, {first} went first");
+            }
+            let_by = let_by.max(queued - first);
+            assert_eq!(
+                first == 0,
+                queued < SKIPPED_KEYS - SPARE_KEYS + 1,
+                "{queued}"
+            );
+        }
+        assert_eq!(let_by, SKIPPED_KEYS - SPARE_KEYS);
+        // Sealed by an earlier run, as far as anyone here knows.
+        let me = format!("sealorder-strands-{}", std::process::id());
+        let signal = env(0xd1, "st-signal");
+        sealed(&me, &signal, Some("k".into()));
+        let old = |n: usize| -> Vec<Envelope> {
+            (0..n).map(|i| env(0xd1, &format!("st-old-{i}"))).collect()
+        };
+        assert!(!strands(&signal, &old(30)));
+        assert!(strands(&signal, &old(45)));
+        // Queued for another device, or sealed after it: neither here nor there.
+        let later: Vec<_> = (0..45)
+            .map(|i| env(0xd1, &format!("st-late-{i}")))
+            .collect();
+        for e in &later {
+            sealed(&me, e, Some("k".into()));
+        }
+        assert!(!strands(&signal, &later));
+        assert!(!strands(&env(0xd2, "st-other"), &old(45)), "not known");
+    }
+
+    /// Signals that each go round a queued copy on a newer chain: the last that may is refused
+    /// before the copy is lost to it.
+    #[test]
+    fn newer_chains_count_against_what_waits() {
+        let me = format!("sealorder-chains-{}", std::process::id());
+        let copy = env(0xd3, "nc-copy");
+        sealed(&me, &copy, Some("c0".into()));
+        let waiting = [copy.clone()];
+        for turn in 1.. {
+            let signal = env(0xd3, &format!("nc-{turn}"));
+            sealed(&me, &signal, Some(format!("c{turn}")));
+            if strands(&signal, &waiting) {
+                assert_eq!(turn, RECEIVING_CHAINS - SPARE_CHAINS);
+                break;
+            }
+            posting(&signal);
+        }
+        assert!(!posting(&copy).unwrap().past_window());
     }
 
     #[test]

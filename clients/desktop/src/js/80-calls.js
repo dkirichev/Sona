@@ -228,14 +228,6 @@ function showCall(mode, username) {
   }
 }
 
-// The running call's length as its history chip will say it: m:ss, and h:mm:ss from an hour.
-function callLength(s) {
-  s = Math.max(0, s | 0);
-  if (s < 3600) return mss(s);
-  const m = Math.floor(s / 60) % 60;
-  return Math.floor(s / 3600) + ':' + String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
-}
-
 function hideCall() {
   // End-of-call beep only when a live call ends; a ring that never connected
   // (declined / no answer / cancelled / missed) just goes quiet.
@@ -292,13 +284,13 @@ $('#th-call').onclick = async () => {
     peopleStarting(cur.peer, !$('#th-call').classList.contains('join'));
     showCall('connecting', cur.username);
     try { await invoke('group_call_start', { groupId: cur.peer }); }
-    catch (e) { toast(say(e), 'err'); hideCall(); }
+    catch (e) { startFailed(e); }
     return;
   }
   if (cur.kind !== 'chat') return;
   showCall('connecting', cur.display || cur.username);
   try { await invoke('call_start', { username: cur.username }); }
-  catch (e) { toast(say(e), 'err'); hideCall(); }
+  catch (e) { startFailed(e); }
 };
 async function acceptIncoming() {
   callUi.cancelled = false;
@@ -550,16 +542,6 @@ async function setScreenShare(on, source) {
   } catch (e) { toast(say(e), 'err'); }
 }
 
-// The window we were sharing was closed. The backend has already stopped sending it (and
-// will not substitute the desktop); take the track down like a manual stop. A `reason`
-// says when it was something else (e.g. Android's consent declined).
-function shareLost(p) {
-  if (!callUi.screenOn) return;
-  setScreenShare(false);
-  toast(p.reason === 'declined' ? 'Screen share was not allowed'
-    : p.reason ? 'Screen share ended' : 'Screen share ended — the shared window was closed');
-}
-
 // Group-call events drive the same overlay in voice-only mode. Connectivity is
 // per-peer: the first peer with flowing audio flips the overlay to "connected";
 // the call stays up (users can wait alone) until WE hang up or the backend ends it.
@@ -583,6 +565,8 @@ function onGroupCallEvent(ev) {
       else showCall('outgoing', p.name);
       break;
     case 'rejoin_over': groupRejoinOver(); break;
+    case 'waiting': callWaiting(p); break;
+    case 'coming': pullPeopleSoon(); break; // a member on their way in: a tile (92-people.js)
     case 'running': groupRunning(p); break;
     case 'peer_connected':
       callUi.peers.add(p.username);
@@ -627,8 +611,9 @@ function onCallEvent(ev) {
     return;
   }
   switch (p.kind) {
-    case 'incoming': showCall('incoming', p.username); break;
+    case 'incoming': crossingCall(p); showCall('incoming', p.username); break;
     case 'outgoing': showCall('outgoing', p.username); bindMediaChannel(); break;
+    case 'waiting': callWaiting(p); break;
     case 'connected': {
       const wasReconnecting = callUi.reconnecting;
       callUi.reconnecting = false;
@@ -699,6 +684,7 @@ async function resyncCall() {
   const mics = callMics.tick;
   try {
     const st = await invoke('call_status');
+    callAge(st.active || st.reconnecting || st.group_active);
     if (st.active) {
       callUi.videoReady = !!st.active.video_ready;
       callUi.cameraOn = !!st.active.camera_on;
@@ -861,6 +847,7 @@ window.addEventListener('focus', () => {
     });
     await listen('sync', onSync);
     await listen('send_failed', (ev) => onSendFailed(ev.payload || {}));
+    await listen('change_failed', (ev) => onChangeFailed(ev.payload || {}));
     // Something addressed to us arrived that we couldn't decrypt. We can't name the
     // sender (a non-prekey message carries none), so point at the cure rather than a
     // chat: without this the conversation just looks silent on both ends. Rate-limited

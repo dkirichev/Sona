@@ -188,6 +188,8 @@ can never lie:
 | Connected | "Connected — receiving messages" |
 | Reconnecting | "Reconnecting…" |
 | Locked (no auto-unlock) | "Delivery paused — unlock Sona to receive messages" |
+| Locked, a push endpoint registered (C+P) | "Locked — unlock for messages. Incoming calls will still ring." — after a lock and after a restart alike |
+| The process ended with the app's screen, the service not back yet | "Closed — reconnecting in the background. Open Sona to receive messages now." (an ordinary notification, taken down as the service returns) |
 | Mode P / logged out | *(no persistent notification)* |
 
 ### 4.6 Socket hardening & boot
@@ -220,7 +222,9 @@ can never lie:
 - **Boot receiver**: mode C/CP + `isUserUnlocked` → `startForegroundService`
   (`specialUse` FGS type — not boot-restricted, no `dataSync` 6 h cap).
 - `onTaskRemoved` never stops it, and starts it where a restarted service is told nothing
-  else (after a swipe from recents); Doze-exemption status is surfaced live in the health
+  else (after a swipe from recents). As the process ends, one alarm five seconds on starts it
+  again: a service that waits out Android's growing restart delay is restarted at once when
+  its process exists. Doze-exemption status is surfaced live in the health
   panel instead of fire-and-forgotten.
 
 ## 5. Calls — Core-Telecom and the native ring
@@ -472,7 +476,7 @@ auto-unlock; it is never enabled silently.
 | # | Scenario | Behavior |
 |---|---|---|
 | 1 | Backgrounded, other app focused | C: socket live → instant. P: wake → drain |
-| 2 | Task swiped from recents | the process ends with its activity (a running call ends too). C: Android restarts the service → headless start → auto-unlock → reconnected in seconds; no auto-unlock → truthful "paused". C+P: next message wakes via push regardless |
+| 2 | Task swiped from recents | the process ends with its activity (a running call ends too). C: Android restarts the service → headless start → auto-unlock → reconnected in seconds, also when it is swiped away again and again (§4.6); no auto-unlock → truthful "paused". C+P: next message wakes via push regardless. A call that rang at that moment is a "Missed call", unless another device took it |
 | 3 | Process killed (memory, OEM) | the same restart, longer for each further end within a minute (1 s, 4 s, 16 s… — Android's back-off) |
 | 4 | Deep Doze, exemption granted | network stays; watchdog covers hiccups |
 | 5 | Deep Doze, exemption revoked | C alone: delayed to maintenance windows (health panel shows it); C+P: dead socket → high-prio FCM punches Doze → drain |

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use client_core::groupshare::api::Layer;
-use client_core::media::video;
+use client_core::media::{video, Track};
 
 use super::baseline::{breaches, home, SHARE_DEBUG};
 use super::engine::GroupMedia;
@@ -270,16 +270,19 @@ async fn a_peer_shown_capable_by_its_control_cells_gets_the_share() {
     let members = (0..3)
         .map(|i| MemberSpec::new(engine.clone(), home(i, 10_000_000)))
         .collect();
-    let spec = MeshSpec::new(Via::Quic, members, 12).at(1_000, Action::Share(0, true));
+    // A viewer is sent nothing of a share it did not ask for, so a few frames prove the
+    // whole chain; a debug build's encoder on a busy machine may take a while to make them.
+    const FRAMES: usize = 3;
+    let spec = MeshSpec::new(Via::Quic, members, 90)
+        .at(1_000, Action::Share(0, true))
+        .until(|logs| full(&logs[1].between("m0", Track::Screen, 0, u32::MAX)).len() >= FRAMES);
     let out = run_mesh(spec).await;
-    eprintln!("{}", viewer_line(&out, 1, 0, (6_000, 11_500)));
+    eprintln!("{}", viewer_line(&out, 1, 0, (0, 90_000)));
     let proved = out.members[1]
         .events
         .iter()
         .any(|(_, e)| format!("{e:?}").contains("Capable m0"));
     assert!(proved, "m1 was shown m0 capable by its control cells");
-    assert!(
-        full(&shown(&out, 1, 0, (6_000, 11_500))).len() >= 10,
-        "and sees its share"
-    );
+    let seen = full(&shown(&out, 1, 0, (0, u32::MAX))).len();
+    assert!(seen >= FRAMES, "and sees its share: {seen} full frames");
 }

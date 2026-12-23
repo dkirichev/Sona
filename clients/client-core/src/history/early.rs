@@ -78,7 +78,7 @@ impl History {
     }
 
     /// Does this account have a device besides this one, as far as is known here?
-    fn has_other_devices(&self) -> bool {
+    pub(super) fn has_other_devices(&self) -> bool {
         !self.is_primary_device()
             || self.self_roster_seq.is_some()
             || self.self_primary_key.as_ref().is_some_and(|me| {

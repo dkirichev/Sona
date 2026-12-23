@@ -46,7 +46,15 @@ pub(super) async fn place_call(
     pair: &Pair,
     ring_left: u64,
 ) -> (client_core::Envelope, String, u64) {
-    let (caller, callee) = (&pair.owner, &pair.peer);
+    place_call_by(&pair.owner, (&pair.peer, pair.peer_name), ring_left).await
+}
+
+/// The same from any device holding a session to the other.
+pub(super) async fn place_call_by(
+    caller: &Device,
+    (callee, callee_name): (&Device, &str),
+    ring_left: u64,
+) -> (client_core::Envelope, String, u64) {
     let (instance, offer_id) = (random_call_id(), random_call_id());
     let ticket = client_core::call::CallTicket::mint();
     let created_at = now_secs() + ring_left - CALL_RING_TIMEOUT_SECS;
@@ -59,7 +67,7 @@ pub(super) async fn place_call(
             .client
             .prepare_call_offer_v2(
                 account,
-                &contact_for(pair.peer_name, &callee.key),
+                &contact_for(callee_name, &callee.key),
                 &instance,
                 &offer_id,
                 &ticket.call_id,
@@ -76,7 +84,7 @@ pub(super) async fn place_call(
         let mut call = crate::call::system::tests::a_call(&random_call_id(), &ticket.call_id);
         call.call_instance_id = instance.clone();
         call.offer_id = offer_id.clone();
-        call.peer_username = pair.peer_name.into();
+        call.peer_username = callee_name.into();
         call.peer_key = callee.key.clone();
         call.peer_device_key = callee.key.clone();
         call.answer_arbiter = Some(AnswerArbiter::new(instance.clone(), offer_id.clone()));

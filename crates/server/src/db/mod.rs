@@ -66,6 +66,7 @@ use std::sync::Mutex;
 
 use crate::state::DirectoryEntry;
 
+mod key_proofs;
 /// Upgrade-only: rewrites a pre-blind-index database in place on first open. Everything
 /// it touches is the *old* schema, so it is kept out of this file.
 mod migrate;
@@ -231,6 +232,11 @@ impl Db {
              CREATE TABLE IF NOT EXISTS kt_entries (
                  idx INTEGER PRIMARY KEY AUTOINCREMENT,
                  json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS key_proofs (
+                 identity_key TEXT PRIMARY KEY,
+                 signing_key TEXT NOT NULL,
+                 proof TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS blobs (
                  blob_id TEXT PRIMARY KEY,

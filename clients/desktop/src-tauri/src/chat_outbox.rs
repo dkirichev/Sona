@@ -14,11 +14,12 @@
 //! at the next unlock. The relay knows a repeat by its id, so a post that landed although it
 //! seemed not to delivers nothing twice.
 //!
-//! **What must be on the disk, and when.** An envelope before it is posted — whoever queues one
-//! writes it. That the relay has it need not be there at once: a kill before then has it posted
-//! again, which the relay knows for a repeat (for an hour). The vault and the history are
-//! written whole each time, so this is written once for everything that is on its way together,
-//! by the last task to finish ([`write_off`]), not once for every device of every recipient.
+//! **What must be on the disk, and when.** An envelope before it is posted: whoever queues one
+//! sees to that ([`Session::change`], or `persist`), and a task that finds it here before it is
+//! there waits for it. That the relay has it need not be there at once: a kill before then has
+//! it posted again, which the relay knows for a repeat (for an hour). The vault and the history
+//! are written whole each time, so this is written once for everything that is on its way
+//! together, by the last task to finish, not once for every device of every recipient.
 //!
 //! **A lock** drops the history, and the queue with it. What was due then is sealed already and
 //! needs no key to be posted, so the tasks finish it from a copy handed to them
@@ -32,7 +33,6 @@ use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use client_core::{Envelope, Posted, Settled};
-use tokio::time::Instant;
 
 use crate::*;
 
@@ -89,52 +89,10 @@ fn at_work(client: &Arc<Client>) -> bool {
     lock(working()).iter().any(|(c, _)| *c == me)
 }
 
-/// Since when a session's outbox on the disk has been behind the one in memory: envelopes the
-/// relay took are still in it. Any write of the history catches up ([`Session::persist`]).
-#[derive(Default)]
-pub(crate) struct Behind(StdMutex<Option<Instant>>);
-
-impl Behind {
-    pub(crate) fn caught_up(&self) {
-        *lock(&self.0) = None;
-    }
-
-    fn since(&self) -> Option<Instant> {
-        *lock(&self.0)
-    }
-}
-
-/// An envelope is off `s`'s outbox. The disk hears of it with the next write, whoever makes it:
-/// [`write_off`], or — some post is taking its time — [`WRITE_OFF_WITHIN`] from now.
-fn fell_behind(inner: &Arc<Mutex<Session>>, s: &Session) {
-    let now = Instant::now();
-    if *lock(&s.outbox_behind.0).get_or_insert(now) != now {
-        return; // the first one's timer is running
-    }
-    let inner = inner.clone();
-    eng().spawn(async move {
-        tokio::time::sleep(WRITE_OFF_WITHIN).await;
-        let s = inner.lock().await;
-        if s.outbox_behind.since() == Some(now) {
-            write(&s);
-        }
-    });
-}
-
-/// A task of `client`'s has let go of its mailbox: if it was the last at work, and nothing is
-/// about to be posted, what the relay took is taken off the disk's outbox too.
-fn write_off(s: &Session, client: &Arc<Client>) {
-    let more = at_work(client) || !s.history.outbox_mailboxes_due(now_secs()).is_empty();
-    if !more && s.outbox_behind.since().is_some() {
-        write(s);
-    }
-}
-
-fn write(s: &Session) {
-    if let Err(e) = s.persist() {
-        crate::diag!("[outbox] the vault was not written: {e}");
-        s.outbox_behind.caught_up(); // tried again after the next envelope
-    }
+/// A task of `client`'s has let go of its mailbox. If it was the last at work, and nothing is
+/// about to be posted, it is time to take what the relay took off the disk's outbox too.
+fn time_to_write_off(s: &Session, client: &Arc<Client>) -> bool {
+    !at_work(client) && s.history.outbox_mailboxes_due(now_secs()).is_empty()
 }
 
 /// Envelopes (mailbox, id) the relay took while no session was there to take them off its
@@ -161,11 +119,15 @@ pub(crate) fn hand_over_at_lock(inner: &Arc<Mutex<Session>>, s: &mut Session) {
     let Some(client) = s.client.clone() else {
         return;
     };
-    // What was taken off the queue since it was last written stays off it.
-    let _ = s.persist();
-    s.outbox_behind.caught_up(); // written or not, there is nothing left here to write
+    // What was taken off the queue since it was last written stays off it; and what was sealed
+    // and never got to the disk must not be posted.
+    if s.persist().is_err() && !s.what_was_sealed().is_on_disk() {
+        return;
+    }
     let me = Arc::as_ptr(&client) as usize;
     let now = now_secs();
+    // Our own devices' copies do not sit out their jitter: it would last until the next unlock.
+    s.history.outbox_hurry(None, now);
     let mut handed = lock(handed());
     handed.retain(|(c, _), _| *c != me);
     for mailbox in s.history.outbox_mailboxes_due(now) {
@@ -175,6 +137,24 @@ pub(crate) fn hand_over_at_lock(inner: &Arc<Mutex<Session>>, s: &mut Session) {
             eng().spawn(work(inner.clone(), client.clone(), shift));
         }
     }
+}
+
+/// What is queued for `mailbox` and not in yet, oldest first — through a lock as well, for as
+/// long as its task has it.
+pub(crate) fn waiting_for(s: &Session, client: &Arc<Client>, mailbox: &str) -> Vec<Envelope> {
+    if !is_current(s, client) {
+        return Vec::new();
+    }
+    if s.account.is_some() {
+        return s.history.outbox_for(mailbox);
+    }
+    let handed = lock(handed());
+    let queue = handed.get(&key(client, mailbox));
+    queue
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e.clone())
+        .collect()
 }
 
 /// The next envelope a locked vault left for this task; `done` is the last one it posted.
@@ -259,7 +239,7 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
     let mut last: Option<(Envelope, Result<(), String>)> = None;
     loop {
         let mut settled = None;
-        let env = {
+        let (env, sealed) = {
             let mut s = inner.lock().await;
             if !is_current(&s, &client) {
                 // Replaced (another route or relay): its posts are over, but what it got in
@@ -316,7 +296,8 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
                     Ok(()) => s.history.outbox_accepted(&env),
                     Err(why) => s.history.outbox_refused(&env, &why),
                 };
-                fell_behind(&inner, &s);
+                // With the last task to finish, or — some post is taking its time — by itself.
+                s.change_for_later().soon(&inner, WRITE_OFF_WITHIN);
             }
             let now = now_secs();
             let next = s.history.outbox_next(&mailbox, now);
@@ -325,10 +306,19 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             let check = next
                 .as_ref()
                 .and_then(|env| s.history.unsent_needs_check(env, now));
+            let large = next.as_ref().filter(|_| check.is_none());
+            if let Some(wait) = large.and_then(|env| crate::large_posts::wait(&client, env)) {
+                drop(s);
+                if let Some(one) = settled {
+                    cmd::queue::settled(&inner, one);
+                }
+                crate::large_posts::held(&client, &mailbox, wait).await;
+                continue;
+            }
             match next.filter(|_| check.is_none()) {
                 Some(env) => {
                     s.history.outbox_posting(&env);
-                    env
+                    (env, s.what_was_sealed())
                 }
                 None => {
                     if let Some(at) = s.history.outbox_next_due(now) {
@@ -338,8 +328,23 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
                     // and write before the message is said to be out: whoever waits to hear that
                     // may end the process.
                     drop(shift);
-                    write_off(&s, &client);
+                    let taken = time_to_write_off(&s, &client).then(|| s.all_changes());
+                    let owed = if s.history.outbox_holds(&mailbox) {
+                        Vec::new()
+                    } else {
+                        cmd::owed::rest(&mut s, &mailbox)
+                    };
+                    let untold = s.owed.changes;
                     drop(s);
+                    for (convo, group) in owed {
+                        cmd::queue::kick(&inner, &convo, group);
+                    }
+                    if untold {
+                        cmd::changes::kick(&inner);
+                    }
+                    if let Some(taken) = taken {
+                        let _ = taken.on_disk(&inner).await;
+                    }
                     if let Some(one) = settled {
                         cmd::queue::settled(&inner, one);
                     }
@@ -354,7 +359,7 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             cmd::queue::settled(&inner, one);
         }
         let posted = tokio::select! {
-            posted = client.post_next(&line, &env) => Some(posted),
+            posted = post(&inner, &client, &line, &env, &sealed) => Some(posted),
             () = network_back_for(STALE_POST) => None,
         };
         let may_be_in = posted.as_ref().is_none_or(Posted::may_be_in);
@@ -392,6 +397,22 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             // Made again at once, on the network that is there now.
             None => {}
         }
+    }
+}
+
+/// Post `env`, once it is on the disk.
+async fn post(
+    inner: &Arc<Mutex<Session>>,
+    client: &Client,
+    line: &client_core::MailboxLine,
+    env: &Envelope,
+    sealed: &crate::saving::Change,
+) -> Posted {
+    match sealed.on_disk(inner).await {
+        Ok(()) => client.post_next(line, env).await,
+        Err(e) => Posted::Lost(client_core::ClientError::Protocol(format!(
+            "not saved: {e}"
+        ))),
     }
 }
 

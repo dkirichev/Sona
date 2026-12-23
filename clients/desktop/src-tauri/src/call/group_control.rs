@@ -51,10 +51,13 @@ pub(crate) fn send_group_call_terminal_to(
     };
     let me = account.account_id().to_string();
     let mut envelopes = Vec::new();
-    for member in group.members.iter().filter(|member| member.username != me) {
+    for member in &group.members {
+        if sess.history.is_me(member, &me) {
+            continue;
+        }
         // Members we have no session with yet are not addressable without a network
         // round trip; the caller's off-lock warm is what opens those sessions.
-        let Some(contact) = client.member_contact_pinned(account, member) else {
+        let Some(contact) = client.member_contact_pinned(account, &sess.history, member) else {
             continue;
         };
         let Ok(primary) = client.prepare_group_call_terminal_v2(
@@ -108,8 +111,9 @@ pub(crate) fn send_group_call_terminal_to(
     let members: Vec<String> = group
         .members
         .iter()
+        .filter(|member| !s.history.is_me(member, &me))
         .map(|member| member.username.clone())
-        .filter(|username| *username != me)
+        .filter(|username| !s.history.name_taken(group_id, username))
         .collect();
     let mut capsules = Vec::new();
     for username in &members {
@@ -163,9 +167,12 @@ pub(crate) async fn send_offers_for_group(
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
         for member in members {
+            if sess.history.name_taken(group_id, &member.username) {
+                continue;
+            }
             let ticket = client_core::call::CallTicket::mint();
             let offer_id = client_core::callstate::random_call_id();
-            let Some(contact) = client.member_contact_pinned(account, member) else {
+            let Some(contact) = client.member_contact_pinned(account, &sess.history, member) else {
                 continue;
             };
             let start = prepared.len();
@@ -247,8 +254,12 @@ pub(crate) async fn send_offers_for_group(
         // Persist every advanced device ratchet before the network-only concurrent launch.
         s.persist()?;
     }
-    spawn_capsule_posts(client, capsules);
-    let results = client.post_envelopes_concurrent(&prepared).await;
+    // (Not ahead of offers that the relay is likely to turn away: see `start::place`.)
+    let mut capsules = Some(capsules);
+    if !client.under_rate_pressure() {
+        spawn_capsule_posts(client, capsules.take().unwrap_or_default());
+    }
+    let results = post_offers(inner, client, &prepared).await;
     let mut tickets = std::collections::HashMap::new();
     for (username, ticket, start, end) in plans {
         if results[start..end].iter().any(Result::is_ok) {
@@ -262,6 +273,7 @@ pub(crate) async fn send_offers_for_group(
             .map(|error| error.to_string())
             .unwrap_or_else(|| "no group member could be reached".into()));
     }
+    spawn_capsule_posts(client, capsules.unwrap_or_default());
     Ok(tickets)
 }
 
@@ -388,7 +400,7 @@ fn starter_gives_up(client: &Arc<Client>, s: &mut Session, call: GroupCallCtl) {
     );
     let _ = call.stop.send(true);
     call.media.end_capture();
-    eng().end_system_call(&call.ring_handle, telecom::cause::ERROR);
+    eng().end_system_call(&call.ring_handle, telecom::cause::LOCAL);
     let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
     let _ = record_call_terminal(s, &call.call_instance, &call.ring_id, reason);
     send_group_call_terminal_everywhere(
@@ -463,7 +475,7 @@ pub(super) fn send_group_call_winner_everywhere(
 ) -> Result<(), String> {
     let multi = s.multi_device;
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let contact = contact_for(peer_username, claimant_key);
+    let contact = s.history.device_contact(peer_username, claimant_key);
     let envelopes = {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;

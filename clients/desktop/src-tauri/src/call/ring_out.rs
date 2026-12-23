@@ -102,6 +102,71 @@ pub(crate) async fn ring_out_expired(
     true
 }
 
+/// A device of the callee's is in another call (`CallBusyV2`): it does not ring. When none is
+/// left that does, the call is over.
+///
+/// The word can be here before our own room is up, the relay being quicker than a microphone:
+/// then it waits in the call's setup and is heard with the claims that did the same
+/// ([`replay_buffered_claims`]). Dropped, the call rang on at nobody for the whole ring.
+pub(crate) async fn device_busy(inner: &Arc<Mutex<Session>>, said: InboundEvent) {
+    let InboundEvent::CallBusyV2 {
+        sender_identity_key,
+        call_instance_id,
+        offer_id,
+        device_id,
+        expires_at,
+        ..
+    } = &said
+    else {
+        return;
+    };
+    if !client_core::callstate::valid_control_expiry(*expires_at, now_secs()) {
+        return;
+    }
+    let mut s = inner.lock().await;
+    let s = &mut *s;
+    let ours = |instance: &str, offer: &str| instance == call_instance_id && offer == offer_id;
+    let Some(call) = s
+        .call
+        .as_mut()
+        .filter(|call| call.caller && ours(&call.call_instance_id, &call.offer_id))
+    else {
+        if let Some(setup) = s.outgoing_setup.as_mut().filter(|setup| {
+            ours(&setup.call_instance_id, &setup.offer_id) && setup.busy.len() < MAX_BUFFERED_CLAIMS
+        }) {
+            setup.busy.push(said);
+        }
+        return;
+    };
+    if call.connected.load(Relaxed)
+        || !super::auth::same_peer(&s.history, sender_identity_key, &call.peer_key)
+        || !super::auth::verified_sender_device(
+            &s.history,
+            &call.peer_username,
+            sender_identity_key,
+            device_id,
+        )
+    {
+        return;
+    }
+    if call.busy_devices.insert(device_id.clone()) {
+        call.ring_fanout = call.ring_fanout.saturating_sub(1);
+    }
+    if call.ring_fanout > 0 {
+        return;
+    }
+    let Some(call) = s.call.take() else {
+        return;
+    };
+    let _ = call.stop.send(true);
+    let busy = CallTerminalReason::Busy;
+    eng().end_system_call(&call.ring_handle, disconnect_cause(busy));
+    record_call_terminal(s, call_instance_id, offer_id, busy);
+    log_call_end(s, &call.peer_key, true, &call.clock);
+    let _ = s.persist();
+    eng().emit("call", serde_json::json!({ "kind": "no_answer" }));
+}
+
 /// The answer to the call placed in `call_id`'s room was taken: its winner has
 /// [`client_core::media::PEER_JOIN_GIVEUP`] from now to bring its call into the room
 /// ([`winner_never_joined`]). Its own setup gives up within `CALL_SETUP_GIVEUP` and says so;

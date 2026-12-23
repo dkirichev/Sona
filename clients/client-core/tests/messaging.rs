@@ -463,6 +463,7 @@ async fn seen_receipts_go_out_once_and_unread_counts_track() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     });
     h.apply(&InboundEvent::Message {
         sender_identity_key: "alice-key".into(),
@@ -473,6 +474,7 @@ async fn seen_receipts_go_out_once_and_unread_counts_track() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     });
     assert_eq!(h.unread_count("alice-key"), 2);
     let ids = h.unseen_incoming_ids("alice-key");
@@ -492,6 +494,7 @@ async fn seen_receipts_go_out_once_and_unread_counts_track() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     });
     assert_eq!(h.unseen_incoming_ids("alice-key"), vec!["m3".to_string()]);
     // The auto-pin on first inbound message keeps the sender in the address book.

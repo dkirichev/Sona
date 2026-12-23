@@ -1,3 +1,4 @@
+use super::keyproof;
 use crate::*;
 
 impl Client {
@@ -63,10 +64,33 @@ impl Client {
     /// primary device). The relay appends it to the transparency log — a roster it (or
     /// anyone) tampered with is refused by the log and unverifiable by peers.
     pub async fn publish_roster(&self, roster: &KtRosterEntry) -> Result<()> {
+        self.post_roster(roster, None).await
+    }
+    /// [`publish_roster`](Self::publish_roster) by the primary device itself, with its key
+    /// proof (an older relay ignores that).
+    pub(crate) async fn publish_own_roster(
+        &self,
+        account: &Account,
+        roster: &KtRosterEntry,
+    ) -> Result<()> {
+        self.post_roster(roster, keyproof::own_key_proof(account))
+            .await
+    }
+    async fn post_roster(&self, roster: &KtRosterEntry, proof: Option<KeyProof>) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(flatten)]
+            roster: &'a KtRosterEntry,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key_proofs: Option<[KeyProof; 1]>,
+        }
         let resp = self
             .http
             .post(format!("{}/v1/kt/roster", self.base_url))
-            .json(roster)
+            .json(&Body {
+                roster,
+                key_proofs: proof.map(|proof| [proof]),
+            })
             .send()
             .await?;
         // A new roster epoch for our account: nothing resolved before stands in for it.

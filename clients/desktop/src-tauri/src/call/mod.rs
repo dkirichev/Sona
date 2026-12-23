@@ -1,5 +1,7 @@
 pub mod accept;
 mod auth;
+#[cfg(test)]
+mod auth_tests;
 pub mod capsule;
 // The camera and share switches, and a capture that stops by itself.
 pub mod capsule_apply;
@@ -10,11 +12,18 @@ pub mod claim;
 pub(crate) mod clock;
 // A 1:1 call that rang while this device was in another: missed, unless a sibling took it.
 pub(crate) mod busy_ring;
+// Two people calling each other at once: one of the two calls goes, the other rings.
 #[cfg(test)]
 mod busy_ring_tests;
 #[cfg(test)]
 mod clock_tests;
 pub mod cmd;
+// What a call sends reaches the device it is for: a linked one has a mailbox of its own.
+#[cfg(test)]
+mod device_mailbox_tests;
+pub(crate) mod glare;
+#[cfg(test)]
+mod glare_tests;
 // The frame channel and what the page says about the frames it paints.
 pub mod engine;
 pub mod frame_cmd;
@@ -106,8 +115,18 @@ pub mod group_streams;
 pub(crate) mod group_test_mesh;
 pub mod identity;
 pub mod reconnect;
+// A ring whose process ended while it rang: written down as missed by the next one.
+pub(crate) mod ring_kept;
+#[cfg(test)]
+mod ring_kept_tests;
 // A call we placed, while it rings out: how long it waits for an answer, and its end.
 pub(crate) mod ring_out;
+// Placing a 1:1 call, from the button to its room being up.
+mod start;
+#[cfg(test)]
+mod start_tests;
+// A call pressed while the relay answers "later".
+mod relay_busy;
 #[cfg(test)]
 mod ring_out_tests;
 // The vault locking during a group call: the others hear a leave.
@@ -129,8 +148,11 @@ pub(crate) mod peer_mic;
 // resume), and the capture that ends with it.
 pub mod switches;
 pub mod system;
-// A stand-in relay for the call tests: one per device, and that device's network.
+// A stand-in relay for the call tests: one per device, and that device's network…
 #[cfg(test)]
 pub(crate) mod test_relay;
+// …and its mailbox, over the delivery socket.
+#[cfg(test)]
+pub(crate) mod test_mail;
 pub mod unlock;
 pub mod volume;

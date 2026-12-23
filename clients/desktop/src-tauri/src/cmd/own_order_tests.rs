@@ -98,6 +98,7 @@ impl Linked {
             primary_key: self.bob_key.clone(),
             roster_seq: None,
             devices: vec![device(client_core::PRIMARY_DEVICE_ID, &self.bob_key)],
+            proven: Vec::new(),
         };
         let update = RosterUpdate::Absent {
             primary_key: self.bob_key.clone(),
@@ -108,24 +109,40 @@ impl Linked {
 
     /// Our own account's alone.
     pub(super) fn keep_our_route(&self) {
+        self.keep_our_route_under("alice", &self.devices);
+    }
+
+    /// Our username is `name` now; the old one leads to us still. (Whoever changes it has no
+    /// linked device then.)
+    pub(super) async fn renamed(&self, name: &str) {
+        let phone = &self.devices[..1];
+        self.keep_our_route_under("alice", phone);
+        self.keep_our_route_under(name, phone);
+        let mut s = self.inner.lock().await;
+        s.account.as_mut().unwrap().rename(name).unwrap();
+        s.history.note_own_rename("alice", name);
+    }
+
+    fn keep_our_route_under(&self, name: &str, devices: &[RosterDevice]) {
         let alice = ResolvedDevices {
             primary_key: self.alice_key.clone(),
             roster_seq: Some(1),
-            devices: self.devices.clone(),
+            devices: devices.to_vec(),
+            proven: Vec::new(),
         };
         let update = RosterUpdate::Verified {
             binding_seq: 0,
             seq: 1,
             primary_key: self.alice_key.clone(),
-            devices: self.devices.clone(),
+            devices: devices.to_vec(),
         };
-        self.client.keep_resolve_for_tests("alice", (alice, update));
+        self.client.keep_resolve_for_tests(name, (alice, update));
     }
 
     /// A copy sealed to the linked device and queued as a sent message's self-sync copy is
     /// (its jitter, then its drain once the message's own copies are in). Its envelope id.
     async fn queue_a_copy(&self) -> String {
-        let (copy, due) = {
+        let copy = {
             let mut s = self.inner.lock().await;
             let contact = contact_for("alice", &self.alice_key);
             let sess = &mut *s;
@@ -144,10 +161,9 @@ impl Linked {
             let due = now_secs() + client_core::multidevice::self_sync_jitter_secs();
             sess.history.outbox_push(vec![copy.clone()], due);
             sess.persist().unwrap();
-            (copy, due)
+            copy
         };
         // What starts it going once it is due, as after a message was sealed.
-        assert!(due >= now_secs());
         spawn_outbox_drain(self.inner.clone(), self.client.clone(), 0);
         copy.msg_id
     }

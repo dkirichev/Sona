@@ -1,7 +1,7 @@
 //! A group message from a member's linked device that the recipient has not heard of yet.
 //! Through the real relay and its key-transparency log.
 
-use client_core::{Client, Group, GroupMemberEntry, GroupMembershipEpoch, History};
+use client_core::{Client, Group, GroupMemberEntry, GroupMembershipEpoch, History, Reuse};
 use crypto_core::{create_account_with_username, Account};
 
 mod common;
@@ -35,15 +35,20 @@ async fn link(client: &Client, carol: &Account, history: &mut History) -> (Accou
     (device, linked.history)
 }
 
+/// What the app does when a group event waits: every member of the group looked up, then what
+/// waits judged by all the answers. Returns how much of it was shown.
+async fn look(client: &Client, history: &mut History) -> usize {
+    let look = history.next_look().expect("something waits for a look");
+    let names: Vec<&str> = look.names.iter().map(String::as_str).collect();
+    let found = client.look_up(&names, Reuse::IfUnchanged).await.unwrap();
+    history.conclude_look(&look, Some(&found), now()).len()
+}
+
 /// carol links a laptop after eli last looked at her devices, and writes to their group from
-/// it. eli holds what he cannot attribute: nobody has told him whose device that is, and it
-/// must not be shown on its own word. But he goes on holding it once he has carol's verified
-/// roster, which names the laptop, and drops it after ten minutes: only a new membership
-/// epoch releases what is held, and nothing asks for the roster either. Her later messages
-/// from the laptop are shown.
+/// it. eli holds what he cannot attribute (it must not be shown on its own word), looks at the
+/// group's members, and shows it as hers. Her later messages from the laptop are shown at once.
 #[tokio::test]
-#[ignore = "known defect: held for want of the sender's roster, and never released by it"]
-async fn a_new_devices_group_message_is_shown_once_its_roster_is_known() {
+async fn a_new_devices_group_message_is_shown_once_the_members_were_looked_at() {
     let (base, ws, _state) = spawn_relay().await;
     let pinned = Client::fetch_kt_pubkey(&base, None).await.unwrap();
     let client = Client::new(&base, &ws, &pinned);
@@ -108,10 +113,9 @@ async fn a_new_devices_group_message_is_shown_once_its_roster_is_known() {
     }
     assert_eq!(shown(&elis), [], "shown before anybody vouched for it");
 
-    client
-        .resolve_account_devices(&mut elis, "carol")
-        .await
-        .unwrap();
+    assert_eq!(look(&client, &mut elis).await, 2);
+    assert_eq!(shown(&elis), from_carol(&["one", "two"]));
+    assert!(elis.next_look().is_none());
     client
         .send_group_multi(&mut laptop, &mut laptops, &group, "three", None, false)
         .await

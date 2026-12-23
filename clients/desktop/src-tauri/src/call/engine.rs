@@ -7,12 +7,15 @@ use crate::*;
 // (record_call_event never touches the wire); `sync` repaints an open thread and the
 // chat-list preview. The 📞 prefix is the UI's render marker (phone icon + time).
 
-/// Persist a call-outcome chip into a 1:1 thread.
+/// Persist a call-outcome chip into a 1:1 thread: the person's, whichever of their devices
+/// `peer_key` is. (A call comes from the device that placed it, and a chip filed under a linked
+/// device's key is in a thread nobody can open.)
 pub(crate) fn log_call_event(s: &mut Session, peer_key: &str, label: &str) {
     if peer_key.is_empty() {
         return;
     }
-    s.history.record_call_event(peer_key, label, now_secs());
+    let person = s.history.attribute_device(peer_key);
+    s.history.record_call_event(&person, label, now_secs());
     let _ = s.persist();
     eng().emit("sync", ());
 }
@@ -152,6 +155,11 @@ pub(crate) async fn spawn_call(
     // report of choppy audio cannot be read at all without knowing which one was in use.
     crate::diag!("[call] media transport: {transport}");
 
+    // Ended while the room was joined: before anything below touches what the call that has the
+    // slot by now may be using.
+    if matches!(setup, Setup::Start { .. }) {
+        call_still_live(&*inner.lock().await, client, &call_instance_id)?;
+    }
     let media_ui = &eng().media_ui;
     if let Some(wait) = setup.join_giveup() {
         media.set_join_giveup(wait);
@@ -336,7 +344,7 @@ pub(crate) async fn spawn_call(
                                 );
                             }
                             drop(session);
-                            eng().end_system_call(&ring_for_events, telecom::cause::ERROR);
+                            eng().end_system_call(&ring_for_events, telecom::cause::LOCAL);
                             eng().emit("call", serde_json::json!({ "kind": "ended" }));
                             break;
                         }
@@ -678,7 +686,7 @@ pub(crate) fn send_call_terminal_everywhere(
     let multi = s.multi_device;
     let actor_device_id = s.history.self_device_id();
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let contact = contact_for(peer_username, peer_key);
+    let contact = s.history.device_contact(peer_username, peer_key);
     let envelopes = {
         let sess = &mut *s;
         let Some(account) = sess.account.as_mut() else {
@@ -812,9 +820,9 @@ pub(crate) fn send_call_winner_everywhere(
 ) -> Result<(), String> {
     let multi = s.multi_device;
     let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    // Using the winner identity as the fanout contact makes the helper include the
-    // primary mailbox when a linked device won, while still covering every sibling.
-    let contact = contact_for(peer_username, winner_identity_key);
+    // The fan is for every device but the winner's, which `exact` is for: the primary too
+    // when a linked device won.
+    let contact = s.history.device_contact(peer_username, winner_identity_key);
     let envelopes = {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;

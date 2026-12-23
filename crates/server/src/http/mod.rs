@@ -37,6 +37,7 @@ use protocol_types::{Envelope, IdentityHash, PreKeyBundle, WakeClass};
 mod account;
 mod blobs;
 mod gif;
+mod keyproofs;
 mod keys;
 mod kt;
 mod msg;
@@ -48,6 +49,7 @@ mod ws;
 pub use account::{ChallengeQuery, RegisterRequest};
 pub use blobs::{MAX_BLOB_BYTES, STORAGE_RESERVE_PER_CLIENT};
 pub use gif::{warm_gif_trending, GifProxyParams, GifSearchParams};
+pub use keyproofs::{KeyChainQuery, KeyProofsRequest};
 pub use keys::{
     OneTimeKeysRequest, MAX_ONE_TIME_KEYS, OTK_DRAIN_PER_WINDOW, OTK_DRAIN_RESERVE,
     OTK_DRAIN_WINDOW_SECS,
@@ -88,6 +90,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/kt/sth", get(kt::kt_sth))
         .route("/v1/kt/proof/{hash}", get(kt::kt_proof))
         .route("/v1/kt/consistency", get(kt::kt_consistency))
+        .route("/v1/kt/chain/{hash}", get(keyproofs::kt_chain))
+        .route("/v1/kt/key-proofs", post(keyproofs::publish_key_proofs))
         // Multi-device surface (capability-gated on the client side).
         .route("/v1/capabilities", get(account::capabilities))
         .route("/v1/kt/roster", post(kt::publish_roster))

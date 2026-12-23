@@ -198,8 +198,7 @@ pub async fn complete_link_cmd(
         }
     };
     let id = account.account_id().to_string();
-    s.account = Some(account);
-    s.history = result.history;
+    super::setup::begin_here(&mut s, account, result.history);
     crate::cmd::unlock_steps::remember_multi_device(&mut s, true);
     s.persist()?;
     spawn_subscriber(&state.inner, &mut s);

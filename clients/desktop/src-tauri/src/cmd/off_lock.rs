@@ -97,6 +97,19 @@ impl From<Halt> for String {
     }
 }
 
+/// Whom a fan-out goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum To {
+    /// One contact, by username.
+    Contact(String),
+    /// The members of a group. One who cannot be reached does not keep it from the others
+    /// (`client_core::multidevice::members`); its thread says so.
+    Group {
+        id: String,
+        members: Vec<client_core::history::Listed>,
+    },
+}
+
 /// [`fan_routes_to`] one contact.
 pub(crate) async fn fan_routes<'a>(
     inner: &'a Arc<Mutex<Session>>,
@@ -104,16 +117,18 @@ pub(crate) async fn fan_routes<'a>(
     peer_username: &str,
     reuse: Reuse,
 ) -> Result<(FanRoutes, MutexGuard<'a, Session>), String> {
-    Ok(fan_routes_to(inner, snap, &[peer_username.to_string()], reuse).await?)
+    let to = To::Contact(peer_username.to_string());
+    Ok(fan_routes_to(inner, snap, &to, reuse).await?)
 }
 
-/// The rosters for a fan-out to `recipients` (and to our own other devices), with every
+/// The rosters for a fan-out to `to` (and to our own other devices), with every
 /// device session it needs opened: the relay asked with the lock released — patiently, and
 /// a kept resolve used again as `reuse` allows (`Client::fetch_fan_routes`: a message's
 /// only while the log is unchanged; `fetch_receipt_routes`: a read receipt's for a few
 /// seconds) — the lock taken only to pin them, to see which sessions are missing and to
 /// install them. A reused roster the pin refuses is asked for again, fresh, before anything
-/// fails. A device whose keys could not be fetched is still without a session on return
+/// fails (or, in a group, before that member is left out). A device whose keys could not be
+/// fetched is still without a session on return
 /// ([`FanRoutes::missing`]).
 ///
 /// Returns with the lock held and the rosters just pinned under it, for the caller to seal
@@ -123,7 +138,7 @@ pub(crate) async fn fan_routes<'a>(
 pub(crate) async fn fan_routes_to<'a>(
     inner: &'a Arc<Mutex<Session>>,
     snap: &Snapshot,
-    recipients: &[String],
+    to: &To,
     reuse: Reuse,
 ) -> Result<(FanRoutes, MutexGuard<'a, Session>), Halt> {
     let locked = || Halt::Over("locked".into());
@@ -135,16 +150,31 @@ pub(crate) async fn fan_routes_to<'a>(
             .map(|a| a.account_id().to_string())
             .ok_or_else(locked)?
     };
-    let recipients: Vec<&str> = recipients.iter().map(String::as_str).collect();
     let mut fresh = false;
+    // In a group only the refused ones are asked for again, the first time.
+    let mut again = 0;
     loop {
-        let reuse = if fresh { Reuse::Never } else { reuse };
-        let routes = match snap.client.fetch_routes(&recipients, &me, reuse).await {
+        let reuse = if fresh || again > 1 {
+            Reuse::Never
+        } else {
+            reuse
+        };
+        let fetched = match to {
+            To::Contact(name) => snap.client.fetch_routes(&[name], &me, reuse).await,
+            To::Group { members, .. } => snap.client.fetch_member_routes(members, &me, reuse).await,
+        };
+        let mut routes = match fetched {
             Ok(routes) => routes,
             Err(e) => return Err(snap.why(e, &me).await),
         };
         let mut s = inner.lock().await;
         snap.holds(&s).map_err(Halt::Over)?;
+        if let To::Group { id, .. } = to {
+            if ask_again(&snap.client, &mut routes, &mut s, id)? {
+                again += 1;
+                continue;
+            }
+        }
         if let Err(e) = routes.pin(&mut s.history) {
             // A reused answer older than the pin: ask the relay again (with the lock
             // released) before refusing anything.
@@ -168,10 +198,35 @@ pub(crate) async fn fan_routes_to<'a>(
             s.persist().map_err(Halt::Never)?;
         }
         // The pin may have moved while the bundles were fetched.
+        if let To::Group { id, .. } = to {
+            if ask_again(&snap.client, &mut routes, &mut s, id)? {
+                again += 1;
+                continue;
+            }
+        }
         match routes.pin(&mut s.history) {
             Ok(()) => return Ok((routes, s)),
             Err(_) if routes.reused() && !fresh => fresh = true,
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Pin a group's rosters, and say in its thread whom the message does not reach. Whether some
+/// were only earlier answers that no longer do, and are to be asked for again.
+fn ask_again(
+    client: &Client,
+    routes: &mut FanRoutes,
+    s: &mut Session,
+    group_id: &str,
+) -> Result<bool, Halt> {
+    let refused = routes.pin_members(&mut s.history)?;
+    for name in &refused {
+        client.forget_reused_route(name);
+    }
+    if refused.is_empty() && routes.note_left_out(&mut s.history, group_id, now_secs()) {
+        let _ = s.persist();
+        eng().emit("sync", ());
+    }
+    Ok(!refused.is_empty())
 }

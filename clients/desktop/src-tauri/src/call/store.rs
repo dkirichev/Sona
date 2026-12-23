@@ -53,10 +53,20 @@ pub(crate) fn record_call_terminal(
     offer_id: &str,
     reason: client_core::callstate::CallTerminalReason,
 ) -> client_core::callstate::TerminalDecision {
+    // A ring this device lost with its process learns how its call ended here as well.
+    super::ring_kept::ended(s, call_instance_id, offer_id, reason);
     let retention = call_retention_secs(s);
-    s.calls()
-        .registry
-        .record_terminal(call_instance_id, offer_id, reason, now_secs(), retention)
+    let decision = s.calls().registry.record_terminal(
+        call_instance_id,
+        offer_id,
+        reason,
+        now_secs(),
+        retention,
+    );
+    // At once, not with the next message: until it is written, the ring this ends is still up
+    // for a process that starts now.
+    save_call_store(s);
+    decision
 }
 
 /// How often the periodic sweep runs (`internal/CALL_PLAN.md` §6.3). Cleanup is already driven by
@@ -99,7 +109,7 @@ pub(crate) fn load_call_store(s: &mut Session) {
     };
     let account_hash = account.identity_hash().as_str().to_string();
     let device_id = s.history.self_device_id();
-    let stored = device_key()
+    let stored = store_device_key()
         .map(|key| callkey::call_store_key(&key))
         .and_then(|store_key| {
             std::fs::read(s.call_store_path())
@@ -110,6 +120,7 @@ pub(crate) fn load_call_store(s: &mut Session) {
     s.call_store = stored.unwrap_or_else(|| CallStore::new(&account_hash, &device_id));
     // Carried so a decline sent while locked can name its own signer (see `decline_locked`).
     s.call_store.username = account.account_id().to_string();
+    super::ring_kept::read_back(s); // before the live rings that ran out are marked over
     let reconciliation = s.call_store.reconcile(now_secs(), call_retention_secs(s));
     // A ring this process was showing when it died, for a call that has since ended or
     // expired: take the presentation down. Nothing here can ring — a pending ring holds no
@@ -182,6 +193,15 @@ fn reconcile_system_calls(
     }
 }
 
+/// The key the store is sealed under. (In tests one of their own: they never see the machine's
+/// key store, and what is written is what matters here.)
+fn store_device_key() -> Option<[u8; crypto_core::DEVICE_KEY_LEN]> {
+    if cfg!(test) {
+        return Some([9; crypto_core::DEVICE_KEY_LEN]);
+    }
+    device_key()
+}
+
 /// Seal the store to disk if it changed and this device has a key store.
 ///
 /// Best effort and honest about it: without a device key there is nothing to seal under,
@@ -198,10 +218,17 @@ pub(crate) fn save_call_store(s: &Session) {
     if !s.call_store_dirty.load(SeqCst) || s.data_dir.as_os_str().is_empty() {
         return;
     }
-    let Some(device_key) = device_key() else {
+    // Nor one of nobody's: it could not be read back, and would take the place of one that can.
+    if s.call_store.device_id.is_empty() {
+        return;
+    }
+    let Some(device_key) = store_device_key() else {
         return;
     };
-    let blob = s.call_store.seal(&callkey::call_store_key(&device_key));
+    let up = super::ring_kept::up(s);
+    let blob = s
+        .call_store
+        .seal_with(up, &callkey::call_store_key(&device_key));
     // Cleared only on a successful write. Clearing after a failure would silently drop a
     // tombstone — the one piece of call state that must outlive the process.
     if write_atomic(&s.call_store_path(), &blob).is_ok() {

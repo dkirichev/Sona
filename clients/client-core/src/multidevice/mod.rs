@@ -14,7 +14,8 @@
 //!   one message id so every copy dedups. Own-device copies are latency-tolerant, so the
 //!   caller posts them after a random jitter ([`self_sync_jitter_secs`]) to blunt the
 //!   burst-correlation the relay could otherwise do.
-//! * **Attribution** — done in [`crate::History`] (`attribute_device` / `is_own_device`).
+//! * **Attribution** — done in [`crate::History`] (`attribute_device` / `is_own_device`): a key
+//!   belongs to the device whose signing key it vouches for (`history::claims`).
 //! * **Linking** — [`Client::create_link_request`] (new device),
 //!   [`Client::authorize_link`] (primary), [`Client::complete_link`] (new device).
 //! * **History sync** — [`Client::export_history`] / [`Client::import_history`], gated by
@@ -32,10 +33,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::history::{RosterDevice, RosterRollback};
+use crate::history::{PinRefused, RosterDevice, RosterRollback};
 use crate::{
     now, random_msg_id, seal_payload_to, AttachmentRef, ChatPayload, Client, ClientError, Contact,
-    Envelope, Group, History, InboundEvent, ReplyRef, Result, Subscription,
+    Envelope, Group, History, InboundEvent, ProvenPair, ReplyRef, Result, Subscription,
 };
 
 /// The relay capability string that gates every multi-device path (re-exported so shells
@@ -65,6 +66,10 @@ pub struct ResolvedDevices {
     pub roster_seq: Option<u64>,
     /// Every device (primary included). Single-device accounts get just the primary.
     pub devices: Vec<RosterDevice>,
+    /// What checked key proofs show of the identity keys named here: each with the signing key
+    /// its holder vouches for. A key without one is not under suspicion: its device, or the
+    /// relay, may be an older version.
+    pub proven: Vec<ProvenPair>,
 }
 
 /// A prepared multi-device fan-out: sealed envelopes ready to relay. `immediate` targets
@@ -176,8 +181,12 @@ fn random_hex_id() -> String {
     rand::rngs::OsRng.fill_bytes(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+mod changes;
 mod fanroutes;
 mod link;
+pub(crate) mod members;
+#[cfg(test)]
+mod own_devices_tests;
 mod revoke;
 mod roster;
 mod routes;
@@ -187,4 +196,4 @@ mod unsent;
 use fanroutes::routed;
 pub use fanroutes::FanRoutes;
 pub use routes::{DeviceRoute, RosterUpdate};
-pub use unsent::SealedUnsent;
+pub use unsent::{SealedUnsent, OWED_AT_ONCE};

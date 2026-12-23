@@ -1,4 +1,6 @@
 use super::*;
+use crate::history::LeftOut;
+use crate::sticker::Sticker;
 
 impl Client {
     /// Prepare a fan-out of a text message to `contact` across all its devices, plus a
@@ -66,6 +68,7 @@ impl Client {
             reply: reply.clone(),
             expire_secs: expire,
             fwd: forwarded,
+            sticker: None,
         };
         let self_of =
             |peer_key: String, peer_username: String, msg_id: String| ChatPayload::SelfText {
@@ -77,6 +80,7 @@ impl Client {
                 reply: reply.clone(),
                 expire_secs: expire,
                 fwd: forwarded,
+                sticker: None,
                 after: after.clone(),
             };
         self.prepare_fanout(
@@ -311,14 +315,24 @@ impl Client {
         group: &Group,
         typing: bool,
     ) -> Result<Vec<Envelope>> {
-        let me = account.ratchet_ref().identity_key();
+        // Our own account is among the members, whichever of its devices this is: they are not
+        // told that they are typing.
+        let (me, my_key) = (
+            account.account_id().to_string(),
+            account.ratchet_ref().identity_key(),
+        );
+        let ours = |m: &crate::GroupMember| m.identity_key == my_key || history.is_me(m, &me);
         let payload = ChatPayload::GroupTyping {
             group_id: group.id.clone(),
             typing,
         };
         let mut out = Vec::new();
         for m in &group.members {
-            if m.identity_key == me {
+            // (Nor to a name that may be somebody else's by now: a message finds that out.)
+            if ours(m)
+                || history.name_taken(&group.id, &m.username)
+                || !self.name_is_theirs(history, m)
+            {
                 continue;
             }
             out.extend(self.prepare_ephemeral_fanout(
@@ -357,9 +371,10 @@ impl Client {
                 .collect(),
             None => vec![(rec_hash.clone(), fallback_key.to_string())],
         };
+        let me = account.ratchet_ref().identity_key();
         let mut out = Vec::new();
         for (mailbox, key) in targets {
-            if !account.ratchet_ref().has_session(&key) {
+            if key == me || !account.ratchet_ref().has_session(&key) {
                 continue;
             }
             out.push(seal_payload_to(account, &mailbox, &key, payload, &msg_id)?);
@@ -398,7 +413,7 @@ impl Client {
                     .await?,
             ),
         };
-        history.set_self_primary_key(&me.primary_key);
+        history.adopt_self(&me);
 
         let msg_id = random_msg_id();
         // `sent_at` MUST be the ts already stamped inside the payload when there is
@@ -495,7 +510,7 @@ impl Client {
     ) -> Result<Vec<Envelope>> {
         let my_username = account.account_id().to_string();
         let me = self.resolve_account_devices(history, &my_username).await?;
-        history.set_self_primary_key(&me.primary_key);
+        history.adopt_self(&me);
         let my_hash = IdentityHash::from_identifier(&my_username)
             .as_str()
             .to_string();
@@ -573,6 +588,7 @@ impl Client {
             expire_secs: Some(history.group_timer(&group.id).unwrap_or(0)),
             reply,
             fwd: forwarded,
+            sticker: None,
             after: None,
         };
         let own = with_after(&payload, history.group_anchor_for(&group.id, None));
@@ -669,7 +685,8 @@ impl Client {
     /// Seal a note-to-self text to each of our OTHER devices (the special
     /// [`crate::NOTE_TO_SELF_PEER`] conversation). Notes never touch a recipient — this
     /// self-sync is their only wire presence; single-device accounts get an empty list.
-    /// Push the result onto the durable outbox like any other self-sync.
+    /// Push the result onto the durable outbox like any other self-sync. With a `sticker`,
+    /// `body` is its fallback.
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_note_text_selfsync(
         &self,
@@ -680,6 +697,7 @@ impl Client {
         ts: u64,
         reply: Option<ReplyRef>,
         forwarded: bool,
+        sticker: Option<Sticker>,
     ) -> Result<Vec<Envelope>> {
         // Carry the note timer at send time (same rule as 1:1 sends): the copy on our
         // other devices stamps the identical delete_at even if the SelfTimer control
@@ -694,6 +712,7 @@ impl Client {
             reply,
             expire_secs,
             fwd: forwarded,
+            sticker,
             // The note is already recorded here: it followed whatever is above it.
             after: history.anchor_for(crate::NOTE_TO_SELF_PEER, Some(msg_id)),
         };
@@ -750,7 +769,7 @@ impl Client {
         let me = self
             .resolve_account_devices_reusing(history, &my_username)
             .await?;
-        history.set_self_primary_key(&me.primary_key);
+        history.adopt_self(&me);
         let my_hash = IdentityHash::from_identifier(&my_username)
             .as_str()
             .to_string();
@@ -895,25 +914,42 @@ impl Client {
         let msg_id = random_msg_id();
         let mut out = Vec::new();
         let mut mine = Vec::new();
+        // First: a relay that does not know us either is not one that lost a member.
+        let me = self
+            .resolve_account_devices_reusing(history, &my_username)
+            .await?;
+        history.adopt_self(&me);
 
         // Every other member's devices.
-        let others: Vec<String> = group
-            .members
-            .iter()
-            .filter(|m| m.username != my_username)
-            .map(|m| m.username.clone())
-            .collect();
-        for member_username in &others {
-            let devs = self
-                .resolve_account_devices_reusing(history, member_username)
-                .await?;
-            let hash = IdentityHash::from_identifier(member_username)
+        let (mut reached, mut left_out) = (Vec::new(), Vec::new());
+        for member in &group.members {
+            if history.is_me(member, &my_username) {
+                continue;
+            }
+            let devs = match self.member_devices(history, member).await? {
+                Ok(devs) if devs.primary_key == me.primary_key => continue, // us as well
+                Ok(devs) => devs,
+                Err(why) => {
+                    left_out.push(LeftOut::new(member, why));
+                    continue;
+                }
+            };
+            reached.push(member.clone());
+            let hash = IdentityHash::from_identifier(&member.username)
                 .as_str()
                 .to_string();
             for d in &devs.devices {
                 let mailbox = self.device_mailbox_from_hash(&hash, &d.device_id)?;
-                self.ensure_device_session(account, &mailbox, &d.identity_key)
-                    .await?;
+                match self
+                    .ensure_device_session(account, &mailbox, &d.identity_key)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.will_pass() => return Err(e),
+                    // One without keys at the relay (its linking was never finished) keeps
+                    // nothing from the others.
+                    Err(_) => continue,
+                }
                 out.push(seal_payload_to(
                     account,
                     &mailbox,
@@ -924,11 +960,9 @@ impl Client {
             }
         }
 
+        history.note_left_out(&group.id, &left_out, &reached, now());
+
         // Our own other devices (they render it as ours via attribution).
-        let me = self
-            .resolve_account_devices_reusing(history, &my_username)
-            .await?;
-        history.set_self_primary_key(&me.primary_key);
         if me.devices.len() > 1 {
             let my_hash = IdentityHash::from_identifier(&my_username)
                 .as_str()
@@ -939,8 +973,14 @@ impl Client {
                     continue;
                 }
                 let mailbox = self.device_mailbox_from_hash(&my_hash, &d.device_id)?;
-                self.ensure_device_session(account, &mailbox, &d.identity_key)
-                    .await?;
+                match self
+                    .ensure_device_session(account, &mailbox, &d.identity_key)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.will_pass() => return Err(e),
+                    Err(_) => continue, // without keys: as above
+                }
                 mine.push(seal_payload_to(
                     account,
                     &mailbox,
@@ -1013,6 +1053,9 @@ impl Client {
         coordinator_reply_to_mailbox: &str,
         resume: bool,
     ) -> Result<Vec<Envelope>> {
+        if history.name_taken(group_id, &contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::GroupCallOfferV2 {
             group_id: group_id.to_string(),
             call_instance_id: call_instance_id.to_string(),
@@ -1051,6 +1094,9 @@ impl Client {
         coordinator_device_id: &str,
         expires_at: u64,
     ) -> Result<Vec<Envelope>> {
+        if history.name_taken(group_id, &contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::GroupCallTerminalV2 {
             group_id: group_id.to_string(),
             call_instance_id: call_instance_id.to_string(),
@@ -1078,6 +1124,9 @@ impl Client {
         winner_device_id: &str,
         expires_at: u64,
     ) -> Result<Vec<Envelope>> {
+        if history.name_taken(group_id, &contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::GroupCallWinnerV2 {
             group_id: group_id.to_string(),
             call_instance_id: call_instance_id.to_string(),
@@ -1133,7 +1182,8 @@ impl Client {
         };
         self.extra_signal_envelopes(account, history, contact, payload)
     }
-    /// Sealed copies of one call signal for every OTHER verified device of `contact`.
+    /// Sealed copies of one call signal for every OTHER verified device of `contact`: every one
+    /// but the device the direct copy for `contact` reaches.
     ///
     /// **Network-free**, deliberately: call signaling is latency-critical and shells hold
     /// their session lock across preparation, so this addresses the roster that is already
@@ -1161,20 +1211,17 @@ impl Client {
         let msg_id = random_msg_id();
         let mut out = Vec::new();
         for d in &pin.devices {
-            // The direct 1:1 copy travels to the ACCOUNT mailbox, which only the
-            // primary device drains — so the primary is the only device the direct
-            // copy can reach, and only when it is also the key the copy was sealed to.
-            // Every other device needs a fan copy on its own mailbox (in particular:
-            // when `contact.identity_key` names a LINKED device — e.g. answering a call
-            // placed from one — the direct copy is undrainable by anyone; the fan copy
-            // is that device's only working delivery).
-            if d.device_id == PRIMARY_DEVICE_ID && d.identity_key == contact.identity_key {
-                continue;
-            }
+            // The direct copy went to one device: the one with the contact's key, if the
+            // contact names the mailbox that device reads (see `History::device_contact`).
+            // Sealed for a linked device but addressed to the account, it reached nobody, and
+            // this copy is the only one that device gets.
             if !account.ratchet_ref().has_session(&d.identity_key) {
                 continue;
             }
             let mailbox = self.device_mailbox_from_hash(&rec_hash, &d.device_id)?;
+            if d.identity_key == contact.identity_key && mailbox == contact.identity_hash {
+                continue;
+            }
             out.push(seal_payload_to(
                 account,
                 &mailbox,
@@ -1248,7 +1295,7 @@ impl Client {
     ) -> Result<(String, String)> {
         let my_username = account.account_id().to_string();
         let me = self.resolve_account_devices(history, &my_username).await?;
-        history.set_self_primary_key(&me.primary_key);
+        history.adopt_self(&me);
         let primary_mailbox = IdentityHash::from_identifier(&my_username)
             .as_str()
             .to_string();
@@ -1326,6 +1373,7 @@ impl Client {
     /// targets only our linked devices we already hold a session with (the link-time hello
     /// establishes it). Lock-friendly for the delivery loop; misses only devices with no
     /// session yet, which pick the message up once a session exists. Idempotent by msg_id.
+    /// So with an edit or a deletion only this device was sent (`forward_change`).
     pub fn forward_inbound_sync(
         &self,
         account: &mut Account,
@@ -1335,7 +1383,10 @@ impl Client {
         if !history.is_primary_device() {
             return Ok(Vec::new());
         }
-        let (from_key, from_username, msg_id, body, ts, reply, attachment, expire_secs) =
+        if history.brings_back_gone(event) {
+            return Ok(Vec::new()); // its deletion was here first
+        }
+        let (from_key, from_username, msg_id, body, ts, reply, attachment, expire_secs, sticker) =
             match event {
                 InboundEvent::Message {
                     sender_identity_key,
@@ -1345,6 +1396,7 @@ impl Client {
                     sent_at,
                     reply,
                     expire_secs,
+                    sticker,
                     ..
                 } => (
                     sender_identity_key.clone(),
@@ -1355,6 +1407,7 @@ impl Client {
                     reply.clone(),
                     None,
                     *expire_secs,
+                    sticker.clone(),
                 ),
                 InboundEvent::Attachment {
                     sender_identity_key,
@@ -1373,8 +1426,9 @@ impl Client {
                     None,
                     Some(attachment.clone()),
                     *expire_secs,
+                    None,
                 ),
-                _ => return Ok(Vec::new()),
+                _ => return self.forward_change(account, history, event),
             };
         let my_username = account.account_id().to_string();
         let Some(pin) = history.pinned_roster(&my_username) else {
@@ -1394,6 +1448,7 @@ impl Client {
             reply,
             attachment,
             expire_secs,
+            sticker,
         };
         let mut out = Vec::new();
         for d in &devices {
@@ -1426,7 +1481,7 @@ impl Client {
         if !history.is_primary_device() {
             return Ok(Vec::new());
         }
-        let (from_key, from_username, msg_id, body, ts, reply, attachment, expire_secs) =
+        let (from_key, from_username, msg_id, body, ts, reply, attachment, expire_secs, sticker) =
             match event {
                 InboundEvent::Message {
                     sender_identity_key,
@@ -1436,6 +1491,7 @@ impl Client {
                     sent_at,
                     reply,
                     expire_secs,
+                    sticker,
                     ..
                 } => (
                     sender_identity_key.clone(),
@@ -1446,6 +1502,7 @@ impl Client {
                     reply.clone(),
                     None,
                     *expire_secs,
+                    sticker.clone(),
                 ),
                 InboundEvent::Attachment {
                     sender_identity_key,
@@ -1464,13 +1521,14 @@ impl Client {
                     None,
                     Some(attachment.clone()),
                     *expire_secs,
+                    None,
                 ),
                 _ => return Ok(Vec::new()),
             };
 
         let my_username = account.account_id().to_string();
         let me = self.resolve_account_devices(history, &my_username).await?;
-        history.set_self_primary_key(&me.primary_key);
+        history.adopt_self(&me);
         if me.devices.len() <= 1 {
             return Ok(Vec::new());
         }
@@ -1487,6 +1545,7 @@ impl Client {
             reply,
             attachment,
             expire_secs,
+            sticker,
         };
         let mut out = Vec::new();
         for d in &me.devices {

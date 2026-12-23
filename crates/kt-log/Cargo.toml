@@ -13,6 +13,7 @@ hex = { workspace = true }
 base64 = { workspace = true }
 ct-merkle = { workspace = true }
 ed25519-dalek = { workspace = true }
+curve25519-dalek = { workspace = true }
 rand = { workspace = true }
 # kt-log needs sha2 0.11 (digest 0.11 / hybrid-array) to match ct-merkle's `Digest`
 # bound. The rest of the workspace stays on sha2 0.10; both coexist in the tree.

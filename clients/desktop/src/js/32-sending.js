@@ -73,15 +73,22 @@ function onSendFailed(p) {
       && cur.peer === p.convo && !cur.keyChanged) openThread(cur.username, cur.peer, cur.display);
 }
 
+// An edit or a deletion that could be told to nobody: here it is made, there it is not.
+function onChangeFailed(p) {
+  const c = lastConvs.find((x) => x.peer === p.convo && x.kind !== 'group');
+  toast(`Your ${p.what} did not reach ${c ? c.nickname || c.username : 'them'}: ${say(p.why)}`, 'err');
+}
+
 // ── Failed uploads (and texts the app could not even record) ───────────────────
-// Kept in memory and re-rendered as a red bubble with Retry/Discard at the end of the
-// thread — a repaint must never eat it.
+// Kept in memory and re-rendered as a red bubble with Retry/Discard where it was sent, the
+// conversation going on below it — a repaint must never eat it.
 let failedSeq = 0;
 const failedSends = new Map(); // draft key -> [{ fid, kind, ... }]
 function noteFailedSend(entry, key) {
   key = key || draftKey(); // callers pass the key captured at send time (async races)
   if (!key) return;
   entry.fid = ++failedSeq;
+  entry.at = Math.floor(Date.now() / 1000);
   entry.key = key;
   const list = failedSends.get(key) || [];
   list.push(entry);
@@ -96,11 +103,13 @@ function dropFailedSend(entry) {
 function failedLabel(e) {
   if (e.kind === 'voice') return '🎤 Voice message';
   if (e.kind === 'file') return '📎 ' + e.name;
+  if (e.kind === 'sticker') return 'Sticker';
   return e.text;
 }
 async function retryFailedSend(entry) {
   dropFailedSend(entry);
   if (entry.kind === 'text') return sendTextMessage(entry.text, entry.replyTo);
+  if (entry.kind === 'sticker') return sendStickerMessage(entry.sticker, entry.replyTo);
   if (entry.kind === 'file') {
     const r = await sendOneFile({ file: entry.file, bytes: entry.bytes, name: entry.name }, entry.caption || null);
     if (r !== 'key_changed' && cur.peer) {
@@ -113,7 +122,7 @@ async function retryFailedSend(entry) {
 }
 // Append the red failed bubbles for the open conversation (called after every repaint).
 function renderFailedSends(box) {
-  renderPendingSends(box); // being recorded: above the failed ones
+  renderPendingSends(box); // being recorded: last, but for what failed just now
   const list = failedSends.get(draftKey());
   if (!list || !list.length) return;
   for (const e of list) {
@@ -126,8 +135,22 @@ function renderFailedSends(box) {
     el.appendChild(failedButtons('Not sent',
       ['Retry', () => { el.remove(); retryFailedSend(e); }],
       ['Discard', () => { dropFailedSend(e); el.remove(); }]));
-    box.appendChild(el);
+    box.insertBefore(el, firstAfter(box, e.at));
   }
+}
+// The first of the rows at the end of the thread that came after `at` (`null`: none did).
+function firstAfter(box, at) {
+  let first = null;
+  for (let r = box.lastElementChild; r; r = r.previousElementSibling) {
+    if (!r.dataset.at) continue; // no message: a day, the unread divider, one being recorded
+    if (Number(r.dataset.at) <= at) break;
+    first = r;
+  }
+  // A day that begins with it, or the divider above it, belongs to it.
+  while (first && first.previousElementSibling && first.previousElementSibling.matches('.daysep, .unread-div')) {
+    first = first.previousElementSibling;
+  }
+  return first;
 }
 
 // Texts on their way to the app: it records them at once, unless something holds it up for a
@@ -150,6 +173,16 @@ function dropPendingSend(key, el, keepUntilRepaint) {
 }
 function renderPendingSends(box) {
   for (const el of pendingSends.get(draftKey()) || []) box.appendChild(el);
+}
+
+// Is this more than one message holds? Then the user is told, with the limit, and whoever asked
+// keeps the text. (The app knows the limit; no text this short is near it.)
+async function tooLong(text) {
+  if (text.length < 5000) return false;
+  const { peer } = cur;
+  const why = await invoke('text_too_long', { text });
+  if (why) toast(why, 'err', 7000);
+  return !!why || cur.peer !== peer; // gone elsewhere meanwhile: not to be sent there
 }
 
 // The text send (composer submit + failed-bubble Retry share it): the app records the

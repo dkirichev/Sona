@@ -456,6 +456,7 @@ impl Mesh {
                     identity_key: bound.dev.key.clone(),
                     signing_key: String::new(),
                 }],
+                proven: Vec::new(),
             };
             let update = client_core::multidevice::RosterUpdate::Absent {
                 primary_key: bound.dev.key.clone(),
@@ -464,7 +465,7 @@ impl Mesh {
             s.history
                 .apply_resolved(username, &resolved, &update)
                 .unwrap();
-            crate::attr_heal::replay_resolved(&mut s, username, events, &resolved)
+            crate::attr_heal::replay_resolved(&mut s, username, events, Some(&resolved))
         };
         crate::attr_heal::finish_replay(&dev.inner, &dev.client, replay).await;
     }

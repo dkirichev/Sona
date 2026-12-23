@@ -79,7 +79,11 @@ pub const RESUME2_CAP: &str = "resume2";
 
 /// The caps this client advertises when offering/answering a call.
 pub fn local_caps() -> Vec<String> {
-    vec![MEDIA2_CAP.to_string(), RESUME2_CAP.to_string()]
+    vec![
+        MEDIA2_CAP.to_string(),
+        RESUME2_CAP.to_string(),
+        crate::callglare::GLARE_CAP.to_string(),
+    ]
 }
 
 /// Did the peer advertise [`RESUME2_CAP`]?

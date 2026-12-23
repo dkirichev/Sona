@@ -892,6 +892,7 @@ class NotifActionReceiver : BroadcastReceiver() {
 class DrainService : Service() {
   companion object {
     @Volatile private var live: DrainService? = null
+    private const val TIME_LIMIT_MS = 180_000L
 
     fun start(ctx: Context, wakeClass: Int) {
       val i = Intent(ctx, DrainService::class.java).putExtra("wakeClass", wakeClass)
@@ -917,11 +918,40 @@ class DrainService : Service() {
   }
 
   override fun onDestroy() {
+    timeLimit.removeCallbacksAndMessages(null)
     live = null
     super.onDestroy()
   }
 
+  private val timeLimit = Handler(Looper.getMainLooper())
+
+  /// This instance was told to drain. Main thread only.
+  private var begun = false
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    begin(intent?.getIntExtra("wakeClass", 0) ?: 0)
+    return START_NOT_STICKY
+  }
+
+  /// The app was swiped from recents in the middle of a drain. Up to Android 13 the system then
+  /// restarts this service with the dead process's "Checking for new messages…" up, only to
+  /// deliver this ([DeliveryService.onTaskRemoved]) — and with nothing told to run, nothing
+  /// ever took it down. (From 14 on a short service is not restarted.) What the wake was for
+  /// still waits at the relay, so the drain is made again; its end stops the service.
+  ///
+  /// Also called in a living process, where the drain is running: `begun`.
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (begun) return
+    try {
+      begin(0)
+    } catch (t: Throwable) {
+      android.util.Log.w("SonaDrain", "not allowed to run again", t)
+      stopSelf()
+    }
+  }
+
+  private fun begin(wakeClass: Int) {
+    begun = true
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (nm.getNotificationChannel(NotificationBridge.CHANNEL_DELIVERY) == null) {
       nm.createNotificationChannel(
@@ -942,8 +972,11 @@ class DrainService : Service() {
       startForeground(7002, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE)
     } else {
       startForeground(7002, n)
+      // The system ends a short service after three minutes (`onTimeout`); before 14 there is
+      // none, and a drain that never ended would say it is checking for good.
+      timeLimit.removeCallbacksAndMessages(null)
+      timeLimit.postDelayed({ finish() }, TIME_LIMIT_MS)
     }
-    val wakeClass = intent?.getIntExtra("wakeClass", 0) ?: 0
     Thread {
       try {
         NotificationBridge.nativeWake(dataDir.absolutePath, wakeClass)
@@ -952,7 +985,6 @@ class DrainService : Service() {
         finish()
       }
     }.start()
-    return START_NOT_STICKY
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {

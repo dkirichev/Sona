@@ -107,6 +107,54 @@ async fn who_is_shown_from_the_answer_on() {
     );
 }
 
+/// A member who was in the call, left, and is coming back is shown from their word on, not
+/// from the moment they are heard; and gone again when they change their mind.
+#[tokio::test]
+async fn a_member_coming_back_is_shown_before_they_are_heard() {
+    let _device = crate::test_device::share().await;
+    let g = group(CALL_RING_TIMEOUT_SECS);
+    let bob = device(&g, "bob", BOB);
+    let over = g.ring.deadline.ring_expires_at + 1;
+    bob.in_call(&g, &g.ring).await;
+    let hears = |key: &'static str| {
+        let (inner, call) = (bob.inner.clone(), g.ring.call_instance.clone());
+        async move {
+            let mut s = inner.lock().await;
+            crate::call::group_recover::mark_heard(&mut s, &call, key);
+        }
+    };
+    hears(DAVE).await;
+    hears(CAROL).await;
+    let leaves = || terminal(&g, DAVE, CallTerminalReason::DeclinedHere);
+    signal(&bob, leaves()).await;
+    {
+        let s = bob.inner.lock().await;
+        let gc = s.group_call.as_ref().unwrap();
+        gc.connected.lock().unwrap().remove(DAVE);
+    }
+    assert_eq!(standings(&bob, over).await, are(&[("carol", "in")]));
+    crate::engine::observed::take();
+    let back = || offer(&g.group_id, &g.ring, "dave", DAVE, &ticket());
+    bob.deliver(back()).await;
+    assert_eq!(
+        standings(&bob, over).await,
+        are(&[("carol", "in"), ("dave", "connecting")])
+    );
+    let said = crate::engine::observed::take();
+    assert!(
+        said.iter().any(|e| e.contains(r#""kind":"coming""#)),
+        "the page is not told: {said:?}"
+    );
+    signal(&bob, leaves()).await;
+    assert_eq!(standings(&bob, over).await, are(&[("carol", "in")]));
+    bob.deliver(back()).await;
+    hears(DAVE).await;
+    assert_eq!(
+        standings(&bob, over).await,
+        are(&[("carol", "in"), ("dave", "in")])
+    );
+}
+
 /// The ring's own end: a member who never answered is not shown any more.
 #[tokio::test]
 async fn nobody_rings_past_the_ring() {

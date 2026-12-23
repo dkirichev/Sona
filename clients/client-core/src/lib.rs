@@ -28,7 +28,7 @@ use kt_log::{
 pub use kt_log::KtEntry as KtBindingEntry;
 pub use kt_log::{
     CallKeyBinding, DeviceRecord, GossipVerdict, GroupEpoch as GroupMembershipEpoch,
-    GroupEpochError, GroupMemberEntry, SignedTreeHead as TreeHead, MAX_GROUP_MEMBERS,
+    GroupEpochError, GroupMemberEntry, KeyProof, SignedTreeHead as TreeHead, MAX_GROUP_MEMBERS,
     PRIMARY_DEVICE_ID,
 };
 use protocol_types::{CiphertextMessage, IdentityHash, PayloadKind, PreKeyBundle};
@@ -46,6 +46,7 @@ mod api;
 pub mod attest;
 pub mod call;
 pub mod callcapsule;
+pub mod callglare;
 mod callmedia;
 pub mod callscreen;
 pub mod callstate;
@@ -56,6 +57,7 @@ pub mod groupcall;
 pub mod groupshare;
 pub mod history;
 mod http;
+pub mod keptring;
 mod mailline;
 pub mod media;
 pub mod multidevice;
@@ -65,12 +67,15 @@ mod quicmedia;
 pub mod relayclock;
 pub mod sealorder;
 pub mod speaking;
+pub mod sticker;
 mod subscribe;
+pub mod textlimit;
 mod types;
 mod wire;
 pub use api::callkey::{
     call_mailbox_for, verified_call_key_binding, CapsuleDelivery, CapsuleDrainStats,
 };
+pub use api::keyproof::{KeyChain, KeyHistory, KeyProofState, ProvenPair};
 pub use events::InboundEvent;
 pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
@@ -125,6 +130,10 @@ pub enum ClientError {
     /// split-view attempt. The multi-device send path fails closed on this.
     #[error(transparent)]
     RosterRollback(#[from] history::RosterRollback),
+    /// The keys published for a name do not belong together
+    /// ([`history::PinRefused::OtherSigner`]). Like a rollback: nothing goes out to it.
+    #[error("{0}")]
+    OtherSigner(String),
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
@@ -336,6 +345,9 @@ pub struct Client {
     /// Rate refusals seen from this relay, and the short reuse of resolved device routes
     /// (see `patience`).
     rate: patience::RateState,
+    /// What was found out about usernames that lead to another key than a group lists (see
+    /// `multidevice::members`).
+    owners: multidevice::members::Owners,
 }
 
 impl Client {
@@ -371,6 +383,7 @@ impl Client {
             access_token,
             proxy,
             rate: Default::default(),
+            owners: Default::default(),
         }
     }
 

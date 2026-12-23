@@ -132,20 +132,29 @@ check_channel "$WWW/updates" 0.0.2 linux-deb windows-x86_64 android-arm64
 grep -q sona-messenger "$T/uploaded" && fail "a package nobody built was uploaded"
 echo "ok: a release without the Arch package"
 
-for v in 0.0.3 0.0.4 0.0.5; do build "$v"; publish; sleep 1.1; done
-check_channel "$WWW/updates" 0.0.5 linux-deb linux-pacman windows-x86_64 android-arm64
-# shellcheck disable=SC2012
-kept="$(cd "$WWW/updates" && LC_ALL=C ls sona-messenger-* | tr '\n' ' ')"
-want=""
-for v in 0.0.3 0.0.4 0.0.5; do
-  f="sona-messenger-$v-1-x86_64.pkg.tar.zst"; want+="$f $f.minisig "
+# The server keeps three versions of every kind of artifact, by version whatever the dates say
+# (0.0.10 is newer than 0.0.9), and nothing that is not one of them goes.
+echo keep > "$WWW/updates/notes.txt"
+echo keep > "$WWW/apt/pool/main/s/sona/other_0.0.1_amd64.deb"
+for v in 0.0.3 0.0.8 0.0.9 0.0.10; do build "$v"; publish; done
+check_channel "$WWW/updates" 0.0.10 linux-deb linux-pacman windows-x86_64 android-arm64
+touch -d '1 hour ago' "$WWW"/apt/pool/main/s/sona/Sona_0.0.10_* "$WWW"/updates/*0.0.10*
+build 0.0.11; publish
+check_channel "$WWW/updates" 0.0.11 linux-deb linux-pacman windows-x86_64 android-arm64
+want=("apt/pool/main/s/sona/other_0.0.1_amd64.deb" "updates/manifest.json" "updates/manifest.json.minisig" "updates/notes.txt")
+for v in 0.0.9 0.0.10 0.0.11; do
+  want+=("apt/pool/main/s/sona/Sona_${v}_amd64.deb")
+  for f in "Sona_${v}_x64-setup.exe" "Sona-$v-arm64.apk" "sona-messenger-$v-1-x86_64.pkg.tar.zst"; do
+    want+=("updates/$f" "updates/$f.minisig")
+  done
 done
-[ "$kept" = "$want" ] || fail "kept on the server: $kept"
-echo "ok: the server keeps three"
+diff <(cd "$WWW" && find apt/pool updates -type f | LC_ALL=C sort) <(printf '%s\n' "${want[@]}" | LC_ALL=C sort) \
+  || fail "on the server (<) and what should be (>)"
+echo "ok: the server keeps three of each"
 
-build 0.0.6
+build 0.0.12
 publish --mirror-only
-check_channel "$WWW/updates" 0.0.5 linux-deb linux-pacman windows-x86_64 android-arm64
-check_channel "$OUT/updates" 0.0.6 linux-pacman windows-x86_64 android-arm64
-grep -q sona-messenger-0.0.6 "$T/uploaded" || fail "not mirrored"
+check_channel "$WWW/updates" 0.0.11 linux-deb linux-pacman windows-x86_64 android-arm64
+check_channel "$OUT/updates" 0.0.12 linux-pacman windows-x86_64 android-arm64
+grep -q sona-messenger-0.0.12 "$T/uploaded" || fail "not mirrored"
 echo "ok: the mirror alone"

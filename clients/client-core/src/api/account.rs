@@ -1,3 +1,4 @@
+use super::keyproof::own_key_proof;
 use crate::*;
 
 impl Client {
@@ -32,8 +33,15 @@ impl Client {
         // keys are ever drained (defends against a one-time-key-drain DoS).
         let fallback_key = account.ratchet().generate_fallback_key();
         let entry = account.kt_claim_entry(now());
+        let proof = own_key_proof(account);
         match self
-            .post_register(&entry, &one_time_keys, &fallback_key, invite_code)
+            .post_register(
+                &entry,
+                proof.as_ref(),
+                &one_time_keys,
+                &fallback_key,
+                invite_code,
+            )
             .await
         {
             Err(ClientError::Status(409)) => {
@@ -65,16 +73,19 @@ impl Client {
                     return Err(ClientError::Status(409));
                 };
                 // Chained entries (rotation/reclaim) are never invite-gated server-side.
-                self.post_register(&retry, &one_time_keys, &fallback_key, None)
+                self.post_register(&retry, proof.as_ref(), &one_time_keys, &fallback_key, None)
                     .await
             }
             other => other,
         }
     }
 
-    async fn post_register(
+    /// Post a binding with the keys for its mailbox, and the key proof of the identity key it
+    /// names (an older relay ignores that).
+    pub(crate) async fn post_register(
         &self,
         entry: &KtEntry,
+        proof: Option<&KeyProof>,
         one_time_keys: &[String],
         fallback_key: &str,
         invite_code: Option<&str>,
@@ -86,6 +97,7 @@ impl Client {
                 "entry": entry,
                 "one_time_keys": one_time_keys,
                 "fallback_key": fallback_key,
+                "key_proof": proof,
             }));
         if let Some(code) = invite_code.map(str::trim).filter(|c| !c.is_empty()) {
             req = req.header("x-sona-invite", code);
@@ -139,7 +151,11 @@ impl Client {
         let resp = self
             .http
             .post(format!("{}/v1/register", self.base_url))
-            .json(&json!({ "entry": release, "one_time_keys": [] }))
+            .json(&json!({
+                "entry": release,
+                "one_time_keys": [],
+                "key_proof": own_key_proof(account),
+            }))
             .send()
             .await?;
         self.forget_reused_routes();

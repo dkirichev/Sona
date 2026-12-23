@@ -365,6 +365,17 @@ function miniFaces() {
   const pic = [...vtiles.values()].some((t) => t.live && isRemoteStream(t.key));
   $('#cm-faces').hidden = !on || pic;
   $('#cm-avatar').hidden = on || pic;
+  if (callUi.group) miniMuted(pic);
+}
+// With a picture in the bubble there are no faces to carry it: who is muted, by name, or how
+// many are, where a 1:1 call's bubble says "Muted" (92-callmute.js).
+function miniMuted(pic) {
+  const who = pic && peopleShown() ? peopleNow().filter((u) => personState(u) === 'in' && memberMuted(u)) : [];
+  const el = $('#cm-muted');
+  el.hidden = !who.length;
+  if (!who.length) return;
+  setText(el.lastElementChild, who.length === 1 ? who[0] : `${who.length} muted`);
+  el.title = `${who.join(', ')} ${who.length === 1 ? 'is' : 'are'} muted`;
 }
 
 // ── Where they go ────────────────────────────────────────────────────────────────────

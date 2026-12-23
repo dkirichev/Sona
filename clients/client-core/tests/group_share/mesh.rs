@@ -263,11 +263,17 @@ pub struct MeshSpec {
     /// Each member on a runtime of its own with this many workers, as two machines would
     /// be (`share_uplink.rs`'s `machines`); `None`: all on the test's runtime.
     pub machines: Option<usize>,
+    /// Over as soon as this says so (asked every sample); `secs` is then the longest it may
+    /// take.
+    pub until: Option<Until>,
     /// Print events and the plan as they happen.
     pub verbose: bool,
     /// How often the shapers' queues are sampled.
     pub sample_ms: u64,
 }
+
+/// Whether a run has seen what it was for, from what each member was shown so far.
+pub type Until = Arc<dyn Fn(&[&FrameLog]) -> bool + Send + Sync>;
 
 impl MeshSpec {
     pub fn new(via: Via, members: Vec<MemberSpec>, secs: u64) -> MeshSpec {
@@ -278,6 +284,7 @@ impl MeshSpec {
             secs,
             plan: Vec::new(),
             machines: Some(2),
+            until: None,
             verbose: std::env::var("MESH_VERBOSE").is_ok(),
             sample_ms: 20,
         }
@@ -285,6 +292,14 @@ impl MeshSpec {
 
     pub fn at(mut self, ms: u64, action: Action) -> MeshSpec {
         self.plan.push((ms, action));
+        self
+    }
+
+    pub fn until(
+        mut self,
+        seen: impl Fn(&[&FrameLog]) -> bool + Send + Sync + 'static,
+    ) -> MeshSpec {
+        self.until = Some(Arc::new(seen));
         self
     }
 }
@@ -723,6 +738,12 @@ pub async fn run_mesh(spec: MeshSpec) -> MeshOutcome {
             plan.next_if(|(at, _)| mesh.epoch.elapsed() >= Duration::from_millis(*at))
         {
             mesh.apply(action).await;
+        }
+        if let Some(seen) = &mesh.spec.until {
+            let shown: Vec<&FrameLog> = mesh.members.iter().map(|m| &m.frames).collect();
+            if seen(&shown) {
+                break;
+            }
         }
         let ms = mesh.ms();
         for (m, q) in mesh.members.iter().zip(queues.iter_mut()) {

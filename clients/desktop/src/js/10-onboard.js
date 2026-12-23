@@ -509,8 +509,9 @@ function scrubDecryptedUi() {
   try { stopTyping(); } catch (_) {}
   try { saveDraft(); } catch (_) {}
   try { clearReply(); } catch (_) {}
+  try { closeStickerMaker(); closeStickerView(); } catch (_) {}
   // Lists and pictures: emptied. Each is filled again when its screen is next opened.
-  for (const id of ['#th-thread', '#ch-list', '#rq-list', '#gs-members', '#ng-members',
+  for (const id of ['#th-thread', '#cps-grid', '#ch-list', '#rq-list', '#gs-members', '#ng-members',
     '#cs-qr', '#th-avatar', '#cs-avatar', '#gs-avatar']) {
     const box = $(id);
     if (box) box.replaceChildren();

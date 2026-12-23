@@ -99,6 +99,10 @@ async fn an_unlock_with_the_network_gone_is_usable_at_once_and_finishes_its_step
         sealed,
         "the minted keys were sealed into the vault before their upload"
     );
+    until("the key proof handed in", 10, || {
+        asked.key_proofs.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
 }
 
 /// With no answer kept (the first unlock after an update), the unlock asks — bounded — and

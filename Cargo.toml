@@ -39,6 +39,14 @@ vodozemac = "0.11.2"
 ct-merkle = { version = "0.3", features = ["serde"] }
 # Standard, vetted Ed25519 — signs Key Transparency tree heads (server) and entries.
 ed25519-dalek = { version = "3", features = ["rand_core"] }
+# The curve arithmetic under ed25519-dalek and vodozemac (already in the tree with both):
+# the two forms of one key a key proof goes between (`kt_log::keyproof`).
+curve25519-dalek = "5"
+
+# Curve arithmetic without optimisation takes tens of milliseconds a signature, and the key
+# proof tests make thousands. Development builds only.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
 
 [profile.release]
 # Security-relevant: keep overflow checks on even in release. A silent wrap in

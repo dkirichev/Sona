@@ -22,6 +22,12 @@ picks up artifacts matching tauri.conf.json's current version.
 
 Artifacts land in the build tree and are copied to `~/Desktop/` (override with `SONA_DIST_DIR`).
 
+Before it writes anything the script checks what it can: the arguments, a clean git tree, the
+tools the chosen build needs. A refused run has changed nothing, and lists everything that is
+missing; `--check <mode>` does only this part. `SONA_DIRTY_OK=1` builds with uncommitted
+changes (a try-out), `SONA_NO_BUMP=1` builds the version already committed (after a failed
+build). After changing `build.sh`, run `./scripts/test-build-sh.sh` (seconds, builds nothing).
+
 **Every run bumps the patch version first** (tauri.conf.json is the single source of
 truth; the bump is git-committed immediately so no two builds share a number — Android
 upgrade installs depend on the derived versionCode strictly increasing). Publishing a
@@ -34,6 +40,14 @@ update channel — without that file, builds ship with in-app updates disabled).
 - Arch package → `clients/desktop/src-tauri/target/release/bundle/pacman/sona-messenger-*-1-x86_64.pkg.tar.zst` (the deb's files; `packaging/arch/`, `deploy/RUNBOOK.md`)
 - `.apk` → `clients/desktop/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk` (arm64-v8a, V2-signed, hardened)
 - `.exe` → `clients/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Sona_*_x64-setup.exe` (unsigned; Windows hosts would be needed for Authenticode)
+
+**`--old-base`** (off unless given; with deb, pkg, all or release) compiles the .deb in an
+Ubuntu 22.04 container (`packaging/deb/Dockerfile`; needs docker, the image is built once).
+A binary needs the glibc it was linked against: built on this host the package starts only on
+systems at least as new (glibc 2.39: Ubuntu 24.04, Mint 22, Debian 13), built there also on
+Ubuntu 22.04, Mint 21 and Debian 12. Downloads are kept in `~/.cache/sona-old-base`, the build
+in `target/old-base`; the .deb lands where it always does. Prove one with
+`./packaging/deb/check-package.sh <deb>`: installs and starts it on clean systems.
 
 ## What the script does (and why — each was a real failure on this box)
 

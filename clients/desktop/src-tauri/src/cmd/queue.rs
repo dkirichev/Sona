@@ -1,8 +1,8 @@
 //! Sending: a message is recorded when the user sends it, and goes out by itself whenever it
 //! can.
 //!
-//! [`enqueue`] writes the message into the encrypted history (`client_core::history::unsent`)
-//! and returns; the thread shows it as "sending". One task per conversation ([`run`]) then
+//! [`enqueue`] puts the message into the encrypted history (`client_core::history::unsent`), and
+//! once that is on the disk its sender is told; the thread shows it as "sending". One task per conversation ([`run`]) then
 //! takes its messages in the order they were sent. Each [`round`] asks the relay, with the
 //! session lock released, for the recipients' devices as they are now, and seals under the
 //! lock what waits: from that write on the message's envelopes are in the durable outbox
@@ -22,19 +22,23 @@ use std::time::Duration;
 
 use client_core::{Reuse, Settled, Unsent};
 
-use super::off_lock::{fan_routes_to, Halt, Snapshot};
+use super::off_lock::{fan_routes_to, Halt, Snapshot, To};
+use super::outcome::{changed, emit_failed, tell_failed};
+pub(crate) use super::outcome::{outcome, Outcome};
 use crate::*;
 
 /// How many of a conversation's messages may be sealed and waiting at once: the rest stay
 /// typed until those are in. Bounds the outbox, and what a changed device list costs.
 const SEALED_AT_ONCE: usize = 16;
-/// Nothing more is sealed while the outbox holds this many envelopes.
+/// Nothing more is sealed while the outbox holds this many envelopes (large ones count for
+/// several: `History::outbox_load`).
 const OUTBOX_FULL: usize = 384;
 /// The longest a task waits before it asks the relay again.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
-/// How long a device whose keys the relay does not hand out is asked for before the messages
-/// to it fail. A device being linked is in its account's roster before it has uploaded its
-/// keys: a minute or two, while its user types a password on it.
+/// How long a recipient of whose devices the relay has no keys at all is asked for before the
+/// messages to them fail. (A device without keys among others that have some holds up nothing: a
+/// device being linked is in its account's roster before it has uploaded any. It is owed its
+/// copies: `client_core::history::Owed`.)
 const KEYLESS_FOR: Duration = Duration::from_secs(240);
 /// How long our own devices' copies of a group message wait for its members' at most: they
 /// go as soon as those are in, and after this in any case.
@@ -50,19 +54,51 @@ pub(crate) struct Draft {
     pub body: String,
     pub reply_to: Option<String>,
     pub attachment: Option<client_core::AttachmentRef>,
+    /// A sticker's id: its picture is looked for on this device as the message is recorded, not
+    /// before (what is sent next must not get ahead). `body` is then its fallback.
+    pub sticker: Option<String>,
     pub forwarded: bool,
 }
 
-/// Record a message as sent by the user, in the vault: from here on it goes out by itself.
-/// The caller lets go of the session and calls [`kick`].
-pub(crate) fn enqueue(s: &mut Session, draft: Draft) -> Result<Unsent, String> {
+/// Record a message as sent by the user. The caller lets go of the session and calls
+/// [`Recorded::on_its_way`].
+pub(crate) fn enqueue(s: &mut Session, draft: Draft) -> Result<Recorded, String> {
     let m = prepare(s, draft)?;
     s.history.queue_unsent(m.clone());
-    if let Err(e) = s.persist() {
-        s.history.cancel_unsent(&m.msg_id);
-        return Err(e);
+    Ok(Recorded {
+        m,
+        change: s.change_for_later(),
+    })
+}
+
+/// A message that was recorded ([`enqueue`]).
+#[must_use]
+pub(crate) struct Recorded {
+    pub(crate) m: Unsent,
+    change: crate::saving::Change,
+}
+
+impl Recorded {
+    /// Once it is in the vault it goes out by itself, whatever happens. Called without the
+    /// session.
+    pub(crate) async fn on_its_way(self, inner: &Arc<Mutex<Session>>) -> Result<Unsent, String> {
+        let m = self.m;
+        if let Err(e) = self.change.on_disk(inner).await {
+            let mut s = inner.lock().await;
+            // (Unless another write had it after all, or the conversation's task has taken it up
+            // meanwhile: then that says.)
+            let typed = |s: &Session| {
+                let m = s.history.unsent_by_id(&m.msg_id);
+                m.is_none_or(|m| m.sealed.is_none())
+            };
+            if !self.change.is_on_disk() && typed(&s) {
+                s.history.cancel_unsent(&m.msg_id);
+                return Err(e);
+            }
+        }
+        kick(inner, &m.convo, m.group);
+        Ok(m)
     }
-    Ok(m)
 }
 
 /// `draft` as a message with an id of its own, not recorded yet.
@@ -70,10 +106,17 @@ pub(crate) fn prepare(s: &Session, draft: Draft) -> Result<Unsent, String> {
     if s.history.revoked() {
         return Err("this device was unlinked from the account — relink to continue".into());
     }
+    let text = match &draft.attachment {
+        None => Some(&draft.body),
+        Some(a) => a.caption.as_ref(),
+    };
+    text.map_or(Ok(()), |t| cmd::checks::ensure_fits(t))?;
     let reply = draft
         .reply_to
         .as_deref()
         .and_then(|id| quote(s, &draft, id));
+    let sticker = draft.sticker.as_deref();
+    let sticker = sticker.map(|id| cmd::stickers::held(s, id)).transpose()?;
     Ok(Unsent {
         msg_id: client_core::callstate::random_call_id(),
         convo: draft.convo,
@@ -83,6 +126,8 @@ pub(crate) fn prepare(s: &Session, draft: Draft) -> Result<Unsent, String> {
         reply,
         attachment: draft.attachment,
         forwarded: draft.forwarded,
+        sticker,
+        picture: None,
         typed_at: now_secs(),
         sealed: None,
         failed: None,
@@ -99,8 +144,8 @@ fn quote(s: &Session, draft: &Draft, id: &str) -> Option<client_core::ReplyRef> 
         s.history.message(&draft.convo, id)
     };
     let body = stored
-        .map(|m| m.body.as_str())
-        .or_else(|| s.history.unsent_by_id(id).map(|m| m.body.as_str()))?;
+        .map(|m| m.text())
+        .or_else(|| s.history.unsent_by_id(id).map(Unsent::text))?;
     let mut preview: String = body.chars().take(80).collect();
     if body.chars().count() > 80 {
         preview.push('…');
@@ -160,16 +205,20 @@ pub(crate) fn kick(inner: &Arc<Mutex<Session>>, convo: &str, group: bool) {
 /// back, now and then): [`kick`] every conversation with something to send, and post what the
 /// outbox has due.
 pub(crate) async fn resume(inner: &Arc<Mutex<Session>>, client: &Arc<Client>) {
-    let waiting = {
-        let s = inner.lock().await;
+    let (waiting, owed) = {
+        let mut s = inner.lock().await;
         if s.account.is_none() {
             return;
         }
-        s.history.unsent_convos()
+        (
+            s.history.unsent_convos(),
+            super::owed::look(&mut s, now_secs()),
+        )
     };
-    for (convo, group) in waiting {
+    for (convo, group) in waiting.into_iter().chain(owed) {
         kick(inner, &convo, group);
     }
+    cmd::changes::kick(inner);
     drain_outbox(inner, client).await;
 }
 
@@ -211,7 +260,7 @@ impl Drop for Running {
 
 async fn run(task: Running, wake: Arc<tokio::sync::Notify>) {
     let mut tries = 0u32;
-    let mut keyless: Option<tokio::time::Instant> = None;
+    let mut keyless = Keyless::default();
     loop {
         task.begin();
         let over = tokio::select! {
@@ -219,7 +268,7 @@ async fn run(task: Running, wake: Arc<tokio::sync::Notify>) {
                 &task.inner,
                 &task.key.1,
                 task.group,
-                keyless.is_some_and(|since| since.elapsed() >= KEYLESS_FOR),
+                keyless.long_enough(),
             ) => over,
             // Asked of a network that has gone: ask the one that is there now.
             () = network_back_for(Duration::from_secs(2)) => Round::More,
@@ -227,7 +276,7 @@ async fn run(task: Running, wake: Arc<tokio::sync::Notify>) {
         match over {
             Round::More => {
                 tries = 0;
-                keyless = None;
+                keyless = Keyless::default();
                 continue;
             }
             Round::Idle => {
@@ -237,13 +286,12 @@ async fn run(task: Running, wake: Arc<tokio::sync::Notify>) {
                 continue;
             }
             Round::Later(why) => {
+                keyless.not_asked();
                 if tries == 0 {
                     crate::diag!("[queue] a message waits: {why}");
                 }
             }
-            Round::Keyless => {
-                keyless.get_or_insert_with(tokio::time::Instant::now);
-            }
+            Round::Keyless => keyless.told(tokio::time::Instant::now()),
         }
         let wait = Duration::from_secs(1 << tries.min(5)).min(MAX_BACKOFF);
         tries += 1;
@@ -252,6 +300,31 @@ async fn run(task: Running, wake: Arc<tokio::sync::Notify>) {
             () = eng().network_back() => {}
             () = wake.notified() => {}
         }
+    }
+}
+
+/// For how long the relay has been saying that it has no keys: the time between one time it said
+/// so and the next. Time in which it could not be asked says nothing of the keys, and does not
+/// count.
+#[derive(Default)]
+struct Keyless {
+    so_far: Duration,
+    last: Option<tokio::time::Instant>,
+}
+
+impl Keyless {
+    fn told(&mut self, now: tokio::time::Instant) {
+        // (No round is this far from the next: a machine that slept in between.)
+        let since = self.last.replace(now).map(|last| now - last);
+        self.so_far += since.unwrap_or_default().min(MAX_BACKOFF * 2);
+    }
+
+    fn not_asked(&mut self) {
+        self.last = None;
+    }
+
+    fn long_enough(&self) -> bool {
+        self.so_far >= KEYLESS_FOR
     }
 }
 
@@ -268,19 +341,20 @@ enum Round {
     Idle,
     /// The relay could not be asked: later.
     Later(String),
-    /// One of the devices has no keys at the relay to open a session with.
+    /// The relay has no keys to open a session with for any device of a recipient's.
     Keyless,
 }
 
 /// One round for `convo`: seal what is typed, and look again at the devices of what was
-/// sealed a while ago. With `give_up_keyless`, a device without keys fails the message.
+/// sealed a while ago; and what a device was owed. With `give_up_keyless`, a recipient without
+/// keys fails the message.
 async fn round(
     inner: &Arc<Mutex<Session>>,
     convo: &str,
     group: bool,
     give_up_keyless: bool,
 ) -> Round {
-    let (snap, recipients, username, multi) = {
+    let (snap, recipients, username, multi, stale) = {
         let mut s = inner.lock().await;
         if s.account.is_none() {
             return Round::Idle; // the next unlock starts again
@@ -294,12 +368,14 @@ async fn round(
             .sealed_unsent(convo)
             .iter()
             .any(|m| m.sealed.as_ref().is_some_and(|c| c.needs_check(now)));
-        if !stale && (s.history.next_unsealed(convo).is_none() || full(&s, convo)) {
+        let owed = s.owed.due.contains(convo);
+        if !stale && !owed && (s.history.next_unsealed(convo).is_none() || full(&s, convo)) {
             return Round::Idle;
         }
         let (recipients, username) = match recipients(&s, convo, group) {
             Ok(to) => to,
             Err(why) => {
+                super::owed::forget(&mut s, convo);
                 fail(inner, &mut s, convo, group, &why);
                 return Round::Idle;
             }
@@ -307,7 +383,7 @@ async fn round(
         let Ok(snap) = Snapshot::take(&s) else {
             return Round::Idle;
         };
-        (snap, recipients, username, s.multi_device)
+        (snap, recipients, username, s.multi_device, stale)
     };
     if !multi {
         // One copy, to the contact's own mailbox: for a relay that is known not to know of
@@ -355,14 +431,27 @@ async fn round(
     }
     if let Some(routes) = &routes {
         if !group && routes.primary_key(&username) != Some(convo) {
+            // (What their devices are owed stays: the conversation goes on under the new key if
+            // it is theirs and the user accepts it, and with it what is owed.)
+            s.owed.due.remove(convo);
             fail(inner, &mut s, convo, group, &key_changed(&username));
             return Round::Idle;
         }
-        let me = s.history.self_device_id();
-        let keyless = s
-            .account
-            .as_ref()
-            .and_then(|a| why_keyless(&routes.missing_of(&snap.client, a, &me), a.account_id()));
+        // (Our own devices may be owed something also where no member is reached.)
+        super::owed::pay(inner, &mut s, &snap, routes, convo, &username);
+        let waits = stale || s.history.next_unsealed(convo).is_some();
+        if waits && routes.reaches_nobody() {
+            let why = "nobody in this group can be reached under the username it lists";
+            fail(inner, &mut s, convo, group, why);
+            return Round::Idle;
+        }
+        let keyless = s.account.as_ref().and_then(|a| {
+            let unreachable = routes.unreachable(a);
+            unreachable
+                .first()
+                .filter(|_| waits)
+                .map(|name| why_keyless(name))
+        });
         if let Some(why) = keyless {
             if !give_up_keyless {
                 return Round::Keyless;
@@ -371,11 +460,18 @@ async fn round(
             return Round::Idle;
         }
     }
-    let sealed = seal(inner, &mut s, &snap, routes.as_ref(), convo, &username);
+    let sealed = seal(&mut s, &snap, routes.as_ref(), convo, &username);
     let more = s.history.next_unsealed(convo).is_some() && !full(&s, convo);
     drop(s);
-    if sealed {
-        spawn_outbox_drain(inner.clone(), snap.client.clone(), 0);
+    if let Some(sealed) = sealed {
+        // To its end, whatever becomes of this round.
+        let inner = inner.clone();
+        let saved = eng().spawn(async move {
+            if save_sealed(&inner, &snap, sealed).await {
+                spawn_outbox_drain(inner, snap.client, 0);
+            }
+        });
+        let _ = saved.await;
     }
     if more {
         Round::More
@@ -387,29 +483,61 @@ async fn round(
 /// Enough of `convo` is sealed and waiting: more once some of it is in ([`settled`]).
 fn full(s: &Session, convo: &str) -> bool {
     let waiting = s.history.sealed_waiting(convo);
-    waiting >= SEALED_AT_ONCE || (waiting > 0 && s.history.outbox_len() >= OUTBOX_FULL)
+    waiting >= SEALED_AT_ONCE || (waiting > 0 && s.history.outbox_load() >= OUTBOX_FULL)
+}
+
+/// What a round sealed ([`seal`]).
+struct JustSealed {
+    /// To be on the disk before any of it is posted.
+    change: crate::saving::Change,
+    /// The messages copies were sealed for.
+    newly: Vec<String>,
+    /// Those that were out by that.
+    done: Vec<Settled>,
+}
+
+/// Put what was sealed on the disk, with the session let go of: true if that worked (there may
+/// be something to post). Nothing sealed may be posted that a restart would not know about: its
+/// keys would be used a second time. (A mailbox's task that finds it before waits as well.)
+async fn save_sealed(inner: &Arc<Mutex<Session>>, snap: &Snapshot, sealed: JustSealed) -> bool {
+    if let Err(e) = sealed.change.on_disk(inner).await {
+        crate::diag!("[queue] the vault was not written: {e}");
+        let mut s = inner.lock().await;
+        if snap.holds(&s).is_ok() {
+            for id in &sealed.newly {
+                s.history
+                    .fail_one_unsent(id, &format!("could not be saved: {e}"));
+            }
+            eng().emit("sync", ());
+        }
+        return false;
+    }
+    for one in sealed.done {
+        settled(inner, one);
+    }
+    true
 }
 
 /// Seal, under the session lock, with no network: the devices of what is sealed already
-/// compared with `routes`, then what is typed. Written to disk before it returns true (there
-/// is something to post).
+/// compared with `routes`, then what is typed. `None` if there was nothing.
 fn seal(
-    inner: &Arc<Mutex<Session>>,
     s: &mut Session,
     snap: &Snapshot,
     routes: Option<&client_core::multidevice::FanRoutes>,
     convo: &str,
     username: &str,
-) -> bool {
+) -> Option<JustSealed> {
     let now = now_secs();
     let sender = own_sender_key(s);
+    s.open_stickers();
     let sess = &mut *s;
-    let Some(account) = sess.account.as_mut() else {
-        return false;
-    };
+    let account = sess.account.as_mut()?;
     let history = &mut sess.history;
+    let stickers = &sess.stickers;
     let mut done = Vec::new();
-    let mut any = false;
+    // What was changed here before goes before what is new.
+    let mut any =
+        routes.is_some_and(|r| cmd::changes::complete(&snap.client, r, account, history, convo));
     // Copies were sealed for these.
     let mut newly = Vec::new();
     for m in history.sealed_unsent(convo) {
@@ -424,7 +552,8 @@ fn seal(
                 None => continue,
             },
         };
-        let (gone, copies) = match copies_for(snap, routes, account, history, &m, username) {
+        let new = copies_for(snap, routes, account, history, stickers, &m, username);
+        let (gone, copies) = match new {
             // (With no routes there is one mailbox, and no list of devices to compare.)
             Ok(new) if routes.is_none() => (Vec::new(), new.copies),
             Ok(new) => (new.gone, new.copies),
@@ -451,12 +580,15 @@ fn seal(
             .map(|stored| stored.body.clone());
         if let Some(words) = words {
             let contact = contact_for(username, convo);
-            match snap
+            let edit = client_core::history::Change::edit(&m.msg_id, &words);
+            let said = snap
                 .client
-                .prepare_edit(account, &contact, &m.msg_id, &words)
-            {
-                Ok(edit) => history.outbox_push(vec![edit], 0),
-                Err(e) => crate::diag!("[queue] an edit could not be sealed: {e}"),
+                .say_change(account, history, &contact, edit, routes.is_some());
+            if let Err(e) = said {
+                crate::diag!("[queue] an edit could not be sealed: {e}");
+            }
+            if let Some(routes) = routes {
+                cmd::changes::complete(&snap.client, routes, account, history, convo);
             }
         }
     }
@@ -465,11 +597,11 @@ fn seal(
         let Some(m) = history.next_unsealed(convo).cloned() else {
             break;
         };
-        if newly.len() > sealed_before && history.outbox_len() >= OUTBOX_FULL {
+        if newly.len() > sealed_before && history.outbox_load() >= OUTBOX_FULL {
             break;
         }
         any = true;
-        match copies_for(snap, routes, account, history, &m, username) {
+        match copies_for(snap, routes, account, history, stickers, &m, username) {
             Ok(new) => {
                 let own_at = if m.group {
                     now + HOLD_OWN_SECS
@@ -482,23 +614,11 @@ fn seal(
             Err(e) => could_not_seal(history, &m, &e.to_string()),
         }
     }
-    if any {
-        if let Err(e) = s.persist() {
-            // Nothing sealed may be posted that a restart would not know about: its keys would
-            // be used a second time.
-            crate::diag!("[queue] the vault was not written: {e}");
-            for id in &newly {
-                s.history
-                    .fail_one_unsent(id, &format!("could not be saved: {e}"));
-            }
-            eng().emit("sync", ());
-            return false;
-        }
-    }
-    for one in done {
-        settled(inner, one);
-    }
-    any
+    any.then(|| JustSealed {
+        change: s.change(),
+        newly,
+        done,
+    })
 }
 
 /// Copies of `m` for the devices it has none for yet: those in `routes`, or, with none, the
@@ -508,9 +628,11 @@ fn copies_for(
     routes: Option<&client_core::multidevice::FanRoutes>,
     account: &mut Account,
     history: &mut History,
+    stickers: &crate::stickers::Stickers,
     m: &Unsent,
     username: &str,
 ) -> client_core::Result<client_core::multidevice::SealedUnsent> {
+    let m = &*stickers.with_picture(m);
     match routes {
         Some(routes) => snap
             .client
@@ -526,10 +648,13 @@ fn copies_for(
 fn could_not_seal(history: &mut History, m: &Unsent, why: &str) {
     crate::diag!("[queue] a message could not be sealed: {why}");
     history.fail_one_unsent(&m.msg_id, why);
-    let in_doubt = history
-        .unsent_by_id(&m.msg_id)
-        .is_some_and(Unsent::in_doubt);
-    tell_failed(&m.convo, m.group, in_doubt, why);
+    tell_failed(
+        history,
+        &m.convo,
+        m.group,
+        std::slice::from_ref(&m.msg_id),
+        why,
+    );
     eng().emit("sync", ());
 }
 
@@ -543,9 +668,9 @@ pub(crate) fn own_sender_key(s: &Session) -> String {
         .unwrap_or_default()
 }
 
-/// Whose devices a message to `convo` goes to — their usernames, and for a contact its own —
-/// or why it cannot go there.
-fn recipients(s: &Session, convo: &str, group: bool) -> Result<(Vec<String>, String), String> {
+/// Whose devices a message to `convo` goes to — and for a contact its username — or why it
+/// cannot go there.
+fn recipients(s: &Session, convo: &str, group: bool) -> Result<(To, String), String> {
     if s.history.revoked() {
         return Err("this device was unlinked from the account — relink to continue".into());
     }
@@ -555,8 +680,11 @@ fn recipients(s: &Session, convo: &str, group: bool) -> Result<(Vec<String>, Str
             .group(convo)
             .ok_or("this group is no longer here")?;
         cmd::groups::ensure_in_group(g)?;
-        let members = g.members.iter().map(|m| m.username.clone()).collect();
-        return Ok((members, String::new()));
+        let to = To::Group {
+            id: convo.to_string(),
+            members: s.history.members_listed(convo),
+        };
+        return Ok((to, String::new()));
     }
     // The name it was sent to, while that is still theirs (a rename we heard of moves the
     // pin; one we missed can leave two names on one key).
@@ -574,7 +702,7 @@ fn recipients(s: &Session, convo: &str, group: bool) -> Result<(Vec<String>, Str
     if s.history.peer_blocked(convo) {
         return Err(format!("{username} is blocked — unblock them to send"));
     }
-    Ok((vec![username.clone()], username))
+    Ok((To::Contact(username.clone()), username))
 }
 
 /// Are `recipients` still whom `convo` goes to? `Err(None)`: others now; `Err(Some(why))`:
@@ -583,37 +711,20 @@ fn recipients_unchanged(
     s: &Session,
     convo: &str,
     group: bool,
-    was: &[String],
+    was: &To,
 ) -> Result<(), Option<String>> {
     match recipients(s, convo, group) {
-        Ok((now, _)) if now == was => Ok(()),
+        Ok((now, _)) if now == *was => Ok(()),
         Ok(_) => Err(None),
         Err(why) => Err(Some(why)),
     }
 }
 
-/// The relay hands out no keys for the `missing` devices (each with whose it is), so nothing can
-/// be sealed for them: whose they are, and what to do about it. Ours first — that the user can
-/// change. An unfinished link is the usual reason, not the only one: it says "if".
-fn why_keyless(
-    missing: &[(&str, client_core::multidevice::DeviceRoute)],
-    me: &str,
-) -> Option<String> {
-    let ours = missing.iter().find(|(name, _)| *name == me);
-    let (name, device) = ours.or(missing.first())?;
-    Some(if ours.is_some() {
-        // As Settings → Devices names it.
-        let id: String = device.device_id.chars().take(10).collect();
-        format!(
-            "the relay has no keys for your own device {id}… — if you never finished linking it, \
-             finish it there, or revoke it in Settings → Devices on your primary device"
-        )
-    } else {
-        format!(
-            "the relay has no keys for one of {name}'s devices — send it again once they have \
-             finished linking it"
-        )
-    })
+/// The relay hands out no keys for any of `name`'s devices, so nothing can be sealed for them.
+fn why_keyless(name: &str) -> String {
+    format!(
+        "the relay has no keys for {name}'s device — send it again once they have opened Sona there"
+    )
 }
 
 fn key_changed(username: &str) -> String {
@@ -653,8 +764,7 @@ pub(crate) fn fail(
     let _ = s.persist();
     crate::diag!("[queue] {} message(s) will not go out: {why}", failed.len());
     if !failed.is_empty() {
-        let in_doubt = |id: &String| s.history.unsent_by_id(id).is_some_and(Unsent::in_doubt);
-        tell_failed(convo, group, failed.iter().all(in_doubt), why);
+        tell_failed(&s.history, convo, group, &failed, why);
     }
     eng().emit("sync", ());
     changed().notify_waiters();
@@ -662,16 +772,6 @@ pub(crate) fn fail(
     if let Some(client) = s.client.clone() {
         spawn_outbox_drain(inner.clone(), client, 0);
     }
-}
-
-/// Messages of `convo` have failed. `in_doubt`: each of them may have got to someone all the
-/// same ([`Unsent::in_doubt`]).
-fn tell_failed(convo: &str, group: bool, in_doubt: bool, why: &str) {
-    eng().emit(
-        "send_failed",
-        serde_json::json!({ "convo": convo, "group": group, "why": why, "in_doubt": in_doubt }),
-    );
-    changed().notify_waiters();
 }
 
 /// On a relay without multi-device: a session with the contact itself, opened if there is
@@ -740,60 +840,8 @@ pub(crate) fn settled(inner: &Arc<Mutex<Session>>, one: Settled) {
         }
         Settled::Failed(m) => {
             let why = m.failed.clone().unwrap_or_default();
-            tell_failed(&m.convo, m.group, m.in_doubt(), &why);
+            emit_failed(&m.convo, m.group, m.in_doubt(), &why);
             eng().emit("sync", ());
-        }
-    }
-}
-
-/// Some message's state changed.
-fn changed() -> &'static tokio::sync::Notify {
-    static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-    &CHANGED
-}
-
-/// What became of a message sent a moment ago.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Out,
-    Failed(String),
-    /// Still waiting: it goes out by itself.
-    Waiting,
-}
-
-/// Wait up to `within` for `msg_id` to be out or fail — for a caller whose process may not
-/// live much longer than its answer (a reply from a notification).
-pub(crate) async fn outcome(
-    inner: &Arc<Mutex<Session>>,
-    msg_id: &str,
-    within: Duration,
-) -> Outcome {
-    let end = tokio::time::Instant::now() + within;
-    loop {
-        let changed = changed().notified();
-        {
-            let s = inner.lock().await;
-            if s.account.is_none() {
-                return Outcome::Waiting;
-            }
-            match s.history.unsent_by_id(msg_id) {
-                None => return Outcome::Out,
-                Some(m) => {
-                    if let Some(why) = &m.failed {
-                        return Outcome::Failed(why.clone());
-                    }
-                }
-            }
-        }
-        // (A change between the look and the wait is seen at the next tick.)
-        let tick = tokio::time::Instant::now() + Duration::from_millis(500);
-        tokio::select! {
-            () = changed => {}
-            () = tokio::time::sleep_until(tick.min(end)) => {
-                if tokio::time::Instant::now() >= end {
-                    return Outcome::Waiting;
-                }
-            }
         }
     }
 }
@@ -824,11 +872,20 @@ pub(crate) async fn retry_send_inner(
 }
 
 #[cfg(test)]
+#[path = "queue_calls_tests.rs"]
+mod queue_calls_tests;
+#[cfg(test)]
 #[path = "queue_devices_tests.rs"]
 mod queue_devices_tests;
 #[cfg(test)]
+#[path = "queue_members_tests.rs"]
+mod queue_members_tests;
+#[cfg(test)]
+#[path = "queue_stickers_tests.rs"]
+mod queue_stickers_tests;
+#[cfg(test)]
 #[path = "queue_tests.rs"]
-mod queue_tests;
+pub(crate) mod queue_tests;
 #[cfg(test)]
 #[path = "queue_writes_tests.rs"]
 mod queue_writes_tests;

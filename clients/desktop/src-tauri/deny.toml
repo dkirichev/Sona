@@ -12,6 +12,9 @@
 # this is the second, policy-level net).
 version = 2
 yanked = "deny"
+# "Unsound" advisories too, for every crate in the tree: left alone, cargo-deny reports them
+# for direct dependencies only.
+unsound = "all"
 # Unmaintained advisories fire only for crates this workspace depends on DIRECTLY.
 # The shell's transitive surface is Tauri's: gtk-rs GTK3 bindings, the `unic-*` family,
 # `paste`, `proc-macro-error`. All are unmaintained, none is fixable from here, and none
@@ -22,10 +25,6 @@ yanked = "deny"
 # matter, and this is the whole reason the gate exists.
 unmaintained = "workspace"
 ignore = [
-  # proc-macro-error2 (build-time proc-macro helper) is unmaintained; it reaches us only
-  # through vodozemac → matrix-pickle-derive, i.e. the audited ratchet we deliberately
-  # don't fork. Compile-time only, no runtime attack surface. Re-check on vodozemac bumps.
-  { id = "RUSTSEC-2026-0173", reason = "transitive build-dep of vodozemac; compile-time only" },
   # quick-xml memory-exhaustion + quadratic-parse DoS (both CVSS 7.5). Two BUILD-TIME
   # paths, neither of which ever sees attacker-supplied XML at runtime:
   #   quick-xml 0.39.4 ← plist ← tauri-utils      (Info.plist handling, macOS-shaped)
@@ -35,6 +34,10 @@ ignore = [
   # blanket allowance. Re-check on every Tauri bump; drop the moment either chain moves.
   { id = "RUSTSEC-2026-0194", reason = "quick-xml via plist/xcb; build-time only, no runtime XML" },
   { id = "RUSTSEC-2026-0195", reason = "quick-xml via plist/xcb; build-time only, no runtime XML" },
+  # glib's iterator over a string-array GVariant writes through a shared reference. Fixed in
+  # glib 0.20; GTK 3's bindings end at 0.18. Nothing in this tree uses that iterator outside
+  # glib itself. Drop it when Tauri leaves GTK 3.
+  { id = "RUSTSEC-2024-0429", reason = "glib 0.18's VariantStrIter; not used, GTK 3 bindings end at 0.18" },
 ]
 
 [licenses]

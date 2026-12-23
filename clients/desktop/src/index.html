@@ -13,6 +13,8 @@
     <link rel="stylesheet" href="callwin.css" />
     <!-- The people in a group call (92-people.js). -->
     <link rel="stylesheet" href="people.css" />
+    <!-- Stickers: in a thread, in the panel, and the maker (95-97). -->
+    <link rel="stylesheet" href="stickers.css" />
     <!-- Before the first paint: is this a call's own window? (00-mode.js) -->
     <script src="js/00-mode.js"></script>
   </head>
@@ -23,6 +25,7 @@
     <!-- Long-press message sheet: dim backdrop; emoji row + action menu anchor to the
          focused bubble (positioned from JS). -->
     <div class="msheet" id="msheet" hidden></div>
+    <div class="msheet-top" id="msheet-top" hidden></div>
     <div class="modal" id="modal" hidden><div class="modal-card" id="modal-card"></div></div>
 
     <!-- ── Media selector: bottom sheet off the composer's "+" ───────── -->
@@ -649,7 +652,7 @@
              morphs between "+" (media selector) and send. -->
         <form class="composer" id="th-form">
           <div class="cmp-bubble">
-            <button class="cmp-ico" type="button" id="th-emoji" aria-label="Emoji and GIFs" data-icon="smile"></button>
+            <button class="cmp-ico" type="button" id="th-emoji" aria-label="Emoji, GIFs and stickers" data-icon="smile"></button>
             <textarea id="th-input" rows="1" placeholder="Message" autocomplete="off"></textarea>
             <span class="cmp-side" id="cmp-side">
               <button class="cmp-ico" type="button" id="th-camera" aria-label="Take a photo" data-icon="camera"></button>
@@ -664,11 +667,12 @@
           <input type="file" id="th-file" hidden multiple />
         </form>
 
-        <!-- Emoji / GIF panel: docks under the composer where the keyboard was -->
+        <!-- Emoji / GIF / sticker panel: docks under the composer where the keyboard was -->
         <div class="cmp-panel" id="cmp-panel" hidden>
           <div class="cmp-tabs">
             <button class="cmp-tab sel" type="button" id="cpt-emoji" aria-label="Emoji" data-icon="smile"></button>
             <button class="cmp-tab cmp-tab-gif" type="button" id="cpt-gif" aria-label="GIFs">GIF</button>
+            <button class="cmp-tab" type="button" id="cpt-stickers" aria-label="Stickers"></button>
           </div>
           <div class="cmp-pane" id="cpp-emoji"></div>
           <div class="cmp-pane cmp-gifpane" id="cpp-gif" hidden>
@@ -677,6 +681,14 @@
               <input id="cpg-q" type="search" placeholder="Search GIPHY" autocomplete="off" spellcheck="false" />
             </div>
             <div class="cmp-gifgrid" id="cpg-grid"></div>
+          </div>
+          <div class="cmp-pane stk-pane" id="cpp-stickers" hidden>
+            <div class="stk-grid" id="cps-grid" hidden></div>
+            <div class="stk-empty" id="cps-empty" hidden>
+              <p>Pick a photo<span class="stk-desk">, or drop or paste one here</span>. Sona cuts out what matters.</p>
+              <button class="btn" type="button" id="cps-first">New sticker</button>
+              <small>The stickers you make are kept on this device only.</small>
+            </div>
           </div>
         </div>
       </section>
@@ -1015,6 +1027,7 @@
     <script src="js/82-sharepick.js"></script>
     <script src="js/83-callmenus.js"></script>
     <script src="js/84-callunlock.js"></script>
+    <script src="js/85-callclock.js"></script>
     <script src="js/85-callhandled.js"></script>
     <script src="js/86-callstage.js"></script>
     <script src="js/87-shareapps.js"></script>
@@ -1025,6 +1038,9 @@
     <script src="js/92-callmute.js"></script>
     <script src="js/92-people.js"></script>
     <script src="js/93-peoplemenu.js"></script>
+    <script src="js/95-stickers.js"></script>
+    <script src="js/96-stickercut.js"></script>
+    <script src="js/97-stickeredit.js"></script>
     <script src="js/99-boot.js"></script>
   </body>
 </html>

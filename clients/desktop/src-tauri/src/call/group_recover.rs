@@ -242,6 +242,7 @@ pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -
         }
         gc.clock.heard();
         gc.reoffer_attempts.remove(&name);
+        gc.returning.remove(&name);
         gc.takeover
             .heard
             .insert(peer_key.to_string(), std::time::Instant::now());
@@ -547,7 +548,7 @@ impl Owner {
             let _ = s.persist();
             (offers, ticket, post)
         };
-        if !posted(&p.client, &offers, post).await {
+        if !posted(p, &offers, post).await {
             self.recovery.offline.store(true, Ordering::SeqCst);
             return Round::NotOut(began);
         }
@@ -680,7 +681,7 @@ pub(crate) async fn run_member_paced(pair: Pair, recovery: Recovery, first: Vec<
             };
             offers
         };
-        if posted(&pair.client, &offers, cadence.post).await {
+        if posted(&pair, &offers, cadence.post).await {
             failed = 0;
             if let Some(gc) = pair.live(&mut *pair.inner.lock().await) {
                 *gc.reoffer_attempts
@@ -725,8 +726,8 @@ async fn wait(
 }
 
 /// Post, bounded: whether any copy reached the relay.
-async fn posted(client: &Client, offers: &[client_core::Envelope], within: Duration) -> bool {
-    tokio::time::timeout(within, client.post_envelopes_concurrent(offers))
+async fn posted(pair: &Pair, offers: &[client_core::Envelope], within: Duration) -> bool {
+    tokio::time::timeout(within, post_offers(&pair.inner, &pair.client, offers))
         .await
         .is_ok_and(|results| results.iter().any(Result::is_ok))
 }
@@ -769,7 +770,7 @@ pub(crate) fn seal_group_offer(
     let multi = s.multi_device;
     let sess = &mut *s;
     let account = sess.account.as_mut()?;
-    let contact = client.member_contact_pinned(account, &member)?;
+    let contact = client.member_contact_pinned(account, &sess.history, &member)?;
     let (call_id, key_b64) = ticket;
     let primary = client
         .prepare_group_call_offer_v2(

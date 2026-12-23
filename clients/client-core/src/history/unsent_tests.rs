@@ -31,6 +31,8 @@ fn typed(id: &str, convo: &str) -> Unsent {
         reply: None,
         attachment: None,
         forwarded: false,
+        sticker: None,
+        picture: None,
         typed_at: 100,
         sealed: None,
         failed: None,
@@ -49,6 +51,7 @@ fn copies(id: &str, at: u64, expire_secs: u64, theirs: &[u8]) -> SealedCopies {
             .map(|b| (env(*b, id), format!("key-{b}")))
             .collect(),
         ours: vec![env(0xee, &format!("own-{id}"))],
+        owed: Vec::new(),
     }
 }
 
@@ -287,9 +290,36 @@ fn a_disappearing_message_does_not_vanish_unsent() {
     h.seal_unsent("a", "", copies("a", 500, 30, &[1, 2]), 508);
     let a = h.message(BOB, "a").unwrap();
     assert_eq!((a.sent_at, a.delete_at), (500, Some(530)));
-    // Out, it disappears like any other.
+    // Out, it disappears like any other: when the device that got it last loses it.
     h.outbox_accepted(&env(2, "b"));
-    assert_eq!(h.reap(501), 1);
+    assert_eq!(h.reap(501), 0);
+    assert_eq!(h.reap(530), 1);
+}
+
+/// One that failed and may be there all the same waits for the user however long its time was,
+/// also after a restart; then its time starts anew, or it is out and gone.
+#[test]
+fn a_disappearing_message_in_doubt_does_not_vanish_before_the_user_has_seen_it() {
+    let mut h = History::new();
+    h.set_timer(BOB, Some(30));
+    for id in ["a", "b"] {
+        h.queue_unsent(typed(id, BOB));
+        h.seal_unsent(id, "", copies(id, 200, 30, &[1]), 208);
+        h.outbox_posting(&env(1, id));
+        h.outbox_unanswered(&env(1, id), true);
+    }
+    assert_eq!(h.fail_unsent(BOB, "blocked").len(), 2);
+    let mut h = reopened(&h);
+    assert_eq!(h.reap(10_000), 0);
+    assert!(h.unsent().iter().all(Unsent::in_doubt));
+    h.retry_unsent("a", 10_000);
+    assert_eq!(h.renew_unsent("a", 10_000), Renewed::Unsealed);
+    h.seal_unsent("a", "", copies("a", 10_000, 30, &[1]), 10_008);
+    assert_eq!(h.message(BOB, "a").unwrap().delete_at, Some(10_030));
+    // They have b, it turns out.
+    h.mark_receipt(BOB, &["b".to_string()], false);
+    assert_eq!(h.reap(10_001), 1);
+    assert_eq!(bodies(&h), ["text a"]);
 }
 
 /// Part of a group has a message and the rest cannot get it: it fails, says so, and sent again
@@ -396,6 +426,8 @@ fn a_chat_deleted_by_the_peer_keeps_what_is_still_to_be_sent() {
     h.seal_unsent("a", "", copies("a", 200, 0, &[1]), 208);
     h.apply(&InboundEvent::ChatDeleted {
         sender_identity_key: BOB.into(),
+        sender_username: String::new(),
+        upto: None,
     });
     assert!(h.messages(BOB).is_empty() && h.outbox_is_empty());
     let waiting: Vec<_> = h.unsealed(BOB).map(|m| m.msg_id.as_str()).collect();
@@ -447,7 +479,13 @@ fn an_early_receipt_marks_the_message_when_it_comes() {
     let mut h = History::new();
     h.set_self_device("ab", false);
     h.set_self_primary_key("me");
-    h.device_owner.insert("my-phone".into(), "me".into());
+    let device = |id: &str, key: &str| RosterDevice {
+        device_id: id.into(),
+        identity_key: key.into(),
+        signing_key: String::new(),
+    };
+    let ours = vec![device("0", "me"), device("cd", "my-phone")];
+    h.pin_roster("me", 0, 0, "me", ours).unwrap();
     let receipt = |seen| InboundEvent::Receipt {
         sender_identity_key: BOB.into(),
         ids: vec!["a".into()],
@@ -466,6 +504,7 @@ fn an_early_receipt_marks_the_message_when_it_comes() {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
         after: None,
     });
     assert_eq!(h.message(BOB, "a").unwrap().status, DeliveryStatus::Seen);
@@ -639,6 +678,8 @@ fn a_message_typed_again_stays_when_its_old_copy_gets_in() {
     h.outbox_posting(&env(1, "a"));
     h.apply(&InboundEvent::ChatDeleted {
         sender_identity_key: BOB.into(),
+        sender_username: String::new(),
+        upto: None,
     });
     h.fail_unsent(BOB, "blocked");
     assert_eq!(h.outbox_accepted(&env(1, "a")), None);
@@ -672,4 +713,74 @@ fn a_message_in_doubt_moves_to_the_accepted_key() {
     let m = h.unsealed("bob-new").next().unwrap();
     assert!(m.msg_id == "a" && !m.in_doubt() && m.failed.is_some());
     assert_eq!(h.retry_unsent("a", 300).unwrap().0, "bob-new");
+}
+
+/// A device owed a message is owed it no more once there is a copy for it: from a look at the
+/// devices, or from the message being sealed afresh.
+#[test]
+fn a_copy_that_is_sealed_after_all_is_not_owed_any_more() {
+    let keyless = |id: &str| {
+        let mut c = copies(id, 200, 0, &[1]);
+        c.owed = vec![Owed {
+            msg_id: id.into(),
+            convo: BOB.into(),
+            group: false,
+            mailbox: mailbox(2),
+            key: "key-2".into(),
+            ours: false,
+            since: 200,
+        }];
+        c
+    };
+    let mut h = with(&["a"]);
+    h.seal_unsent("a", "", keyless("a"), 208);
+    assert!(h.owes("key-2") && h.owed_in(BOB).is_empty(), "on its way");
+    let mut again = h.clone();
+    h.recheck_unsent("a", &[], copies("a", 200, 0, &[2]), 0, 220);
+    assert!(!h.owes("key-2"));
+    again.unseal_unsent("a");
+    again.seal_unsent("a", "", copies("a", 230, 0, &[1, 2]), 238);
+    assert!(!again.owes("key-2"));
+    // Kept through a restart, and what the user takes back is not sent after all.
+    let mut h = with(&["b"]);
+    h.seal_unsent("b", "", keyless("b"), 208);
+    h.outbox_accepted(&env(1, "b"));
+    let mut h = reopened(&h);
+    let owed = h.owed_in(BOB);
+    assert_eq!((owed.len(), h.owed_at(&mailbox(2)).len()), (1, 1));
+    assert_eq!(h.as_sent(&owed[0], 300).unwrap().body, "text b");
+    h.delete_message(BOB, "b");
+    assert!(h.as_sent(&owed[0], 300).is_none());
+}
+
+/// What a device is owed of a conversation goes before what is new there; not what it is owed
+/// elsewhere, nor another device's, nor what is on its way itself.
+#[test]
+fn what_is_owed_goes_before_what_is_new() {
+    let owed = |id: &str, convo: &str, key: &str| Owed {
+        msg_id: id.into(),
+        convo: convo.into(),
+        group: false,
+        mailbox: mailbox(2),
+        key: key.into(),
+        ours: false,
+        since: 200,
+    };
+    let mut h = with(&["later"]);
+    assert!(!h.owed_before(BOB, "new", "key-2"));
+    h.owe(vec![
+        owed("a", BOB, "key-2"),
+        owed("b", BOB, "key-2"),
+        owed("c", "carol-key", "key-3"),
+        owed("later", BOB, "key-4"),
+    ]);
+    assert!(h.owed_before(BOB, "new", "key-2"));
+    assert!(h.owed_before(BOB, "b", "key-2"));
+    assert!(!h.owed_before(BOB, "a", "key-2"), "the oldest");
+    assert!(!h.owed_before(BOB, "new", "key-3"));
+    assert!(!h.owed_before(BOB, "new", "key-4"));
+    for id in ["a", "b"] {
+        h.no_longer_owed(id, &mailbox(2));
+    }
+    assert!(!h.owed_before(BOB, "new", "key-2"));
 }

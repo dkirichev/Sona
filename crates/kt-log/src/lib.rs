@@ -32,7 +32,9 @@ pub mod callbinding;
 pub mod entry;
 pub mod group;
 pub mod head;
+pub mod keyproof;
 pub mod log;
+pub mod pairs;
 pub mod roster;
 pub mod verify;
 
@@ -40,7 +42,11 @@ pub use callbinding::CallKeyBinding;
 pub use entry::{verify_ed25519, EntryError, KtEntry};
 pub use group::{GroupEpoch, GroupEpochError, GroupMemberEntry, MAX_GROUP_MEMBERS};
 pub use head::SignedTreeHead;
-pub use log::{AppendError, KtLog, KtRecord, RELEASE_GRACE_SECS};
+pub use keyproof::{verify_key_proof, KeyProof, VerifiedKeyProof};
+pub use log::{AppendError, KeyPath, KtLog, KtRecord, MAX_KEY_CHAIN, RELEASE_GRACE_SECS};
+pub use pairs::{
+    keys_of_binding, keys_of_roster, KeyPair, KeyPairs, KeysRefused, PairStats, ProofOutcome,
+};
 pub use roster::{DeviceRecord, KtRosterEntry, RosterError, MAX_DEVICES, PRIMARY_DEVICE_ID};
 pub use verify::{
     check_heads, consistency_from_b64, consistency_to_b64, inclusion_from_b64, inclusion_to_b64,

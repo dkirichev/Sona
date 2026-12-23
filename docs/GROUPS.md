@@ -43,16 +43,30 @@ leaving — gated on *current membership*, not on the admin.
 
 Group content (text, files, reactions, timer changes, …) is honored only from a
 ratchet-authenticated sender **currently on the group roster**. But epochs and content
-race: an add epoch can land *after* the new member's first message. So content from a
-non-member is **quarantined, not dropped**: held encrypted-at-rest per group, never
-rendered, and replayed losslessly if a signed epoch that admits the sender arrives within
-the TTL (10 minutes for known groups; 7 days for a group we've never seen — the invite
-race). Caps bound what a spammer can park; oldest entries evict first.
+race: an add epoch can land *after* the new member's first message, and a member may have
+linked a device since we last looked them up. So content from a device that speaks for no
+member is **quarantined, not dropped**: held encrypted-at-rest per group and never
+rendered. It is applied, in order, if a signed epoch admits the sender, or if a look at
+every member's published devices (made at once, and again until each of them could be
+asked) finds the device to be a member's. What is still nobody's after such a look expires
+10 minutes after it came; what nobody could be asked about yet, and content for a group
+we've never seen — the invite race — is kept for 7 days. Caps bound what a spammer can
+park.
 
 The same holds for the whole-group race: content for an unknown `group_id` waits for its
 genesis epoch (the invite) and replays on adoption. A removed member's messages stop
 rendering the moment the removal epoch is adopted — the kick applies to the *validated
 epoch*, not to whoever relayed it.
+
+## Who gets what you send
+
+The member list names each member by username *and* key. Before anything is sent, the key a
+username is bound to in the public KT log is compared with the listed one. A member whose
+primary device changed is still that member (the new key was signed by the old one) and
+gets everything. A username that belongs to somebody else by now gets nothing: the others
+get the message, and the group's thread says once whom it does not reach, so that the admin
+can remove the entry and add the person again under the name they use now. A member whose
+username cannot be looked up never keeps a message from the rest.
 
 ## Everything else groups can do
 

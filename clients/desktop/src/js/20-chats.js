@@ -36,7 +36,13 @@ function applyTyping(peer, group, on, who) {
   const id = group || peer;
   if (!id) return;
   if (on) typingState.set(id, { exp: Date.now() + 6000, name: group ? who || '' : '' });
-  else typingState.delete(id);
+  else {
+    // Told with every message: mostly nobody was typing. And in a group the one who stopped,
+    // or whose message came, may not be the one shown.
+    const shown = typingState.get(id);
+    if (!shown || (group && who && shown.name && shown.name !== who)) return;
+    typingState.delete(id);
+  }
   refreshTypingUi(id);
 }
 // Update the in-thread "..." bubble and the chat-list row for a conversation's typing
@@ -110,6 +116,8 @@ function convRow(c) {
       : '<span class="me">No messages yet</span>';
   const badge = unreadBadge
     ? `<span class="unread-badge${isMuted(c) ? ' muted' : ''}">${c.unread > 99 ? '99+' : (c.unread || '')}</span>` : '';
+  const notSentMark = c.not_sent
+    ? '<span class="conv-notsent" role="img" aria-label="A message was not sent" title="A message was not sent">!</span>' : '';
   const tchip = c.timer_secs ? `<span class="av-timer">${icon('clock')}${tlabel(c.timer_secs)}</span>` : '';
   const flags =
     (c.pinned ? `<span class="conv-flags">${icon('pin')}</span>` : '') +
@@ -124,7 +132,7 @@ function convRow(c) {
          <span class="conv-time">${c.last_ts ? hhmm(c.last_ts) : ''}</span>
        </div>
        <div class="conv-bottom">
-         <span class="conv-last">${preview}</span>${badge}
+         <span class="conv-last">${preview}</span>${notSentMark}${badge}
        </div>
      </div>`;
   row.tabIndex = 0;
@@ -546,8 +554,9 @@ function muteModal(target, after) {
 function deleteChatModal(username, peer, after) {
   const card = openModal(
     `<h3>Delete chat with ${escapeHtml(username)}?</h3>
-     <p>This wipes the conversation from this device. "Delete for both" also asks their
-        device to wipe it — it already holds the messages, so this is cooperation, not a guarantee.</p>
+     <p>This wipes the conversation from this device. "Delete for both" also wipes it from your
+        other devices, and asks theirs to — they already hold the messages, so this is
+        cooperation, not a guarantee.</p>
      <button class="btn btn-danger" id="mo-me">Delete for me</button>
      <button class="btn btn-danger" id="mo-both">Delete for both</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);

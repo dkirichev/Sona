@@ -69,6 +69,7 @@ fn text(device: &str, id: &str, sent_at: u64) -> InboundEvent {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
     }
 }
 
@@ -84,6 +85,7 @@ fn own_copy(peer: &str, id: &str, sent_at: u64) -> InboundEvent {
         reply: None,
         expire_secs: None,
         forwarded: false,
+        sticker: None,
         after: None,
     }
 }
@@ -107,6 +109,7 @@ fn group_text(device: &str, id: &str, sent_at: u64) -> InboundEvent {
         expire_secs: None,
         reply: None,
         forwarded: false,
+        sticker: None,
         after: None,
     }
 }
@@ -345,6 +348,61 @@ fn copies_that_name_places_keep_the_order_their_device_sent_them() {
     );
 }
 
+/// The laptop's clock is set back in the middle of a fast chat: its copies stay where they say
+/// they go, under what was said before the step — by it, and by the peer.
+#[test]
+fn a_clock_set_back_on_my_other_device_does_not_file_its_copies_above_the_chat() {
+    for step in [20, 30, 45, 58] {
+        let mut h = two_of_us();
+        let mut said: Vec<String> = Vec::new();
+        for n in 0..12u64 {
+            let (id, now) = (format!("m{n}"), T + n);
+            let clock = if n < 6 { now } else { now - step };
+            let event = match (n % 3, said.last()) {
+                (2, _) | (_, None) => text(PEER, &id, now),
+                (_, Some(before)) => own_copy_after(PEER, &id, clock, before),
+            };
+            h.apply_at(&event, now + 2);
+            said.push(id);
+        }
+        assert_eq!(thread(&h), said, "set back {step} s");
+    }
+}
+
+/// However often the laptop's clock is set back by half a minute or more, and whoever writes in
+/// between: copies that arrive in the order they were sent read here as they do there.
+#[test]
+fn copies_that_arrive_in_order_read_as_they_do_on_their_device_whatever_its_clock_does() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..2000 {
+        let mut h = two_of_us();
+        let mut said: Vec<String> = Vec::new();
+        let (mut now, mut clock) = (T, 0i64);
+        for n in 0..20 {
+            now += below(3);
+            if below(8) == 0 {
+                clock -= 30 + below(31) as i64;
+            }
+            let id = format!("m{n}");
+            let event = match said.last() {
+                Some(before) if n % 3 > 0 || below(2) > 0 => {
+                    own_copy_after(PEER, &id, skewed(now, clock), before)
+                }
+                _ => text(PEER, &id, skewed(now, -70)),
+            };
+            h.apply_at(&event, now + 1);
+            said.push(id);
+        }
+        assert_eq!(thread(&h), said, "round {round}");
+    }
+}
+
 #[test]
 fn a_copy_from_an_older_laptop_falls_back_to_its_send_time() {
     let mut h = two_of_us();
@@ -523,6 +581,7 @@ fn timers_edits_reactions_receipts_pins_and_call_chips_still_work() {
     h.apply_at(
         &InboundEvent::MessageEdited {
             sender_identity_key: PEER.into(),
+            sender_username: String::new(),
             msg_id: "theirs".into(),
             body: "edited".into(),
         },
@@ -557,6 +616,7 @@ fn timers_edits_reactions_receipts_pins_and_call_chips_still_work() {
     h.apply_at(
         &InboundEvent::MessageDeleted {
             sender_identity_key: PEER.into(),
+            sender_username: String::new(),
             msg_id: "theirs".into(),
         },
         T + 34,
@@ -678,26 +738,21 @@ fn released_group_content_keeps_its_devices_order() {
     let mut h = two_of_us();
     h.groups.insert("g".into(), GroupRecord::default());
     // Dave's first message beat the roster change that added him: held, then released.
-    h.hold_group_content(
-        "g",
-        "dave",
-        "dave-phone",
-        HeldGroupContent::Message {
-            msg_id: "d2".into(),
-            body: "d2".into(),
-            sent_at: T + 5,
-            expire_secs: None,
-            reply: None,
-            forwarded: false,
-        },
-        T + 6,
-    );
+    h.apply_at(&group_text("dave-phone", "d2", T + 5), T + 6);
     h.groups.get_mut("g").unwrap().members.push(GroupMember {
         username: "dave".into(),
         identity_key: "dave".into(),
     });
-    h.device_owner.insert("dave-phone".into(), "dave".into());
-    h.replay_held_group_content("g", T + 8);
+    let phone_id = "ee".repeat(16);
+    h.pin_roster(
+        "dave",
+        0,
+        0,
+        "dave",
+        vec![dev("0", "dave"), dev(&phone_id, "dave-phone")],
+    )
+    .unwrap();
+    h.release_after_epoch("g", Some(&[]), T + 8);
     // His earlier message, delivered late, still goes above it.
     h.apply_at(&group_text("dave-phone", "d1", T + 4), T + 9);
     assert_eq!(ids(&h.group("g").unwrap().messages), ["d1", "d2"]);

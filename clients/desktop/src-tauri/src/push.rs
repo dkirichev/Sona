@@ -242,6 +242,24 @@ pub(crate) async fn maybe_auto_delivery_mode(inner: &Arc<Mutex<Session>>) {
 mod tests {
     use super::*;
 
+    /// A device that starts with its vault closed says the same as one locked by hand: that
+    /// calls still ring, if and only if a wake can reach it.
+    #[test]
+    fn a_locked_start_says_whether_calls_still_ring() {
+        let prefs = |mode: &str, endpoint: Option<&str>| Prefs {
+            delivery_mode: mode.into(),
+            push_endpoint: endpoint.map(Into::into),
+            ..Prefs::default()
+        };
+        assert!(matches!(
+            started_locked(&prefs("cp", Some("fcm:token"))),
+            notifier::ConnState::LockedWakeable
+        ));
+        for deaf in [prefs("c", None), prefs("cp", None)] {
+            assert!(matches!(started_locked(&deaf), notifier::ConnState::Locked));
+        }
+    }
+
     /// E-1: a ring wake that produced no call state must not become a ring.
     ///
     /// This is the branch the second device matrix turned on. The locked drain finding
@@ -412,14 +430,25 @@ pub(crate) async fn headless_start(inner: &Arc<Mutex<Session>>) {
     match attempt_auto_unlock(&mut s) {
         Some(account) => {
             if finish_unlock(inner, &mut s, account).await.is_err() {
-                eng().set_conn_state(notifier::ConnState::Locked);
+                eng().set_conn_state(started_locked(&s.prefs));
             }
         }
         None => {
             // PIN/password-only (or before the first device unlock after boot):
             // headless decrypt is impossible BY DESIGN. Say so truthfully.
-            eng().set_conn_state(notifier::ConnState::Locked);
+            eng().set_conn_state(started_locked(&s.prefs));
         }
+    }
+}
+
+/// What a device that came up with its vault closed can say of itself: the same as one whose
+/// vault was locked by hand (`do_lock`). No messages until it is opened — and whether a call
+/// still rings depends on the push registration alone, which outlives the process.
+fn started_locked(prefs: &Prefs) -> notifier::ConnState {
+    if keep_hold_while_locked(prefs) {
+        notifier::ConnState::LockedWakeable
+    } else {
+        notifier::ConnState::Locked
     }
 }
 
@@ -524,6 +553,9 @@ pub(crate) async fn headless_wake(inner: &Arc<Mutex<Session>>, wake_class: PushW
                         notifier::drain_finished();
                         return;
                     }
+                    // The calls as the last process left them, as at any other unlock.
+                    load_call_store(&mut s);
+                    crate::call::ring_kept::settle(inner, &s);
                     // The capability came in with the account (the relay's last answer,
                     // or a bounded ask): multi-device forwards work in the drain exactly
                     // as on the socket.
@@ -704,6 +736,8 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
                     &offer.offer_id,
                     client_core::callstate::CallTerminalReason::DeclinedElsewhere,
                 );
+                let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+                record_call_terminal(&mut s, &offer.call_instance_id, &offer.offer_id, reason);
                 log_call_event(&mut s, &offer.peer_key, "📞 Declined call");
                 eng().emit("call", serde_json::json!({ "kind": "missed" }));
             } else if s
@@ -724,7 +758,7 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
                     let mut envelopes = Vec::new();
                     if let Some(account) = sess.account.as_mut() {
                         for (peer_key, (username, _, _)) in &offer.offers {
-                            let contact = contact_for(username, peer_key);
+                            let contact = sess.history.device_contact(username, peer_key);
                             if let Ok(envelope) = client.prepare_group_call_terminal_v2(
                                 account,
                                 &contact,
@@ -752,6 +786,8 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
                     &offer.ring_id,
                     client_core::callstate::CallTerminalReason::DeclinedElsewhere,
                 );
+                let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+                record_call_terminal(&mut s, &offer.call_instance, &offer.ring_id, reason);
                 log_group_call_event(&mut s, &offer.group_id, "📞 Declined group call");
                 eng().emit("group_call", serde_json::json!({ "kind": "missed" }));
             }

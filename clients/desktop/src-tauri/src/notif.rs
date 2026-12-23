@@ -42,6 +42,15 @@ pub(crate) fn mentions_user(body: &str, me: &str) -> bool {
     false
 }
 
+/// What a message with this `body` says in a line of text. (One that was held back in a group
+/// comes without its sticker: only the words that stand for it say what it was.)
+fn words<'a>(body: &'a str, sticker: &Option<client_core::sticker::Sticker>) -> &'a str {
+    match sticker {
+        Some(_) => client_core::sticker::LABEL,
+        None => client_core::sticker::shown(body),
+    }
+}
+
 /// Build the OS-notification content for an inbound event, honoring the user's privacy
 /// `level` (`"sender_message"` | `"sender"` | `"generic"`). Returns `None` when it
 /// shouldn't notify (muted chat/group, receipts and other non-message traffic). The
@@ -82,6 +91,13 @@ pub(crate) fn notif_for_event(
             claimed.to_string()
         }
     };
+    // A member's, in a group: whichever of their devices sent it, contact or not.
+    let member_name = |group: &client_core::GroupRecord, device: &str| -> String {
+        match history.member_speaking(group, device) {
+            Some(m) => name_for(&m.identity_key, &m.username),
+            None => name_for(device, ""),
+        }
+    };
     let preview = |s: &str| -> String {
         let t: String = s.chars().take(120).collect();
         if s.chars().count() > 120 {
@@ -104,11 +120,12 @@ pub(crate) fn notif_for_event(
             msg_id,
             sent_at,
             expire_secs,
+            sticker,
             ..
         } if !peer_muted(sender_identity_key) && !already_expired(*sent_at, expire_secs) => (
             sender_identity_key.clone(),
             name_for(sender_identity_key, sender_username),
-            preview(body),
+            preview(words(body, sticker)),
             msg_id.clone(),
         ),
         InboundEvent::Attachment {
@@ -136,9 +153,15 @@ pub(crate) fn notif_for_event(
             msg_id,
             sent_at,
             expire_secs,
+            sticker,
             ..
         } if !already_expired(*sent_at, expire_secs) => {
+            let body = words(body, sticker);
             let g = history.group(group_id)?;
+            // Ours, written on another device of ours.
+            if history.is_own_device(sender_identity_key) {
+                return None;
+            }
             // apply() already ran: content the roster gate quarantined (non-member
             // sender) never landed in the thread and must not notify either.
             history.group_message(group_id, msg_id)?;
@@ -148,7 +171,7 @@ pub(crate) fn notif_for_event(
             }
             (
                 group_id.clone(),
-                format!("{} · {}", g.name, name_for(sender_identity_key, "")),
+                format!("{} · {}", g.name, member_name(g, sender_identity_key)),
                 preview(body),
                 msg_id.clone(),
             )
@@ -163,6 +186,9 @@ pub(crate) fn notif_for_event(
             ..
         } if !already_expired(*sent_at, expire_secs) => {
             let g = history.group(group_id)?;
+            if history.is_own_device(sender_identity_key) {
+                return None;
+            }
             // Same roster-gate rule as GroupMessage: only notify what actually landed.
             history.group_message(group_id, msg_id)?;
             if g.muted_until.is_some_and(|t| t > now) {
@@ -170,7 +196,7 @@ pub(crate) fn notif_for_event(
             }
             (
                 group_id.clone(),
-                format!("{} · {}", g.name, name_for(sender_identity_key, "")),
+                format!("{} · {}", g.name, member_name(g, sender_identity_key)),
                 if attachment.voice {
                     "Voice message".into()
                 } else {

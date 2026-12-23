@@ -348,7 +348,7 @@ object MediaBridge {
   /** MainActivity forwards its onActivityResult here (injected by harden-android.sh). */
   @JvmStatic
   fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
-    if (requestCode != REQ_SCREEN) return
+    if (requestCode != REQ_SCREEN) return CaptureFiles.removeSoon(activity.applicationContext)
     if (!screenWanted) return
     if (resultCode != Activity.RESULT_OK || data == null) {
       // The consent dialog was declined (or dismissed): no share is coming. Said, so the
@@ -1450,4 +1450,32 @@ class MediaProjectionService : Service() {
     stopForeground(STOP_FOREGROUND_REMOVE)
     super.onDestroy()
   }
+}
+
+/// The pictures a page's camera input (`<input type="file" accept="image/*" capture>`) takes.
+///
+/// The camera app writes each into a file of ours, `JPEG_….jpg` in the app's external
+/// pictures folder (wry's RustWebChromeClient), and nothing removed them: a photo taken to be
+/// sent end-to-end encrypted, and perhaps never sent, stayed on the phone in the clear. The
+/// page has read it long before [KEEP_MS] is over.
+object CaptureFiles {
+  private const val KEEP_MS = 10 * 60_000L
+
+  /// Some activity answered — perhaps the camera.
+  fun removeSoon(ctx: Context) {
+    Handler(Looper.getMainLooper()).postDelayed({ remove(ctx, KEEP_MS) }, KEEP_MS + 1_000)
+  }
+
+  /// Off the main thread: remove those older than `age` ms. At process start, all of them: no
+  /// page is there to read one.
+  fun remove(ctx: Context, age: Long = 0) = Thread {
+    try {
+      val before = System.currentTimeMillis() - age
+      ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES)
+        ?.listFiles { f -> f.name.startsWith("JPEG_") && f.lastModified() <= before }
+        ?.forEach { it.delete() }
+    } catch (t: Throwable) {
+      android.util.Log.w("SonaMedia", "could not remove camera files", t)
+    }
+  }.start()
 }

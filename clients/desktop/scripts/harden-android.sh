@@ -157,6 +157,7 @@ notify_manifest_wired() {
 }
 up_queries_wired() { grep -q 'org.unifiedpush.android.distributor.REGISTER' "$MANIFEST"; }
 gms_queries_wired() { grep -q '"com.google.android.gms"' "$MANIFEST"; }
+camera_queries_wired() { grep -q 'android.media.action.IMAGE_CAPTURE' "$MANIFEST"; }
 memtag_wired() { grep -q 'android:memtagMode=' "$MANIFEST"; }
 attest_installed() { [ -f "$HWATTEST_DST" ] && cmp -s "$HWATTEST_SRC" "$HWATTEST_DST"; }
 attest_kept() { [ -f "$PRO_FILE" ] && grep -q 'HwAttest' "$PRO_FILE"; }
@@ -187,6 +188,7 @@ GRADLE="$GEN_DIR/app/build.gradle.kts"
 ROOT_GRADLE="$GEN_DIR/build.gradle.kts"
 kotlin_bumped() { grep -q 'kotlin-gradle-plugin:2\.' "$ROOT_GRADLE" 2>/dev/null; }
 signing_wired() { grep -q 'signingConfigs' "$GRADLE" 2>/dev/null; }
+ndk_wired() { grep -q 'ndkPath' "$GRADLE" 2>/dev/null && ! grep -q 'keepDebugSymbols' "$GRADLE"; }
 media_permitted() {
   grep -q 'android.permission.CAMERA' "$MANIFEST" \
     && grep -q 'android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION' "$MANIFEST" \
@@ -215,6 +217,7 @@ if [ "$MODE" = "check" ]; then
   if notify_manifest_wired; then note "notification manifest wiring: present"; else note "notification manifest wiring: MISSING"; ok=1; fi
   if up_queries_wired; then note "UnifiedPush distributor <queries>: present"; else note "UnifiedPush distributor <queries>: MISSING (distributor discovery empty on Android 11+)"; ok=1; fi
   if gms_queries_wired; then note "Play services <queries>: present"; else note "Play services <queries>: MISSING (FCM reported unavailable even where Play is installed)"; ok=1; fi
+  if camera_queries_wired; then note "camera app <queries>: present"; else note "camera app <queries>: MISSING (a page's camera input opens the file picker)"; ok=1; fi
   if memtag_wired; then note "memtagMode (MTE opt-in): present"; else note "memtagMode (MTE opt-in): MISSING"; ok=1; fi
   if attest_installed; then note "HwAttest.kt: installed (current)"; else note "HwAttest.kt: MISSING or stale"; ok=1; fi
   if attest_kept; then note "proguard keep rule (HwAttest): present"; else note "proguard keep rule (HwAttest): MISSING"; ok=1; fi
@@ -224,6 +227,7 @@ if [ "$MODE" = "check" ]; then
   if stat_icon_present; then note "ic_stat_sona: present"; else note "ic_stat_sona: MISSING"; ok=1; fi
   if notify_kept; then note "proguard keep rules (notification pipeline): present"; else note "proguard keep rules (notification pipeline): MISSING"; ok=1; fi
   if signing_wired; then note "release signing: wired"; else note "release signing: NOT wired"; ok=1; fi
+  if ndk_wired; then note "gradle: native libraries stripped in a release"; else note "gradle: native libraries NOT stripped (some 18 MB more to download)"; ok=1; fi
   if update_installed; then note "UpdateBridge.kt: installed (current)"; else note "UpdateBridge.kt: MISSING or stale"; ok=1; fi
   if update_wired; then note "update install wiring (permission + result receiver): present"; else note "update install wiring: MISSING"; ok=1; fi
   if update_kept; then note "proguard keep rule (UpdateBridge): present"; else note "proguard keep rule (UpdateBridge): MISSING"; ok=1; fi
@@ -647,6 +651,34 @@ PYEOF
   note "release signing wired (create gen/android/keystore.properties per machine)"
 fi
 
+# ---------------------- 12b. Native libraries without their symbols
+# Two things kept every release's libraries as the linker left them, some 18 MB of symbols in
+# each download:
+#   * the generated `debug` build type asks to keep them, but a build type has no `packaging` of
+#     its own: the line means the one of the whole project, the release included;
+#   * Gradle strips only with an NDK it finds, and looks for one exact version, its own default.
+#     So name the one the Rust side is built with, path and version (they must agree).
+if ndk_wired; then
+  note "gradle: native libraries already stripped — skipping"
+else
+  python3 - "$GRADLE" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s = re.sub(r'packaging \{\s*(?:jniLibs\.keepDebugSymbols\.add\([^)]*\)\s*)+\}', '', s)
+s = re.sub(r'^    compileSdk = ', '''    System.getenv("ANDROID_NDK_ROOT")?.let { ndk ->
+        val its = Properties()
+        file("$ndk/source.properties").inputStream().use { its.load(it) }
+        ndkPath = ndk
+        ndkVersion = its.getProperty("Pkg.BaseRevision") ?: its.getProperty("Pkg.Revision")
+    }
+    compileSdk = ''', s, count=1, flags=re.M)
+open(p, 'w').write(s)
+PYEOF
+  ndk_wired || fail "could not have native libraries stripped: $GRADLE is not what tauri generates"
+  note "gradle: native libraries are stripped in a release"
+fi
+
 # ---------------------- 13. R8/proguard keep rules for the JNI-driven bridges
 # Release builds minify (isMinifyEnabled = true in the generated build.gradle.kts).
 # MediaBridge's control methods (startCamera/startScreen/…) and the whole BiometricGate
@@ -853,6 +885,18 @@ if gms_queries_wired; then
 else
   sed -i 's|</queries>|    <package android:name="com.google.android.gms" />\n    </queries>|' "$MANIFEST"
   note "Play services <queries> declared"
+fi
+
+# ---------------------- 15c2c. Manifest: camera app visibility
+# A page's `<input type="file" accept="image/*" capture>` opens the camera only if wry's
+# generated RustWebChromeClient can see that there is one (Intent.resolveActivity), which
+# Android 11+ hides without this: the file picker came up instead. The picture goes through
+# a file of ours, which CaptureFiles (MediaBridge.kt) removes again.
+if camera_queries_wired; then
+  note "camera app <queries> already present — skipping"
+else
+  sed -i 's|</queries>|    <intent>\n            <action android:name="android.media.action.IMAGE_CAPTURE" />\n        </intent>\n    </queries>|' "$MANIFEST"
+  note "camera app <queries> declared"
 fi
 
 # ---------------------- 15c3. HwAttest.kt (device-link hardware attestation)

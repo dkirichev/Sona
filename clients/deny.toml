@@ -6,11 +6,10 @@
 # this is the second, policy-level net).
 version = 2
 yanked = "deny"
+# "Unsound" advisories too, for every crate in the tree: left alone, cargo-deny reports them
+# for direct dependencies only.
+unsound = "all"
 ignore = [
-  # proc-macro-error2 (build-time proc-macro helper) is unmaintained; it reaches us only
-  # through vodozemac → matrix-pickle-derive, i.e. the audited ratchet we deliberately
-  # don't fork. Compile-time only, no runtime attack surface. Re-check on vodozemac bumps.
-  { id = "RUSTSEC-2026-0173", reason = "transitive build-dep of vodozemac; compile-time only" },
 ]
 
 [licenses]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::sticker::Sticker;
 
 /// A decrypted inbound event: either a message or a control message, plus who sent it.
 #[derive(Debug, Clone)]
@@ -18,17 +19,33 @@ pub enum InboundEvent {
         expire_secs: Option<u64>,
         /// The sender forwarded this from another conversation ("Forwarded" tag).
         forwarded: bool,
+        /// A sticker, `body` then being its fallback. **As the sender sent it**: a shell checks
+        /// the picture and keeps it, or takes it out of the event, before it applies this.
+        sticker: Option<Sticker>,
     },
     /// The sender edited one of their earlier messages.
     MessageEdited {
         sender_identity_key: String,
+        /// The sender's username, if it has sent this to every device of ours itself; empty
+        /// from one that addresses the primary device only.
+        sender_username: String,
         msg_id: String,
         body: String,
     },
     /// The sender deleted one of their earlier messages for everyone.
     MessageDeleted {
         sender_identity_key: String,
+        /// See [`InboundEvent::MessageEdited::sender_username`].
+        sender_username: String,
         msg_id: String,
+    },
+    /// One of our own devices tells of an edit or a deletion in the conversation with
+    /// `peer_key`: ours, made there, or (`theirs`) the peer's, which it was sent.
+    SelfChanged {
+        sender_identity_key: String,
+        peer_key: String,
+        change: crate::history::Change,
+        theirs: bool,
     },
     /// The peer changed the disappearing-messages timer for the conversation.
     TimerUpdate {
@@ -36,7 +53,13 @@ pub enum InboundEvent {
         disappearing_secs: Option<u64>,
     },
     /// The peer deleted the conversation for both sides.
-    ChatDeleted { sender_identity_key: String },
+    ChatDeleted {
+        sender_identity_key: String,
+        /// See [`InboundEvent::MessageEdited::sender_username`].
+        sender_username: String,
+        /// How far; `None`: all there is.
+        upto: Option<crate::history::Upto>,
+    },
     /// An explicit chat request (no content): surface a pending-request row for the
     /// sender exactly as a first message would, without holding any text.
     Knock {
@@ -95,6 +118,8 @@ pub enum InboundEvent {
         reply: Option<ReplyRef>,
         /// Forwarded from another conversation ("Forwarded" tag).
         forwarded: bool,
+        /// As in [`InboundEvent::Message::sticker`].
+        sticker: Option<Sticker>,
         /// From our own other device only: the message this one followed there (see
         /// `ChatPayload::SelfText::after`). `None` from anyone else and from older senders.
         after: Option<String>,
@@ -300,6 +325,8 @@ pub enum InboundEvent {
         expire_secs: Option<u64>,
         /// Forwarded from another conversation (mirrored tag).
         forwarded: bool,
+        /// As in [`InboundEvent::Message::sticker`].
+        sticker: Option<Sticker>,
         /// The message this one followed on the device that sent it (`None` from an
         /// older device).
         after: Option<String>,
@@ -365,6 +392,8 @@ pub enum InboundEvent {
         attachment: Option<AttachmentRef>,
         /// The original message's carried timer, passed through by our primary.
         expire_secs: Option<u64>,
+        /// As in [`InboundEvent::Message::sticker`].
+        sticker: Option<Sticker>,
     },
     /// The peer toggled an emoji reaction on a 1:1 message (see [`ChatPayload::Reaction`]).
     Reaction {
@@ -451,6 +480,21 @@ impl InboundEvent {
                 sender_identity_key,
                 sender_username,
             }
+            | InboundEvent::MessageEdited {
+                sender_identity_key,
+                sender_username,
+                ..
+            }
+            | InboundEvent::MessageDeleted {
+                sender_identity_key,
+                sender_username,
+                ..
+            }
+            | InboundEvent::ChatDeleted {
+                sender_identity_key,
+                sender_username,
+                ..
+            }
             | InboundEvent::CallOfferedV2 {
                 sender_identity_key,
                 sender_username,
@@ -474,6 +518,36 @@ impl InboundEvent {
             } if sender_identity_key == coordinator_identity_key => {
                 Some((sender_identity_key, coordinator_username))
             }
+            _ => None,
+        }
+    }
+
+    /// Is this what only our own other devices send: a copy of something done, or received,
+    /// there? It counts only from a device our own roster lists. (A call's end is not one: it is
+    /// of use at once or not at all.)
+    pub fn is_own_copy(&self) -> bool {
+        matches!(
+            self,
+            InboundEvent::SelfSentText { .. }
+                | InboundEvent::SelfSentFile { .. }
+                | InboundEvent::SelfChanged { .. }
+                | InboundEvent::SelfReadSeen { .. }
+                | InboundEvent::SelfReaction { .. }
+                | InboundEvent::SelfTimerUpdate { .. }
+                | InboundEvent::SelfMessagePinned { .. }
+                | InboundEvent::SelfProfileUpdate { .. }
+                | InboundEvent::ForwardedIncoming { .. }
+        )
+    }
+
+    /// The sticker this event carries, if it can carry one (see
+    /// [`InboundEvent::Message::sticker`]).
+    pub fn sticker_mut(&mut self) -> Option<&mut Option<Sticker>> {
+        match self {
+            InboundEvent::Message { sticker, .. }
+            | InboundEvent::GroupMessage { sticker, .. }
+            | InboundEvent::SelfSentText { sticker, .. }
+            | InboundEvent::ForwardedIncoming { sticker, .. } => Some(sticker),
             _ => None,
         }
     }
@@ -508,6 +582,11 @@ impl InboundEvent {
             }
             | InboundEvent::ChatDeleted {
                 sender_identity_key,
+                ..
+            }
+            | InboundEvent::SelfChanged {
+                sender_identity_key,
+                ..
             }
             | InboundEvent::Knock {
                 sender_identity_key,

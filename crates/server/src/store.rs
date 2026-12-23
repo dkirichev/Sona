@@ -30,10 +30,16 @@ pub const MAX_MAILBOX_DEPTH: usize = 2_000;
 /// costs the attacker real bandwidth instead of 100 tiny requests, and going over it
 /// degrades the *oldest* mail rather than blocking new mail.
 ///
-/// Sized far above any legitimate backlog. Envelopes carry ciphertext only —
-/// attachments live in blob storage — and the REST body limit is 64 KiB, so a real
-/// offline backlog is hundreds of KiB at the very most.
-pub const MAX_MAILBOX_BYTES: usize = 4 * 1024 * 1024;
+/// Sized above any legitimate backlog. Envelopes carry ciphertext only — attachments live in
+/// blob storage — and the REST body limit is 64 KiB. Texts, receipts and signals waiting for a
+/// device that is off are hundreds of KiB; stickers, whose picture is in the message, are
+/// about 40 KiB each and are the first to go ([`LARGE_ENVELOPE`]).
+pub const MAX_MAILBOX_BYTES: usize = 8 * 1024 * 1024;
+
+/// An envelope with this much ciphertext is a large one: more than a typed text is sealed to.
+/// A mailbox over its byte budget sheds these before any other, so that neither a row of
+/// pictures nor a flood of the largest requests pushes out the texts beside them.
+pub const LARGE_ENVELOPE: usize = 16 * 1024;
 
 /// Server-side maximum message time-to-live. Every stored envelope is clamped to at most
 /// `now + MAX_MESSAGE_TTL_SECS`, and a message with no client-set expiry defaults to it.
@@ -201,10 +207,11 @@ impl MessageStore {
     /// refuse, which handed anyone who could spell a username a delivery-denial primitive:
     /// sealed sender means the relay cannot attribute the flood to anyone, so the only
     /// thing it can change is the resource shape. Now the mailbox is bounded by bytes
-    /// (plus a count backstop) and sheds its **oldest arrivals** to make room. Oldest-first
-    /// is the one eviction order that helps: a flood is old by the time the message it was
-    /// meant to block arrives, and time-critical traffic (call offers, terminals) is always
-    /// the newest thing in the mailbox. It is not free — a determined flood can still push
+    /// (plus a count backstop) and sheds its **oldest arrivals** to make room — over the byte
+    /// budget, the oldest of the large ones ([`LARGE_ENVELOPE`]) as long as there are any.
+    /// Oldest-first is the one eviction order that helps: a flood is old by the time the
+    /// message it was meant to block arrives, and time-critical traffic (call offers,
+    /// terminals) is always the newest thing in the mailbox. It is not free — a determined flood can still push
     /// a genuine queued message out — but "expensive and lossy" beats "cheap and total",
     /// and honest senders keep getting `202` and real delivery instead of a hard failure.
     pub fn enqueue(&mut self, mut env: Envelope, now: u64) -> Result<Stored, RelayError> {
@@ -253,10 +260,16 @@ impl MessageStore {
         mailbox.retain(|m| !expired(&m.env, now));
         let mut held: usize = mailbox.iter().map(|m| envelope_bytes(&m.env)).sum();
         let mut evicted = Vec::new();
-        while (held + cost > MAX_MAILBOX_BYTES || mailbox.len() >= MAX_MAILBOX_DEPTH)
-            && !mailbox.is_empty()
-        {
-            let old = mailbox.remove(0);
+        while !mailbox.is_empty() {
+            let at = if held + cost > MAX_MAILBOX_BYTES {
+                let large = |m: &Held| m.env.ciphertext.len() >= LARGE_ENVELOPE;
+                mailbox.iter().position(large).unwrap_or(0)
+            } else if mailbox.len() >= MAX_MAILBOX_DEPTH {
+                0
+            } else {
+                break;
+            };
+            let old = mailbox.remove(at);
             held -= envelope_bytes(&old.env);
             evicted.push(old.env.msg_id);
         }
@@ -493,7 +506,7 @@ mod tests {
             ciphertext: "A".repeat(512 * 1024),
             ..env_for("bob", id, None)
         };
-        let junk = 16;
+        let junk = 32;
         let shed: usize = (0..junk)
             .map(|i| {
                 store
@@ -520,6 +533,44 @@ mod tests {
                 .stored
         );
         assert!(store.fetch(&bob, 1000).iter().any(|m| m.msg_id == "legit"));
+    }
+
+    /// Over the byte budget the large ones go, oldest first, and what is not large stays,
+    /// however old it is: hundreds of pictures do not push out one text.
+    #[test]
+    fn large_envelopes_go_before_older_small_ones() {
+        let mut store = MessageStore::new();
+        let bob = IdentityHash::from_identifier("bob");
+        let sized = |id: String, len: usize| Envelope {
+            ciphertext: "A".repeat(len),
+            ..env_for("bob", &id, None)
+        };
+        let mut evicted = Vec::new();
+        for i in 0..400 {
+            for env in [
+                sized(format!("text{i}"), LARGE_ENVELOPE / 8),
+                sized(format!("picture{i}"), 40 * 1024),
+            ] {
+                evicted.extend(store.enqueue(env, 1000).unwrap().evicted);
+            }
+        }
+        let gone: Vec<String> = (0..evicted.len()).map(|i| format!("picture{i}")).collect();
+        assert_eq!(evicted, gone, "pictures only, oldest first");
+        assert!(gone.len() > 200);
+        let held = store.fetch(&bob, 1000);
+        assert_eq!(held.len(), 800 - gone.len());
+        let bytes: usize = held.iter().map(envelope_bytes).sum();
+        assert!(bytes <= MAX_MAILBOX_BYTES);
+
+        // With nothing large left to give, the oldest goes as ever.
+        let mut store = MessageStore::new();
+        let len = LARGE_ENVELOPE - 1;
+        let mut evicted = Vec::new();
+        while evicted.is_empty() {
+            let id = format!("t{}", store.depth(&bob));
+            evicted = store.enqueue(sized(id, len), 1000).unwrap().evicted;
+        }
+        assert_eq!(evicted, ["t0"]);
     }
 
     /// Eviction must never cost a mailbox a message on an at-least-once retry: the

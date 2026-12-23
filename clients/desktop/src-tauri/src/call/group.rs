@@ -231,7 +231,7 @@ pub async fn group_call_start(
     let slot = CallSlot::reserve(&inner).await?;
     let started = group_call_start_inner(&inner, &group_id).await;
     slot.release().await;
-    started
+    started.map_err(super::relay_busy::in_words)
 }
 
 /// What the group's call button does: get into the group's running call when this device
@@ -252,11 +252,25 @@ pub(crate) async fn group_call_start_inner(
 }
 
 /// Ring every member: a new call of the group (`group_call_start_inner` once it found no
-/// running call to join; `group_rejoin` when the one it went back to had ended).
+/// running call to join; `group_rejoin` when the one it went back to had ended) — as soon as
+/// the relay takes the offers (`relay_busy`).
 pub(crate) async fn start_fresh_group_call(
     inner: &Arc<Mutex<Session>>,
     group_id: &str,
 ) -> Result<(), String> {
+    use super::relay_busy;
+    let give_up = tokio::time::Instant::now() + relay_busy::GIVE_UP;
+    loop {
+        match ring_the_group(inner, group_id).await {
+            Err(error) if relay_busy::refused(&error) => {
+                super::group_start::wait_to_ring(inner, group_id, give_up).await?;
+            }
+            started => return started,
+        }
+    }
+}
+
+async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
     let (client, me, my_key, group_name, others) = {
         let s = inner.lock().await;
         let client = s.client.clone().ok_or("not configured")?;
@@ -268,7 +282,7 @@ pub(crate) async fn start_fresh_group_call(
         let others: Vec<client_core::GroupMember> = group
             .members
             .iter()
-            .filter(|m| m.username != me)
+            .filter(|m| !s.history.is_me(m, &me))
             .cloned()
             .collect();
         (client, me, my_key, group.name.clone(), others)
@@ -287,6 +301,7 @@ pub(crate) async fn start_fresh_group_call(
         warm_call_routes(inner, &client, &member.username).await;
     }
     warm_call_routes(inner, &client, &me).await;
+    check_group_names(inner, &client, group_id).await;
     // The deadlines stamped below leave this device in the relay's time (see
     // `sync_call_clock`); normally a no-op.
     sync_call_clock(&client, std::time::Duration::from_millis(2500)).await;
@@ -347,6 +362,8 @@ pub(crate) async fn start_fresh_group_call(
             spawn_group_no_answer_timeout(inner.clone(), client, call_instance);
             Ok(())
         }
+        // Not one member was rung: the start waits for the relay (`wait_to_ring`).
+        Err(error) if super::relay_busy::refused(&error) => Err(error),
         Err(error) => {
             super::group_start::abandon_start(&client, &mut *inner.lock().await, &call_instance);
             Err(error)
@@ -471,7 +488,7 @@ pub(crate) async fn finish_group_call_accept_within(
         let others: Vec<client_core::GroupMember> = group
             .members
             .iter()
-            .filter(|member| member.username != me)
+            .filter(|member| !s.history.is_me(member, &me))
             .cloned()
             .collect();
         let target = (
@@ -496,6 +513,7 @@ pub(crate) async fn finish_group_call_accept_within(
             }
         }
         warm_call_routes(inner, client, &me).await;
+        check_group_names(inner, client, &group_id).await;
         true
     })
     .await;

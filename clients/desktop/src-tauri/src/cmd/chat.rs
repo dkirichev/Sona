@@ -1,4 +1,5 @@
 use crate::*;
+use client_core::history::Change;
 
 /// The chat list: one row per pinned contact (address book), newest activity first.
 #[tauri::command]
@@ -31,13 +32,14 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             ConvView {
                 kind: "chat",
                 username,
-                last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
+                last_body: last.map(|m| m.text().to_string()).unwrap_or_default(),
                 last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
                 last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
                 last_outgoing: matches!(last.map(|m| m.direction), Some(Direction::Outgoing)),
                 verified: pin.verified,
                 timer_secs: s.history.timer(&peer),
                 has_messages: last.is_some(),
+                not_sent: false,
                 unread: s.history.unread_count(&peer),
                 last_attachment: last.is_some_and(|m| m.attachment.is_some()),
                 last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
@@ -61,13 +63,14 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             kind: "group",
             peer: group_id.clone(),
             username: g.name.clone(),
-            last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
+            last_body: last.map(|m| m.text().to_string()).unwrap_or_default(),
             last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
             last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
             last_outgoing: last.is_some_and(|m| group_mine(m.sender.as_deref())),
             verified: false,
             timer_secs: g.disappearing_secs,
             has_messages: last.is_some(),
+            not_sent: false,
             unread: s.history.group_unread(&group_id),
             last_attachment: last.is_some_and(|m| m.attachment.is_some()),
             last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
@@ -95,13 +98,14 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 kind: "chat",
                 peer: NOTE_TO_SELF_PEER.to_string(),
                 username: NOTE_TO_SELF_PEER.to_string(),
-                last_body: last.map(|m| m.body.clone()).unwrap_or_default(),
+                last_body: last.map(|m| m.text().to_string()).unwrap_or_default(),
                 last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
                 last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
                 last_outgoing: true,
                 verified: false,
                 timer_secs: None,
                 has_messages: true,
+                not_sent: false,
                 unread: 0,
                 last_attachment: last.is_some_and(|m| m.attachment.is_some()),
                 last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
@@ -160,18 +164,24 @@ pub async fn thread(
             .as_ref()
             .and_then(|a| all.iter().position(|m| &m.msg_id == a)),
     );
+    let start = first_for_failed(&s.history, &peer, all).map_or(start, |i| start.min(i));
     let mut messages: Vec<MsgView> = all[start..].iter().map(Into::into).collect();
     for m in &mut messages {
         resolve_reactors(&mut m.reactions, |_| peer_name.clone());
     }
     // What is not out yet: marked so where it is in the thread, and — not even sealed yet —
-    // after everything else.
+    // after everything else, or where it was written if it failed.
     for m in &mut messages {
         if let Some(waiting) = s.history.unsent_by_id(&m.msg_id) {
             m.not_out(waiting);
         }
     }
-    messages.extend(s.history.unsealed(&peer).map(MsgView::from));
+    let typed = s.history.unsealed(&peer).map(|m| Typed {
+        typed_at: m.typed_at,
+        failed: m.failed.is_some(),
+        row: MsgView::from(m),
+    });
+    let mut messages = place_typed(messages, &all[start..], start > 0, typed);
     let mut pinned: Vec<MsgView> = all
         .iter()
         .filter(|m| m.pinned && !m.system)
@@ -238,6 +248,10 @@ pub(crate) async fn open_chat_inner(
         .check_contact(&my_key, &username, known.as_deref(), has_session)
         .await
         .map_err(|e| e.to_string())?;
+    if let (None, client_core::ContactCheck::Start { discovered, .. }) = (&known, &check) {
+        let key = &discovered.identity_key;
+        crate::attr_heal::key_is_free(inner, &snap.client, &username, key).await?;
+    }
     let mut s = inner.lock().await;
     snap.holds(&s)?;
     if s.history.pinned_contact_key(&username) != known.as_deref() {
@@ -303,9 +317,18 @@ pub async fn accept_key_change(
     username: String,
 ) -> Result<OpenChatView, String> {
     let username = username.trim().to_string();
+    let now = crate::attr_heal::published_key_is_free(&state.inner, &username).await?;
+    let (client, was, change) = {
+        let s = state.inner.lock().await;
+        let was = s.history.pinned_contact_key(&username).map(str::to_string);
+        let keys = was.as_ref().zip(now.as_ref());
+        let change = keys.and_then(|(was, now)| s.history.key_change(&username, was, now));
+        (s.client.clone().ok_or("not configured")?, was, change)
+    };
+    if let Some(change) = &change {
+        crate::attr_heal::learn_key_change(&state.inner, &client, change, false).await;
+    }
     let mut s = state.inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    let was = s.history.pinned_contact_key(&username).map(str::to_string);
     let account = s.account.as_mut().ok_or("locked")?;
     let c = client
         .add_contact(account, &username)
@@ -318,6 +341,8 @@ pub async fn accept_key_change(
         s.history
             .fail_unsent(&was, "their security code had changed");
         s.history.move_unsent(&was, &c.identity_key);
+        // The same person on another device: their conversation goes on.
+        s.history.carry_conversation(&was, &c.identity_key);
     }
     s.history.record_system(
         &c.identity_key,
@@ -387,6 +412,7 @@ pub(crate) async fn send_inner(
         body: text,
         reply_to,
         attachment: None,
+        sticker: None,
         forwarded: false,
     };
     send_to_contact(inner, username.trim(), draft).await
@@ -417,6 +443,8 @@ pub(crate) async fn send_to_contact(
             let client = s.client.clone().ok_or("not configured")?;
             drop(s);
             let contact = resolve_call_contact(inner, &client, username).await?;
+            let key = &contact.identity_key;
+            crate::attr_heal::key_is_free(inner, &client, username, key).await?;
             s = inner.lock().await;
             match known(&s)? {
                 Some(key) if key == contact.identity_key => key,
@@ -431,16 +459,13 @@ pub(crate) async fn send_to_contact(
     };
     draft.convo = peer.clone();
     draft.username = username.to_string();
-    let m = cmd::queue::enqueue(&mut s, draft)?;
+    let recorded = cmd::queue::enqueue(&mut s, draft)?;
     // Writing to a pending requester is consent — the request clears and the chat surfaces on
     // every device (self-sync applies the same rule there). By KEY: pending rows key on
-    // identity key (SP-02).
-    if s.history.accept_request_for_key(&peer) {
-        s.persist()?;
-    }
+    // identity key (SP-02). (Written with the message.)
+    s.history.accept_request_for_key(&peer);
     drop(s);
-    cmd::queue::kick(inner, &peer, false);
-    Ok(MsgView::from(&m))
+    Ok(MsgView::from(&recorded.on_its_way(inner).await?))
 }
 
 /// Mark the peer's messages in a conversation as seen: send a "seen" receipt over the
@@ -526,10 +551,11 @@ pub(crate) async fn set_typing_inner(
     if envelopes.is_empty() {
         return Ok(());
     }
-    // Typing frames advance the ratchet; persist before hitting the network.
+    // Typing frames advance the ratchet; on the disk before hitting the network.
     let placed = client.place_now_or_never(&s.history, envelopes);
-    s.persist()?;
+    let sealed = s.change();
     drop(s);
+    sealed.on_disk(inner).await?;
     post_typing(&client, placed).await;
     Ok(())
 }
@@ -570,8 +596,9 @@ pub async fn set_group_typing(
         return Ok(());
     }
     let placed = client.place_now_or_never(&s.history, envelopes);
-    s.persist()?;
+    let sealed = s.change();
     drop(s);
+    sealed.on_disk(&state.inner).await?;
     post_typing(&client, placed).await;
     Ok(())
 }
@@ -606,6 +633,7 @@ pub(crate) async fn edit_inner(
     if text.is_empty() {
         return Err("empty message".into());
     }
+    cmd::checks::ensure_fits(text)?;
     let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     // Nobody has it yet: it goes out as it reads now.
@@ -615,6 +643,9 @@ pub(crate) async fn edit_inner(
     let now = now_secs();
     {
         let m = s.history.message(peer, msg_id).ok_or("no such message")?;
+        if m.sticker.is_some() {
+            return Err(cmd::stickers::NO_WORDS.into());
+        }
         if !matches!(m.direction, Direction::Outgoing) {
             return Err("not your message".into());
         }
@@ -631,16 +662,12 @@ pub(crate) async fn edit_inner(
     // edit goes through the durable outbox: behind the message it edits, if that is still on
     // its way, and when the network allows.
     if peer != client_core::NOTE_TO_SELF_PEER {
-        let account = s.account.as_mut().ok_or("locked")?;
-        let contact = contact_for(username, peer);
-        let edit = client
-            .prepare_edit(account, &contact, msg_id, text)
-            .map_err(|e| e.to_string())?;
-        s.history.outbox_push(vec![edit], 0);
+        cmd::changes::say(&mut s, username, peer, Change::edit(msg_id, text))?;
     }
     s.history.edit_local(peer, msg_id, text);
     s.persist()?;
     drop(s);
+    cmd::changes::kick(inner);
     spawn_outbox_drain(inner.clone(), client, 0);
     Ok(())
 }
@@ -687,18 +714,17 @@ pub(crate) async fn delete_everyone_inner(
     // its deletion follows it, as for a message that is out.
     let maybe_there = s.history.cancel_unsent(msg_id).unwrap_or(true);
     if maybe_there && peer != client_core::NOTE_TO_SELF_PEER {
-        let account = s.account.as_mut().ok_or("locked")?;
-        let contact = contact_for(username, peer);
-        match client.prepare_delete_msg(account, &contact, msg_id) {
-            Ok(delete) => s.history.outbox_push(vec![delete], 0),
-            Err(e) if !waiting => return Err(e.to_string()),
-            // No session to say so over: it is taken back all the same.
+        match cmd::changes::say(&mut s, username, peer, Change::delete(msg_id)) {
+            Ok(()) => {}
+            Err(e) if !waiting => return Err(e),
+            // Nobody to say so to: it is taken back all the same.
             Err(e) => crate::diag!("[queue] a deletion could not be sealed: {e}"),
         }
     }
-    s.history.delete_message(peer, msg_id);
+    s.history.delete_message_for_everyone(peer, msg_id);
     s.persist()?;
     drop(s);
+    cmd::changes::kick(inner);
     spawn_outbox_drain(inner.clone(), client, 0);
     Ok(())
 }

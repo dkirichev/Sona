@@ -55,8 +55,8 @@ fn message_match(m: &StoredMessage, needle_lc: &str) -> Option<String> {
     if m.system {
         return None;
     }
-    if m.body.to_lowercase().contains(needle_lc) {
-        return Some(snippet_around(&m.body, needle_lc));
+    if m.text().to_lowercase().contains(needle_lc) {
+        return Some(snippet_around(m.text(), needle_lc));
     }
     if let Some(cap) = m.attachment.as_ref().and_then(|a| a.caption.as_ref()) {
         if cap.to_lowercase().contains(needle_lc) {
