@@ -26,6 +26,11 @@ quietly() { "$@" > /tmp/out 2>&1 || { tail -20 /tmp/out; die "$*"; }; }
 quietly apt-get update
 quietly apt-get install -y --no-install-recommends /check/sona.deb
 echo "ok: installed: $(dpkg-query -W -f '${Package} ${Version}' "$(dpkg-deb -f /check/sona.deb Package)")"
+# (Containers are told not to unpack documentation: ask the package.)
+dpkg-deb -c /check/sona.deb > /tmp/files
+for f in copyright THIRD-PARTY-LICENSES.txt; do
+  grep -qE "[ /]usr/share/doc/sona/$f$" /tmp/files || die "no $f in the package"
+done
 # What the binary asks of the system; the loader says so for a library and for a symbol version.
 missing="$(ldd /usr/bin/sona-desktop 2>&1 | grep 'not found' || true)"
 [ -z "$missing" ] || die "$missing"

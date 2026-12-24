@@ -43,6 +43,11 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     ) {
         return;
     }
+    // Nor does another of our devices end a group call this one is in, or has started, by
+    // turning down a ring for it.
+    if in_group_call(&s, &call_instance_id) {
+        return;
+    }
     // Through `record_call_terminal`, which reads the retention the user chose (A-9). This
     // is the **most common** terminal on a multi-device account — every "answered elsewhere"
     // this device is told about — so a literal `0` here meant the tombstone lived
@@ -59,6 +64,16 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     }
     super::busy_ring::over(&mut s, &call_instance_id, reason);
     super::glare::over(&mut s, &call_instance_id);
+    // Dealt with there, the group's call does not ring on here — nor another call of the group
+    // that crossed it, whichever of them each device was showing (`group_glare`).
+    let beside = super::group_glare::shown_beside(&s, &call_instance_id);
+    let call_instance_id = match beside {
+        Some((shown, ring_id)) => {
+            record_call_terminal(&mut s, &shown, &ring_id, reason);
+            shown
+        }
+        None => call_instance_id,
+    };
     if let Some(offer) = s
         .incoming
         .take_if(|offer| offer.call_instance_id == call_instance_id)
@@ -72,6 +87,7 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
     {
         if let Some(offer) = s.group_incoming.take() {
             eng().cancel_ring(&offer.ring_handle, "");
+            super::group_glare::dismiss(&mut s, &offer.group_id, reason);
             // Handled on a sibling, the call goes on: joinable from here (`group_seen`).
             crate::call::group_seen::ring_over(&mut s, &offer, answered_elsewhere(reason));
         }
@@ -83,6 +99,7 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         // Answered on a sibling while this device was waiting on the coordinator: its
         // system call has to come down with the claim.
         eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
+        super::group_glare::dismiss(&mut s, &pending.offer.group_id, reason);
         crate::call::group_seen::ring_over(&mut s, &pending.offer, answered_elsewhere(reason));
         eng().emit("group_call", handled_event(reason));
     } else if let Some(pending) = s
@@ -92,6 +109,17 @@ pub(super) async fn handle_self_call_terminal(inner: &Arc<Mutex<Session>>, event
         eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
         eng().emit("call", handled_event(reason));
     }
+}
+
+/// This device is in the group call `call_instance_id`, or has started it. (That another of our
+/// devices has it now is `group_takeover`'s to weigh.)
+pub(super) fn in_group_call(s: &Session, call_instance_id: &str) -> bool {
+    s.group_call
+        .as_ref()
+        .is_some_and(|gc| gc.call_instance == call_instance_id)
+        || s.group_starting
+            .as_ref()
+            .is_some_and(|start| start.call_instance == call_instance_id)
 }
 
 fn answered_elsewhere(reason: client_core::callstate::CallTerminalReason) -> bool {

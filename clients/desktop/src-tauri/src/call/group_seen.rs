@@ -124,6 +124,8 @@ pub(crate) struct SeenCalls {
     /// joining, newest last: `(call, username)`. The call it becomes does not show them as
     /// ringing (`group_people`); a word of theirs in it outranks this.
     refusals: VecDeque<(String, String)>,
+    /// Who left which call when, for the offers they sent before (`group_left`).
+    pub(crate) leaves: super::group_left::Leaves,
 }
 
 impl SeenCalls {
@@ -173,6 +175,7 @@ pub(super) fn busy_with(s: &Session, group_id: &str) -> bool {
         || s.group_starting
             .as_ref()
             .is_some_and(|c| c.group_id == group_id)
+        || s.crossing.about(group_id)
 }
 
 /// The running call of `group_id` the call button should join: one is believed running and
@@ -182,6 +185,13 @@ pub(crate) fn running(s: &Session, group_id: &str) -> Option<SeenCall> {
         return None;
     }
     s.group_seen.get(group_id).cloned()
+}
+
+/// The groups whose running call this device could join.
+pub(crate) fn groups_running(s: &Session) -> Vec<String> {
+    let groups = s.group_seen.calls.keys();
+    let running = groups.filter(|group_id| running(s, group_id).is_some());
+    running.cloned().collect()
 }
 
 /// Tell the page when a group's "a call is running" flips (`group_call` `running`).
@@ -275,10 +285,11 @@ pub(crate) fn keep_at_lock(s: &mut Session) {
             heard_at: c.heard_at,
         })
         .collect();
-    if kept.is_empty() {
+    let leaves = s.group_seen.leaves.kept();
+    if kept.is_empty() && leaves.is_empty() {
         return;
     }
-    s.history.keep_running_calls(kept, now_secs());
+    s.history.keep_running_calls(kept, leaves, now_secs());
     if let Err(error) = s.persist() {
         crate::diag!("[group] lock: the running call could not be kept: {error}");
     }
@@ -288,6 +299,8 @@ pub(crate) fn keep_at_lock(s: &mut Session) {
 /// the device was locked and still waiting for it are taken out as they are delivered; for
 /// the rest it is a belief like any other (see the module doc).
 pub(crate) fn back_at_unlock(s: &mut Session) {
+    let leaves = s.history.take_kept_leaves();
+    s.group_seen.leaves.back(leaves);
     for kept in s.history.take_running_calls(now_secs()) {
         let c = kept.coordinator;
         let coordinator = GroupCoordinator {
@@ -321,12 +334,20 @@ pub(crate) fn back_at_unlock(s: &mut Session) {
     }
 }
 
-/// Put back what was believed before a join that never got anyone (the user hung up, or it
-/// gave up while members were there): the call still runs as far as we know.
-pub(crate) fn restore(s: &mut Session, was: SeenCall) {
-    if !s.group_seen.is_over(&was.call_instance) {
-        put(s, was);
+/// Put back what was believed before the join `gc` that never got anyone (the user hung up, or
+/// it gave up while members were there): the call still runs as far as we know — unless whoever
+/// we believed in it has left while we tried.
+pub(crate) fn restore(s: &mut Session, mut was: SeenCall, gc: &GroupCallCtl) {
+    if s.group_seen.is_over(&was.call_instance) {
+        return;
     }
+    was.present.retain(|_, name| !gc.departed.contains(name));
+    was.left.extend(gc.departed.iter().cloned());
+    if was.present.is_empty() && !gc.departed.is_empty() {
+        forget(s, &was.group_id);
+        return;
+    }
+    put(s, was);
 }
 
 /// We hung up `gc` and the call goes on without us (not the starter's cancel: that ends it
@@ -377,7 +398,7 @@ pub(crate) fn left_call(s: &mut Session, gc: &GroupCallCtl) {
         call.present.insert(key, name);
     }
     for key in keys {
-        if let Some(name) = super::auth::member_username(&s.history, &key) {
+        if let Some(name) = super::auth::member_username(&s.history, &gc.group_id, &key) {
             call.present.insert(key, name);
         }
     }
@@ -398,7 +419,7 @@ pub(crate) fn engine_stopped(s: &mut Session, gc: &GroupCallCtl) {
     let connected = !gc.connected.lock().unwrap().is_empty();
     let heard = connected || gc.clock.ever_heard();
     match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
-        Some(was) if !heard => restore(s, was),
+        Some(was) if !heard => restore(s, was, gc),
         _ if !connected && gc.legs_added.is_empty() && gc.recovering.is_empty() => {}
         _ => left_call(s, gc),
     }
@@ -415,11 +436,16 @@ pub(crate) fn engine_stopped(s: &mut Session, gc: &GroupCallCtl) {
 /// member's word reached us outside the ring meanwhile (a `resume` offer: `offer_seen`). It
 /// used to be believed running all the same, with nobody in it, and since no leave was still
 /// to come, "Join call" stayed on the group for good.
+///
+/// Members whose leave came without withdrawing their offer (a ring told busy waits for its
+/// outcome with every offer it had: `busy_ring`) are not in it either.
 pub(crate) fn ring_over(s: &mut Session, offer: &PendingGroupOffer, elsewhere: bool) {
     if s.group_seen.is_over(&offer.call_instance) {
         return;
     }
-    if offer.offers.is_empty() && !elsewhere {
+    let left = |key: &String| s.group_seen.leaves.device_left(&offer.call_instance, key);
+    let offers: Vec<_> = offer.offers.iter().filter(|(key, _)| !left(key)).collect();
+    if offers.is_empty() && !elsewhere {
         let seen = s
             .group_seen
             .calls
@@ -444,7 +470,7 @@ pub(crate) fn ring_over(s: &mut Session, offer: &PendingGroupOffer, elsewhere: b
     call.deadline = Some(offer.deadline);
     call.elsewhere = elsewhere;
     call.heard_at = now_secs();
-    for (key, (username, call_id, key_b64)) in &offer.offers {
+    for (key, (username, call_id, key_b64)) in offers {
         call.present.insert(key.clone(), username.clone());
         // Answered on another of our devices: these rooms were its to use.
         if !elsewhere && key.as_str() < my_key.as_str() {
@@ -484,7 +510,10 @@ pub(crate) struct OfferSeen<'a> {
 
 /// The sender of `o` is in its call: noted, and its room kept if it owns our pair.
 pub(crate) fn offer_seen(s: &mut Session, o: OfferSeen<'_>) {
-    if s.group_seen.is_over(o.call_instance) || o.username.is_empty() {
+    // (Called off by its starter: the record of that outlives a lock and a restart.)
+    let called_off = s.call_store.registry.terminal_reason(o.call_instance)
+        == Some(client_core::callstate::CallTerminalReason::CallerCancelled);
+    if s.group_seen.is_over(o.call_instance) || called_off || o.username.is_empty() {
         return;
     }
     let my_key = my_key(s);
@@ -495,6 +524,10 @@ pub(crate) fn offer_seen(s: &mut Session, o: OfferSeen<'_>) {
     if call.deadline.is_none() {
         call.deadline = o.deadline;
     }
+    // Another of our devices started it: our account is in it there, and the rooms our account
+    // is offered are that device's to use.
+    let starter = &o.coordinator.identity_key;
+    call.elsewhere |= *starter != my_key && s.history.is_own_device(starter);
     call.seen_at = now_secs();
     call.heard_at = now_secs();
     call.left.remove(&o.username);
@@ -503,7 +536,7 @@ pub(crate) fn offer_seen(s: &mut Session, o: OfferSeen<'_>) {
         .rooms
         .get(o.sender_key)
         .is_none_or(|held| o.created_at >= held.offered_at);
-    if o.sender_key < my_key.as_str() && newest {
+    if o.sender_key < my_key.as_str() && newest && !call.elsewhere {
         call.rooms.insert(
             o.sender_key.into(),
             HeldRoom {

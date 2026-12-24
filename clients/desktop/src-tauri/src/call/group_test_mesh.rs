@@ -167,17 +167,28 @@ pub(crate) fn offer(
 
 /// A group terminal from `from_key` for Alice's ring.
 pub(crate) fn terminal(g: &Group, from_key: &str, reason: CallTerminalReason) -> InboundEvent {
+    terminal_of(g, &g.ring, from_key, reason)
+}
+
+/// The same for `ring`, another one of hers.
+pub(crate) fn terminal_of(
+    g: &Group,
+    ring: &Ring,
+    from_key: &str,
+    reason: CallTerminalReason,
+) -> InboundEvent {
     InboundEvent::GroupCallTerminalV2 {
         sender_identity_key: from_key.into(),
         group_id: g.group_id.clone(),
-        call_instance_id: g.ring.call_instance.clone(),
-        ring_id: g.ring.ring_id.clone(),
+        call_instance_id: ring.call_instance.clone(),
+        ring_id: ring.ring_id.clone(),
         reason,
         actor_device_id: "0".into(),
         coordinator_username: "alice".into(),
         coordinator_identity_key: g.alice_key.clone(),
         coordinator_device_id: "0".into(),
-        expires_at: g.ring.deadline.expires_at,
+        expires_at: ring.deadline.expires_at,
+        moved_to: String::new(),
     }
 }
 
@@ -274,6 +285,7 @@ impl Device {
             answering_device_id: "0".into(),
             won: None,
             offers_out: false,
+            carried: Default::default(),
         });
         nonce
     }

@@ -65,6 +65,9 @@ input, textarea { user-select: text; }
   animation: spin .8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* A screen that is not shown is faded out, not gone: what spins or pulses on it would have the
+   window drawn sixty times a second, unseen, for as long as the app runs. */
+.screen:not(.is-active) :is(.spinner, .spinner-sm, .tick, .typing-dots i, .reqdot) { animation: none; }
 
 /* ── The lock mark ──────────────────────────────────────────────── */
 .mark {
@@ -309,7 +312,9 @@ textarea { line-height: 1.4; }
 .tick { display: inline-flex; align-items: center; margin-left: 3px; color: rgba(4,21,14,.5); }
 .tick svg { width: 15px; height: 11px; }
 .tick.seen { color: #1e50e0; }
-.tick.spin { width: 10px; height: 10px; border: 1.6px solid rgba(4,21,14,.3); border-top-color: rgba(4,21,14,.75); border-radius: 50%; animation: spin .7s linear infinite; margin-left: 4px; }
+/* (In steps, like the dots of "typing…": in a busy chat one of them is always there, and each
+   step has the pane drawn again.) */
+.tick.spin { width: 10px; height: 10px; border: 1.6px solid rgba(4,21,14,.3); border-top-color: rgba(4,21,14,.75); border-radius: 50%; animation: spin .72s steps(12) infinite; margin-left: 4px; }
 /* One that waits for the network may wait for hours: the ring comes to rest. */
 .tick.spin.waits { animation-iteration-count: 40; }
 .bubble.out.failed { background: linear-gradient(160deg, #ef4444, #b91c1c); color: #fff; }
@@ -751,6 +756,17 @@ textarea { line-height: 1.4; }
 .toast.act .btn { width: auto; margin: 0; white-space: nowrap; }
 /* Crash records keep their lines (a stack is a column of module+offset): scroll, don't break. */
 .linkcode.crashtext { white-space: pre; word-break: normal; overflow-x: auto; }
+/* The list of licenses: rows that open; the list scrolls, not the dialog. */
+.modal-card:has(> .licenses) { width: min(560px, 92vw); }
+.licenses { max-height: min(56vh, 520px); overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; }
+.licenses details + details { border-top: 1px solid var(--line); }
+.licenses summary { padding: 9px 12px; font-size: 13px; cursor: pointer; overflow-wrap: anywhere; }
+.licenses summary em { margin-left: 8px; font-style: normal; font-size: 11.5px; color: var(--faint); }
+.licenses summary:hover { background: var(--panel-2); }
+.licenses pre {
+  margin: 0; padding: 4px 12px 12px; font: 11.5px/1.5 ui-monospace, Menlo, monospace; color: var(--muted);
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+}
 
 /* ── Voice messages ─────────────────────────────────────────────── */
 .mic-btn { color: var(--muted); }
@@ -1462,10 +1478,11 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 
 /* ── Typing indicator (B) ───────────────────────────────────────────────────── */
 .typing-dots { display: inline-flex; align-items: center; gap: 3px; vertical-align: middle; }
-.typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: td 1.2s infinite; }
+.typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: td 1.2s steps(6) infinite; }
 .typing-dots i:nth-child(2) { animation-delay: .2s; }
 .typing-dots i:nth-child(3) { animation-delay: .4s; }
-@keyframes td { 0%, 60%, 100% { opacity: .3; } 30% { opacity: 1; } }
+/* Steps of a fifteenth of a second, the same for all three: the delays are whole numbers of them. */
+@keyframes td { 0%, 66.667%, 100% { opacity: .3; } 33.333% { opacity: 1; } }
 /* The in-thread "peer is typing" bubble: bottom-left, like an incoming message. */
 .typing-bubble {
   color: var(--muted);
@@ -1623,6 +1640,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 #gs-name { max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gs-count { text-align: center; color: var(--faint); font-size: 12.5px; margin: 2px 0 6px; }
 .gs-left-note { text-align: center; }
+#gs-admin-note { margin: 10px 6px 4px; }
 #gs-members .member-row { cursor: default; }
 .gs-mname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gs-admin-tag {

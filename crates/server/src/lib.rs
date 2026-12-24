@@ -10,6 +10,7 @@
 //! * [`auth`]   — Ed25519 signature verification, single-use login nonces, rate limiting.
 //! * [`access`] — discoverability tiers (open/token/stealth) + optional IP allowlist.
 //! * [`state`]  — shared in-memory state (directory, queue, live channels).
+//! * [`room`]   — how many bytes one address may leave in mailboxes in a minute.
 //! * [`http`]   — the Axum REST + WebSocket surface.
 
 pub mod access;
@@ -20,6 +21,7 @@ pub mod http;
 pub mod push;
 pub mod quic;
 pub mod reqlog;
+pub mod room;
 pub mod state;
 pub mod store;
 

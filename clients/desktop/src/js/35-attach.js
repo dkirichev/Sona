@@ -140,7 +140,7 @@ function statusIcon(status, optimistic) {
 }
 async function markSeen() {
   if (!cur.username || !cur.peer || cur.keyChanged) return;
-  try { await invoke('mark_seen', { username: cur.username, peer: cur.peer }); } catch (_) { /* offline */ }
+  try { return await invoke('mark_seen', { username: cur.username, peer: cur.peer }); } catch (_) { /* offline */ }
 }
 
 // ── Group settings page ─────────────────────────────────────────────────────────
@@ -174,6 +174,9 @@ function renderGroupSettings(gid, t) {
   $('#gs-timer-h').hidden = readOnly;
   $('#gs-timer-card').hidden = readOnly;
   $('#gs-add-card').hidden = readOnly || !t.is_admin;
+  // We are the admin, but not on this device: why the buttons are missing.
+  $('#gs-admin-note').hidden = readOnly || !t.admin_note;
+  $('#gs-admin-note').textContent = t.admin_note || '';
   $('#gs-leave').hidden = readOnly;
 
   // Group photo: any member may set it (egalitarian, like the name).
@@ -209,13 +212,14 @@ function renderGroupSettings(gid, t) {
   const box = $('#gs-members');
   box.innerHTML = '';
   const me = (myName || '').toLowerCase();
-  for (const u of t.members) {
+  t.members.forEach((u, i) => {
+    const key = t.keys[i];
     const row = document.createElement('div');
     row.className = 'member-row';
     row.innerHTML =
       `<div class="avatar" style="--av-h:${hue(u)}">${escapeHtml(initial(u))}</div>
        <span class="gs-mname">${escapeHtml(u)}${u.toLowerCase() === me ? ' (you)' : ''}</span>` +
-      (t.admin && u === t.admin ? '<span class="gs-admin-tag">Admin</span>' : '');
+      (t.admin_key && key === t.admin_key ? '<span class="gs-admin-tag">Admin</span>' : '');
     if (t.is_admin && !readOnly && u.toLowerCase() !== me) {
       const act = document.createElement('span');
       act.className = 'gs-act';
@@ -229,7 +233,7 @@ function renderGroupSettings(gid, t) {
         if (!(await confirmModal(`Make ${u} the admin?`,
           'A group has one admin. They take over adding and removing members — you stay in the group as a regular member.', 'Make admin'))) return;
         try {
-          await invoke('transfer_group_admin', { groupId: gid, username: u });
+          await invoke('transfer_group_admin', { groupId: gid, username: u, key });
           toast(u + ' is now the admin', 'ok');
           openGroupSettings();
           loadChats();
@@ -245,7 +249,7 @@ function renderGroupSettings(gid, t) {
         if (!(await confirmModal(`Remove ${u}?`,
           'They are removed for every member and can no longer read or send new messages. Their device keeps the old history.', 'Remove'))) return;
         try {
-          await invoke('remove_group_member', { groupId: gid, username: u });
+          await invoke('remove_group_member', { groupId: gid, username: u, key });
           toast('Removed ' + u, 'ok');
           openGroupSettings();
           renderGroupThread(gid);
@@ -256,7 +260,7 @@ function renderGroupSettings(gid, t) {
       row.appendChild(act);
     }
     box.appendChild(row);
-  }
+  });
 }
 
 // Add members (admin only): pick from your contacts, Signal-style — no typing.

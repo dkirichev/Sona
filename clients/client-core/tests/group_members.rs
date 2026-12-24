@@ -2,7 +2,7 @@
 //! username and key, and a username can change hands (`multidevice::members`).
 
 use axum::response::IntoResponse as _;
-use client_core::history::WhyLeftOut;
+use client_core::history::{Change, WhyLeftOut};
 use client_core::{
     Client, Group, GroupMemberEntry, GroupMembershipEpoch, History, InboundEvent, Reuse,
 };
@@ -169,7 +169,7 @@ async fn a_username_with_a_new_owner_gets_none_of_the_groups_messages() {
             .unwrap();
     }
     client
-        .send_group_edit_multi(&mut bob, &mut bobs, &group, "id", "edited")
+        .send_group_edit_multi(&mut bob, &mut bobs, &group, &Change::edit("id", "edited"))
         .await
         .unwrap();
     let zoes = client.fetch_inbox(&mut zoe).await.unwrap();
@@ -226,7 +226,7 @@ async fn whoever_changed_their_username_still_writes_to_their_groups() {
             .await
             .unwrap();
         client
-            .send_group_edit_multi(&mut bob, &mut bobs, &group, "id", "edited")
+            .send_group_edit_multi(&mut bob, &mut bobs, &group, &Change::edit("id", "edited"))
             .await
             .unwrap();
         assert_eq!(system_lines(&bobs), Vec::<String>::new());

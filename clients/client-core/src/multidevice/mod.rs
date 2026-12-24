@@ -183,10 +183,15 @@ fn random_hex_id() -> String {
 }
 mod changes;
 mod fanroutes;
+mod forward;
+mod group_changes;
 mod link;
+mod lists;
 pub(crate) mod members;
+mod notes;
 #[cfg(test)]
 mod own_devices_tests;
+mod receipts;
 mod revoke;
 mod roster;
 mod routes;
@@ -195,5 +200,7 @@ mod unsent;
 
 use fanroutes::routed;
 pub use fanroutes::FanRoutes;
+pub use group_changes::{ToldGroup, KEYLESS_NOTED_SECS};
+pub use lists::Confirmed;
 pub use routes::{DeviceRoute, RosterUpdate};
 pub use unsent::{SealedUnsent, OWED_AT_ONCE};

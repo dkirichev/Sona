@@ -1,0 +1,261 @@
+# What `collect.py` cannot read out of the crates themselves.
+#
+# [[crate]]  the texts for crates that come without one, or whose own do not cover the C code
+#            in them: `texts` are files in texts/, `files` are files inside the crate.
+#            Texts here are the upstream repository's at the crate's commit; where that has
+#            none either, the standard text with the authors Cargo.toml names.
+# [[part]]   everything that is not a crate. `in`: the packages it is in (all, if left out).
+#            `texts`: files in texts/, or paths in this repository. `apk`: the marks such a
+#            library leaves in an APK, as patterns (`collect.py --check-apk`).
+
+[[part]]
+name = "Sona"
+license = "GPL-3.0-or-later"
+url = "https://github.com/dkirichev/Sona"
+texts = ["./LICENSE"]
+apk = ["libsona_desktop_lib.so", "lib/.*/libsona_desktop_lib\\.so"]
+
+[[part]]
+name = "TRACER (the network that finds a sticker's subject)"
+license = "Apache-2.0"
+url = "https://github.com/Karel911/TRACER"
+texts = ["clients/desktop/src-tauri/src/cutout/model/LICENSE"]
+
+[[part]]
+name = "jsQR"
+version = "1.4.0"
+license = "Apache-2.0"
+url = "https://github.com/cozmo/jsQR"
+texts = ["apache-2.0.txt"]
+
+[[part]]
+name = "qrcode-generator"
+version = "1.5.0"
+license = "MIT"
+url = "https://github.com/kazuhikoarase/qrcode-generator"
+texts = ["qrcode-generator.txt"]
+
+[[part]]
+name = "Unicode emoji data"
+version = "15.1"
+license = "Unicode-3.0"
+url = "https://unicode.org/Public/emoji/"
+texts = ["unicode.txt"]
+
+[[part]]
+name = "The Rust standard library"
+license = "MIT AND Unicode-3.0"
+url = "https://github.com/rust-lang/rust"
+texts = ["rust.txt", "unicode.txt"]
+
+[[part]]
+name = "NVIDIA Video Codec SDK header"
+license = "MIT"
+url = "https://github.com/FFmpeg/nv-codec-headers"
+in = ["linux"]
+texts = ["ffnvcodec.txt"]
+
+[[part]]
+name = "Microsoft WebView2 loader"
+license = "BSD-3-Clause"
+url = "https://www.nuget.org/packages/Microsoft.Web.WebView2"
+in = ["windows"]
+texts = ["webview2-loader.txt"]
+
+[[part]]
+name = "Microsoft WebView2 setup (in the installer)"
+license = "Microsoft Software License Terms"
+url = "https://developer.microsoft.com/microsoft-edge/webview2/"
+in = ["windows"]
+texts = ["webview2-setup.txt"]
+
+[[part]]
+name = "NSIS (the installer)"
+license = "Zlib AND bzip2-1.0.6 AND CPL-1.0"
+url = "https://nsis.sourceforge.io"
+in = ["windows"]
+texts = ["nsis.txt"]
+
+[[part]]
+name = "nsis-tauri-utils (in the installer)"
+license = "MIT"
+url = "https://github.com/tauri-apps/nsis-tauri-utils"
+in = ["windows"]
+texts = ["tauri.txt"]
+
+[[part]]
+name = "Android Jetpack (androidx) and Material Components"
+license = "Apache-2.0"
+url = "https://developer.android.com/jetpack/androidx"
+in = ["android"]
+texts = ["apache-2.0.txt"]
+apk = ["androidx[./].*", "com\\.google\\.android\\.material_material\\.version"]
+
+[[part]]
+name = "Kotlin standard library and coroutines"
+license = "Apache-2.0"
+url = "https://github.com/JetBrains/kotlin"
+in = ["android"]
+texts = ["apache-2.0.txt"]
+apk = ["kotlinx_coroutines_\\w+\\.version", "kotlin.*"]
+
+[[part]]
+name = "Jackson"
+version = "2.15"
+license = "Apache-2.0 AND MIT AND BSD-2-Clause"
+url = "https://github.com/FasterXML/jackson"
+in = ["android"]
+texts = ["jackson-notice.txt", "fastdoubleparser-notice.txt", "fastdoubleparser.txt", "bigint.txt", "apache-2.0.txt"]
+apk = ["FastDoubleParser-(LICENSE|NOTICE)", "bigint-LICENSE", "(LICENSE|NOTICE)", "jackson-.*"]
+
+[[part]]
+name = "Firebase Cloud Messaging"
+license = "Apache-2.0"
+url = "https://github.com/firebase/firebase-android-sdk"
+in = ["android"]
+texts = ["apache-2.0.txt"]
+apk = ["firebase-(annotations|encoders|encoders-json|encoders-proto|components|common|messaging|installations.*|datatransport)\\.properties", "transport-.*\\.properties"]
+
+[[part]]
+name = "Google Play services client libraries"
+license = "Android Software Development Kit License"
+url = "https://developer.android.com/studio/terms.html"
+in = ["android"]
+texts = ["play-services.txt"]
+apk = ["play-services-(base|basement|cloud-messaging|stats|tasks)\\.properties", "firebase-(iid-interop|measurement-connector)\\.properties"]
+
+[[part]]
+name = "LLVM libc++"
+license = "Apache-2.0 WITH LLVM-exception"
+url = "https://libcxx.llvm.org"
+in = ["android"]
+texts = ["apache-2.0.txt", "llvm-exception.txt"]
+apk = ["lib/.*/libc\\+\\+_shared\\.so"]
+
+# ---- crates whose C or C++ has a license of its own
+
+[[crate]]
+names = ["libwebp-sys"]
+license = "MIT, and BSD-3-Clause for libwebp"
+texts = ["libwebp-sys.txt"]
+files = ["vendor/COPYING", "vendor/PATENTS"]
+
+[[crate]]
+names = ["openh264-sys2"]
+license = "BSD-2-Clause, and BSD-2-Clause for OpenH264"
+texts = ["openh264-rs.txt"]
+files = ["upstream/LICENSE"]
+
+[[crate]]
+names = ["opusic-sys"]
+license = "BSD-3-Clause, and BSD-3-Clause for Opus"
+files = ["LICENSE", "opus/COPYING"]
+
+[[crate]]
+names = ["ring"]
+license = "Apache-2.0 AND ISC, and MIT for parts"
+files = ["LICENSE", "LICENSE-BoringSSL", "LICENSE-other-bits", "third_party/fiat/LICENSE", "src/polyfill/once_cell/LICENSE-MIT"]
+
+[[crate]]
+names = ["mozjpeg-sys"]
+license = "IJG AND Zlib AND BSD-3-Clause"
+texts = ["ijg.txt", "jsimd.txt"]
+files = ["LICENSE"]
+
+# ---- crates without a text
+
+[[crate]]
+names = ["alloc-stdlib"]
+license = "BSD-3-Clause"
+texts = ["dropbox.txt"]
+
+[[crate]]
+names = ["asn1-rs-impl"]
+license = "MIT"
+texts = ["asn1-rs.txt"]
+
+[[crate]]
+names = ["dasp_sample"]
+license = "MIT"
+texts = ["dasp.txt"]
+
+[[crate]]
+names = ["dlopen2", "dlopen2_derive"]
+license = "MIT"
+texts = ["dlopen2.txt"]
+
+[[crate]]
+names = ["jni-sys-macros"]
+license = "MIT"
+texts = ["jni-sys.txt"]
+
+[[crate]]
+names = ["matrix-pickle", "matrix-pickle-derive", "nokhwa-bindings-linux", "nokhwa-bindings-macos", "nokhwa-bindings-windows", "nokhwa-core"]
+license = "Apache-2.0"
+texts = ["apache-2.0.txt"]
+
+[[crate]]
+names = ["ndk", "ndk-context", "ndk-sys"]
+license = "MIT"
+texts = ["ndk.txt"]
+
+[[crate]]
+names = ["openh264"]
+license = "BSD-2-Clause"
+texts = ["openh264-rs.txt"]
+
+[[crate]]
+names = ["realfft"]
+license = "MIT"
+texts = ["realfft.txt"]
+
+[[crate]]
+names = ["rten", "rten-base", "rten-gemm", "rten-onnx", "rten-parallel", "rten-shape-inference", "rten-simd", "rten-tensor", "rten-vecmath"]
+license = "MIT"
+texts = ["rten.txt"]
+
+[[crate]]
+names = ["selectors"]
+license = "MPL-2.0"
+texts = ["mpl-2.0.txt"]
+
+[[crate]]
+names = ["sonora-aec3"]
+license = "BSD-3-Clause"
+texts = ["webrtc.txt"]
+
+[[crate]]
+names = ["tao-macros"]
+license = "MIT"
+texts = ["tauri.txt"]
+
+[[crate]]
+names = ["unic-char-property", "unic-char-range", "unic-common", "unic-ucd-ident", "unic-ucd-version"]
+license = "MIT"
+texts = ["unic.txt"]
+
+[[crate]]
+names = ["v4l2-sys-mit"]
+license = "MIT"
+texts = ["libv4l-rs.txt"]
+
+[[crate]]
+names = ["webview2-com", "webview2-com-macros", "webview2-com-sys"]
+license = "MIT"
+texts = ["webview2-rs.txt"]
+
+[[crate]]
+names = ["jni", "jni-macros"]
+license = "MIT"
+texts = ["jni.txt"]
+
+[[crate]]
+names = ["libappindicator-sys"]
+license = "MIT"
+texts = ["libappindicator.txt"]
+
+[[crate]]
+names = ["anymap3", "siphasher"]
+license = "MIT"
+files = ["COPYING"]
+texts = ["mit.txt"]

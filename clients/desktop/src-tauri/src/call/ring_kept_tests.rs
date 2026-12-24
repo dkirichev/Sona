@@ -415,3 +415,182 @@ async fn a_ring_lost_with_its_process_is_written_down_with_the_person_who_called
     assert_eq!(lines, MISSED);
     assert!(s.history.messages(&caller.key).is_empty());
 }
+
+/// `device` locks, by hand or by the timer.
+async fn locks(device: &Device) {
+    do_lock(&device.inner).await;
+    let s = device.inner.lock().await;
+    assert!(s.incoming.is_none() && s.group_incoming.is_none());
+}
+
+/// And unlocks: its vault and its store as they are on the disk.
+async fn unlocks(device: &Device) {
+    let mut s = device.inner.lock().await;
+    assert!(s.account.is_none(), "locked");
+    let blob = std::fs::read(s.vault_path()).expect("the vault");
+    let account = crypto_core::unlock_bound("Test-Password-123!", None, &blob).unwrap();
+    install_unlocked_account(&device.inner, &mut s, account)
+        .await
+        .expect("unlocked");
+}
+
+/// Locked while it rings: a missed call like any other, once the caller gives up; and not one if
+/// another of our devices takes it.
+#[tokio::test]
+async fn a_ring_the_lock_ended_is_missed_unless_it_is_taken_elsewhere() {
+    let _device = crate::test_device::take().await;
+    let r = rung(CALL_RING_TIMEOUT_SECS, false).await;
+    let (us, them) = (&r.pair.peer, &r.pair.owner);
+    let ring_handle = {
+        let s = us.inner.lock().await;
+        s.incoming.as_ref().unwrap().ring_handle.clone()
+    };
+    locks(us).await;
+    assert!(!eng().system_calls().contains(&ring_handle), "rings on");
+    unlocks(us).await;
+    assert!(r.waits().await, "forgotten");
+    assert!(r.missed().await.is_empty(), "missed while it still rings");
+    // A lock and an unlock more change nothing.
+    locks(us).await;
+    unlocks(us).await;
+    assert_eq!(us.inner.lock().await.call_store.kept.len(), 1);
+    call_hangup_inner(&them.inner).await.unwrap();
+    deliver_controls(them, us).await;
+    assert_eq!(r.missed().await, MISSED);
+    let posted = format!("missed {ring_handle}: {}", r.pair.owner_name);
+    assert!(notifier::cancelled::contains(&posted), "{posted}");
+    locks(us).await;
+
+    let r = rung(CALL_RING_TIMEOUT_SECS, true).await;
+    locks(&r.pair.peer).await;
+    unlocks(&r.pair.peer).await;
+    assert!(r.waits().await);
+    r.sibling_says(CallTerminalReason::AnsweredElsewhere).await;
+    assert!(!r.waits().await && r.missed().await.is_empty());
+    locks(&r.pair.peer).await;
+}
+
+/// A group's ring the same, and a call that never rang here because we were in another one, whose
+/// outcome was still open.
+#[tokio::test]
+async fn so_are_a_groups_ring_and_a_call_told_busy() {
+    use super::busy_ring::{told_busy, BusyRing};
+    use super::group_test_mesh::{device_with, group_with, terminal, ticket};
+    let _device = crate::test_device::take().await;
+    let r = called(CALL_RING_TIMEOUT_SECS, true).await;
+    let us = &r.pair.peer;
+    let (call_instance_id, offer_id) = r.ids().await;
+    {
+        let mut s = us.inner.lock().await;
+        let (now, ends) = (now_secs(), now_secs() + CALL_RING_TIMEOUT_SECS);
+        let registry = &mut s.calls().registry;
+        registry.receive_offer(&call_instance_id, &offer_id, now, ends, now, 3600);
+        let ring = BusyRing {
+            call_instance_id,
+            offer_id,
+            ring_handle: random_call_id(),
+            username: r.pair.owner_name.into(),
+            peer_key: r.pair.owner.key.clone(),
+        };
+        told_busy(&us.inner, &mut s, ring, ends);
+        assert_eq!(s.busy_rings.len(), 1, "its outcome is open");
+    }
+    locks(us).await;
+    unlocks(us).await;
+    assert!(r.waits().await);
+    call_hangup_inner(&r.pair.owner.inner).await.unwrap();
+    deliver_controls(&r.pair.owner, us).await;
+    assert_eq!(r.missed().await, MISSED);
+    locks(us).await;
+
+    let (alice, bob) = (
+        super::group_test_mesh::account("alice"),
+        super::group_test_mesh::account("bob"),
+    );
+    let key = bob.ratchet_ref().identity_key();
+    let g = group_with(&alice, &[("bob", &key)], CALL_RING_TIMEOUT_SECS);
+    let bob = device_with(&g, bob, &key);
+    load_call_store(&mut *bob.inner.lock().await);
+    bob.rung(&g, &ticket()).await;
+    // (Longer than what is kept of a name: the store has to open all the same.)
+    if let Some(ring) = &mut bob.inner.lock().await.group_incoming {
+        ring.group_name = "Ж".repeat(1000);
+    }
+    locks(&bob).await;
+    unlocks(&bob).await;
+    assert_eq!(bob.inner.lock().await.call_store.kept.len(), 1);
+    let over = terminal(&g, &g.alice_key, CallTerminalReason::CallerCancelled);
+    handle_call_signal(&bob.inner, &bob.client, over).await;
+    {
+        let s = bob.inner.lock().await;
+        let group = s.history.group(&g.group_id).expect("the group");
+        let lines = group.messages.iter().filter(|m| m.body.starts_with("📞"));
+        let lines: Vec<&str> = lines.map(|m| m.body.as_str()).collect();
+        assert_eq!(lines, ["📞 Missed group call from alice"]);
+    }
+    locks(&bob).await;
+}
+
+/// The ring went with the process, or with a lock, and its caller goes on calling: calling them
+/// back turns their call down first, so ours rings there at once, whichever of the two calls would
+/// have gone on. (Theirs would be held behind their own until that ran out.)
+#[tokio::test]
+async fn calling_back_a_caller_who_still_calls_rings_there_at_once() {
+    let _device = crate::test_device::take().await;
+    for locked in [false, true] {
+        let r = rung(CALL_RING_TIMEOUT_SECS, false).await;
+        // The owner's key is the smaller: between the two its call goes on.
+        let (us, them) = (&r.pair.peer, &r.pair.owner);
+        them.inner
+            .lock()
+            .await
+            .history
+            .set_self_primary_key(&them.key);
+        if locked {
+            locks(us).await;
+            unlocks(us).await;
+        } else {
+            restart(us).await;
+        }
+        assert!(r.waits().await);
+        us.asked.admit_joins();
+        let slot = CallSlot::reserve_for(&us.inner, r.pair.owner_name)
+            .await
+            .unwrap();
+        let _ = super::start::start(&us.inner, r.pair.owner_name, &slot).await;
+        assert!(!r.waits().await);
+        assert_eq!(r.missed().await, MISSED);
+        // What we posted, and what is queued to be: at the other end, offers first.
+        let offers = us.take_posted().into_iter();
+        let offers = offers.map(|e| serde_json::from_value(e).unwrap());
+        for envelope in offers.chain(us.controls().await) {
+            if let Some(event) = them.open(&envelope).await {
+                handle_call_signal(&them.inner, &them.client, event).await;
+            }
+        }
+        let give_up = tokio::time::Instant::now() + Duration::from_secs(10);
+        while them.inner.lock().await.incoming.is_none() {
+            assert!(tokio::time::Instant::now() < give_up, "held");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(them.inner.lock().await.call.is_none());
+        let _ = slot.release().await;
+        let _ = call_decline_inner(&them.inner).await;
+        locks(us).await;
+    }
+}
+
+/// Nothing is declined for a call to somebody else, or once the ring is over.
+#[tokio::test]
+async fn only_a_live_call_of_theirs_is_declined_when_calling_back() {
+    use super::ring_kept::called_back;
+    let _device = crate::test_device::share().await;
+    let r = rung(CALL_RING_TIMEOUT_SECS, false).await;
+    let us = &r.pair.peer;
+    restart(us).await;
+    let mut s = us.inner.lock().await;
+    assert!(called_back(&us.client, &mut s, "somebody else").is_empty());
+    s.call_store.kept[0].ring_expires_at = now_secs();
+    assert!(called_back(&us.client, &mut s, &r.pair.owner.key).is_empty());
+    assert_eq!(s.call_store.kept.len(), 1);
+}

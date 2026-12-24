@@ -11,8 +11,9 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use client_core::{Client, History, InboundEvent};
+use client_core::{Client, History, InboundEvent, Posted};
 use crypto_core::create_account_with_username;
+use server::room::LARGE_BYTES_PER_MINUTE;
 use server::{app, AppState};
 
 /// What the stand-in in front of the real relay refuses and counts.
@@ -768,4 +769,51 @@ async fn link_device(
         .complete_link(&mut device, &req, "Alice-Password-123!")
         .await
         .unwrap();
+}
+
+/// The relay says how much it takes of large envelopes, and a client goes by that; a refusal of
+/// one is then only that. From a relay that does not say it, a refusal is for everything.
+#[tokio::test]
+async fn a_refused_picture_holds_up_nothing_else_at_a_relay_that_measures_it_apart() {
+    let gate = Arc::new(Gate::default());
+    let (base, ws) = spawn_gated_relay(gate.clone()).await;
+    let client = client_for(&base, &ws).await;
+    let envelope = |to: &str, len: usize| client_core::Envelope {
+        to: protocol_types::IdentityHash::from_identifier(to),
+        ciphertext: "x".repeat(len),
+        kind: protocol_types::PayloadKind::Message,
+        msg_id: format!("{to}-{len}"),
+        expires_at: None,
+        wake: Default::default(),
+        raw_identifier: None,
+    };
+    let post = async |to: &str, len: usize| {
+        let env = envelope(to, len);
+        let line = client.mailbox_line(env.to.as_str()).await;
+        client.post_next(&line, &env).await
+    };
+    let of_any_relay = client.large_per_minute();
+    assert!(client.large_room_unknown());
+    gate.refuse_posts.store(1, Ordering::SeqCst);
+    assert!(matches!(post("bob", 40_000).await, Posted::Later(_)));
+    assert!(matches!(post("carol", 700).await, Posted::Later(_)));
+    assert!(client.rate_refusal_left().is_some());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(matches!(post("carol", 700).await, Posted::In));
+
+    client.server_capabilities().await.unwrap();
+    assert!(!client.large_room_unknown());
+    assert!(client.large_per_minute() > 3 * of_any_relay);
+    assert!(client.large_per_minute() < LARGE_BYTES_PER_MINUTE as usize);
+    gate.refuse_posts.store(1, Ordering::SeqCst);
+    assert!(matches!(post("bob", 40_000).await, Posted::TooMuch(_)));
+    assert!(matches!(post("bob", 40_001).await, Posted::TooMuch(_)));
+    assert!(matches!(post("bob", 700).await, Posted::In));
+    assert!(matches!(post("dave", 700).await, Posted::In));
+    assert!(client.rate_refusal_left().is_none() && !client.under_rate_pressure());
+    // It is careful from here on, and wants to know whether that is still so.
+    assert_eq!(client.large_per_minute(), of_any_relay);
+    assert!(client.large_room_unknown());
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(matches!(post("bob", 40_000).await, Posted::In));
 }

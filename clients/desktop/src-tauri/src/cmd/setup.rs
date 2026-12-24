@@ -398,6 +398,7 @@ pub(crate) async fn install_unlocked_account(
         &account.ratchet_ref().signing_key(),
     );
     let id = account.account_id().to_string();
+    history.note_own_name(&id);
     s.account = Some(account);
     s.history = history;
     s.unlock_seq = s.unlock_seq.wrapping_add(1);
@@ -464,12 +465,16 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
     // waiting on its resume ("reconnecting…") has no room, and a group call's members hear
     // a closed leg as a drop: without a terminal each waited out its window, up to two
     // minutes. Whichever is here; the rest of the lock then finds nothing of it.
+    // (A call held behind ours would ring now.)
+    crate::call::ring_kept::keep_held_at_lock(&mut *inner.lock().await);
     let _ = call_hangup_inner(inner).await;
     let _ = group_call_hangup_inner(inner).await;
     let mut s = inner.lock().await;
     // Group calls that go on without us, the one just left included, are still there to join
     // after an unlock.
     crate::call::group_seen::keep_at_lock(&mut s);
+    // A ring that is up ends here, and may be a missed call: the next unlock finds out.
+    crate::call::ring_kept::keep_at_lock(&mut s);
     // What the outbox holds — those ends included — goes out without the vault, and leaves
     // it: nothing of it is posted a second time at the next unlock.
     crate::outbox::hand_over_at_lock(inner, &mut s);
@@ -487,12 +492,6 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
         let _ = call.stop.send(true);
         eng().end_system_call(&call.ring_handle, telecom::cause::LOCAL);
     }
-    if let Some(offer) = s.incoming.take() {
-        eng().cancel_ring(&offer.ring_handle, "");
-    }
-    s.busy_rings.clear();
-    s.busy_group_rings.clear();
-    s.held_offers.clear();
     if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
@@ -518,15 +517,13 @@ pub(crate) async fn do_lock(inner: &Arc<Mutex<Session>>) {
         let _ = gc.stop.send(true);
         eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
     }
-    if let Some(offer) = s.group_incoming.take() {
-        eng().cancel_ring(&offer.ring_handle, "");
-    }
     if let Some(pending) = s.group_claiming.take() {
         eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
     }
     if let Some(start) = s.group_starting.take() {
         eng().end_system_call(&start.ring_handle, telecom::cause::LOCAL);
     }
+    crate::call::group_glare::clear(&mut s);
     // What we knew of calls running without us — and the rooms held for them — leaves memory
     // (sealed above, without the rooms).
     crate::call::group_seen::clear(&mut s);

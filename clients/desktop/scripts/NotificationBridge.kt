@@ -184,7 +184,8 @@ object NotificationBridge {
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
     try {
-      ctx.startActivity(i)
+      // Not in front of a window of ours that is asking the keyguard to go: it opens the app.
+      if (!CallActivity.isHandlingUnlock()) ctx.startActivity(i)
     } catch (_: Throwable) {
       // Refused outright (rare — the usual failure is silent); the full-screen intent
       // below is the path that does not depend on a grant.
@@ -369,18 +370,20 @@ object NotificationBridge {
 
   // ── Calls: the ring (RC-4 fix) ──
 
-  /// The ring's Answer action. SONA-TELECOM — it goes through the SAME path as a headset,
-  /// a watch, or the lock screen: Rust decides (unlock gating, the caller's winner
-  /// acknowledgement) and drives Telecom. It deliberately does not "open the app and hope
-  /// the UI answers" — that was the second answer path internal/CALL_PLAN.md §7.3 removes. Rust
-  /// brings the app forward itself when the vault has to be opened first.
-  private fun answerAction(ctx: Context, callId: String): PendingIntent =
-    PendingIntent.getBroadcast(
-      ctx, callNotifId(callId),
-      Intent(ctx, NotifActionReceiver::class.java).apply {
-        action = NotifActionReceiver.ACTION_ANSWER
-        putExtra("call_id", callId)
-      },
+  /// The ring's Answer action. It starts [CallActivity], which gives the answer to the SAME
+  /// place a headset, a watch or the button on that screen give it: Rust decides (unlock
+  /// gating, the caller's winner acknowledgement) and drives Telecom.
+  ///
+  /// An activity, not a broadcast: see [CallActivity.answerIntent]. A locked phone asks for its
+  /// unlock first; on the screen the ring opens there by itself, Answer comes before it.
+  private fun answerAction(
+    ctx: Context,
+    callId: String,
+    title: String,
+    isGroup: Boolean,
+  ): PendingIntent =
+    PendingIntent.getActivity(
+      ctx, callNotifId(callId), CallActivity.answerIntent(ctx, callId, title, isGroup),
       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
@@ -440,7 +443,7 @@ object NotificationBridge {
     title: String,
     isGroup: Boolean,
   ): Notification {
-    val answer = answerAction(ctx, callId)
+    val answer = answerAction(ctx, callId, title, isGroup)
     val decline = declineAction(ctx, callId)
     // The full-screen intent fires AUTOMATICALLY over the lock screen — that is its whole
     // job. It must therefore only SHOW the ring UI (Answer/Decline), never carry the answer
@@ -535,24 +538,21 @@ object NotificationBridge {
     CallRingService.releaseHold(app())
   }
 
+  /// The same, if it is held for this call: its end, before it ever was one.
+  @JvmStatic
+  fun releaseCallHoldOf(callId: String) {
+    if (CallRingService.isHeldFor(callId)) cancelCall(callId, "")
+  }
+
   @JvmStatic
   fun acceptCall(callId: String) {
     val ctx = app()
-    CallActivity.dismiss(callId)
-    if (!CallRingService.holdForAnswer(ctx, callId)) {
-      CallRingService.stop(ctx, callId)
-      nm(ctx).cancel(callNotifId(callId))
-    }
-    // Answering must show the user the call they just joined.
-    //
-    // The lock-screen path already does this — `CallActivity.answer` finishes into
-    // `openAppAndFinish`. Answering from the notification's own Accept action did not, so a
-    // call answered with the app merely minimised connected silently: no call screen, no
-    // timer, nothing but the "Answering…" notification, and the only way to see it was to
-    // open Sona by hand. Reported 2026-08-01.
-    //
-    // Best effort: a background activity start can be refused, and the call is already
-    // answered either way — the notification stays as the way back in.
+    stopRing(callId)
+    // Answering must show the user the call they just joined. An answer given on our own call
+    // screen (or by the notification, which goes through it) is shown from there.
+    if (CallActivity.answered(callId)) return
+    // Best effort for the rest (a headset, a watch): a start from the background can be
+    // refused, and the call is answered either way.
     try {
       ctx.startActivity(
         Intent(ctx, MainActivity::class.java).apply {
@@ -560,6 +560,17 @@ object NotificationBridge {
         }
       )
     } catch (_: Throwable) {
+    }
+  }
+
+  /// The part of [acceptCall] that is about the ring: no more sound, no more buttons. What an
+  /// answering surface in this process calls first, whether or not Rust knows the ring yet.
+  fun stopRing(callId: String) {
+    val ctx = app()
+    CallActivity.dismiss(callId)
+    if (!CallRingService.holdForAnswer(ctx, callId)) {
+      CallRingService.stop(ctx, callId)
+      nm(ctx).cancel(callNotifId(callId))
     }
   }
 
@@ -825,7 +836,8 @@ object NotificationBridge {
   }
 }
 
-// SONA-NOTIFY — notification actions (decline / mark read / inline reply).
+// SONA-NOTIFY — notification actions (decline / mark read / inline reply; Answer is an activity,
+// NotificationBridge.answerAction).
 // exported=false; every payload is validated in Rust against live state (unknown
 // call_id or chat = no-op, reply/mark-read require the unlocked vault), so a stale or
 // spoofed broadcast cannot decline, read, or send anything real. Reply and mark-read
@@ -833,7 +845,6 @@ object NotificationBridge {
 // actions, because there is nothing known to act on.
 class NotifActionReceiver : BroadcastReceiver() {
   companion object {
-    const val ACTION_ANSWER = "app.sona.messenger.ANSWER_CALL"
     const val ACTION_DECLINE = "app.sona.messenger.DECLINE_CALL"
     const val ACTION_MARK_READ = "app.sona.messenger.MARK_READ"
     const val ACTION_REPLY = "app.sona.messenger.REPLY"
@@ -850,19 +861,6 @@ class NotifActionReceiver : BroadcastReceiver() {
 
   override fun onReceive(context: Context, intent: Intent) {
     when (intent.action) {
-      ACTION_ANSWER -> {
-        val callId = intent.getStringExtra("call_id") ?: return
-        // Stop the ringtone here, in Kotlin, for the same reason ACTION_DECLINE does: this
-        // process always knows the id, and the Rust engine may not — after a locked wake the
-        // notification outlives the process that posted it, so its in-memory "which ring is
-        // showing" is empty while FLAG_INSISTENT keeps looping the channel ringtone.
-        //
-        // `acceptCall`, not `cancelCall`: a disconnect here would hang up the call being
-        // answered, and ending the foreground service here would drop the process hold
-        // exactly when the unlock wait needs it (E-5).
-        NotificationBridge.acceptCall(callId)
-        action(JSONObject().put("action", "answer_call").put("call_id", callId))
-      }
       ACTION_DECLINE -> {
         val callId = intent.getStringExtra("call_id") ?: return
         NotificationBridge.cancelCall(callId, "")
@@ -1116,7 +1114,15 @@ class CallRingService : Service() {
       if (current.isNotEmpty() && current != callId) return false
       if (current.isEmpty() && wanted.isNotEmpty() && wanted != callId) return false
       val svc = live ?: return false
+      // The call this hold is for, recorded separately from `current`, which is set by
+      // `onStartCommand` alone: a ring whose process died and restarted before it was answered
+      // comes here with `current` empty, and a hold known by that name could never be given
+      // back ("Answering…" stayed over the lock screen's clock for the rest of the call).
+      heldFor = callId
       Handler(Looper.getMainLooper()).post {
+        // Ended before this ran (the caller gave up as Answer was pressed): nothing may be
+        // posted now that nobody would take down.
+        if (heldFor != callId) return@post
         // Re-read on the main thread, where `onStartCommand` also runs: a different ring
         // may have taken this service over between the request and here.
         if (current.isNotEmpty() && current != callId) return@post
@@ -1124,16 +1130,6 @@ class CallRingService : Service() {
           val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
           nm.notify(NotificationBridge.callNotifId(callId), answeringNotification(ctx))
           holding = true
-          // The call this hold is for, recorded separately from `current`.
-          //
-          // Both the release and the backstop below used to key off `current`, which is set
-          // by `onStartCommand` — so a ring whose process died and restarted before it was
-          // answered reached here with `current` empty. The hold was taken, and then nothing
-          // could give it back: `releaseHold` returned early on the empty id and the backstop's
-          // `current == callId` never matched either. The result was an "Answering…"
-          // notification that never went away, sitting over the lock screen clock for the rest
-          // of the call. Reported 2026-08-01.
-          heldFor = callId
           svc.handler.removeCallbacksAndMessages(null)
           svc.handler.postDelayed({
             if (heldFor == callId) NotificationBridge.cancelCall(callId, "")
@@ -1146,6 +1142,9 @@ class CallRingService : Service() {
       }
       return true
     }
+
+    /// Is it `callId` that the service was asked to be held for?
+    fun isHeldFor(callId: String): Boolean = callId.isNotEmpty() && heldFor == callId
 
     /// Give back a hold taken by [holdForAnswer].
     ///
@@ -1190,6 +1189,9 @@ class CallRingService : Service() {
       holding = false
       heldFor = ""
       val svc = live ?: return // not started yet — `onStartCommand` will now refuse it
+      // On its way out: an answer that comes now must not be held by it. What it posted would
+      // stay, for the end of that hold goes with the service.
+      live = null
       // Onto the main thread, where `onStartCommand` also runs. This is reached from Rust's
       // JNI thread, and the two must not interleave: a ring ending while the next one is
       // starting (a redial, or a second caller) would otherwise let this tear-down land
@@ -1253,6 +1255,7 @@ class CallRingService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     begun = true
+    live = this // (a ring that overtook the end of the last one: see `stop`)
     val callId = intent?.getStringExtra(EXTRA_ID) ?: ""
     val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Sona"
     val isGroup = intent?.getBooleanExtra(EXTRA_GROUP, false) ?: false

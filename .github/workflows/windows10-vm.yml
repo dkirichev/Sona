@@ -59,11 +59,11 @@
 # The payloads:
 #   tests (the default)  the desktop crate's library test binary, built on windows-2022
 #                        as windows.yml builds it, and run in the guest as windows.yml
-#                        runs it: the process loopback tests with an output device and
-#                        the crash capture tests (these two decide the result), then the
-#                        rest but echo_windows_test, then the loopback tests again at
-#                        medium integrity, with the token UAC gives an administrator's
-#                        programs; see
+#                        runs it: the process loopback tests with an output device, the
+#                        crash capture tests, the rest but echo_windows_test, then the
+#                        loopback tests again at medium integrity, with the token UAC
+#                        gives an administrator's programs. All four run, and any of them
+#                        failing fails the job, which names the tests; see
 #                        .github/scripts/win10-vm/tests/run.cmd. The binary links the C
 #                        runtime as a DLL, as the hosted gate's does, so the harness
 #                        installs the VC++ runtime (a +crt-static build was also tried,

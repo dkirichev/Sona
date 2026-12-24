@@ -84,6 +84,21 @@ pub const CAP_PUSH_FCM: &str = "push-fcm-v1";
 /// Clients show an invite-code field at account creation when this is advertised.
 pub const CAP_INVITE_REGISTER: &str = "invite-register-v1";
 
+/// Beside `capabilities` in the relay's answer, an object of numbers: what it takes of a
+/// client. A client that does not know one, or a relay that does not say, goes by what every
+/// relay takes.
+pub const LIMITS: &str = "limits";
+/// In [`LIMITS`]: the bytes of large envelopes ([`LARGE_ENVELOPE`]) the relay takes from one
+/// address in a minute. A relay that says this meters them **apart from everything else**: one
+/// refused for it (`429`) says nothing of any other envelope. One that does not say it has one
+/// measure for all, 60 of the largest requests it takes.
+pub const LIMIT_LARGE_BYTES: &str = "large_message_bytes_per_minute";
+
+/// An envelope with this much ciphertext is a large one: more than a typed text is sealed to
+/// (a sticker, whose picture is in the message). The relay meters these apart, and they are
+/// the first a full mailbox sheds.
+pub const LARGE_ENVELOPE: usize = 16 * 1024;
+
 /// The reserved id of an account's primary device (mirrors `kt_log::PRIMARY_DEVICE_ID`;
 /// duplicated here because this crate must stay dependency-light).
 pub const PRIMARY_DEVICE_ID: &str = "0";

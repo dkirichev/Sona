@@ -7,12 +7,13 @@ rem      SONA_REQUIRE_AUDIO=1 (no output device is a failure, not NOT RUN) and
 rem      SONA_DEBUG=1 (the app's own capture diagnostics).
 rem   2. The crash capture tests (crash::), one at a time: children that crash for real.
 rem      As many times as crash-repeat.txt says (1 unless the branch asked for more).
-rem   3. Every other library test, in parallel as usual. Reported only.
+rem   3. Every other library test, in parallel as usual.
 rem   4. Step 1 again at medium integrity, as an application a user starts normally runs
 rem      (the harness itself runs elevated, and the guest has UAC off; medium.exe builds
-rem      the token UAC would). Reported only.
+rem      the token UAC would).
 rem
-rem The exit code is step 1's, or step 2's if step 1 passed.
+rem Every step runs, whatever the ones before it said. The exit code is that of the first
+rem one that failed, so the job is green only if all four are.
 setlocal
 cd /d "%~dp0"
 set RUST_BACKTRACE=1
@@ -63,7 +64,9 @@ echo ===== step 4 exit code: %STEP4%
 echo.
 echo ===== summary: step 1 (loopback) %STEP1%, step 2 (crash) %STEP2%, step 3 (other) %STEP3%, step 4 (loopback, medium integrity) %STEP4%
 if not "%STEP1%"=="0" exit /b %STEP1%
-exit /b %STEP2%
+if not "%STEP2%"=="0" exit /b %STEP2%
+if not "%STEP3%"=="0" exit /b %STEP3%
+exit /b %STEP4%
 
 rem Step 2, once: the first failure's exit code is the step's.
 :crash

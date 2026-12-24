@@ -1,10 +1,17 @@
 use crate::*;
-use client_core::history::Change;
+use client_core::history::{Change, GroupNews};
 
-/// The chat list: one row per pinned contact (address book), newest activity first.
+/// The chat list: one row per pinned contact (address book), newest activity first. `lean`: its
+/// pictures only by their tags ([`cmd::pictures`]).
 #[tauri::command]
-pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<ConvView>, String> {
-    let mut s = state.inner.lock().await;
+pub async fn conversations(
+    state: tauri::State<'_, AppState>,
+    lean: Option<bool>,
+) -> Result<Vec<ConvView>, String> {
+    chat_list(&mut *state.inner.lock().await, lean.unwrap_or_default())
+}
+
+pub(crate) fn chat_list(s: &mut Session, lean: bool) -> Result<Vec<ConvView>, String> {
     // Reap first so an expired message can never surface as a chat-list preview (the
     // periodic reaper may not have ticked yet right after unlock).
     if s.account.is_some() && s.history.reap(now_secs()) > 0 {
@@ -16,22 +23,20 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
         .as_ref()
         .map(|a| a.ratchet_ref().identity_key())
         .unwrap_or_default();
-    let my_primary = s.history.self_primary_key().map(str::to_string);
-    let group_mine = |sender: Option<&str>| {
-        sender == Some(my_key.as_str()) || (sender.is_some() && sender == my_primary.as_deref())
-    };
+    let group_mine =
+        |sender: Option<&str>| sender.is_some_and(|key| key == my_key || s.history.is_ours(key));
     let mut out: Vec<ConvView> = s
         .history
-        .contacts()
-        .into_iter()
+        .contact_pins()
         // Pending message requests live in the requests list, never in the chat list.
         .filter(|(_, pin)| pin.request.is_none())
         .map(|(username, pin)| {
-            let peer = pin.identity_key;
+            let peer = pin.identity_key.clone();
             let last = s.history.last_message(&peer);
+            let (avatar, avatar_tag) = cmd::pictures::in_row(&pin.avatar, lean);
             ConvView {
                 kind: "chat",
-                username,
+                username: username.clone(),
                 last_body: last.map(|m| m.text().to_string()).unwrap_or_default(),
                 last_ts: last.map(StoredMessage::shown_at).unwrap_or(0),
                 last_arrived: last.map(StoredMessage::arrived_at).unwrap_or(0),
@@ -45,9 +50,10 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
                 pinned: pin.pinned,
                 muted_until: pin.muted_until,
-                nickname: pin.nickname,
+                nickname: pin.nickname.clone(),
                 blocked: pin.blocked,
-                avatar: pin.avatar,
+                avatar,
+                avatar_tag,
                 members: 0,
                 archived: pin.archived,
                 manual_unread: pin.unread,
@@ -57,8 +63,9 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             .with_unsent(&s.history)
         })
         .collect();
-    for (group_id, g) in s.history.groups() {
+    for (group_id, g) in s.history.group_records() {
         let last = g.messages.last();
+        let (avatar, avatar_tag) = cmd::pictures::in_row(&g.avatar, lean);
         out.push(ConvView {
             kind: "group",
             peer: group_id.clone(),
@@ -71,14 +78,15 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
             timer_secs: g.disappearing_secs,
             has_messages: last.is_some(),
             not_sent: false,
-            unread: s.history.group_unread(&group_id),
+            unread: s.history.group_unread(group_id),
             last_attachment: last.is_some_and(|m| m.attachment.is_some()),
             last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
             pinned: g.pinned,
             muted_until: g.muted_until,
             nickname: None,
             blocked: false,
-            avatar: g.avatar.clone(),
+            avatar,
+            avatar_tag,
             members: g.members.len(),
             archived: g.archived,
             manual_unread: g.unread,
@@ -114,6 +122,7 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
                 nickname: Some("Note to self".to_string()),
                 blocked: false,
                 avatar: None,
+                avatar_tag: None,
                 members: 0,
                 archived: false,
                 manual_unread: false,
@@ -132,11 +141,13 @@ pub async fn conversations(state: tauri::State<'_, AppState>) -> Result<Vec<Conv
 
 /// `limit` = window size (newest N; `None` = everything). The window auto-extends to
 /// the first unread message and to `anchor` (a msg_id the UI must be able to scroll
-/// to), so the divider and jump-to-quote/pin always work.
+/// to), so the divider and jump-to-quote/pin always work. `username` is the name the page has
+/// the chat open under.
 #[tauri::command]
 pub async fn thread(
     state: tauri::State<'_, AppState>,
     peer: String,
+    username: Option<String>,
     limit: Option<usize>,
     anchor: Option<String>,
 ) -> Result<ThreadView, String> {
@@ -203,7 +214,18 @@ pub async fn thread(
         total,
         more: start > 0,
         pinned,
+        unseen: s.history.unread_count(&peer) > 0,
+        renamed_to: username.and_then(|was| goes_by(&s.history, &peer, &was)),
     })
+}
+
+/// The name the contact with the key `peer` goes by, if it is no longer `was`. What the page
+/// sends goes to a name, and one they gave up may be somebody else's.
+pub(super) fn goes_by(history: &History, peer: &str, was: &str) -> Option<String> {
+    if history.pinned_contact_key(was) == Some(peer) {
+        return None;
+    }
+    history.username_for_peer(peer).filter(|now| now != was)
 }
 
 /// Resolve a contact by username, KT-verified and key-change-aware. On first contact or an
@@ -471,21 +493,23 @@ pub(crate) async fn send_to_contact(
 /// Mark the peer's messages in a conversation as seen: send a "seen" receipt over the
 /// existing session so the sender's UI shows the read state. Called when the user opens a
 /// thread. Covers only messages not already receipted (each receipt goes out exactly
-/// once), and the network POST happens with the session lock released.
+/// once), and the network POST happens with the session lock released. False: not marked, nobody
+/// is looking.
 #[tauri::command]
 pub async fn mark_seen(
     state: tauri::State<'_, AppState>,
     username: String,
     peer: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // "Seen" claims the user LOOKED at it. The JS gate alone is not enough: WebView2 calls
     // `document.hasFocus()` true even when its window is not foreground, so a background
     // Windows client still marked messages read. Nothing is lost (the UI re-runs this on
     // focus). NOT in `mark_seen_inner`: the notification "mark read" tap IS the user reading.
     if !eng().on_screen() {
-        return Ok(());
+        return Ok(false);
     }
-    super::receipts::mark_seen_first(&state.inner, username, peer).await
+    super::receipts::mark_seen_first(&state.inner, username, peer).await?;
+    Ok(true)
 }
 
 pub(crate) use super::receipts::mark_seen_inner;
@@ -531,6 +555,7 @@ pub(crate) async fn set_typing_inner(
     // The relay is refusing us for rate: a typing signal would take a slot a waiting
     // message needs. The peer's indicator lapses on its own.
     if client.under_rate_pressure()
+        || s.history.peer_blocked(peer.trim())
         || waits(&s, peer.trim())
         || client.sends_wait(&s.history, username.trim())
     {
@@ -640,6 +665,10 @@ pub(crate) async fn edit_inner(
     if s.history.edit_unsealed(msg_id, text) {
         return s.persist();
     }
+    if s.history.unsent_by_id(msg_id).is_none() {
+        // (One that is not out is changed for when it goes.)
+        cmd::checks::ensure_not_blocked(&s, username, peer)?;
+    }
     let now = now_secs();
     {
         let m = s.history.message(peer, msg_id).ok_or("no such message")?;
@@ -658,15 +687,23 @@ pub(crate) async fn edit_inner(
             return Err("edit window (5 min) has passed".into());
         }
     }
-    // Note-to-self: no peer exists — the local edit is the whole operation. Otherwise the
-    // edit goes through the durable outbox: behind the message it edits, if that is still on
-    // its way, and when the network allows.
-    if peer != client_core::NOTE_TO_SELF_PEER {
-        cmd::changes::say(&mut s, username, peer, Change::edit(msg_id, text))?;
+    // The edit goes through the durable outbox: behind the message it edits, if that is still
+    // on its way, and when the network allows. A note's goes to our own other devices.
+    let edit = s.history.new_edit(peer, msg_id, text);
+    let note = peer == client_core::NOTE_TO_SELF_PEER;
+    if note {
+        s.history.tell_of_note_change(edit.clone());
+    } else {
+        cmd::changes::say(&mut s, username, peer, edit.clone())?;
     }
-    s.history.edit_local(peer, msg_id, text);
+    let me = cmd::changes::this_device(&s);
+    s.history.edit_local(peer, &edit, &me);
     s.persist()?;
     drop(s);
+    if note {
+        cmd::notes::tell(inner);
+        return Ok(());
+    }
     cmd::changes::kick(inner);
     spawn_outbox_drain(inner.clone(), client, 0);
     Ok(())
@@ -709,11 +746,16 @@ pub(crate) async fn delete_everyone_inner(
         if !matches!(m.direction, Direction::Outgoing) {
             return Err("not your message".into());
         }
+        cmd::checks::ensure_not_blocked(&s, username, peer)?;
     }
     // Still on its way: what has not gone does not go. A copy of it may have got there — then
     // its deletion follows it, as for a message that is out.
     let maybe_there = s.history.cancel_unsent(msg_id).unwrap_or(true);
-    if maybe_there && peer != client_core::NOTE_TO_SELF_PEER {
+    let note = peer == client_core::NOTE_TO_SELF_PEER;
+    if note {
+        // (There is nobody else than our own other devices.)
+        s.history.tell_of_note_change(Change::delete(msg_id));
+    } else if maybe_there {
         match cmd::changes::say(&mut s, username, peer, Change::delete(msg_id)) {
             Ok(()) => {}
             Err(e) if !waiting => return Err(e),
@@ -723,9 +765,19 @@ pub(crate) async fn delete_everyone_inner(
     }
     s.history.delete_message_for_everyone(peer, msg_id);
     s.persist()?;
+    let untold = maybe_there && s.history.peer_blocked(peer);
     drop(s);
+    if note {
+        cmd::notes::tell(inner);
+        return Ok(());
+    }
     cmd::changes::kick(inner);
     spawn_outbox_drain(inner.clone(), client, 0);
+    if untold {
+        return Err(format!(
+            "Removed here. {username} is blocked and was not told, should a copy have reached them"
+        ));
+    }
     Ok(())
 }
 
@@ -757,6 +809,7 @@ pub async fn set_disappearing(
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
+    cmd::checks::ensure_not_blocked(&s, username.trim(), peer.trim())?;
     let contact = contact_for(username.trim(), peer.trim());
     let multi = s.multi_device;
     if multi {
@@ -768,9 +821,8 @@ pub async fn set_disappearing(
             .map_err(|e| e.to_string())?;
         // All copies due immediately: a timer flip is a rare, single control message,
         // so the self-sync burst-correlation jitter buys nothing here.
-        let mut all = fan.immediate;
-        all.extend(fan.deferred);
-        sess.history.outbox_push(all, 0);
+        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        sess.history.outbox_push(fan.deferred, 0);
     } else {
         // Single-device: one control message over the existing session — no discovery
         // round-trip (and no one-time-key burn) just to flip a timer.
@@ -791,38 +843,31 @@ pub async fn set_disappearing(
     Ok(())
 }
 
-/// Set (or clear, with `None`) the disappearing-messages timer for a GROUP. Fans the
-/// control message out to every device of every member (and our own other devices),
-/// applies it locally, and drops a system chip in the group thread.
+/// Set (or clear, with `None`) the disappearing-messages timer for a GROUP: for every device
+/// of every member and our own other devices, with a system chip in the group thread.
 #[tauri::command]
 pub async fn set_group_disappearing(
     state: tauri::State<'_, AppState>,
     group_id: String,
     secs: Option<u64>,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
-    let client = s.client.clone().ok_or("not configured")?;
-    let g = s.history.group(&group_id).ok_or("no such group")?;
-    crate::cmd::groups::ensure_in_group(g)?;
-    let group = group_from_record(&group_id, g);
-    if s.multi_device {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_timer_multi(account, &mut sess.history, &group, secs)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else {
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_timer(account, &group, secs)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    s.history.set_group_timer(&group_id, secs);
-    let label = timer_label(secs);
-    s.history.record_group_system(&group_id, &label, now_secs());
-    s.persist()
+    set_group_timer_inner(&state.inner, &group_id, secs).await
+}
+
+pub(crate) async fn set_group_timer_inner(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+    secs: Option<u64>,
+) -> Result<(), String> {
+    cmd::group_news::change(inner, group_id, |s| {
+        cmd::group_news::ours(s, group_id)?;
+        s.history.set_group_timer(group_id, secs);
+        s.history
+            .record_group_system(group_id, &timer_label(secs), now_secs());
+        cmd::group_news::tell(s, group_id, GroupNews::Timer { secs });
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

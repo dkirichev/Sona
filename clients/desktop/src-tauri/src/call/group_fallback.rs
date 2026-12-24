@@ -71,16 +71,11 @@ pub(crate) fn arm(
 /// Getting in as a return: what the group's "Join call" does.
 async fn rejoin(inner: Arc<Mutex<Session>>, seen: SeenCall) -> Result<(), String> {
     // A unit test must never open this machine's sound devices (the return starts the
-    // call's audio): those tests get in through their own stand-in for that step.
-    #[cfg(test)]
-    {
-        let _ = (inner, seen);
-        Err("a unit test does not start a call's audio".into())
+    // call's audio): a test without an engine gets in through a stand-in for that step.
+    if !super::group::has_an_engine(&inner) {
+        return Err("a unit test does not start a call's audio".into());
     }
-    #[cfg(not(test))]
-    {
-        super::group_rejoin::rejoin_group_call(&inner, seen).await
-    }
+    super::group_rejoin::rejoin_group_call(&inner, seen).await
 }
 
 /// What our waiting answer does now.
@@ -213,7 +208,10 @@ fn decide(
         .as_ref()
         .and_then(|_| CallSlot::reserve_locked(inner, s));
     match (seen, slot) {
-        (Some(seen), Some(slot)) => Next::Join(Box::new(seen), slot),
+        (Some(seen), Some(slot)) => {
+            super::group_glare::keep_mute(s, &group_id, claim.carried.mute);
+            Next::Join(Box::new(seen), slot)
+        }
         _ => {
             log_group_call_event(s, &group_id, "📞 Group call ended");
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));

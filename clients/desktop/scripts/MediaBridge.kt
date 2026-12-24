@@ -1466,11 +1466,13 @@ object CaptureFiles {
     Handler(Looper.getMainLooper()).postDelayed({ remove(ctx, KEEP_MS) }, KEEP_MS + 1_000)
   }
 
-  /// Off the main thread: remove those older than `age` ms. At process start, all of them: no
-  /// page is there to read one.
+  /// Off the main thread: remove those older than `age` ms, and as old copies of what was
+  /// chosen in the photo picker ([PickedFiles]). At process start, all of them: no page is there
+  /// to read one.
   fun remove(ctx: Context, age: Long = 0) = Thread {
     try {
       val before = System.currentTimeMillis() - age
+      PickedFiles.remove(ctx, before)
       ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES)
         ?.listFiles { f -> f.name.startsWith("JPEG_") && f.lastModified() <= before }
         ?.forEach { it.delete() }

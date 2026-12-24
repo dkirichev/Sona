@@ -23,7 +23,9 @@ authorized it:
 * `admin_key` — the admin's **account Ed25519 signing key**, the same key bound to their
   username in the public KT log. Any member can independently verify "this admin key
   really belongs to that account" against KT. Because that key lives on the primary
-  device, admin actions are primary-device-only (like a username rename).
+  device, admin actions are primary-device-only (like a username rename). When the
+  account's primary role moves to another device, the one that had it hands the group
+  over: it signs one more epoch, which names the account's new key.
 * `prev_admin_key` — the continuity chain: genesis is self-signed; every later epoch must
   be signed by the admin named in the epoch *before* it. Only the current admin can
   extend the chain; admin transfer is just an epoch whose `admin_key` names the successor.
@@ -66,7 +68,36 @@ primary device changed is still that member (the new key was signed by the old o
 gets everything. A username that belongs to somebody else by now gets nothing: the others
 get the message, and the group's thread says once whom it does not reach, so that the admin
 can remove the entry and add the person again under the name they use now. A member whose
-username cannot be looked up never keeps a message from the rest.
+username cannot be looked up never keeps a message from the rest. Nor does one for whom the
+relay has no keys (a deleted account, a device not set up yet): everybody else gets the message
+at once, that member is owed it, and after four minutes of the relay saying so the group's
+thread notes, once, that nothing reaches them until it has some.
+
+## Changes to a group
+
+An edit, a deletion, a reaction, a pin, a new name, picture or timer, a new member list,
+leaving: each is done on your own device and written down for everybody it is for in one
+step, and goes out after that — to every device of every member and your own others, in the
+order things were done, before anything written later. So all of it works without a network,
+but for what needs a key that is not known here (adding somebody never written to, handing
+the admin's part on). Somebody who is added gets what is written from then on, not what was
+written before and has yet to go out. Whoever is removed is told as well. Leaving deletes
+the group from your device at once; what you had written to it before goes out first, then
+the others hear that you left.
+
+## When a member changes their username
+
+A member is who their key says, and the username is how they are reached and shown. Whoever
+changes theirs tells the members of their groups; each device looks the new name up in the
+public KT log, and shows the member under it once the log binds it to their key — in the
+member list, on messages, in calls from the next one on. Messages and calls reach all their
+devices, those linked after the change included.
+
+The admin's device then puts the signed list right by itself, without anything being shown
+for it: after checking with the log once more it signs one epoch with the names (and keys) of
+now, also for the admin's own new name. Members who had not heard of the change, or whose
+version of Sona goes by the list alone, have it from that epoch. While the admin's primary
+device is off, the list waits for it; everybody on this version gets along without.
 
 ## Everything else groups can do
 
@@ -214,6 +245,13 @@ see "can't see shares (update)" on them.
   going stop within a few seconds and count as missed — on devices from v0.1.71; one on
   v0.1.70 or older rings to the end, and if answered waits alone until it gives up. A
   member on v0.1.69 who starts a call still ends it for everyone when they hang up.
+* Only the device that holds the admin's key can change who is in a group. If the admin's
+  primary role moved to another device and the earlier one was unlinked, lost or wiped before
+  it could hand its groups over (it does that by itself, the next time Sona runs there with a
+  connection), nobody can add or remove members any more; the group settings say so, and
+  unlinking such a device warns of it. Messages and calls are not affected.
+* Members on v0.1.74 or older see the messages a moved admin wrote before under the first
+  characters of the earlier key, once the group was handed over.
 * A member removed by epoch keeps the history they already decrypted — deletion of the
   past is impossible in any E2E system; the epoch chain controls the *future*.
 * The relay still sees per-envelope timing and recipient hashes, the same irreducible

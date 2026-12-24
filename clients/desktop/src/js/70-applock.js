@@ -339,6 +339,7 @@ async function ceremonyWizard(kind) {
         // fresh start on the same relay.
         myName = '';
         lastConvs = [];
+        convPictures.clear();
         cur.peer = null;
         toast(notes ? `Account deleted (${notes})` : 'Account deleted', 'ok');
         show('create');
@@ -373,7 +374,7 @@ async function ceremonyWizard(kind) {
         myName = result;
         openSettings();
       } catch (e) {
-        const m = /^confirm_unlink:(\d+)$/.exec(String(e));
+        const m = /^confirm_unlink:(\d+)(?::([^]*))?$/.exec(String(e));
         if (!m) { busy(btn, false); return toast(say(e), 'err'); }
         // Linked devices exist: renaming unlinks them first. Explicit, count-aware
         // consent before anything is touched.
@@ -385,6 +386,7 @@ async function ceremonyWizard(kind) {
               ${n === 1 ? 'It' : 'They'} will show the unlinked screen and must be relinked by QR
               afterwards — chat history transfers again at relink. If claiming the new name then
               fails, the ${n === 1 ? 'device stays' : 'devices stay'} unlinked.</p>
+           ${m[2] ? `<p>${escapeHtml(onlyThere(m[2]))}</p>` : ''}
            <button class="btn btn-danger" id="mo-ok">Unlink and change username</button>
            <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
         card2.querySelector('#mo-no').onclick = closeModal;

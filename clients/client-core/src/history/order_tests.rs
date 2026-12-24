@@ -584,6 +584,7 @@ fn timers_edits_reactions_receipts_pins_and_call_chips_still_work() {
             sender_username: String::new(),
             msg_id: "theirs".into(),
             body: "edited".into(),
+            at: None,
         },
         T + 30,
     );

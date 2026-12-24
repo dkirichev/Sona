@@ -47,6 +47,7 @@
 #      CallRingService, the phoneCall foreground service that holds the process for the
 #      ring window (without it Android freezes the app mid-ring and the notification
 #      rings out on its own).
+#  10. PickedFiles.kt — what the photo picker answers is copied before the page hears of it.
 #
 # Modes:
 #   ./harden-android.sh          apply (default)
@@ -109,6 +110,7 @@ FCM_SRC="$SCRIPT_DIR/SonaFirebaseService.kt";   FCM_DST="$(dirname "$ACTIVITY")/
 UP_SRC="$SCRIPT_DIR/UnifiedPush.kt";            UP_DST="$(dirname "$ACTIVITY")/UnifiedPush.kt"
 HWATTEST_SRC="$SCRIPT_DIR/HwAttest.kt";         HWATTEST_DST="$(dirname "$ACTIVITY")/HwAttest.kt"
 UPDATE_SRC="$SCRIPT_DIR/UpdateBridge.kt";       UPDATE_DST="$(dirname "$ACTIVITY")/UpdateBridge.kt"
+PICKED_SRC="$SCRIPT_DIR/PickedFiles.kt";       PICKED_DST="$(dirname "$ACTIVITY")/PickedFiles.kt"
 TELECOM_SRC="$SCRIPT_DIR/TelecomBridge.kt";     TELECOM_DST="$(dirname "$ACTIVITY")/TelecomBridge.kt"
 CALLUI_SRC="$SCRIPT_DIR/CallActivity.kt";       CALLUI_DST="$(dirname "$ACTIVITY")/CallActivity.kt"
 STAT_ICON="$MAIN_DIR/res/drawable/ic_stat_sona.xml"
@@ -149,12 +151,18 @@ update_wired() {
 }
 update_kept() { [ -f "$PRO_FILE" ] && grep -q 'UpdateBridge\$\*' "$PRO_FILE"; }
 media_activity_wired() { grep -q "$MEDIA_MARKER" "$ACTIVITY"; }
+picked_installed() { [ -f "$PICKED_DST" ] && cmp -s "$PICKED_SRC" "$PICKED_DST"; }
+picked_wired() {
+  grep -q 'PickedFiles.copied(this, data)' "$ACTIVITY" \
+    && grep -q '<cache-path [^>]*path="\."' "$MAIN_DIR/res/xml/file_paths.xml"
+}
 notify_installed() {
   [ -f "$SONAAPP_DST" ] && cmp -s "$SONAAPP_SRC" "$SONAAPP_DST"     && [ -f "$BRIDGE_DST" ] && cmp -s "$BRIDGE_SRC" "$BRIDGE_DST"     && [ -f "$BOOT_DST" ] && cmp -s "$BOOT_SRC" "$BOOT_DST"     && [ -f "$FCM_DST" ] && cmp -s "$FCM_SRC" "$FCM_DST"     && [ -f "$UP_DST" ] && cmp -s "$UP_SRC" "$UP_DST"
 }
 notify_manifest_wired() {
   grep -q 'android:name=".SonaApp"' "$MANIFEST"     && grep -q 'android.permission.RECEIVE_BOOT_COMPLETED' "$MANIFEST"     && grep -q 'android.permission.USE_FULL_SCREEN_INTENT' "$MANIFEST"     && grep -q '"\.BootReceiver"' "$MANIFEST"     && grep -q '"\.DrainService"' "$MANIFEST"     && grep -q '"\.SonaFirebaseService"' "$MANIFEST"     && grep -q '"\.NotifActionReceiver"' "$MANIFEST"     && grep -q '"\.UnifiedPushReceiver"' "$MANIFEST"     && grep -q 'android:launchMode="singleTask"' "$MANIFEST"
 }
+update_receiver_wired() { grep -q 'android.intent.action.MY_PACKAGE_REPLACED' "$MANIFEST"; }
 up_queries_wired() { grep -q 'org.unifiedpush.android.distributor.REGISTER' "$MANIFEST"; }
 gms_queries_wired() { grep -q '"com.google.android.gms"' "$MANIFEST"; }
 camera_queries_wired() { grep -q 'android.media.action.IMAGE_CAPTURE' "$MANIFEST"; }
@@ -207,6 +215,8 @@ if [ "$MODE" = "check" ]; then
   if proguard_kept; then note "proguard keep rules (JNI bridges): present"; else note "proguard keep rules: MISSING (release builds strip the bridges)"; ok=1; fi
   if media_installed; then note "MediaBridge.kt: installed (current)"; else note "MediaBridge.kt: MISSING or stale"; ok=1; fi
   if media_activity_wired; then note "MainActivity: media consent forwarder wired"; else note "MainActivity: media forwarder NOT wired"; ok=1; fi
+  if picked_installed; then note "PickedFiles.kt: installed (current)"; else note "PickedFiles.kt: MISSING or stale"; ok=1; fi
+  if picked_wired; then note "MainActivity: the photo picker's files copied before the page reads them"; else note "MainActivity: the photo picker's files NOT copied (the first picture chosen may be unreadable)"; ok=1; fi
   if perm_forwarder_wired; then note "MainActivity: permission-result forwarder wired"; else note "MainActivity: permission forwarder NOT wired"; ok=1; fi
   if media_permitted; then note "media permissions + service: present"; else note "media permissions + service: MISSING"; ok=1; fi
   if delivery_installed; then note "DeliveryService.kt: installed (current)"; else note "DeliveryService.kt: MISSING or stale"; ok=1; fi
@@ -215,6 +225,7 @@ if [ "$MODE" = "check" ]; then
   if context_wired; then note "MainActivity: ndk-context init wired"; else note "MainActivity: ndk-context init NOT wired"; ok=1; fi
   if notify_installed; then note "notification pipeline (SonaApp/NotificationBridge/Boot/FCM): installed"; else note "notification pipeline: MISSING or stale"; ok=1; fi
   if notify_manifest_wired; then note "notification manifest wiring: present"; else note "notification manifest wiring: MISSING"; ok=1; fi
+  if update_receiver_wired; then note "delivery after an app update (MY_PACKAGE_REPLACED): present"; else note "delivery after an app update (MY_PACKAGE_REPLACED): MISSING (nothing is received until Sona is opened)"; ok=1; fi
   if up_queries_wired; then note "UnifiedPush distributor <queries>: present"; else note "UnifiedPush distributor <queries>: MISSING (distributor discovery empty on Android 11+)"; ok=1; fi
   if gms_queries_wired; then note "Play services <queries>: present"; else note "Play services <queries>: MISSING (FCM reported unavailable even where Play is installed)"; ok=1; fi
   if camera_queries_wired; then note "camera app <queries>: present"; else note "camera app <queries>: MISSING (a page's camera input opens the file picker)"; ok=1; fi
@@ -508,6 +519,25 @@ else
     }
   ' "$ACTIVITY" > "$ACTIVITY.tmp" && mv "$ACTIVITY.tmp" "$ACTIVITY"
   note "MainActivity.kt: media consent forwarder wired"
+fi
+
+# --------------------- 9a. PickedFiles.kt: the photo picker's answer, copied first
+# The page hears of a chosen file inside super.onActivityResult. The photo picker's files are
+# copied before that; the copy is served by the FileProvider wry declares (its cache-path).
+if picked_installed; then
+  note "PickedFiles.kt already current — skipping"
+else
+  cp "$PICKED_SRC" "$PICKED_DST"
+  note "PickedFiles.kt installed"
+fi
+if picked_wired; then
+  note "MainActivity: the photo picker's files already copied first — skipping"
+else
+  grep -q 'PickedFiles.copied(this, data)' "$ACTIVITY" || sed -i \
+    's|^    super\.onActivityResult(requestCode, resultCode, data)$|    PickedFiles.copied(this, data) { super.onActivityResult(requestCode, resultCode, it) }|' "$ACTIVITY"
+  picked_wired || fail "could not have picked files copied: MainActivity.kt or res/xml/file_paths.xml
+is not what tauri generates"
+  note "MainActivity.kt: the photo picker's files are copied before the page reads them"
 fi
 
 # --------------------- 9b. MainActivity: forward runtime-permission results
@@ -860,6 +890,17 @@ else
   note "notification manifest wiring applied"
 fi
 
+# ---------------------- 15c1. Manifest: delivery after an update of the app
+# An update ends the process, and Android restarts nothing of ours by itself. The receiver of
+# the boot hears of this too. Separate from 15c: manifests wired before it need it as well.
+if update_receiver_wired; then
+  note "MY_PACKAGE_REPLACED already present — skipping"
+else
+  sed -i 's|^\( *\)<action android:name="android.intent.action.BOOT_COMPLETED" />|&\n\1<action android:name="android.intent.action.MY_PACKAGE_REPLACED" />|' "$MANIFEST"
+  update_receiver_wired || fail "could not add MY_PACKAGE_REPLACED beside BOOT_COMPLETED in $MANIFEST"
+  note "AndroidManifest.xml: MY_PACKAGE_REPLACED added to the boot receiver"
+fi
+
 # ---------------------- 15c2. Manifest: UnifiedPush distributor package visibility
 # Android 11+ package-visibility filtering (targetSdk >= 30) hides other apps'
 # receivers from queryBroadcastReceivers unless the querying intent is declared in
@@ -1003,6 +1044,8 @@ else
   note "CallActivity.kt installed"
 fi
 
+# (Manifests wired before the call screen survived the unfolding of a phone.)
+sed -i 's#"orientation|screenSize|keyboardHidden|screenLayout|uiMode"#"orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"#' "$MANIFEST"
 if callui_manifest_wired; then
   note "call UI manifest wiring already present — skipping"
 else
@@ -1011,7 +1054,7 @@ else
   # screen never lingers in recents. singleInstance keeps one ring screen, ever.
   # '#' as the sed delimiter here, not '|': the configChanges value is pipe-separated.
   grep -q '"\.CallActivity"' "$MANIFEST" || sed -i \
-    's#</application>#    <activity\n        android:name=".CallActivity"\n        android:exported="false"\n        android:showWhenLocked="true"\n        android:turnScreenOn="true"\n        android:excludeFromRecents="true"\n        android:taskAffinity=""\n        android:launchMode="singleInstance"\n        android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|uiMode"\n        android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />\n    </application>#' "$MANIFEST"
+    's#</application>#    <activity\n        android:name=".CallActivity"\n        android:exported="false"\n        android:showWhenLocked="true"\n        android:turnScreenOn="true"\n        android:excludeFromRecents="true"\n        android:taskAffinity=""\n        android:launchMode="singleInstance"\n        android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout|uiMode"\n        android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />\n    </application>#' "$MANIFEST"
   grep -q '"\.CallRingService"' "$MANIFEST" || sed -i \
     's|</application>|    <service\n        android:name=".CallRingService"\n        android:exported="false"\n        android:foregroundServiceType="phoneCall" />\n    </application>|' "$MANIFEST"
   # CallAudioService: the microphone hold for the duration of a call.

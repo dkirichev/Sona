@@ -144,6 +144,12 @@ pub enum DeliveryStatus {
     Seen,
 }
 
+impl DeliveryStatus {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One reaction on a stored message: who reacted (their identity key) and the emoji. Our
 /// own reaction uses the empty string as `reactor` so it renders highlighted without the
 /// timeline needing to know this device's key.
@@ -154,6 +160,8 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// (What it does not have is not written down: a thread is written whole each time anything in
+/// the history changes, and most messages are a text and nothing else.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub msg_id: String,
@@ -170,48 +178,53 @@ pub struct StoredMessage {
     /// `0` = recorded by a build that did not keep it.
     #[serde(default)]
     pub received_at: u64,
-    /// The identity key of the device that sent it, when it came from another device
+    /// The device that sent it, when it came from another device: the beginning of its identity
+    /// key (`order::device_tag`), enough to tell a thread's devices apart, not to reach one
     /// (`None` = sent from this one, or recorded by a build that did not keep it). Lets
     /// one device's messages keep that device's own order when they arrive out of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_device: Option<String>,
     /// Unix time after which this message must be deleted on both sides. `None` when the
     /// conversation's disappearing timer was off at send time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_at: Option<u64>,
     /// Present when this timeline entry is an attachment (download via the client).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<crate::AttachmentRef>,
     /// The sender's identity key, set for group messages (which have many senders). `None`
     /// for 1:1, where the conversation peer + direction already identify the sender.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
     /// Delivery state (outgoing messages only; recipient-driven via receipts).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "DeliveryStatus::is_default")]
     pub status: DeliveryStatus,
     /// Incoming messages only: whether we've already sent the peer a "seen" receipt for
     /// this message. Lets the client send each read receipt exactly once (instead of
     /// re-sending receipts for the whole thread every time it's opened) and doubles as
     /// the local unread marker.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seen_receipted: bool,
     /// The message body was edited after sending.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edited: bool,
+    /// When, and on which of its author's devices, if the edit says (see `edits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<EditedAt>,
     /// Set when this message quotes another.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<crate::ReplyRef>,
     /// Emoji reactions on this message (from us and/or the peer/group members).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
     /// A local, centered system-event chip (timer changed, key changed, member added…),
     /// never sent over the wire. `body` holds the display text; `direction` is unused.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system: bool,
     /// Pinned in this conversation (shared metadata — either side / any member may pin).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     /// Forwarded from another conversation (drives the "Forwarded" tag).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forwarded: bool,
     /// The picture this message shows instead of its `body`, which is then the fallback for
     /// a build that does not know this field ([`crate::sticker`]).
@@ -325,7 +338,7 @@ where
 }
 
 /// [`if_known`] for each of a list.
-fn those_known<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
+pub(super) fn those_known<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -374,6 +387,8 @@ pub enum HeldGroupContent {
     Edit {
         msg_id: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     Delete {
         msg_id: String,
@@ -641,6 +656,17 @@ pub struct GroupRecord {
         deserialize_with = "those_known"
     )]
     pub left_out: Vec<LeftOut>,
+    /// Members the group's signed list has under another name than the one they are shown under
+    /// in `members`: each with that name (see `history::known_names`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listed_as: Vec<GroupMember>,
+    /// Keys a newer list replaced by others of, it says, the same members.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "those_known"
+    )]
+    pub replaced: Vec<Replaced>,
 }
 
 /// Pinned admin/epoch state for one admin-model group. Mirrors the anti-rollback pin in
@@ -670,6 +696,12 @@ pub struct OutboxItem {
     /// For an edit or a deletion of one message of ours: that message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    /// For a device of a contact's: that contact's conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// It is a receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt: bool,
 }
 
 /// One short-lived call-control delivery attempt. Unlike the general history outbox,

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::access::{AccessMode, Cidr};
 use crate::auth::{ByteBudget, ChallengeStore, RateLimiter};
 use crate::db::Db;
+use crate::room::Room;
 use crate::store::MessageStore;
 
 /// Fixed window for the per-client byte budgets.
@@ -36,10 +37,9 @@ pub const DOWNLOAD_BYTES_PER_WINDOW: u64 = 1024 * 1024 * 1024;
 /// [`MESSAGE_BYTES_PER_MINUTE`] and the per-mailbox depth and byte caps.
 pub const MESSAGES_PER_MINUTE: u32 = 1800;
 
-/// Envelope bytes one client address may put into mailboxes per minute: exactly the old
-/// worst case (60 envelopes at the 64 KiB body cap), so raising the count above did not
-/// raise how fast one address fills the relay's memory and disk. Honest traffic is small
-/// envelopes — 720 of them are about a megabyte.
+/// Envelope bytes one client address may put into mailboxes per minute, large envelopes not
+/// counted (those have a measure of their own: [`crate::room`]): 60 envelopes at the 64 KiB
+/// body cap. Honest traffic is small envelopes — 720 of them are about a megabyte.
 pub const MESSAGE_BYTES_PER_MINUTE: u64 = 60 * crate::http::MAX_BODY_BYTES as u64;
 
 /// KT and directory reads (`/v1/kt/*`, `/v1/callkey/{hash}`) one client address may make
@@ -111,10 +111,9 @@ pub struct Inner {
     /// several (multiple devices / tabs), so each hash maps to a list of senders.
     pub live: HashMap<String, Vec<UnboundedSender<String>>>,
     pub rate: RateLimiter,
-    /// `/v1/messages`, per client: envelopes ([`MESSAGES_PER_MINUTE`]) and their bytes
-    /// ([`MESSAGE_BYTES_PER_MINUTE`]).
+    /// `/v1/messages`, per client: envelopes ([`MESSAGES_PER_MINUTE`]) and their bytes.
     pub msg_rate: RateLimiter,
-    pub msg_bytes: ByteBudget,
+    pub msg_bytes: Room,
     /// The metered KT/directory reads, per client ([`KT_READS_PER_MINUTE`]).
     pub kt_read_rate: RateLimiter,
     /// Separate, stricter limiter for the account-creation surface (`/register`,
@@ -298,6 +297,10 @@ pub struct Config {
     /// spreading uploads across many addresses must not fill the disk. Uploads over the
     /// ceiling get `507 Insufficient Storage`; expiry (TTL reaper) frees space.
     pub max_storage_bytes: u64,
+    /// Global ceiling on the messages waiting in mailboxes, in bytes (`MAX_QUEUE_BYTES`; the
+    /// binary's default is half of the machine's memory, where they are held). Over it the
+    /// oldest are shed, large ones first (`store::total`).
+    pub max_queue_bytes: usize,
     /// Hard retention ceiling for attachment blobs, seconds (`BLOB_TTL_DAYS`, default
     /// 30 days). Every upload is stamped `now + this` and the periodic reaper deletes
     /// past-due rows unconditionally. This is the ONLY server-side deletion mechanism
@@ -337,6 +340,7 @@ impl Default for Config {
             max_ws_per_client: 16,
             max_call_ws_per_client: 64,
             max_storage_bytes: 10 * 1024 * 1024 * 1024,
+            max_queue_bytes: crate::store::DEFAULT_MAX_QUEUE_BYTES,
             blob_ttl_secs: 30 * 24 * 3600,
             registration_code_hashes: Vec::new(),
         }
@@ -381,7 +385,8 @@ impl AppState {
     /// Build state with a specific Key Transparency log (e.g. one loaded from a
     /// persisted signing key, so the pinned public key is stable across restarts).
     pub fn with_kt(config: Config, kt: KtLog) -> Self {
-        Self::assemble(config, kt, MessageStore::new(), HashMap::new(), None)
+        let store = MessageStore::holding_at_most(config.max_queue_bytes);
+        Self::assemble(config, kt, store, HashMap::new(), None)
     }
 
     /// Build durable state: replay the KT log, message queue, and directory from the
@@ -436,7 +441,8 @@ impl AppState {
         // Every row the queue holds on disk is held in memory too (an ack deletes a row only
         // if memory held its message): loaded rows are on disk already, and a row the
         // mailbox's bounds shed while reloading goes from the disk as well.
-        let mut store = MessageStore::new();
+        let mut store = MessageStore::holding_at_most(config.max_queue_bytes);
+        let mut gone = Vec::new();
         if let Ok(messages) = db.load_messages(t) {
             for env in messages {
                 let to = env.to.as_str().to_owned();
@@ -446,9 +452,8 @@ impl AppState {
                 if let Some(durable) = loaded.durable {
                     durable.settle(true);
                 }
-                for msg_id in loaded.evicted {
-                    let _ = db.delete_message(&to, &msg_id);
-                }
+                let here = loaded.evicted.into_iter().map(|id| (to.clone(), id));
+                gone.extend(here.chain(loaded.shed));
             }
         }
 
@@ -468,6 +473,10 @@ impl AppState {
         // Loaded: from here on the message queue's writes go to their own writer, off
         // the state lock (`db::queue`).
         db.start_queue_writer();
+        // (In one job, so in one transaction, and before any request's.)
+        let gone = gone.into_iter();
+        let gone = gone.map(|(target, msg_id)| crate::db::queue::Op::Delete { target, msg_id });
+        let _ = db.submit(gone.collect(), None, false);
         let state = Self::assemble(config, kt, store, directory, Some(db));
         {
             let mut inner = state.inner.lock().unwrap();
@@ -507,7 +516,7 @@ impl AppState {
                 // Chat traffic and KT reads have budgets sized from what honest
                 // multi-device chatting costs (see the constants).
                 msg_rate: RateLimiter::new(MESSAGES_PER_MINUTE, 60),
-                msg_bytes: ByteBudget::new(MESSAGE_BYTES_PER_MINUTE, 60),
+                msg_bytes: Room::default(),
                 kt_read_rate: RateLimiter::new(KT_READS_PER_MINUTE, 60),
                 // Registration/challenge are rarer and grow permanent state — 20/min per
                 // client is plenty for real logins while blunting a mass-claim flood.

@@ -38,6 +38,9 @@
 //! * `MAX_ROOMS_PER_IP` — max concurrent call ROOMS one address may create (default 64).
 //! * `MAX_STORAGE_BYTES` — global ceiling on stored attachment + sync bytes (default
 //!   10 GiB). Uploads over it get `507`; TTL expiry frees space.
+//! * `MAX_QUEUE_BYTES` — global ceiling on the messages waiting in mailboxes (default: half
+//!   of the memory this process may use, 256 MiB to 4 GiB). Over it the oldest are shed,
+//!   large ones (stickers) before any other.
 //! * `BLOB_TTL_DAYS`   — hard attachment retention cap in days (default 30). Blobs are
 //!   deleted when it elapses regardless of chat state — E2EE deletion signals and
 //!   sealed-sender uploads mean the relay cannot tie a blob to a message, so the
@@ -261,6 +264,17 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(Config::default().max_storage_bytes);
 
+    // What may wait in mailboxes, all together: held in memory, so the default follows it.
+    let max_queue_bytes = std::env::var("MAX_QUEUE_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| server::room::queue_ceiling(server::room::memory()))
+        .max(server::store::LEAST_QUEUE_BYTES);
+    println!(
+        "[queue] at most {} MiB of messages wait here",
+        max_queue_bytes / (1024 * 1024)
+    );
+
     let blob_ttl_secs = std::env::var("BLOB_TTL_DAYS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -309,6 +323,7 @@ async fn main() {
         max_ws_per_client,
         max_call_ws_per_client,
         max_storage_bytes,
+        max_queue_bytes,
         blob_ttl_secs,
         registration_code_hashes,
     };

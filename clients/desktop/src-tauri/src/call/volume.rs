@@ -61,8 +61,10 @@ fn strangers<T>(f: impl FnOnce(&mut HashMap<String, u32>) -> T) -> T {
 /// The level this device plays `username` at — the slider's, mute or not: their contact's
 /// remembered one, else what was set for them since the app started.
 pub(crate) fn level(history: &client_core::History, username: &str) -> u32 {
-    if history.pinned_contact_key(username).is_some() {
-        return history.voice_gain(username);
+    // (A contact who changed their username while this call runs keeps their level.)
+    let row = history.contact_called(username);
+    if history.pinned_contact_key(&row).is_some() {
+        return history.voice_gain(&row);
     }
     strangers(|s| s.get(username).copied()).unwrap_or(client_core::call::GAIN_UNITY)
 }
@@ -182,7 +184,10 @@ pub async fn call_voice_volume(
         gain: level(&s.history, &username),
         muted: is_muted(&username),
         max: GAIN_MAX,
-        saved: s.history.pinned_contact_key(&username).is_some(),
+        saved: s
+            .history
+            .pinned_contact_key(&s.history.contact_called(&username))
+            .is_some(),
     })
 }
 
@@ -199,7 +204,8 @@ pub async fn call_set_voice_gain(
         // A volume for someone who is not a pinned contact has nowhere durable to live.
         // It is still theirs until the app closes — refusing to turn a stranger down would
         // be worse than forgetting it — but say so rather than pretending.
-        if s.history.set_voice_gain(&username, percent) {
+        let row = s.history.contact_called(&username);
+        if s.history.set_voice_gain(&row, percent) {
             s.persist()?;
         } else {
             strangers(|s| s.insert(username.clone(), percent));

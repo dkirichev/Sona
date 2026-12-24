@@ -501,7 +501,6 @@ const reachEl = (() => {
   vtiles.get('self:screen').el.appendChild(el);
   return el;
 })();
-const setText = (el, s) => { if (el.textContent !== s) el.textContent = s; };
 
 // Called by paintTileLabels for every tile on screen, in a group call only.
 function paintGroupLabels(t, focus) {

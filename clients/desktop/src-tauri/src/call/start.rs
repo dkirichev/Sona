@@ -75,7 +75,7 @@ async fn place(
     let created_at = now_secs();
     let ring_expires_at = created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS);
     let expires_at = created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let (offers, capsules) = {
+    let (offers, capsules, declined) = {
         let mut s = inner.lock().await;
         if !is_current(&s, client) {
             return Err("not configured".into());
@@ -84,6 +84,7 @@ async fn place(
         if !slot.held(&s) {
             return Err(GONE.into());
         }
+        let declined = super::ring_kept::called_back(client, &mut s, &contact.identity_key);
         let caller_device_id = s.history.self_device_id();
         let multi = s.multi_device;
         let sess = &mut *s;
@@ -155,10 +156,16 @@ async fn place(
             claims: Vec::new(),
             busy: Vec::new(),
         });
-        // Envelope preparation advances ratchets even if every relay post fails.
-        s.persist()?;
-        (offers, capsules)
+        // Envelope preparation advances ratchets even if every relay post fails. And nothing is
+        // posted that is not on the disk.
+        s.persist().map_err(|error| {
+            crate::diag!("[call] not placed, the vault could not be written: {error}");
+            crate::outbox::NOT_SAVED.to_string()
+        })?;
+        (offers, capsules, declined)
     };
+    // A call of theirs that is declined for this one is over before this one gets there.
+    crate::outbox::until_taken(inner, &declined, std::time::Duration::from_secs(1)).await;
     // Not ahead of offers that the relay is likely to turn away: a locked phone would ring for a
     // call nobody can answer yet.
     let mut capsules = Some(capsules);
@@ -168,15 +175,29 @@ async fn place(
     let results = post_offers(inner, client, &offers).await;
     let ring_fanout = results.iter().filter(|result| result.is_ok()).count();
     if ring_fanout == 0 {
+        let may_ring = (results.iter()).any(|r| r.as_ref().is_err_and(|e| e.may_be_in()));
         let error = results
             .into_iter()
             .find_map(Result::err)
             .map(|error| error.to_string())
             .unwrap_or_else(|| "no call target could be reached".into());
-        // This call never was. Any capsule of it that got in is told so.
+        // This call never was. Any capsule of it that got in is told so; and so are their devices,
+        // if an offer nobody answered for may have got in: they would ring for a call that is not
+        // there, and be busy for the next one.
         let mut s = inner.lock().await;
         let ours = |setup: &mut OutgoingSetup| setup.call_instance_id == call_instance_id;
-        if s.outgoing_setup.take_if(ours).is_some() && capsules.is_none() {
+        let mut ended = Default::default();
+        if s.outgoing_setup.take_if(ours).is_none() {
+            // Whoever took it has ended the call.
+        } else if may_ring {
+            crate::diag!("[call] no answer to the offers: ended, in case one is in");
+            let cancelled = client_core::callstate::CallTerminalReason::CallerCancelled;
+            let (name, key) = (&contact.username, &contact.identity_key);
+            (_, ended) = crate::outbox::sends(&mut s, |s| {
+                let call = &call_instance_id;
+                send_call_terminal_everywhere(client, s, name, key, call, &offer_id, cancelled)
+            });
+        } else if capsules.is_none() {
             send_terminal_capsules(
                 &mut s,
                 client,
@@ -186,6 +207,11 @@ async fn place(
                 client_core::callstate::CallTerminalReason::Busy,
                 expires_at,
             );
+        }
+        drop(s);
+        // Before another one is placed.
+        if relay_busy::refused(&error) {
+            crate::outbox::until_taken(inner, &ended, std::time::Duration::from_secs(1)).await;
         }
         return Err(error);
     }

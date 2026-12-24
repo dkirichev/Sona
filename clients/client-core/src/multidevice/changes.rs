@@ -8,10 +8,14 @@
 //! one linked since the message was sent has it from the history it took over.
 
 use super::*;
-use crate::history::{Change, PendingChange};
+use crate::history::{As, Change, PendingChange};
 
 /// One device to seal to: its mailbox and its identity key.
 type Target = (String, String);
+
+/// How many envelopes may wait for a device before a change is only noted for it. (Whoever deletes
+/// one message after the other with no network has one for each and every device.)
+const CHANGES_AT_ONCE: usize = 64;
 
 /// What a change is to the contact's devices, and to our own.
 struct Told {
@@ -27,6 +31,7 @@ impl Told {
                 msg_id: id.clone(),
                 body: body.clone(),
                 from,
+                at: change.at,
             },
             (Some(id), None) => ChatPayload::DeleteMsg {
                 msg_id: id.clone(),
@@ -64,24 +69,24 @@ impl Client {
         complete: bool,
     ) -> Result<usize> {
         let convo = contact.identity_key.as_str();
-        // (A pin that has moved to another key is not whom this conversation is with: told is
-        // the one device that has the conversation's key, where it reads now.)
-        let theirs = match history.pinned_roster(&contact.username) {
-            Some(pin) if pin.primary_key == convo => {
-                self.mailboxes(&contact.username, &pin.devices)?
-            }
-            _ => {
-                let device = history.device_contact(&contact.username, convo);
-                vec![(device.identity_hash, device.identity_key)]
-            }
+        let theirs = match history.peer_blocked(convo) {
+            true => Vec::new(),
+            false => self.known_devices(history, &contact.username, convo)?,
         };
         let ours = self.own_others(account, history)?;
-        let told = Told::of(&change, convo, account.account_id());
-        let (mut envelopes, mut sealed_for) = seal_for_known(account, theirs, &told.theirs)?;
-        let (own, to) = seal_for_known(account, ours, &told.ours)?;
-        envelopes.extend(own);
-        sealed_for.extend(to);
-        history.outbox_push_about(envelopes, 0, change.msg_id.as_deref());
+        // (Only noted for a device that enough waits for: it is told once that is in.)
+        let mut without = Vec::new();
+        let (mut theirs, mut ours) = (theirs, ours);
+        if complete {
+            let mut has_room = |to: &Target| {
+                let room = history.outbox_count(&to.0) < CHANGES_AT_ONCE;
+                without.extend((!room).then(|| to.clone()));
+                room
+            };
+            theirs.retain(&mut has_room);
+            ours.retain(&mut has_room);
+        }
+        let sealed_for = self.seal_change(account, history, &change, convo, theirs, ours)?;
         let known = sealed_for.len();
         if complete {
             history.queue_change(PendingChange {
@@ -90,20 +95,51 @@ impl Client {
                 username: contact.username.clone(),
                 change,
                 sealed_for,
-                without: Vec::new(),
+                without,
                 aside: None,
             });
         }
         Ok(known)
     }
 
+    /// The contact `username`, whose conversation is `convo`, is blocked: nothing that waits for
+    /// their devices goes any more. (What they get as a member of a group is the group's. A
+    /// message that waits to go out is for the shell to fail first:
+    /// [`History::fail_unsent`].) The caller writes the history. Returns the edits and deletions
+    /// that did not reach all of their devices: they are told those if they are unblocked.
+    pub fn stop_sending_to(
+        &self,
+        history: &mut History,
+        username: &str,
+        convo: &str,
+    ) -> Result<Vec<Change>> {
+        let theirs = self.known_devices(history, username, convo)?;
+        history.drop_receipts_for(convo);
+        Ok(history.withdraw_from(convo, username, &theirs))
+    }
+
+    /// The devices of the contact `username` as far as they are known here. (A pin that has moved
+    /// to another key is not whom the conversation `convo` is with: that is the one device that
+    /// has the conversation's key, where it reads now.)
+    fn known_devices(&self, history: &History, username: &str, convo: &str) -> Result<Vec<Target>> {
+        match history.pinned_roster(username) {
+            Some(pin) if pin.primary_key == convo => self.mailboxes(username, &pin.devices),
+            _ => {
+                let device = history.device_contact(username, convo);
+                Ok(vec![(device.identity_hash, device.identity_key)])
+            }
+        }
+    }
+
     /// The devices of `c`'s contact and our own as the relay has them now (`routes`, just
-    /// fetched): seal `c` for those it has not been, into the outbox. Returns how many of them
-    /// there is no session with (their keys are not at the relay); with none, `c` is done and
-    /// off the list. (One set aside may be one of many a device missed: they go as what it is
-    /// owed does, no more than [`OWED_AT_ONCE`] at a time.) A contact whose key is another one by
-    /// now is told nothing more: what was said to the old one is all there is to say. The caller
-    /// writes the account and the history.
+    /// fetched): seal `c` for those it has not been, into the outbox. Returns how many of them it
+    /// could not be sealed for: there is no session with them (their keys are not at the relay),
+    /// or enough waits for them already; with none, `c` is done and off the list. (One set aside
+    /// may be one of many a device missed: they go as what it is owed does, no more than
+    /// [`OWED_AT_ONCE`] at a time.) A contact whose key is another one by
+    /// now is told nothing more: what was said to the old one is all there is to say. One who is
+    /// blocked is told nothing now, and counted among those it could not be sealed for. The
+    /// caller writes the account and the history.
     pub fn complete_change(
         &self,
         routes: &FanRoutes,
@@ -111,7 +147,6 @@ impl Client {
         history: &mut History,
         c: &PendingChange,
     ) -> Result<usize> {
-        let told = Told::of(&c.change, &c.convo, account.account_id());
         let mut theirs = Vec::new();
         for (name, (devices, _)) in &routes.theirs {
             if *name == c.username && devices.primary_key == c.convo {
@@ -122,17 +157,15 @@ impl Client {
         theirs.retain(|to| !c.sealed_for.contains(to));
         ours.retain(|to| !c.sealed_for.contains(to));
         let mut without: Vec<Target> = theirs.iter().chain(&ours).cloned().collect();
-        if c.aside.is_some() {
-            let room = |to: &Target| history.outbox_for(&to.0).len() < OWED_AT_ONCE;
-            theirs.retain(room);
-            ours.retain(room);
+        if history.peer_blocked(&c.convo) {
+            theirs.clear();
         }
-        let (mut envelopes, mut sealed_for) = seal_for_known(account, theirs, &told.theirs)?;
-        let (own, to) = seal_for_known(account, ours, &told.ours)?;
-        envelopes.extend(own);
-        sealed_for.extend(to);
+        let at_once = c.aside.map_or(CHANGES_AT_ONCE, |_| OWED_AT_ONCE);
+        let room = |to: &Target| history.outbox_count(&to.0) < at_once;
+        theirs.retain(room);
+        ours.retain(room);
+        let sealed_for = self.seal_change(account, history, &c.change, &c.convo, theirs, ours)?;
         without.retain(|to| !sealed_for.contains(to));
-        history.outbox_push_about(envelopes, 0, c.change.msg_id.as_deref());
         let left = without.len();
         if left == 0 {
             history.change_done(&c.id);
@@ -142,10 +175,36 @@ impl Client {
         Ok(left)
     }
 
+    /// Seal `change` for those of these devices there is a session with, into the outbox: whom it
+    /// was sealed for.
+    fn seal_change(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        change: &Change,
+        convo: &str,
+        theirs: Vec<Target>,
+        ours: Vec<Target>,
+    ) -> Result<Vec<Target>> {
+        let told = Told::of(change, convo, account.account_id());
+        let about = change.msg_id.as_deref();
+        let to_them = As {
+            about,
+            peer: Some(convo),
+            ..As::default()
+        };
+        let (envelopes, mut sealed_for) = seal_for_known(account, theirs, &told.theirs)?;
+        history.outbox_push_as(envelopes, 0, to_them);
+        let (envelopes, to) = seal_for_known(account, ours, &told.ours)?;
+        history.outbox_push_about(envelopes, 0, about);
+        sealed_for.extend(to);
+        Ok(sealed_for)
+    }
+
     /// The primary device's part for a contact whose client sends its edits and deletions to
     /// this device only: pass one on to our others. Nothing for one that says it has told every
     /// device (`sender_username`). Network-free, as
-    /// [`forward_inbound_sync`](Self::forward_inbound_sync), whose caller this shares.
+    /// [`forward_inbound`](Self::forward_inbound), whose part this is.
     pub(super) fn forward_change(
         &self,
         account: &mut Account,
@@ -183,55 +242,51 @@ impl Client {
 
     /// Tell one contact — every device of theirs there is a session with — that our username
     /// changed. The caller loops its address book. Recipients apply it only under their
-    /// shadowing guard ([`History::rename_contact`]).
-    pub async fn send_rename(
+    /// shadowing guard ([`History::rename_contact`]). Sealed only: the caller puts the copies into
+    /// the outbox and writes the account and the history before they are posted.
+    pub fn seal_rename(
         &self,
         account: &mut Account,
         history: &History,
         contact: &Contact,
         new_username: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<Envelope>> {
         let payload = ChatPayload::Rename {
             new_username: new_username.to_string(),
         };
-        self.send_to_known(account, history, contact, &payload)
-            .await
+        self.seal_for_contact(account, history, contact, &payload)
     }
 
-    /// Tell one contact, as [`send_rename`](Self::send_rename), that our profile picture changed
-    /// (`None` clears it). Recipients bound + format-check the value. An error if one of their
-    /// devices did not get it.
-    pub async fn send_profile(
+    /// Tell one contact, as [`seal_rename`](Self::seal_rename), that our profile picture changed
+    /// (`None` clears it). Recipients bound + format-check the value.
+    pub fn seal_profile(
         &self,
         account: &mut Account,
         history: &History,
         contact: &Contact,
         avatar: Option<String>,
-    ) -> Result<()> {
-        self.send_to_known(account, history, contact, &ChatPayload::Profile { avatar })
-            .await
+    ) -> Result<Vec<Envelope>> {
+        self.seal_for_contact(account, history, contact, &ChatPayload::Profile { avatar })
     }
 
-    async fn send_to_known(
+    fn seal_for_contact(
         &self,
         account: &mut Account,
         history: &History,
         contact: &Contact,
         payload: &ChatPayload,
-    ) -> Result<()> {
-        let envelopes = self.prepare_ephemeral_fanout(
+    ) -> Result<Vec<Envelope>> {
+        self.prepare_ephemeral_fanout(
             account,
             history,
             &contact.username,
             &contact.identity_key,
             payload,
-        )?;
-        let posted = self.post_envelopes_concurrent(&envelopes).await;
-        posted.into_iter().collect()
+        )
     }
 
     /// Our own other devices, as last seen in our roster.
-    fn own_others(&self, account: &Account, history: &History) -> Result<Vec<Target>> {
+    pub(super) fn own_others(&self, account: &Account, history: &History) -> Result<Vec<Target>> {
         let me = account.account_id();
         let Some(pin) = history.pinned_roster(me) else {
             return Ok(Vec::new());
@@ -239,7 +294,7 @@ impl Client {
         self.others_of(history, me, &pin.devices)
     }
 
-    fn others_of(
+    pub(super) fn others_of(
         &self,
         history: &History,
         me: &str,
@@ -251,7 +306,11 @@ impl Client {
         Ok(others)
     }
 
-    fn mailboxes(&self, username: &str, devices: &[RosterDevice]) -> Result<Vec<Target>> {
+    pub(super) fn mailboxes(
+        &self,
+        username: &str,
+        devices: &[RosterDevice],
+    ) -> Result<Vec<Target>> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
         devices
             .iter()

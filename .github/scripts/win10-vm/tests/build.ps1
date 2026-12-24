@@ -44,9 +44,9 @@ foreach ($name in 'run.cmd', 'medium.cmd') {
     $lines = Get-Content (Join-Path $src $name)
     [System.IO.File]::WriteAllText((Join-Path $Out $name), (($lines -join "`r`n") + "`r`n"))
 }
-# On Windows 10 the loopback, other and medium steps took about 3.5 minutes (the
-# hosted gate: 75 s for the loopback step, 1-1.5 minutes for the rest).
-@{ timeout_minutes = 30; vcredist = $needsRuntime } | ConvertTo-Json | Set-Content -Encoding ASCII (Join-Path $Out 'payload.json')
+# On Windows 10 the loopback steps take just under 4 minutes each and the other tests
+# about 21, some 29 in all.
+@{ timeout_minutes = 75; vcredist = $needsRuntime } | ConvertTo-Json | Set-Content -Encoding ASCII (Join-Path $Out 'payload.json')
 Get-Content (Join-Path $Out 'payload.json')
 # How many times run.cmd runs the crash capture tests (one boot, several samples).
 Set-Content -Encoding ASCII (Join-Path $Out 'crash-repeat.txt') ([Math]::Max(1, $CrashRepeat))

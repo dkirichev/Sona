@@ -198,3 +198,81 @@ async fn message_and_state_survive_a_restart() {
 
     let _ = std::fs::remove_file(&db_path);
 }
+
+/// Over its ceiling the relay sheds the oldest large envelopes, from the disk as well: a restart
+/// has what was left and not what went. And a relay started with a lower ceiling than what is on
+/// its disk brings that down to it, for good.
+#[tokio::test]
+async fn what_was_shed_does_not_come_back_with_a_restart() {
+    const LEAST: usize = 16 * 1024 * 1024;
+    const LARGE: usize = 60_000;
+    /// More of the large ones than the lowest ceiling there is takes.
+    const COUNT: usize = 350;
+    let db_path = temp_db_path();
+    let kt_seed = KtLog::generate().signing_key_seed_b64();
+    let start = |max_queue_bytes: usize| {
+        let config = Config {
+            max_queue_bytes,
+            ..Config::default()
+        };
+        AppState::persistent(
+            config,
+            KtLog::from_seed_b64(&kt_seed).unwrap(),
+            Db::open(&db_path, &[5u8; 32])
+                .unwrap()
+                .with_queue_sync_normal(true),
+        )
+    };
+    let mailbox = |i: usize| IdentityHash::from_identifier(&format!("shed-{i}"));
+    // Each to a mailbox of its own, and from many addresses: one could not fill it in a minute.
+    let post = async |state: &AppState, i: usize, size: usize| {
+        let body = json!({
+            "to": mailbox(i), "ciphertext": "x".repeat(size), "kind": "message",
+            "msg_id": format!("{i}"),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header("content-type", "application/json")
+            .header("x-real-ip", format!("address {}", i / 40))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let status = app(state.clone()).oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::ACCEPTED, "{i}");
+    };
+    // Which of the mailboxes hold theirs.
+    let held = |state: &AppState| -> Vec<usize> {
+        let store = &state.inner.lock().unwrap().store;
+        let all = 0..COUNT + 100;
+        all.filter(|i| store.depth(&mailbox(*i)) == 1).collect()
+    };
+    let texts: Vec<usize> = (0..50).collect();
+    let before = {
+        let state = start(LEAST);
+        for i in 0..COUNT {
+            post(&state, i, if i < 50 { 700 } else { LARGE }).await;
+        }
+        held(&state)
+    };
+    let large = &before[50..];
+    assert_eq!(before[..50], texts, "older, and still there");
+    assert!(large[0] > 50 && large.len() * LARGE <= LEAST);
+    let newest: Vec<usize> = (large[0]..COUNT).collect();
+    assert_eq!(large, newest);
+
+    // More than the lower ceiling on the disk.
+    {
+        let state = start(4 * LEAST);
+        assert_eq!(held(&state), before);
+        for i in COUNT..COUNT + 100 {
+            post(&state, i, LARGE).await;
+        }
+        assert_eq!(held(&state).len(), before.len() + 100);
+    }
+    let lower = held(&start(LEAST));
+    assert!(lower.len() < before.len() + 100);
+    assert_eq!(lower[..50], texts);
+    assert_eq!(lower.last(), Some(&(COUNT + 99)));
+    assert_eq!(held(&start(4 * LEAST)), lower);
+    let _ = std::fs::remove_file(&db_path);
+}

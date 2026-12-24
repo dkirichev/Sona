@@ -73,7 +73,7 @@ collision is found by someone else.
 | GET | `/kt/proof/{hash}` | — | `{ entry, index, proof_b64, sth }` — latest binding + inclusion proof |
 | GET | `/kt/consistency?from=` | — | `{ proof_b64, sth }` — append-only proof from an earlier size |
 | POST | `/kt/leaves` | `{ hash, nonce, signature }` | **Owner-gated**: every leaf published under one username — bindings *and* device rosters — each with an inclusion proof against one head. Challenge-signed with the account's own key, deliberately not public: "all leaves for this username" served to anyone would be an activity-enumeration oracle (who registered, when, how often they rotate, how many devices). Feeds `Client::audit_own_leaves` — see `KEY_TRANSPARENCY.md` |
-| GET | `/capabilities` | — | Optional surfaces this relay supports (`multi-device-v1`, `history-sync-v1`, `push-webhook-v1`, plus `gif-search-v1` / `push-fcm-v1` / `invite-register-v1` when configured); old relays 404 |
+| GET | `/capabilities` | — | Optional surfaces this relay supports (`multi-device-v1`, `history-sync-v1`, `push-webhook-v1`, plus `gif-search-v1` / `push-fcm-v1` / `invite-register-v1` when configured), and under `limits` what the relay takes of a client: `large_message_bytes_per_minute` (see below). Old relays 404, or say no limits |
 | GET | `/gif/search?q=&pos=` | — | GIF search via the relay privacy proxy (`GIPHY_API_KEY` set): `{ results: [{url, preview, width, height}], next }`. The provider sees only the relay, never the client |
 | GET | `/gif/trending?pos=` | — | Trending GIFs through the same proxy (relay-side cached) |
 | GET | `/gif/proxy?url=` | — | Fetch GIF bytes through the relay (strict `*.giphy.com` https allowlist, ≤10 MiB). The client re-sends the GIF as a normal E2E attachment, so the recipient never contacts the provider |
@@ -86,7 +86,12 @@ collision is found by someone else.
 | GET | `/sync/{id}` | — | Fetch a history-sync/provisioning blob (opaque ciphertext) |
 
 Request bodies are capped at 64 KiB. `/messages` is rate-limited fail-closed, per client
-address (envelopes and envelope bytes per minute; the KT reads have a budget of their own).
+address: envelopes and envelope bytes per minute; the KT reads have a budget of their own.
+**Large envelopes** — 16 KiB of ciphertext or more: a sticker, whose picture is in the message —
+are metered apart from all others, so that a text or a call is never refused for them. How much
+of them the relay takes from one address in a minute is in `limits`; it is less while much is
+waiting at the relay, and of it at most 3.75 MiB go to one mailbox. A client that finds no such
+limit assumes one measure for everything, 3.75 MiB a minute.
 Every rate refusal is `429` with `Retry-After` (seconds until the window opens); a client
 posts the same envelope again then — the relay treats a repeated `msg_id` as delivered.
 
@@ -161,7 +166,8 @@ captured frame cannot be replayed.
                                 "size": 1234, "content_hash": "<b64 sha256(ciphertext)>",
                                 "ts": 1735689600 },
   "from": "alice" }                                      // attachment reference
-{ "t": "edit",  "msg_id": "...", "body": "fixed typo" }  // edit own earlier message
+{ "t": "edit",  "msg_id": "...", "body": "fixed typo",
+  "at": 1735689600123 }                                  // edit own earlier message
 { "t": "delete_msg", "msg_id": "..." }                    // delete own message everywhere
 { "t": "delete_chat" }                                    // wipe the whole chat on both sides
 { "t": "knock", "from": "alice" }                         // explicit chat request, no content
@@ -275,7 +281,12 @@ address, and with it the room for everybody else's messages and for calls.
 
 **Edits/deletes are sender-scoped:** a recipient applies `edit` / `delete_msg` /
 `delete_chat` only to messages *from that authenticated sender* — no one can edit or
-delete your copy of your own messages. `text` may carry `reply: {msg_id, preview}` for
+delete your copy of your own messages. `at` (also in `group_edit` and in the self-sync of an
+edit) says when an edit was made, in milliseconds: of two edits of one message, made on two of
+its author's devices, every recipient keeps the later one, whichever arrives last — at the same
+moment the one from the device with the greater identity key. A device that edits an edited
+message says a time later than that edit's, whatever its own clock says. An edit without `at`
+replaces what is there. A deletion counts before any edit. `text` may carry `reply: {msg_id, preview}` for
 quoted replies (the preview travels along so the quote renders even if the original is
 gone). All cooperative: both ends hold plaintext, so deletion is hygiene, not security.
 
@@ -355,16 +366,31 @@ monotonic and every transition idempotent, so duplicates, retries and reordering
 converge instead of producing a second ring or extending a deadline.
 
 **Two people calling each other at the same moment** end up in one call, not in two that
-both find the other busy. The call placed by the account with the lexicographically smaller
+both find the other busy. The call placed by the device with the lexicographically smaller
 identity key goes on; both sides compute this for themselves when the other's offer arrives
-while their own call rings out. The other side withdraws its call — a `busy` terminal to every
+while their own call rings out — each offer is sealed with one of the two keys, so both have
+the same pair whatever else they know of each other's account. The other side withdraws its call — a `busy` terminal to every
 device it rang: the caller turned out to be in a call, so a device stops ringing without
 recording a missed call — and rings for the one that goes on. The side whose call goes on
 answers nothing to the crossing offer and keeps it until the terminal comes; if its own call
-ends first (turned down, hung up), an offer not withdrawn by then rings. A device that keeps
-this rule says so in its offers (`caps`: `glare1`, 0.1.74 and later). Towards one that does
-not, and while no offer of the own call has left yet, a device always withdraws: the other
-call is then the only one that can be answered.
+ends first (turned down, hung up), an offer not withdrawn by then rings, and one that is
+neither withdrawn nor rung by the end of its ring is a missed call. A device that keeps this
+rule says so in its offers (`caps`: `glare1`, 0.1.74 and later; with `glare2`, 0.1.75 and
+later, by the calling devices' keys, else by the two accounts' primary keys — the older of the
+two versions decides). Towards one that says neither, and while no offer of the own call has
+left yet, a device always withdraws: the other call is then the only one that can be answered.
+
+**Calling back while the other call still rings.** A device whose ring ended without an answer
+from its user (the app was closed, the vault locked) cannot answer that call any more, and the
+caller goes on calling. When its user calls the person back before the ring has run out, the
+device first ends the call it can no longer take (`declined_here` to the caller,
+`declined_elsewhere` to its own siblings), so the new call rings at once instead of being held
+as a crossing one.
+
+**A relay that answers `429` is asked again when it says so**, for controls as for offers, for as
+long as the control is worth anything: it does not count toward a control's attempts. An answer
+that could not reach the caller before the ring's end plus 3 s is given up as soon as that is
+known. A winner's 20 s do not run while the relay puts off telling it that it won.
 
 **Expiry is explicit at every layer.** Offers, claims, winners and terminals all carry an
 absolute deadline, and the envelope carries a call-scale TTL rather than the relay's
@@ -603,15 +629,16 @@ Signaling, inside each pair's ratchet session:
   `call_id`/`key_b64` are a fresh 1:1-style room capability + key for this pair only.
   Receiving any offer for an instance also means *the sender is in that call*.
   `caps` is what the sending device can do in the call: `gshare1` = screen sharing in
-  group calls. Absent or empty means voice only, and is left off the wire, so an offer
-  from a device that advertises nothing is byte for byte what clients through v0.1.69
-  send (they ignore the field and send none).
+  group calls, `gglare1` = it keeps the rule for calls started at the same moment (below;
+  v0.1.75 and later). Absent or empty means voice only, and is left off the wire (clients
+  through v0.1.69 ignore the field and send none).
 * `GroupCallAnswerClaimV2` / `GroupCallWinnerV2` — the same arbitration as 1:1, with the
   **originating device as the stable coordinator**: each recipient account's devices
   claim, the coordinator names one winner per account, and only that device may emit or
   join pair legs. An answer on one phone therefore cannot leave a sibling in the mesh.
-* `GroupCallTerminalV2 { …, reason, actor_device_id, coordinator_* }` — decline / leave /
-  cancel. A **coordinator** terminal — from the coordinator's device, with reason
+* `GroupCallTerminalV2 { …, reason, actor_device_id, coordinator_*, moved_to? }` — decline /
+  leave / cancel. `moved_to`: the call of the group this one was given up for (below); older
+  clients ignore it. A **coordinator** terminal — from the coordinator's device, with reason
   `caller_cancelled`, `expired` or `transport_error` — ends the logical call for everyone;
   anyone else's, and the coordinator's own `declined_here`, removes only that member's
   pair legs. The starter (the coordinator) sends the coordinator terminal only while
@@ -634,6 +661,41 @@ Signaling, inside each pair's ratchet session:
   with the tickets its ring collected. A winner that arrives after that is ignored. Neither
   sends anything a v0.1.69 or v0.1.70 member does not already handle; those devices keep
   ringing to the ring's end.
+
+A leave and an offer sent just before it can arrive in either order. A device goes by the
+sender's stamps: a `resume` offer whose `created_at` is not later than the leave of the device that
+sends it (the leave's `expires_at` less the signal lifetime) is ignored — or more than 5 s older
+than a leave its member said on another device — and so is an offer of a *ring*, which carries the
+ring's stamp and not its own, from a device that has left the call since. A member coming back
+stamps its offers later than its last leave.
+
+A device that answered an offer `busy` does not have the room in it. If it gets into that call after
+all, on another member's offer, the owner of the pair offers it the room again.
+
+**Several members starting a call at the same moment** end up in one call. All calls of a group
+that ring at once are in one order for every member: the call started by the account with the
+lexicographically smallest identity key, as the group lists it, comes first (then the starting
+device's key, then the instance). A call whose starter's device does not advertise `gglare1`
+comes before all that do: that device would not give its call up. A device busy with one call of
+the group does not refuse the ring of another; it keeps it.
+
+* A starter alone in its call gives it up when another that comes first rings — or one that
+  somebody has already joined, or any other while none of its own offers has left yet — with the
+  coordinator's terminal (`caller_cancelled`) naming the call it goes to in `moved_to`, and
+  answers the ring of that one like any member. A member whose answer it has named the winner
+  counts as in its call, before their first offer is here. If the call it goes to is called off
+  before it is in, it rings the group afresh. A call people talk in is not given up: the other
+  starter is shown in ("A ring of a device that knows nothing of the running call", below).
+* A member rung by several shows one ring, for the call that comes first, and goes over to another
+  when that one is called off. Turning it down turns all of them down.
+* A member that has answered a call which is given up before it hears anybody in it answers the
+  one named in `moved_to`.
+* A call given up is recorded as missed nowhere. (A client before v0.1.75 stops ringing for it as
+  a missed call; it is rung again by the offer of the member who gave it up, coming into the
+  other.)
+
+Between two calls whose starters both lack `gglare1`, members answer `busy` to the second, as
+older clients do.
 
 Deadlines, tombstones, idempotency, wake classes and TTLs are the 1:1 rules verbatim —
 initial offers from every participant reuse the starter's absolute deadline, so a slow
@@ -663,7 +725,10 @@ answer claim that beats it is held and decided once it is, and a start that does
 ends the call for everyone it rang with the coordinator's terminal. A member is named by the
 account its leg's device belongs to — a
 contact's key or a device of their verified roster — so one who answered on a linked
-device is that member, not an unknown key.
+device is that member, not an unknown key. The keys decide, not the usernames in `from` and
+`coordinator_*`: a member whose username changed after the group's list was signed goes by the
+listed one in the group's calls while that is still theirs (its mailbox is), and is shown under
+one name for as long as the call runs.
 
 Security is the 1:1 call's, inherited per pair: per-direction HKDF keys, AEAD-bound
 per-leg replay windows, constant-size CBR frames. There is **no shared
@@ -740,16 +805,16 @@ ringer reads those as any device outside a call does (each says its sender is in
 call). A ringer on v0.1.71 that is still ringing, as its coordinator, a call of that group
 nobody else is in yet (no member heard, no leg or offer of a member held, no pair being
 recovered) cancels it with the coordinator's terminal — every device it rang stops
-ringing, and a member that had answered is ended as by any cancel — and gets into the
-running call exactly as by "Join call". Only the ring's own coordinator is shown in, and
-only a ring nobody is in moves: two members ringing at the same moment with no call
-running ring as before, and a ring someone already joined stays. Members on v0.1.70 or
+ringing (from v0.1.75 it names the running call in `moved_to`, so none of them records a missed
+call) — and gets into the running call exactly as by "Join call". Only the ring's own
+coordinator is shown in, and only a ring nobody is in moves: a ring someone already joined
+stays. Members on v0.1.70 or
 older answer `busy` only; a ringer on v0.1.70 does not move, but is left knowing the call
 runs ("Join call" once its own ring is over).
 
 **One account on two devices in a call.** The device that gets in last has the call. Each
-device of an account that gets into a group call — by answering its ring, or by "Join call"
-— sends the account's other devices the self-sync terminal a ring's winner already sends,
+device of an account that gets into a group call — by starting it (from v0.1.75), by answering
+its ring, or by "Join call" — sends the account's other devices the self-sync terminal a ring's winner already sends,
 `answered_elsewhere` under the call's instance and ring id. A device of that account that
 is in that very call (instance and ring), on receiving it from a device of its own verified
 roster naming itself as the actor, leaves the call without a word to the members: its legs
@@ -774,10 +839,14 @@ v0.1.70
 reads the message as it always did (it closes its ring's record and leaves the call
 silently at its next leg event), so until then the member is heard twice.
 
+A device does not ring for a call another device of its own account started when a member's offer
+of it arrives; it offers to join. And another device's `declined_elsewhere` ends a ring, never a
+call this device is in or has started.
+
 **Screen sharing in group calls (`gshare1`).**
 Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). A device with
-it off advertises no caps and runs the voice-only engine; its offers and legs carry
-exactly v0.1.69's bytes.
+it off does not advertise `gshare1` and runs the voice-only engine; its legs carry exactly
+v0.1.69's bytes.
 
 *Capabilities are per device* — only the device that won its account's answer joins
 legs, and a member's devices may run different versions. A device learns another's from

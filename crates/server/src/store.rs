@@ -5,6 +5,7 @@
 //! * Reject any envelope that is not zero-knowledge clean (carries a raw identifier).
 //! * Route only by recipient hash; never store or index by sender.
 //! * Cap per-mailbox depth so one recipient cannot be used to exhaust storage.
+//! * Cap what is held over all mailboxes ([`total`]).
 //! * Drop expired messages on access (TTL ceiling).
 
 use std::collections::{HashMap, VecDeque};
@@ -12,6 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use protocol_types::{Envelope, IdentityHash};
+
+mod total;
+pub(crate) use total::envelope_bytes;
+use total::Total;
+pub use total::{DEFAULT_MAX_QUEUE_BYTES, LEAST_QUEUE_BYTES};
 
 /// Max undelivered messages held per recipient mailbox — a **backstop on count**, not
 /// the primary bound; [`MAX_MAILBOX_BYTES`] is. Over either limit the mailbox evicts its
@@ -36,10 +42,9 @@ pub const MAX_MAILBOX_DEPTH: usize = 2_000;
 /// about 40 KiB each and are the first to go ([`LARGE_ENVELOPE`]).
 pub const MAX_MAILBOX_BYTES: usize = 8 * 1024 * 1024;
 
-/// An envelope with this much ciphertext is a large one: more than a typed text is sealed to.
-/// A mailbox over its byte budget sheds these before any other, so that neither a row of
+/// A mailbox over its byte budget sheds large ones before any other, so that neither a row of
 /// pictures nor a flood of the largest requests pushes out the texts beside them.
-pub const LARGE_ENVELOPE: usize = 16 * 1024;
+pub use protocol_types::LARGE_ENVELOPE;
 
 /// Server-side maximum message time-to-live. Every stored envelope is clamped to at most
 /// `now + MAX_MESSAGE_TTL_SECS`, and a message with no client-set expiry defaults to it.
@@ -88,14 +93,6 @@ pub enum RelayError {
     MailboxFull,
     #[error("rejected: relay is at capacity")]
     StoreFull,
-}
-
-/// What one envelope costs against a mailbox's byte budget: the ciphertext plus a fixed
-/// allowance for the routing fields and per-entry overhead. Approximate on purpose — the
-/// budget is a resource bound, not an accounting ledger, and re-serializing every
-/// envelope to measure it exactly would cost more than it is worth.
-pub(crate) fn envelope_bytes(env: &Envelope) -> usize {
-    env.ciphertext.len() + env.msg_id.len() + 256
 }
 
 /// Whether a held message is on disk yet. The relay holds a message in memory from the
@@ -165,6 +162,9 @@ pub struct Stored {
     /// Ids evicted from the mailbox to make room, oldest first. The caller must delete
     /// these from durable storage too, or a restart would reload what was evicted.
     pub evicted: Vec<String>,
+    /// What had to go from any mailbox because the relay as a whole held too much ([`total`]):
+    /// mailbox and id. To be deleted from durable storage as well.
+    pub shed: Vec<(String, String)>,
     /// For a newly stored message: its durability, with its first write counted. The
     /// caller submits that insert and settles it once done ([`Durable::settle`]); until
     /// then the message is held but handed to nobody.
@@ -175,6 +175,10 @@ pub struct Stored {
 struct Held {
     env: Envelope,
     durable: Arc<Durable>,
+    /// What it costs ([`envelope_bytes`]).
+    bytes: usize,
+    /// Its place in the order of arrival, over all mailboxes.
+    seq: u64,
 }
 
 /// In-memory blind message store. Keyed only by recipient hash.
@@ -186,6 +190,8 @@ pub struct MessageStore {
     taken: HashMap<String, VecDeque<(String, u64)>>,
     /// Entries in `taken`, over every mailbox.
     taken_total: usize,
+    /// What all mailboxes hold together, and may.
+    total: Total,
 }
 
 impl MessageStore {
@@ -257,8 +263,8 @@ impl MessageStore {
         }
         // Shed oldest-first until the newcomer fits. Expired entries go first and for
         // free — they were already dead, they just had not been swept yet.
-        mailbox.retain(|m| !expired(&m.env, now));
-        let mut held: usize = mailbox.iter().map(|m| envelope_bytes(&m.env)).sum();
+        self.total.less(drop_expired(mailbox, now));
+        let mut held: usize = mailbox.iter().map(|m| m.bytes).sum();
         let mut evicted = Vec::new();
         while !mailbox.is_empty() {
             let at = if held + cost > MAX_MAILBOX_BYTES {
@@ -270,17 +276,22 @@ impl MessageStore {
                 break;
             };
             let old = mailbox.remove(at);
-            held -= envelope_bytes(&old.env);
+            held -= old.bytes;
+            self.total.less(old.bytes);
             evicted.push(old.env.msg_id);
         }
         let durable = Durable::queued();
+        let seq = self.total.arrived(cost);
         mailbox.push(Held {
             env,
             durable: durable.clone(),
+            bytes: cost,
+            seq,
         });
         Ok(Stored {
             stored: true,
             evicted,
+            shed: self.shed(seq),
             durable: Some(durable),
         })
     }
@@ -294,6 +305,7 @@ impl MessageStore {
             mailbox.retain(|m| !expired(&m.env, now) && !m.durable.lost());
             !mailbox.is_empty()
         });
+        self.count_again();
         self.taken.retain(|_, ids| {
             ids.retain(|(_, until)| *until > now);
             !ids.is_empty()
@@ -317,7 +329,7 @@ impl MessageStore {
         let Some(mailbox) = self.mailboxes.get_mut(to.as_str()) else {
             return Vec::new();
         };
-        mailbox.retain(|m| !expired(&m.env, now));
+        self.total.less(drop_expired(mailbox, now));
         mailbox
             .iter()
             .map(|m| (m.env.clone(), m.durable.clone()))
@@ -335,7 +347,10 @@ impl MessageStore {
         let Some(at) = mailbox.iter().position(|m| m.env.msg_id == msg_id) else {
             return false;
         };
-        let taken = mailbox.remove(at).env;
+        let Held {
+            env: taken, bytes, ..
+        } = mailbox.remove(at);
+        self.total.less(bytes);
         if taken.msg_id.len() > TAKEN_ID_MAX {
             return true;
         }
@@ -378,11 +393,13 @@ impl MessageStore {
         let Some(mailbox) = self.mailboxes.get_mut(to.as_str()) else {
             return false;
         };
-        let before = mailbox.len();
-        mailbox.retain(|m| {
-            !(m.env.msg_id == msg_id && Arc::ptr_eq(&m.durable, durable) && durable.lost())
-        });
-        mailbox.len() < before
+        let is_it =
+            |m: &Held| m.env.msg_id == msg_id && Arc::ptr_eq(&m.durable, durable) && durable.lost();
+        let Some(at) = mailbox.iter().position(is_it) else {
+            return false;
+        };
+        self.total.less(mailbox.remove(at).bytes);
+        true
     }
 
     pub fn depth(&self, to: &IdentityHash) -> usize {
@@ -393,11 +410,24 @@ impl MessageStore {
     /// account has no recipient anymore — keeping it would only preserve traffic
     /// metadata at rest.
     pub fn purge(&mut self, to: &str) {
-        self.mailboxes.remove(to);
+        for m in self.mailboxes.remove(to).unwrap_or_default() {
+            self.total.less(m.bytes);
+        }
         if let Some(ids) = self.taken.remove(to) {
             self.taken_total -= ids.len();
         }
     }
+}
+
+/// Take what has expired out of `mailbox`; how many bytes that was.
+fn drop_expired(mailbox: &mut Vec<Held>, now: u64) -> usize {
+    let mut bytes = 0;
+    mailbox.retain(|m| {
+        let gone = expired(&m.env, now);
+        bytes += if gone { m.bytes } else { 0 };
+        !gone
+    });
+    bytes
 }
 
 fn expired(env: &Envelope, now: u64) -> bool {

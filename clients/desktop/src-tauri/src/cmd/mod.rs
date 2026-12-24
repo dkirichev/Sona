@@ -9,8 +9,18 @@ pub mod devices;
 pub(crate) mod filedrop;
 pub mod files;
 pub mod forward;
+pub mod group_changes;
+#[cfg(test)]
+mod group_circle;
+pub(crate) mod group_epoch;
+#[cfg(test)]
+mod group_list_tests;
 #[cfg(test)]
 mod group_look_tests;
+#[cfg(test)]
+mod group_meanwhile_tests;
+pub mod group_members;
+pub(crate) mod group_news;
 pub mod groups;
 #[cfg(test)]
 mod looks_tests;
@@ -18,10 +28,13 @@ pub mod notes;
 pub(crate) mod off_lock;
 #[cfg(test)]
 mod off_lock_tests;
+#[cfg(test)]
+mod outbox_tests;
 pub(crate) mod outcome;
 pub(crate) mod owed;
 #[cfg(test)]
 mod own_order_tests;
+pub mod pictures;
 pub mod pins;
 pub mod queue;
 pub mod reactions;

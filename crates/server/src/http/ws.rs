@@ -123,6 +123,12 @@ pub(crate) async fn quic_info(State(state): State<AppState>) -> Json<serde_json:
 /// fd forever, no authentication needed.
 const WS_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How many bytes a delivery socket may be behind before it is dropped: what it has not
+/// acknowledged is handed to the next connection, from the mailbox. Twice a full mailbox — a
+/// connecting device is handed all of its own at once, and every frame costs the mailbox at
+/// least its length (`store::envelope_bytes`), so that alone never comes near.
+pub(crate) const MAX_UNREAD_BYTES: usize = 2 * crate::store::MAX_MAILBOX_BYTES;
+
 /// Which per-client socket budget a [`WsSlot`] draws on. Delivery and call sockets are
 /// counted separately — a device in a group call legitimately holds a delivery socket
 /// *and* one call socket per mesh room.
@@ -221,8 +227,21 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
     };
 
     // ── Step 2: register a live channel and flush anything queued. ──
-    let (tx, mut rx) = unbounded_channel::<String>();
+    let (tx, mut live) = unbounded_channel::<String>();
     subscribe(&mut state.lock_inner(), &authed_hash, &tx);
+    // What it has been sent and has not read is counted ([`MAX_UNREAD_BYTES`]).
+    let (to_write, mut rx) = unbounded_channel::<String>();
+    let unread = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let written = unread.clone();
+    let mut intake = tokio::spawn(async move {
+        while let Some(frame) = live.recv().await {
+            let bytes = frame.len();
+            let before = unread.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            if before + bytes > MAX_UNREAD_BYTES || to_write.send(frame).is_err() {
+                break;
+            }
+        }
+    });
 
     // ── Step 3: pump. One task forwards queued/live frames to the client; the main
     //    loop reads acks. Either side ending tears the connection down. ──
@@ -241,9 +260,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
                 frame = rx.recv() => match frame {
                     Some(frame) => {
                         let kicked = frame == revoked_frame;
+                        let bytes = frame.len();
                         if sink.send(Message::Text(frame.into())).await.is_err() || kicked {
                             break;
                         }
+                        written.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
                     }
                     None => break,
                 },
@@ -266,6 +287,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
                 _ => break,
             },
             _ = &mut forward => break,
+            _ = &mut intake => break, // it does not read what it is sent
         };
         match msg {
             Message::Text(t) => {
@@ -282,6 +304,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
 
     // ── Cleanup: stop forwarding and drop this connection's live channel. ──
     forward.abort();
+    intake.abort();
     let mut inner = state.lock_inner();
     if let Some(senders) = inner.live.get_mut(&authed_hash) {
         senders.retain(|s| !s.same_channel(&tx));

@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::history::{SealedCopies, Unsent};
+use crate::sticker::Sticker;
 use crate::ChatPayload;
 
 /// What sealing a waiting message came to.
@@ -20,12 +21,12 @@ pub struct SealedUnsent {
     pub gone: Vec<String>,
 }
 
-/// How many envelopes may wait for a device while what it is owed is sealed. (The outbox is
-/// bounded, and forgets the oldest of what no thread shows as "sending".)
+/// How many envelopes may wait for a device while what it is owed is sealed. (What is sealed is
+/// written with the history each time, and a call must not find a long queue.)
 pub const OWED_AT_ONCE: usize = 24;
 
 /// One device to seal to: its mailbox and its identity key.
-type Target = (String, String);
+pub(super) type Target = (String, String);
 
 /// Does a copy wait for what its device is owed of the conversation from before
 /// ([`History::owed_before`])?
@@ -40,7 +41,7 @@ impl Client {
     /// own others. The rosters are pinned against the live history first (fail-closed on a
     /// rollback). A device no session can be opened with, or that is still owed something older
     /// of the conversation, is left out and named ([`SealedCopies::owed`]); seals nothing if
-    /// there is a session with none of a recipient's.
+    /// there is a session with none of a contact's, or with nobody's in a group.
     ///
     /// `peer_username` is the contact's name for a 1:1 message (unused for a group).
     pub fn seal_unsent(
@@ -52,15 +53,33 @@ impl Client {
         peer_username: &str,
     ) -> Result<SealedUnsent> {
         let (theirs, ours) = self.all_targets(routes, history)?;
-        for of_one in &theirs {
-            some_session(account, of_one)?;
+        if !m.group {
+            for of_one in &theirs {
+                some_session(account, of_one)?;
+            }
         }
-        let to = (theirs.concat(), ours);
-        self.seal_to(account, history, m, peer_username, to, InTurn::Yes)
+        let mut theirs = theirs.concat();
+        // Not for whoever came into the group since it was written.
+        for key in &m.not_for {
+            if let Some(Some((name, devices))) = routes.found(key) {
+                let late = self.targets(name, devices)?;
+                theirs.retain(|to| !late.contains(to));
+            }
+        }
+        // (A member without keys is owed it: everybody else has it now.)
+        some_session(account, &theirs)?;
+        self.seal_to(
+            account,
+            history,
+            m,
+            peer_username,
+            (theirs, ours),
+            InTurn::Yes,
+        )
     }
 
     /// The devices in `routes`, each recipient's and our own others, with the rosters pinned.
-    fn all_targets(
+    pub(super) fn all_targets(
         &self,
         routes: &FanRoutes,
         history: &mut History,
@@ -110,6 +129,9 @@ impl Client {
         let theirs = theirs.concat();
         let mut changed = false;
         for o in owed {
+            if !o.ours && !o.group && history.peer_blocked(convo) {
+                continue; // not while they are
+            }
             let device: Target = (o.mailbox.clone(), o.key.clone());
             let there = if o.ours { &ours } else { &theirs }.contains(&device);
             if !there && !o.ours && routes.may_come_back() {
@@ -118,7 +140,7 @@ impl Client {
             let m = history.as_sent(&o, now()).filter(|_| there);
             if let Some(m) = m {
                 if !account.ratchet_ref().has_session(&o.key)
-                    || history.outbox_for(&o.mailbox).len() >= OWED_AT_ONCE
+                    || history.outbox_count(&o.mailbox) >= OWED_AT_ONCE
                 {
                     continue;
                 }
@@ -134,8 +156,13 @@ impl Client {
                 // (This is the oldest of what it is owed.)
                 let to = (to_them, to_us);
                 let new = self.seal_to(account, history, &m, peer_username, to, InTurn::No)?;
-                let theirs = new.copies.theirs.into_iter().map(|(env, _)| env);
-                history.outbox_push(theirs.chain(new.copies.ours).collect(), 0);
+                let theirs = new.copies.theirs.into_iter().map(|(env, _)| env).collect();
+                if o.group {
+                    history.outbox_push(theirs, 0);
+                } else {
+                    history.outbox_push_to(convo, theirs);
+                }
+                history.outbox_push(new.copies.ours, 0);
             }
             history.no_longer_owed(&o.msg_id, &o.mailbox);
             changed = true;
@@ -173,7 +200,7 @@ impl Client {
         }
     }
 
-    fn targets(&self, username: &str, devices: &ResolvedDevices) -> Result<Vec<Target>> {
+    pub(super) fn targets(&self, username: &str, devices: &ResolvedDevices) -> Result<Vec<Target>> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
         devices
             .devices
@@ -301,7 +328,7 @@ fn some_session(account: &Account, devices: &[Target]) -> Result<()> {
 }
 
 /// `m` as its recipients get it, and as our own other devices do.
-fn payloads(
+pub(super) fn payloads(
     m: &Unsent,
     account: &Account,
     peer_username: &str,
@@ -309,40 +336,13 @@ fn payloads(
     expire_secs: u64,
     after: &Option<String>,
 ) -> (ChatPayload, ChatPayload) {
-    let expire_secs = Some(expire_secs);
-    let fwd = m.forwarded;
-    let sticker = m
-        .picture
-        .as_deref()
-        .filter(|_| m.sticker.is_some())
-        .cloned();
-    let attachment = m.attachment.clone().map(|mut a| {
-        a.ts = ts;
-        a
-    });
     if m.group {
-        let of = |after: Option<String>| match &attachment {
-            Some(a) => ChatPayload::GroupFile {
-                group_id: m.convo.clone(),
-                attachment: a.clone(),
-                ts,
-                expire_secs,
-                fwd,
-                after,
-            },
-            None => ChatPayload::GroupText {
-                group_id: m.convo.clone(),
-                body: m.body.clone(),
-                ts,
-                expire_secs,
-                reply: m.reply.clone(),
-                fwd,
-                sticker: sticker.clone(),
-                after,
-            },
-        };
+        let of = |after| group_payload(m, ts, expire_secs, after);
         return (of(None), of(after.clone()));
     }
+    let expire_secs = Some(expire_secs);
+    let fwd = m.forwarded;
+    let (sticker, attachment) = carried(m, ts);
     let from = account.account_id().to_string();
     match attachment {
         Some(attachment) => (
@@ -385,5 +385,46 @@ fn payloads(
                 after: after.clone(),
             },
         ),
+    }
+}
+
+/// The sticker, with its picture, and the attachment of `m`, sent at `ts`.
+fn carried(m: &Unsent, ts: u64) -> (Option<Sticker>, Option<AttachmentRef>) {
+    let picture = m.picture.as_deref().filter(|_| m.sticker.is_some());
+    let attachment = m.attachment.clone().map(|mut a| {
+        a.ts = ts;
+        a
+    });
+    (picture.cloned(), attachment)
+}
+
+/// The message `m` to a group. `after`: for our own other devices only.
+pub(super) fn group_payload(
+    m: &Unsent,
+    ts: u64,
+    expire_secs: u64,
+    after: Option<String>,
+) -> ChatPayload {
+    let expire_secs = Some(expire_secs);
+    let (sticker, attachment) = carried(m, ts);
+    match attachment {
+        Some(attachment) => ChatPayload::GroupFile {
+            group_id: m.convo.clone(),
+            attachment,
+            ts,
+            expire_secs,
+            fwd: m.forwarded,
+            after,
+        },
+        None => ChatPayload::GroupText {
+            group_id: m.convo.clone(),
+            body: m.body.clone(),
+            ts,
+            expire_secs,
+            reply: m.reply.clone(),
+            fwd: m.forwarded,
+            sticker,
+            after,
+        },
     }
 }

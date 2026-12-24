@@ -4,8 +4,8 @@
 //! nothing is re-uploaded. Every copy carries the wire `fwd` flag, so recipients render
 //! the "Forwarded" tag.
 
+use super::notes::What;
 use crate::*;
-use client_core::NOTE_TO_SELF_PEER;
 
 /// The source message to forward, snapshotted out of history.
 struct ForwardSrc {
@@ -74,73 +74,16 @@ pub async fn forward_message(
         }
         // ── Into note-to-self ────────────────────────────────────────────────────
         (None, None) => {
-            if let Some(sticker) = src.sticker {
-                return cmd::stickers::note(&state.inner, &sticker, None, true).await;
+            {
+                let mut s = state.inner.lock().await;
+                let what = match (src.sticker, attachment) {
+                    (Some(id), _) => What::Sticker(cmd::stickers::held(&s, &id)?),
+                    (None, Some(file)) => What::File(file),
+                    (None, None) => What::Text(src.body),
+                };
+                cmd::notes::write(&mut s, what, None, true)?;
             }
-            let mut s = state.inner.lock().await;
-            let client = s.client.clone().ok_or("not configured")?;
-            let new_id = local_msg_id();
-            let sent_at = now_secs();
-            match &attachment {
-                Some(att) => s.history.record_attachment(
-                    NOTE_TO_SELF_PEER,
-                    Direction::Outgoing,
-                    &new_id,
-                    att.clone(),
-                    sent_at,
-                    None,
-                ),
-                None => s.history.record_full(
-                    NOTE_TO_SELF_PEER,
-                    Direction::Outgoing,
-                    &new_id,
-                    &src.body,
-                    sent_at,
-                    None,
-                    None,
-                ),
-            }
-            s.history.set_forwarded(NOTE_TO_SELF_PEER, &new_id);
-            if s.multi_device {
-                let sess = &mut *s;
-                if let Some(account) = sess.account.as_mut() {
-                    let envs = match &attachment {
-                        Some(att) => {
-                            client
-                                .prepare_note_file_selfsync(
-                                    account,
-                                    &mut sess.history,
-                                    &new_id,
-                                    att.clone(),
-                                    true,
-                                )
-                                .await
-                        }
-                        None => {
-                            client
-                                .prepare_note_text_selfsync(
-                                    account,
-                                    &mut sess.history,
-                                    &new_id,
-                                    &src.body,
-                                    sent_at,
-                                    None,
-                                    true,
-                                    None,
-                                )
-                                .await
-                        }
-                    };
-                    if let Ok(envs) = envs {
-                        if !envs.is_empty() {
-                            sess.history.outbox_push(envs, 0);
-                        }
-                    }
-                }
-            }
-            s.persist()?;
-            drop(s);
-            spawn_outbox_drain(state.inner.clone(), client, 0);
+            cmd::notes::tell(&state.inner);
             Ok(())
         }
     }
@@ -164,15 +107,4 @@ fn draft(
         sticker,
         forwarded: true,
     }
-}
-
-/// A locally minted message id for paths that have no envelope to donate one.
-fn local_msg_id() -> String {
-    format!(
-        "f{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    )
 }

@@ -289,8 +289,14 @@ $('#th-call').onclick = async () => {
   }
   if (cur.kind !== 'chat') return;
   showCall('connecting', cur.display || cur.username);
-  try { await invoke('call_start', { username: cur.username }); }
-  catch (e) { startFailed(e); }
+  const { username, peer, display } = cur;
+  try { await invoke('call_start', { username }); }
+  catch (e) {
+    if (say(e) !== 'KEY_CHANGED') return startFailed(e);
+    // As a message says it, and the chat shows what there is to check.
+    startFailed(`${display || username}'s security code changed — check it before you call`);
+    if (cur.peer === peer) openThread(username, peer);
+  }
 };
 async function acceptIncoming() {
   callUi.cancelled = false;
@@ -595,8 +601,8 @@ function onGroupCallEvent(ev) {
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
     case 'no_answer': toast('No one answered'); hideCall(); break;
-    case 'missed': if (callUi.mode === 'incoming') { toast('Missed group call'); hideCall(); } break;
-    case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
+    case 'missed': if (callUi.mode === 'incoming') { if (!p.quiet) toast('Missed group call'); hideCall(); } break;
+    case 'handled': ringHandled(p); break;
     case 'ended': if (callUi.group) { toast(p.error ? String(p.error) : 'Call ended', p.error ? 'err' : undefined); hideCall(); } break;
     // Another of our devices joined the call: it has it now (90-groupcall.js).
     case 'moved': groupMoved(); break;
@@ -668,12 +674,13 @@ function onCallEvent(ev) {
     case 'no_answer': toast('No answer'); hideCall(); break;
     case 'missed': if (callUi.mode === 'incoming') { toast('Missed call'); hideCall(); } break;
     // Another of this account's devices, or the caller, ended the ring — say which.
-    case 'handled': if (handledClosesUi()) { toast(handledText(p)); hideCall(); } break;
+    case 'handled': ringHandled(p); break;
     // An answer is held over the keyguard and the OS can check nobody: ask for Sona's own.
     case 'unlock_credential': promptAnswerCredential(); break;
     // Both ends say the same when a dropped call could not be got back in its window.
     case 'ended':
-      toast(p.reason === 'connection_lost' ? 'Call ended — connection lost' : 'Call ended');
+      if (p.error) toast(String(p.error), 'err');
+      else toast(p.reason === 'connection_lost' ? 'Call ended — connection lost' : 'Call ended');
       hideCall();
       break;
   }
@@ -782,55 +789,9 @@ async function refreshScreenAudioAvail() {
 }
 
 // ── Backend events ───────────────────────────────────────────────────────────────
-// `sync` = new inbound state (repaint), `conn` = relay link up/down. If event
+// `sync` = new state (repaint: 85-sync.js), `conn` = relay link up/down. If event
 // registration fails (e.g. a missing capability), fall back to polling so the UI
 // still refreshes — delivery must never depend on a silent promise rejection.
-// A "seen" receipt is a promise the user actually LOOKED at the message. A thread
-// left open behind a minimized / backgrounded window (taskbar, another virtual
-// desktop, screen off) is NOT looked at — sending a read receipt then is a lie the
-// sender sees as two blue ticks. Only ack as seen when the window is genuinely on
-// screen and focused; otherwise the receipt waits for the next real focus.
-function threadOnScreen() {
-  return document.visibilityState === 'visible' && document.hasFocus();
-}
-// Every message is several syncs (recorded, sent, delivered, seen), and in a fast chat they
-// come quicker than a repaint of the whole thread is worth: up to three are painted as they
-// come — a quiet chat waits for nothing — and from then on one every SYNC_GAP, for all that
-// came meanwhile. It goes by the clock alone: a command of the app that never answers holds
-// nothing up.
-const SYNC_GAP = 120;
-let syncDue = 0; // when the next one would be due, had all come SYNC_GAP apart
-let syncTimer = 0;
-function onSync() {
-  if (syncTimer) return;
-  const wait = syncDue - 2 * SYNC_GAP - performance.now();
-  if (wait > 0) syncTimer = setTimeout(paintSync, wait);
-  else paintSync();
-}
-async function paintSync() {
-  syncTimer = 0;
-  syncDue = Math.max(syncDue, performance.now()) + SYNC_GAP;
-  if (current === 'chats') loadChats();
-  else if (current === 'requests') loadRequests();
-  else if (current === 'thread' && cur.peer && !cur.keyChanged) {
-    const seeable = threadOnScreen();
-    if (cur.kind === 'group') {
-      await renderGroupThread(cur.peer);
-      if (seeable) { try { await invoke('mark_group_seen', { groupId: cur.peer }); } catch (_) {} }
-    } else {
-      await renderThread(cur.peer);
-      if (seeable) markSeen().then(clearBadgeBeside); // thread is open AND on screen — ack as seen
-    }
-  }
-  refreshListBeside();
-}
-// Coming back to a thread that received messages while the window was hidden/blurred
-// (where onSync deliberately withheld the receipt) — ack them now that they're seen.
-window.addEventListener('focus', () => {
-  if (current !== 'thread' || !cur.peer || cur.keyChanged || !threadOnScreen()) return;
-  if (cur.kind === 'group') { invoke('mark_group_seen', { groupId: cur.peer }).then(clearBadgeBeside).catch(() => {}); }
-  else markSeen().then(clearBadgeBeside);
-});
 (async () => {
   // Nothing is registered until the whole page has run. These handlers reach into files
   // loaded after this one (the call stage is 86-callstage.js), and the scripts are fetched
@@ -876,6 +837,6 @@ window.addEventListener('focus', () => {
     await listen('locked', () => { doLock(true); });
   } catch (e) {
     console.error('event listen failed, falling back to polling:', e);
-    setInterval(onSync, 1500);
+    setInterval(() => onSync(), 1500);
   }
 })();

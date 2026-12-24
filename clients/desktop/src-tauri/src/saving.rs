@@ -13,7 +13,9 @@
 //!
 //! Whoever waits first writes for all: one write is under way at a time, it takes the session as
 //! it is when its turn comes, and every change made until then is in it. So however much
-//! happens while a write takes its time, the next one covers it.
+//! happens while a write takes its time, the next one covers it. In a chat so busy that one
+//! follows right on the other they are held a little apart ([`Pace`]), for more to share each:
+//! the whole history goes into every one of them.
 //!
 //! What nobody has to hear about at once — a typing signal came in, the relay has an envelope
 //! that is still in the disk's outbox — may wait for such a write to come along
@@ -21,6 +23,9 @@
 //!
 //! States are numbered, and an older one never replaces a newer one, whichever way they are
 //! written; nothing is written for a session that was locked or wiped since ([`Saved::close`]).
+//!
+//! The vault goes along only if it changed ([`Session::sealed_files`]): the history then names
+//! the one that is there (`History::seal_beside`), and the two still are of one moment.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex as StdMutex;
@@ -28,7 +33,35 @@ use std::time::Duration;
 
 use crate::*;
 
-type Files = [(PathBuf, Vec<u8>); 2];
+/// A state as it goes to the disk.
+struct Files {
+    /// The vault, or none: the one there has all of it already.
+    vault: Option<(PathBuf, Vec<u8>)>,
+    history: (PathBuf, Vec<u8>),
+    /// The vault that belongs to the history.
+    of: Vault,
+}
+
+/// A sealed vault: what it is known by, and of which state of the account it is
+/// ([`Account::changes`]).
+#[derive(Clone, PartialEq, Eq)]
+struct Vault {
+    mark: String,
+    changes: u64,
+}
+
+/// What is in the files.
+#[derive(Default)]
+struct There {
+    /// The number of the state ([`CLOSED`]: no more are written).
+    state: u64,
+    /// The vault, if it is known.
+    vault: Option<Vault>,
+}
+
+fn both((path, bytes): &(PathBuf, Vec<u8>)) -> (&std::path::Path, &[u8]) {
+    (path, bytes)
+}
 
 /// How far a session's state is on the disk. One per unlock.
 #[derive(Default)]
@@ -39,12 +72,48 @@ pub(crate) struct Saved {
     sealed: AtomicU64,
     /// The newest on the disk.
     on_disk: AtomicU64,
-    /// Held while the files are replaced: the number of the state in them ([`CLOSED`]: no more).
-    files: StdMutex<u64>,
+    /// Held while the files are replaced.
+    files: StdMutex<There>,
     /// One write for all who wait at a time.
-    turn: Mutex<()>,
+    turn: Mutex<Pace>,
     /// A write is set for a little later ([`Change::soon`]).
     set: AtomicBool,
+    /// The next write is not held apart from the last ([`Session::no_pause`]).
+    hurry: tokio::sync::Notify,
+}
+
+/// How far apart writes are held that follow one another without end: so that they take a third
+/// of the time, whatever one takes with this history on this disk. The first few after a pause
+/// go at once — a message sent, or one that came, in a chat that is not busy waits for nothing.
+#[derive(Default)]
+struct Pace {
+    /// When the next one would be due, had all been that far apart.
+    due: Option<tokio::time::Instant>,
+    apart: Duration,
+}
+
+impl Pace {
+    /// Nobody waits longer than this for a write to begin, however long they take.
+    const MOST: Duration = Duration::from_millis(250);
+    /// So many go at once.
+    const FREE: u32 = 4;
+
+    /// How long a write that could begin `now` is to wait.
+    fn wait(&self, now: tokio::time::Instant) -> Duration {
+        let Some(due) = self.due else {
+            return Duration::ZERO;
+        };
+        let early = due.saturating_duration_since(now);
+        early
+            .saturating_sub(self.apart * (Self::FREE - 1))
+            .min(Self::MOST)
+    }
+
+    /// One began then, and took so long.
+    fn wrote(&mut self, begun: tokio::time::Instant, took: Duration) {
+        self.apart = (took * 3).min(Self::MOST);
+        self.due = Some(self.due.map_or(begun, |due| due.max(begun)) + self.apart);
+    }
 }
 
 /// No state is newer than this one.
@@ -58,23 +127,54 @@ impl Saved {
     /// Put `files`, the state numbered `state`, in place — unless a newer one is there.
     fn write(&self, state: u64, files: &Files) -> Result<(), String> {
         let mut there = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        if *there >= state {
+        if there.state >= state {
             return if self.holds(state) {
                 Ok(())
             } else {
                 Err("the session was closed before it was saved".into())
             };
         }
-        crate::privfile::replace_private(files).map_err(|e| e.to_string())?;
-        *there = state;
+        // (The vault first: a ratchet ahead of the history wastes a key, one behind it would use
+        // a key twice.)
+        let was = there.vault.take();
+        let written = match &files.vault {
+            Some(vault) => crate::privfile::replace_private(&[vault, &files.history].map(both)),
+            None if was.as_ref() == Some(&files.of) => {
+                crate::privfile::replace_private(&[both(&files.history)])
+            }
+            None => return Err("the vault was replaced meanwhile".into()),
+        };
+        written.map_err(|e| e.to_string())?;
+        there.vault = Some(files.of.clone());
+        there.state = state;
         self.on_disk.fetch_max(state, SeqCst);
         Ok(())
+    }
+
+    /// The vault on the disk, if it has everything of an account that was last changed by
+    /// `changes`. (With a write under way nobody knows: none.)
+    fn vault_of(&self, changes: u64) -> Option<Vault> {
+        let there = self.files.try_lock().ok()?;
+        there.vault.clone().filter(|v| v.changes == changes)
+    }
+
+    /// Wait that long before a write, or until somebody cannot ([`Session::no_pause`]).
+    pub(crate) async fn pause(&self, wait: Duration) {
+        tokio::select! {
+            biased;
+            () = self.hurry.notified() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
     }
 
     /// Nothing more is written from the session as it was: a write under way is waited for, one
     /// that has yet to start does not happen.
     fn close(&self) {
-        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = CLOSED;
+        let mut there = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        *there = There {
+            state: CLOSED,
+            vault: None,
+        };
     }
 }
 
@@ -98,12 +198,18 @@ impl Change {
         if self.is_on_disk() {
             return Ok(());
         }
-        let _turn = self.saved.turn.lock().await;
+        let mut pace = self.saved.turn.lock().await;
         if self.is_on_disk() {
             return Ok(()); // the last write had it
         }
-        let (state, files) = {
+        let pause = pace.wait(tokio::time::Instant::now());
+        self.saved.pause(pause).await;
+        if self.is_on_disk() {
+            return Ok(()); // `persist` had it meanwhile
+        }
+        let (begun, state, files) = {
             let s = inner.lock().await;
+            let begun = tokio::time::Instant::now();
             let files = if Arc::ptr_eq(&s.saved, &self.saved) {
                 s.sealed_files()?
             } else {
@@ -118,13 +224,13 @@ impl Change {
                 };
             };
             crate::call::store::save_call_store(&s);
-            (self.saved.newest.load(SeqCst), files)
+            (begun, self.saved.newest.load(SeqCst), files)
         };
         // On its own thread, to the end whatever becomes of who waits here.
         let saved = self.saved.clone();
-        tokio::task::spawn_blocking(move || saved.write(state, &files))
-            .await
-            .map_err(|e| e.to_string())?
+        let written = tokio::task::spawn_blocking(move || saved.write(state, &files)).await;
+        pace.wrote(begun, begun.elapsed());
+        written.map_err(|e| e.to_string())?
     }
 
     /// See to it that it is on the disk `within` that time, with whatever else changes until
@@ -165,6 +271,12 @@ impl Session {
         }
     }
 
+    /// Something that does not bear a pause waits for the next write: it begins at once, also if
+    /// somebody is pausing before it.
+    pub(crate) fn no_pause(&self) {
+        self.saved.hurry.notify_one();
+    }
+
     /// Everything changed so far.
     pub(crate) fn all_changes(&self) -> Change {
         Change {
@@ -200,18 +312,28 @@ impl Session {
         Ok(())
     }
 
-    /// The two files as they are to be written, in that order: the vault first — a ratchet ahead
-    /// of the history wastes a key, one behind it would use a key twice.
+    /// The files as they are to be written. The vault, which has every session with every device,
+    /// only if anything in it changed since the one on the disk: a message that is typed, or out,
+    /// or read, changes the history alone.
     fn sealed_files(&self) -> Result<Option<Files>, String> {
         let Some(account) = &self.account else {
             return Ok(None);
         };
-        let vault = account.reseal().map_err(|e| e.to_string())?;
-        let history = self.history.seal_with(&account.data_key(), &vault);
-        Ok(Some([
-            (self.vault_path(), vault),
-            (self.history_path(), history),
-        ]))
+        let changes = account.changes();
+        let (vault, of) = match self.saved.vault_of(changes) {
+            Some(there) => (None, there),
+            None => {
+                let vault = account.reseal().map_err(|e| e.to_string())?;
+                let mark = client_core::history::vault_mark(&vault);
+                (Some((self.vault_path(), vault)), Vault { mark, changes })
+            }
+        };
+        let history = self.history.seal_beside(&account.data_key(), &of.mark);
+        Ok(Some(Files {
+            vault,
+            history: (self.history_path(), history),
+            of,
+        }))
     }
 
     /// The vault alone is another one now (a new password). The caller persists after it.
@@ -220,7 +342,7 @@ impl Session {
         let mut there = self.saved.files.lock().unwrap_or_else(|e| e.into_inner());
         crate::privfile::write_private(&self.vault_path(), &vault).map_err(|e| e.to_string())?;
         // (What was sealed under the old one, to be written still, is not.)
-        *there = state;
+        *there = There { state, vault: None };
         Ok(())
     }
 

@@ -396,3 +396,31 @@ async fn a_group_ring_told_busy_that_rings_after_all_is_not_missed_twice() {
     drop(s);
     assert!(group_chips(&g, &bob).await.is_empty());
 }
+
+/// Two members start a call of the group at the same moment while this device is in another call:
+/// one missed call, whichever of the two goes on.
+#[tokio::test]
+async fn two_group_rings_at_once_during_a_call_are_one_missed_call() {
+    let _device = crate::test_device::share().await;
+    for linked in [false, true] {
+        let (g, bob) = busy_member(CALL_RING_TIMEOUT_SECS, linked).await;
+        alice_rings(&g, &bob).await;
+        let carols = ring_by("carol", CAROL, CALL_RING_TIMEOUT_SECS);
+        bob.deliver(offer(&g.group_id, &carols, "carol", CAROL, &ticket()))
+            .await;
+        if linked {
+            // Alice's went to Carol's.
+            let mut event = terminal(&g, &g.alice_key, CallTerminalReason::CallerCancelled);
+            if let InboundEvent::GroupCallTerminalV2 { moved_to, .. } = &mut event {
+                moved_to.clone_from(&carols.call_instance);
+            }
+            handle_call_signal(&bob.inner, &bob.client, event).await;
+            assert_eq!(group_chips(&g, &bob).await, Vec::<String>::new());
+            let mut s = bob.inner.lock().await;
+            super::busy_ring::over(&mut s, &carols.call_instance, CallTerminalReason::Expired);
+        }
+        let from = if linked { "carol" } else { "alice" };
+        let chips = group_chips(&g, &bob).await;
+        assert_eq!(chips, [format!("📞 Missed group call from {from}")]);
+    }
+}

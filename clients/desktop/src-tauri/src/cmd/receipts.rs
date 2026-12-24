@@ -96,34 +96,17 @@ async fn send_seen(
         }
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
-        let fanned = routes.and_then(|routes| {
-            client
-                .prepare_receipt_fanout_routed(
-                    &routes.with_sessions(account),
-                    account,
-                    &mut sess.history,
-                    &contact,
-                    ids.clone(),
-                )
-                .map_err(|e| e.to_string())
-        });
-        let envelopes = match fanned {
-            Ok(Some(fan)) => {
-                let mut all = fan.immediate;
-                all.extend(fan.deferred);
-                all
-            }
-            Ok(None) => Vec::new(),
-            Err(_) => client
-                .prepare_receipt(account, &contact, ids.clone(), true)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .collect(),
-        };
         // In the order sealed: behind anything the outbox still holds for the same devices (a
         // sent message on its way to theirs, its copy waiting out its jitter to ours), never
         // around it — see `Client::own_copies_in_order`.
-        let placed = client.place(&mut sess.history, envelopes);
+        let placed = routes
+            .and_then(|routes| {
+                let (history, ids) = (&mut sess.history, ids.clone());
+                let placed = client.place_seen(&routes, account, history, &contact, ids);
+                placed.map_err(|e| e.to_string())
+            })
+            .or_else(|_| client.place_seen_alone(account, &mut sess.history, &contact, ids))
+            .map_err(|e| e.to_string())?;
         // The ratchet advanced while encrypting — on the disk before hitting the network.
         (placed, sess.change())
     };
@@ -135,3 +118,25 @@ async fn send_seen(
     let posted = client.post_placed(placed).await;
     posted.map_err(|e| e.to_string())
 }
+
+/// Mark a group's messages as read, here (no receipts for groups). The page says so each time it
+/// has drawn an open group: mostly there is nothing new in it, and nothing to write down.
+#[tauri::command]
+pub async fn mark_group_seen(
+    state: tauri::State<'_, AppState>,
+    group_id: String,
+) -> Result<(), String> {
+    mark_group_seen_inner(&state.inner, &group_id).await;
+    Ok(())
+}
+
+pub(crate) async fn mark_group_seen_inner(inner: &Arc<Mutex<Session>>, group_id: &str) {
+    let mut s = inner.lock().await;
+    if s.history.mark_group_seen(group_id) {
+        s.change_for_later().soon(inner, SEEN_SAVED_WITHIN);
+    }
+}
+
+#[cfg(test)]
+#[path = "receipts_tests.rs"]
+mod tests;

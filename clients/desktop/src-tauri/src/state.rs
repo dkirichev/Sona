@@ -206,6 +206,8 @@ pub(crate) struct Session {
     /// Calls from somebody we are calling ourselves, while ours goes on (`call::glare`).
     /// Memory only: an offer carries its room's key.
     pub(crate) held_offers: Vec<crate::call::glare::HeldOffer>,
+    /// The call of theirs that our own last gave way to (`call::glare`), by its instance id.
+    pub(crate) gave_way_to: Option<String>,
     /// An answer claim awaiting the caller's matching winner acknowledgement. Keeping
     /// media material only in memory prevents a losing sibling from joining the room.
     pub(crate) claiming: Option<PendingClaim>,
@@ -284,6 +286,8 @@ pub(crate) struct Session {
     /// once it won ([`PendingGroupClaim::won`]), the call being joined, until
     /// `spawn_group_call` installs `group_call` by taking it.
     pub(crate) group_claiming: Option<PendingGroupClaim>,
+    /// Calls of one group that cross, while one of them is ours (`call::group_glare`).
+    pub(crate) crossing: crate::call::group_glare::Crossing,
     /// Group calls running without us, as far as we know: the call button joins them.
     pub(crate) group_seen: crate::call::group_seen::SeenCalls,
     /// The relay advertises the multi-device surface (`/v1/capabilities`). Gates every
@@ -296,12 +300,12 @@ pub(crate) struct Session {
     pub(crate) pending_link: Option<(Account, client_core::multidevice::LinkRequest)>,
     /// The unlock whose group look is running (`group_look`), if one is.
     pub(crate) group_look: Option<u64>,
-    /// Attribution quarantine (`attr_heal`): inbound events from a device key we can't
-    /// attribute yet while their claimed username IS a pinned contact's, held per claimed
-    /// username until a KT roster re-resolve settles it. In memory only — the frames were
-    /// acked, so a crash before that loses them.
-    pub(crate) pending_attr: std::collections::HashMap<String, Vec<client_core::InboundEvent>>,
-    /// Usernames with a roster re-resolve already in flight (dedup for the spawn).
+    /// The unlock whose task is at the lists of our groups (`group_list`), if one is.
+    pub(crate) group_list: Option<u64>,
+    /// Everything that had waited at the relay was read ([`delivery_link::caught_up`]).
+    pub(crate) caught_up: Option<delivery_link::CaughtUp>,
+    /// Usernames that events of the attribution quarantine wait for (`attr_heal`) with a roster
+    /// re-resolve already in flight (dedup for the spawn).
     pub(crate) attr_inflight: std::collections::HashSet<String>,
     /// Counts the connections that had what waits there looked at again (`attr_heal::look_again`).
     pub(crate) attr_looks: u64,
@@ -616,6 +620,9 @@ pub(crate) struct GroupCallCtl {
     /// Members (by username) who deliberately left/declined (v2 terminal). A dead
     /// leg to them is NOT re-offered; their own fresh offer clears the entry (rejoin).
     pub(crate) departed: std::collections::HashSet<String>,
+    /// Member devices that were busy when our offer reached them: it is lost to them, and made
+    /// again if they get into the call after all (`call::group_legs::offer_again`).
+    pub(crate) refused: std::collections::HashSet<String>,
     /// Those of them who are on their way back in and not heard yet (their fresh offer is in).
     pub(crate) returning: std::collections::HashSet<String>,
     /// Offers of a dropped pair's way back that reached the relay, per member, since the
@@ -743,9 +750,11 @@ pub(crate) struct PendingGroupClaim {
     /// posted). Until then only the coordinator knows of this answer, and whoever ends it
     /// tells the coordinator; from then on the join tells every member (`group_join`).
     pub(crate) offers_out: bool,
+    /// What came along from another call of the group (`call::group_glare`).
+    pub(crate) carried: crate::call::group_glare::Carried,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GroupCoordinator {
     pub(crate) username: String,
     pub(crate) identity_key: String,

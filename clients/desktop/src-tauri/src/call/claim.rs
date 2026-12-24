@@ -204,14 +204,6 @@ pub(crate) async fn apply_answer_claim(
                 client_core::callstate::CallPhase::Winner,
                 now_secs(),
             );
-            // The winner's time to come into the room starts now (`call::ring_out`).
-            if let Some(call_id) = s.call.as_ref().map(|call| call.call_id.clone()) {
-                crate::call::ring_out::spawn_winner_join_timer(
-                    inner.clone(),
-                    client.clone(),
-                    call_id,
-                );
-            }
             winner.clone()
         }
         client_core::callstate::ClaimDecision::Duplicate(ref winner)
@@ -228,17 +220,25 @@ pub(crate) async fn apply_answer_claim(
         "[call] claim accepted ({decision:?}) — sending winner to device {}",
         crate::call::store_locked::mailbox_tag(&winner.answering_device_id)
     );
-    let _ = send_call_winner_everywhere(
-        client,
-        &mut s,
-        &peer_username,
-        &winner_identity_key,
-        &call_instance_id,
-        &offer_id,
-        &winner.claim_nonce,
-        &winner.answering_device_id,
-        &winner.reply_to_mailbox,
-    );
+    let (_, word) = crate::outbox::sends(&mut s, |s| {
+        send_call_winner_everywhere(
+            client,
+            s,
+            &peer_username,
+            &winner_identity_key,
+            &call_instance_id,
+            &offer_id,
+            &winner.claim_nonce,
+            &winner.answering_device_id,
+            &winner.reply_to_mailbox,
+        )
+    });
+    // The winner's time to come into the room starts now (`call::ring_out`).
+    if let (client_core::callstate::ClaimDecision::Winner(_), Some(call)) = (&decision, &s.call) {
+        let (inner, client) = (inner.clone(), client.clone());
+        let call_id = call.call_id.clone();
+        crate::call::ring_out::spawn_winner_join_timer(inner, client, call_id, word);
+    }
 }
 
 /// Replay the claims, and then the refusals, that arrived while the media room was coming up (E-6).

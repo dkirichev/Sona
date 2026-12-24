@@ -24,7 +24,10 @@ async function probeGif() {
 $('#th-file').onchange = () => {
   const files = [...$('#th-file').files];
   $('#th-file').value = '';
-  if (files.length && cur.username) enqueueFiles(files);
+  if (!files.length) return;
+  // Android may hand them over a moment after the picker closed, and another chat be open.
+  if (!cur.username || draftKey() !== pickedFor) return toast('Not attached: this is not the chat it was chosen for', 'err');
+  enqueueFiles(files);
 };
 
 // ── Drag-and-drop a file onto the window → attachment queue ─────────────────────

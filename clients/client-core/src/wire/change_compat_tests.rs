@@ -22,6 +22,7 @@ fn new(from: &str) -> [ChatPayload; 3] {
             msg_id: "m".into(),
             body: "b".into(),
             from: from.clone(),
+            at: None,
         },
         ChatPayload::DeleteMsg {
             msg_id: "m".into(),
@@ -98,4 +99,84 @@ fn a_v0_1_73_device_of_ours_does_not_read_what_ours_changed() {
     );
     assert!(serde_json::from_str::<ChatPayloadV0173>(&wire).is_err());
     assert!(serde_json::from_str::<ChatPayload>(&wire).is_ok());
+}
+
+/// An edit that says when it was made, as clients that know nothing of that read it: 1:1, in a
+/// group, and among an account's own devices.
+#[test]
+fn an_older_client_reads_an_edit_that_says_when() {
+    /// **Frozen: v0.1.74's.**
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum V0174 {
+        Edit {
+            msg_id: String,
+            body: String,
+            #[serde(default)]
+            from: String,
+        },
+        GroupEdit {
+            group_id: String,
+            msg_id: String,
+            body: String,
+        },
+        SelfChange {
+            peer_key: String,
+            change: ChangeV0174,
+        },
+    }
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct ChangeV0174 {
+        msg_id: Option<String>,
+        body: Option<String>,
+    }
+    let (msg_id, body, at) = ("m".to_string(), "b".to_string(), Some(7));
+    let (group_id, from) = ("g".to_string(), "alice".to_string());
+    let change = Change {
+        at,
+        ..Change::edit("m", "b")
+    };
+    let peer_key = "peer".to_string();
+    let sent = [
+        ChatPayload::Edit {
+            msg_id: msg_id.clone(),
+            body: body.clone(),
+            from: from.clone(),
+            at,
+        },
+        ChatPayload::GroupEdit {
+            group_id: group_id.clone(),
+            msg_id: msg_id.clone(),
+            body: body.clone(),
+            at,
+        },
+        ChatPayload::SelfChange {
+            peer_key: peer_key.clone(),
+            change,
+            theirs: false,
+        },
+    ];
+    let read = sent.map(|sent| {
+        let wire = serde_json::to_string(&sent).unwrap();
+        assert!(wire.contains(r#""at":7"#));
+        serde_json::from_str::<V0174>(&wire).unwrap()
+    });
+    let change = ChangeV0174 {
+        msg_id: Some(msg_id.clone()),
+        body: Some(body.clone()),
+    };
+    let want = [
+        V0174::Edit {
+            msg_id: msg_id.clone(),
+            body: body.clone(),
+            from,
+        },
+        V0174::GroupEdit {
+            group_id,
+            msg_id,
+            body,
+        },
+        V0174::SelfChange { peer_key, change },
+    ];
+    assert_eq!(read, want);
 }

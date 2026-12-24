@@ -386,7 +386,7 @@ function editModal(m) {
   const isGroup = cur.kind === 'group';
   const card = openModal(
     `<h3>Edit message</h3>
-     <p>${cur.note ? 'Edits stay on this device.' : isGroup ? 'Every member sees the edit.' : 'Both sides see the edit.'} Possible for 5 minutes after sending.</p>
+     <p>${cur.note ? 'Your other devices show the edit too.' : isGroup ? 'Every member sees the edit.' : 'Both sides see the edit.'} Possible for 5 minutes after sending.</p>
      <input id="mo-edit" type="text" autocomplete="off" />
      <button class="btn" id="mo-save">Save</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
@@ -413,22 +413,23 @@ function editModal(m) {
 }
 
 function deleteMsgModal(m) {
-  // Note thread: there is no "everyone" — only this device's copy.
+  // Note thread: there is no "everyone" — a note is yours, on all your devices.
+  const note = cur.note && !m.system;
   const mine = m.direction === 'outgoing' && !(cur.kind === 'group' && cur.left) && !cur.note;
   const isGroup = cur.kind === 'group';
   const { peer, username } = cur; // the thread the modal was opened in
   const repaint = () => { if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer); loadChats(); };
   const card = openModal(
     `<h3>Delete message?</h3>
-     <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'your other devices, and from theirs (their clients cooperate — they already hold the text)'}.` : 'Removed from this device only.'}</p>
-     <button class="btn btn-danger" id="mo-me">Delete for me</button>
+     <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'your other devices, and from theirs (their clients cooperate — they already hold the text)'}.` : note ? 'Removed here and from your other devices.' : 'Removed from this device only.'}</p>
+     <button class="btn btn-danger" id="mo-me">${note ? 'Delete' : 'Delete for me'}</button>
      ${mine ? '<button class="btn btn-danger" id="mo-all">Delete for everyone</button>' : ''}
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   card.querySelector('#mo-me').onclick = async () => {
     closeModal();
     try {
       if (isGroup) await invoke('delete_group_message', { groupId: peer, msgId: m.msg_id });
-      else await invoke('delete_message', { peer, msgId: m.msg_id });
+      else await invoke(note ? 'delete_message_everyone' : 'delete_message', { username, peer, msgId: m.msg_id });
       purgeMediaCache(m.msg_id);
       repaint();
     } catch (e) { toast(say(e), 'err'); }

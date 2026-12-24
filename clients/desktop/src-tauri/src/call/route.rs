@@ -268,6 +268,10 @@ pub(crate) async fn resolve_call_contact(
             return Err("this device was unlinked from the account — relink to continue".into());
         }
         let known = s.history.pinned_contact_key(username).map(str::to_string);
+        // As a message does: nobody is rung under the name before the change is accepted.
+        if s.history.key_changed(username) {
+            return Err("KEY_CHANGED".into());
+        }
         let account = s.account.as_mut().ok_or("locked")?;
         ensure_not_self(account, username, known.as_deref())?;
         let my_key = account.ratchet_ref().identity_key();
@@ -317,6 +321,7 @@ pub(crate) fn call_slot_free(s: &Session) -> bool {
         && s.group_call.is_none()
         && s.group_incoming.is_none()
         && s.group_claiming.is_none()
+        && !s.crossing.waits()
         && !s.call_setup
 }
 
@@ -465,7 +470,7 @@ mod tests {
             ),
             ..Session::default()
         };
-        // Our own account is always a candidate — a sibling's "answered elsewhere" capsule is
+        // Our own account is always the first — a sibling's "answered elsewhere" capsule is
         // the one a locked phone most needs to verify, and it is never a contact.
         assert_eq!(screen_warm_targets(&s), vec!["alice".to_string()]);
 
@@ -501,6 +506,16 @@ mod tests {
                 .pin_contact(&format!("peer{i}"), &format!("k{i}"), false);
         }
         assert_eq!(screen_warm_targets(&s).len(), MAX_SCREEN_WARM_PER_UNLOCK);
+        // Our own is among them also once it is pinned: a device linked since is on it.
+        let mine = RosterDevice {
+            device_id: "0".into(),
+            identity_key: "alice-primary".into(),
+            signing_key: "alice-signing".into(),
+        };
+        s.history
+            .pin_roster("alice", 0, 0, "alice-primary", vec![mine])
+            .unwrap();
+        assert_eq!(screen_warm_targets(&s)[0], "alice");
     }
 
     /// A-26: the capsule layer must warm against a relay that advertises no multi-device
@@ -580,7 +595,7 @@ const MAX_SCREEN_WARM_PER_UNLOCK: usize = 8;
 ///   outright, as opposed to a pin that is merely stale;
 /// * blocked accounts and unaccepted message requests are skipped, exactly as
 ///   `ScreenIndex::build` skips them, so this never warms a caller who may not ring anyway;
-/// * our own account is always a candidate, because a sibling's "answered elsewhere"
+/// * our own account always goes first, because a sibling's "answered elsewhere"
 ///   capsule is the one a locked phone most needs to verify and it is never a contact;
 /// * bounded per unlock, and best effort throughout — an unreachable relay leaves the
 ///   existing pins exactly where they were.
@@ -617,34 +632,27 @@ pub(crate) async fn warm_call_screen(inner: &Arc<Mutex<Session>>, client: &Arc<C
 
 /// Which accounts this unlock should pin rosters for, in the order they should be tried.
 ///
-/// Unpinned first, because a **missing** roster is what makes screening impossible while a
+/// Our own account first, whatever is pinned: a sibling's "answered elsewhere" capsule is
+/// the one a locked phone most needs to verify, it is never a contact, and one linked since is
+/// heard of nowhere else. Then unpinned ones, because a **missing** roster is what makes
+/// screening impossible while a
 /// stale one still screens. Blocked accounts and unaccepted message requests are excluded
 /// for the same reason `ScreenIndex::build` excludes them — warming a caller who may not
-/// ring this device buys nothing. Our own account is always a candidate: a sibling's
-/// "answered elsewhere" capsule is the one a locked phone most needs to verify, and it is
-/// never a contact.
+/// ring this device buys nothing.
 pub(crate) fn screen_warm_targets(s: &Session) -> Vec<String> {
     let Some(account) = s.account.as_ref() else {
         return Vec::new();
     };
     let me = account.account_id().to_string();
-    let (mut unpinned, mut pinned): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    for name in std::iter::once(me).chain(
-        s.history
-            .contacts()
-            .into_iter()
-            .filter(|(_, pin)| !pin.blocked && pin.request.is_none())
-            .map(|(username, _)| username),
-    ) {
-        if s.history.pinned_roster(&name).is_some() {
-            pinned.push(name);
-        } else {
-            unpinned.push(name);
-        }
-    }
-    unpinned.append(&mut pinned);
-    unpinned.truncate(MAX_SCREEN_WARM_PER_UNLOCK);
-    unpinned
+    let contacts = s.history.contacts().into_iter();
+    let contacts = contacts.filter(|(_, pin)| !pin.blocked && pin.request.is_none());
+    let (pinned, unpinned): (Vec<String>, Vec<String>) = contacts
+        .map(|(username, _)| username)
+        .partition(|name| s.history.pinned_roster(name).is_some());
+    let mut targets = vec![me];
+    targets.extend(unpinned.into_iter().chain(pinned));
+    targets.truncate(MAX_SCREEN_WARM_PER_UNLOCK);
+    targets
 }
 
 /// How many callers the freshly written index can place, for the diagnostic above.

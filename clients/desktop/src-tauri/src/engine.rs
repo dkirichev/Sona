@@ -615,6 +615,9 @@ impl Engine {
     /// next `addCall` meets an occupied slot. Idempotent — ending an unknown handle is a
     /// no-op, so a doubled call costs nothing.
     pub fn end_system_call(&self, ring_id: &str, cause: i32) {
+        // An answer that came to nothing (the caller gave up, another device won, hung up
+        // while connecting) still holds the ring's service under "Answering…".
+        notifier::release_call_hold_of(ring_id);
         let remaining = {
             let mut calls = self.system_calls.lock().unwrap();
             if !calls.remove(ring_id) {

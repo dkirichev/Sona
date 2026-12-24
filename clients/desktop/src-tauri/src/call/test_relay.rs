@@ -45,6 +45,8 @@ pub(crate) struct Asked {
     unlocks: Arc<std::sync::atomic::AtomicBool>,
     /// Capability probes answered, and one-time-key batches accepted.
     pub(crate) capabilities: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the relay says it takes of large envelopes in a minute (0: it does not say).
+    large: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) key_uploads: Arc<std::sync::atomic::AtomicUsize>,
     /// Key proofs handed in.
     pub(crate) key_proofs: Arc<std::sync::atomic::AtomicUsize>,
@@ -103,6 +105,12 @@ impl Asked {
         self.unlocks.store(true, Ordering::SeqCst);
     }
 
+    /// With [`Asked::answer_unlocks`]: say how many bytes of large envelopes the relay takes in a
+    /// minute.
+    pub(crate) fn say_large_per_minute(&self, bytes: u64) {
+        self.large.store(bytes, Ordering::SeqCst);
+    }
+
     /// Hold posts on their way in (see [`Asked::holding`]) until [`Asked::let_posts_in`].
     pub(crate) fn hold_posts(&self) {
         self.hold.store(true, Ordering::SeqCst);
@@ -144,6 +152,11 @@ impl Asked {
     /// is called with `None`.
     pub(crate) fn hold_kt_reads(&self, name: Option<&str>) {
         *self.hold_kt.lock().unwrap() = name.map(crate::identity_hash_for);
+    }
+
+    /// Hold the question whether anything changed in the log, as above.
+    pub(crate) fn hold_kt_heads(&self) {
+        *self.hold_kt.lock().unwrap() = Some("/v1/kt/sth".into());
     }
 
     /// Refuse the next `n` KT reads for rate, the same way.
@@ -328,10 +341,12 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
         let body = match (method, path) {
             ("GET", "/v1/capabilities") => {
                 seen.capabilities.fetch_add(1, Ordering::SeqCst);
-                Some(format!(
-                    "{{\"capabilities\":[\"{}\"]}}",
-                    client_core::multidevice::CAP_MULTI_DEVICE
-                ))
+                let limits = match seen.large.load(Ordering::SeqCst) {
+                    0 => serde_json::json!({}),
+                    n => serde_json::json!({ "large_message_bytes_per_minute": n }),
+                };
+                let caps = [client_core::multidevice::CAP_MULTI_DEVICE];
+                Some(serde_json::json!({ "capabilities": caps, "limits": limits }).to_string())
             }
             ("GET", p) if p.starts_with("/v1/kt/proof/") => Some("{}".to_string()),
             ("GET", p) if p.starts_with("/v1/keys/count/") => {

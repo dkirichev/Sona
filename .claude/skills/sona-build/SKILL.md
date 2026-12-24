@@ -41,18 +41,27 @@ update channel — without that file, builds ship with in-app updates disabled).
 - `.apk` → `clients/desktop/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk` (arm64-v8a, V2-signed, hardened)
 - `.exe` → `clients/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Sona_*_x64-setup.exe` (unsigned; Windows hosts would be needed for Authenticode)
 
-**`--old-base`** (off unless given; with deb, pkg, all or release) compiles the .deb in an
-Ubuntu 22.04 container (`packaging/deb/Dockerfile`; needs docker, the image is built once).
-A binary needs the glibc it was linked against: built on this host the package starts only on
-systems at least as new (glibc 2.39: Ubuntu 24.04, Mint 22, Debian 13), built there also on
-Ubuntu 22.04, Mint 21 and Debian 12. Downloads are kept in `~/.cache/sona-old-base`, the build
-in `target/old-base`; the .deb lands where it always does. Prove one with
-`./packaging/deb/check-package.sh <deb>`: installs and starts it on clean systems.
+**The .deb is compiled in an Ubuntu 22.04 container** (`packaging/deb/Dockerfile`; needs docker,
+the image is built once for each version of that file, about ten minutes). A binary needs the
+glibc it was linked against: built there the package starts on Ubuntu 22.04, Mint 21, Debian 12 and
+everything newer; built on this host only from glibc 2.39 on (Ubuntu 24.04, Mint 22, Debian 13).
+`--host-base` (with deb, pkg or all, never release) builds it here, for a quick try-out. Downloads
+are kept in `~/.cache/sona-old-base`, the build in `target/old-base/<image>`; the .deb lands where it
+always does. `SONA_OLD_BASE_CPUS` and `SONA_OLD_BASE_MEMORY` (`4`, `5g`) keep it from taking the whole
+machine. After a change to the Dockerfile, or to what the app links, prove a .deb with
+`./packaging/deb/check-package.sh <deb>`: installs and starts it on clean systems. The build
+refuses a .deb whose video code lost its assembly: OpenH264 compiles without a word where nasm is
+missing, and is several times slower.
+
+**Licenses.** `packaging/licenses/collect.py --check` runs before the bump. After any change to
+`Cargo.lock` run `packaging/licenses/collect.py` and commit `licenses.json`; a new crate without a
+license text is refused until `packaging/licenses/parts.toml` names one. Gradle's libraries are
+compared with that file once the APK is built (a warning).
 
 ## What the script does (and why — each was a real failure on this box)
 
-1. **Desktop .deb**: `cargo tauri build --bundles deb`. One thing can be missing on a
-   fresh machine: **libasound2-dev** (cpal's ALSA host needs its headers; without them
+1. **Desktop .deb**: `cargo tauri build --bundles deb`, in the container. With `--host-base` one
+   thing can be missing on a fresh machine: **libasound2-dev** (cpal's ALSA host needs its headers; without them
    alsa-sys' build script fails with "system library `alsa` … was not found"). The script
    checks `pkg-config --exists alsa` and, if it is absent, unpacks the package into
    `~/.local/opt/sysdev` with `apt-get download` + `dpkg-deb -x` and exports
@@ -67,11 +76,10 @@ in `target/old-base`; the .deb lands where it always does. Prove one with
      (`configuring project ':buildSrc' > 25.0.2`). Script auto-picks 21, else 17 —
      from `~/jdk`, `/usr/lib/jvm`, `~/.jdks` (IDE-managed) or `~/.sdkman`, and never
      from the ambient `$JAVA_HOME` (SDKMAN's `current` is often 25).
-   - **`CMAKE` → bundled pip cmake 3.27.7** at
-     `~/.local/lib/python3*/site-packages/cmake/data/bin/cmake`. System cmake 3.28 fails
-     NDK-30 detection on a fresh configure (`Android-Determine … Neither the NDK or a
-     standalone toolchain was found`). The pip `~/.local/bin/cmake` *shim* is broken
-     (missing module) — use the bundled binary directly, not the shim.
+   - **`CMAKE` → the first cmake that answers `--version`**: one bundled in a pip package
+     (`~/.local/lib/python3*/site-packages/cmake/data/bin/cmake`), else those on the PATH in
+     turn. The pip `~/.local/bin/cmake` *shim* comes first there and is dead when its Python
+     package is not. The system's 3.28 configures Opus for NDK 30 once the next line is set.
    - **`ANDROID_NDK_ROOT` + `ANDROID_NDK`** exported (cmake ignores `NDK_HOME`).
    - **arm64 only.** Opus's x86 asm emits non-PIC `R_386_32` relocations → i686/x86_64
      shared-lib link fails. Physical phones are arm64; x86 ABIs are emulator-only. Also
@@ -95,8 +103,8 @@ Failure modes it encodes (each was real):
 - **opusic-sys**: clang-cl defines `_MSC_VER`, so opus's `#ifdef _MSC_VER`
   `__builtin_ctz` fallback redefines a clang builtin in the AVX2 unit → the `cmake-sona`
   wrapper appends `-DOPUS_X86_MAY_HAVE_AVX2=OFF` to opusic-sys configures (SSE4.1 stays).
-- **pip cmake shim broken + cargo-xwin forces Ninja** → wrapper pins the bundled pip
-  cmake binary; ninja from pip.
+- **pip cmake shim broken + cargo-xwin forces Ninja** → wrapper pins the cmake that works;
+  ninja from pip.
 - **makensis**: Ubuntu binary has `/usr/share/nsis` baked in (NSISDIR env ignored) →
   `makensis` wrapper bind-mounts the extracted data dir over that path with `bwrap`.
   tauri-bundler needs `NSIS_PATH` pointed at the extracted `share/nsis` too.
@@ -107,7 +115,7 @@ SmartScreen will warn on first run — expected.
 ## Prerequisites (already set up on this host)
 - `cargo-tauri` (2.11+), Android SDK at `~/Android/Sdk`, NDK 30, release keystore wired
   via `gen/android/keystore.properties` (the harden script's step 12).
-- pip cmake package present (for the bundled 3.27.7 binary).
+- A cmake that runs (`/usr/bin/cmake` 3.28 does).
 - A JDK 17 or 21 installed under `~/jdk`, `/usr/lib/jvm`, `~/.jdks` or `~/.sdkman`.
 - `rsign` (`cargo install rsign2`) for `deploy/publish-updates.sh`.
 

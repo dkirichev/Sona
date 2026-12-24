@@ -7,7 +7,8 @@ relay's QUIC port counts (and echoes) what arrives, one for its TCP port reads a
 Checks: the shared uplink carries its rate (within 3 %) for several client addresses at
 once; every client address gets its own upstream socket and its own answers back (a
 group call's legs are not scrambled); a `--plan` rate change and a `--conf` dead network
-take effect mid-flood; `--down-split flow` keeps one leg's flooded path off another's,
+take effect mid-flood; a network that "moved" leaves its old TCP connections open and dead;
+`--down-split flow` keeps one leg's flooded path off another's,
 `member` does not; `--real-ip` adds its header to request heads only; a TCP connection
 pushed past the uplink leaves the shaper holding its queue and a few packets, not a
 buffer of its own; a shaped pipe paused mid-backlog still hands one connection's bytes on in
@@ -307,6 +308,51 @@ def tcp_holds_no_hidden_buffer():
     sink.close()
 
 
+def a_moved_network_leaves_old_connections_dead():
+    """"moved": a TCP connection from before stays open and carries nothing, either way; one
+    opened after it is as good as any."""
+    relay = socket.create_server(("127.0.0.1", 0))
+
+    def echo(c):
+        while data := c.recv(100):
+            c.sendall(data)
+
+    def serve():
+        while True:
+            threading.Thread(target=echo, args=(relay.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    conf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump({}, conf)
+    conf.close()
+    sh = Shaper(FarEnd(), "--conf", conf.name, relay=f"127.0.0.1:{relay.getsockname()[1]}")
+
+    def ask(c):
+        c.sendall(b"x")
+        c.settimeout(1.0)
+        try:
+            return "answered" if c.recv(10) else "closed"
+        except socket.timeout:
+            return "silent"
+
+    def change(link):
+        with open(conf.name, "w") as f:
+            json.dump(link, f)
+        time.sleep(0.6)
+
+    try:
+        old = socket.create_connection(("127.0.0.1", sh.tcp))
+        before = ask(old)
+        change({"up": -1, "down": -1, "drop": True, "moved": True})
+        change({"up": 0, "down": 0, "drop": False, "moved": False})
+        after, new = ask(old), ask(socket.create_connection(("127.0.0.1", sh.tcp)))
+        check((before, after, new) == ("answered", "silent", "answered"),
+              f"a moved network: a connection from before {after}, a new one {new}")
+    finally:
+        sh.stop()
+        os.unlink(conf.name)
+
+
 def real_ip_is_added():
     """--real-ip: every request head gets the header (bodies, chunked bodies and the
     WebSocket's frames after an Upgrade pass untouched), whatever the read boundaries."""
@@ -378,6 +424,7 @@ if __name__ == "__main__":
     rate_is_carried()
     legs_are_not_scrambled()
     rates_change_mid_flood()
+    a_moved_network_leaves_old_connections_dead()
     ways_back_split_as_told()
     tcp_holds_no_hidden_buffer()
     print("all passed" if not FAILED else f"{len(FAILED)} FAILED", flush=True)

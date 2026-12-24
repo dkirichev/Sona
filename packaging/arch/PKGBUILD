@@ -29,4 +29,10 @@ package() {
   # Everything but the apt source and its keyring.
   bsdtar -xf data.tar.* -C "$pkgdir" usr/bin usr/share/applications usr/share/icons
   install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # The licenses of what Sona is made of, in the .deb from 0.1.75 on.
+  local others=usr/share/doc/sona/THIRD-PARTY-LICENSES.txt
+  if bsdtar -tf data.tar.* "$others" >/dev/null 2>&1; then
+    bsdtar -xf data.tar.* "$others"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" "$others"
+  fi
 }

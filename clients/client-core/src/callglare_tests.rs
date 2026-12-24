@@ -10,13 +10,58 @@ fn old() -> Vec<String> {
     vec!["media2".into(), "resume2".into()]
 }
 
+/// What 0.1.74 advertises: the rule, by the accounts' keys.
+fn accounts() -> Vec<String> {
+    vec!["media2".into(), "resume2".into(), "glare1".into()]
+}
+
+/// A side whose calling device is its account's primary.
+fn one(key: &str) -> Side<'_> {
+    Side {
+        device: key,
+        account: Some(key),
+    }
+}
+
 #[test]
 fn both_sides_keep_the_same_call() {
-    let caps = new();
-    assert!(peer_keeps_the_rule(&caps));
-    for (a, b) in [("aaaa", "bbbb"), ("Zz", "aa"), ("+/", "0A")] {
-        assert_eq!(decide(OwnCall::Ringing, Some(a), b, &caps), Glare::Hold);
-        assert_eq!(decide(OwnCall::Ringing, Some(b), a, &caps), Glare::Withdraw);
+    assert!(peer_keeps_the_rule(&new()) && peer_compares_devices(&new()));
+    assert!(peer_keeps_the_rule(&accounts()) && !peer_compares_devices(&accounts()));
+    for caps in [new(), accounts()] {
+        for (a, b) in [("aaaa", "bbbb"), ("Zz", "aa"), ("+/", "0A")] {
+            assert_eq!(decide(OwnCall::Ringing, one(a), one(b), &caps), Glare::Hold);
+            assert_eq!(
+                decide(OwnCall::Ringing, one(b), one(a), &caps),
+                Glare::Withdraw
+            );
+        }
+    }
+}
+
+/// Somebody whose account has another key now than the other end goes by: whatever the two make
+/// of the accounts, the devices are the same two for both.
+#[test]
+fn a_key_the_other_end_has_not_accepted_yet_changes_nothing() {
+    let keys = ["a", "b", "c", "d"];
+    for ours in keys {
+        for theirs in keys.into_iter().filter(|k| *k != ours) {
+            for known_as in keys {
+                // Here they are still known by `known_as`; they themselves know better.
+                let as_seen_here = Side {
+                    device: theirs,
+                    account: Some(known_as),
+                };
+                let here = decide(OwnCall::Ringing, one(ours), as_seen_here, &new());
+                let there = decide(OwnCall::Ringing, one(theirs), one(ours), &new());
+                assert!(
+                    matches!(
+                        (here, there),
+                        (Glare::Hold, Glare::Withdraw) | (Glare::Withdraw, Glare::Hold)
+                    ),
+                    "{ours}, {theirs} known as {known_as}: {here:?}, {there:?}"
+                );
+            }
+        }
     }
 }
 
@@ -24,7 +69,7 @@ fn both_sides_keep_the_same_call() {
 fn a_peer_that_does_not_know_the_rule_keeps_its_call() {
     for (ours, theirs) in [("a", "b"), ("b", "a")] {
         assert_eq!(
-            decide(OwnCall::Ringing, Some(ours), theirs, &old()),
+            decide(OwnCall::Ringing, one(ours), one(theirs), &old()),
             Glare::Withdraw
         );
     }
@@ -32,22 +77,32 @@ fn a_peer_that_does_not_know_the_rule_keeps_its_call() {
 
 #[test]
 fn a_call_the_peer_was_never_offered_is_the_one_to_go() {
-    for (ours, theirs) in [(Some("a"), "b"), (Some("b"), "a"), (None, "b")] {
-        for caps in [new(), old()] {
+    let unknown = Side {
+        device: "l",
+        account: None,
+    };
+    for (ours, theirs) in [(one("a"), "b"), (one("b"), "a"), (unknown, "b")] {
+        for caps in [new(), accounts(), old()] {
             assert_eq!(
-                decide(OwnCall::Preparing, ours, theirs, &caps),
+                decide(OwnCall::Preparing, ours, one(theirs), &caps),
                 Glare::Withdraw
             );
-            assert_eq!(decide(OwnCall::Answered, ours, theirs, &caps), Glare::Busy);
+            assert_eq!(
+                decide(OwnCall::Answered, ours, one(theirs), &caps),
+                Glare::Busy
+            );
         }
     }
-    assert_eq!(decide(OwnCall::Ringing, None, "b", &new()), Glare::Busy);
+    // A linked device that does not know its account's key: the devices' are enough.
+    let ringing = |caps: Vec<String>| decide(OwnCall::Ringing, unknown, one("b"), &caps);
+    assert_eq!(ringing(accounts()), Glare::Busy);
+    assert_eq!(ringing(new()), Glare::Withdraw);
 }
 
 /// One of two devices calling each other, as far as the rule and the registry go. (The
 /// shell's handlers are run over the same orders in `call::glare_tests`.)
 #[derive(Clone)]
-struct Side {
+struct Device {
     key: &'static str,
     keeps_rule: bool,
     calls: CallRegistry,
@@ -73,7 +128,7 @@ const OFFER: &str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
 
 #[derive(Clone)]
 struct World {
-    sides: [Side; 2],
+    sides: [Device; 2],
     /// On the way to side n.
     to: [Vec<Sent>; 2],
     pressed: [bool; 2],
@@ -100,7 +155,7 @@ impl World {
             Sent::Offer => {
                 if side.calls.terminal_reason(theirs).is_none() && side.own {
                     let glare = if side.keeps_rule {
-                        decide(OwnCall::Ringing, Some(side.key), their_key, &their_caps)
+                        decide(OwnCall::Ringing, one(side.key), one(their_key), &their_caps)
                     } else {
                         Glare::Busy
                     };
@@ -160,7 +215,7 @@ impl World {
 }
 
 fn ends(keeps: [bool; 2], keys: [&'static str; 2], reorder: bool) -> Vec<World> {
-    let side = |at: usize| Side {
+    let side = |at: usize| Device {
         key: keys[at],
         keeps_rule: keeps[at],
         calls: CallRegistry::default(),

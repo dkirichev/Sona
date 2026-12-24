@@ -26,6 +26,10 @@ use crate::*;
 /// [`RING_ANSWER_GRACE_SECS`]: super::ring_out::RING_ANSWER_GRACE_SECS
 const OUTCOME_SECS: u64 = super::ring_out::RING_ANSWER_GRACE_SECS + 5;
 
+const MISSED: &str = "📞 Missed group call";
+/// Calls of one group told busy this close together came at the same moment.
+const SAME_MOMENT_SECS: u64 = 10;
+
 /// A call told busy, until it is known whether it was missed (`Session::busy_rings`).
 pub(crate) struct BusyRing {
     pub(crate) call_instance_id: String,
@@ -178,8 +182,29 @@ fn group_over(s: &mut Session, call_instance: &str, reason: CallTerminalReason) 
     }
 }
 
-/// As a group's ring that ran out here ends (`group_offer`), without a ring to take down.
+/// The group call `call_instance`, told busy here, was given up by its starter for another of the
+/// group (`group_glare`): that one's outcome is what counts.
+pub(super) fn given_up(s: &mut Session, call_instance: &str) {
+    s.busy_group_rings
+        .retain(|r| r.call_instance != call_instance);
+}
+
+/// As a group's ring that ran out here ends (`group_offer`), without a ring to take down. Two
+/// calls of the group that came at the same moment are one of them in the end (`group_glare`),
+/// and one missed call.
 fn group_missed(s: &mut Session, ring: PendingGroupOffer) {
+    let group = s.history.group(&ring.group_id);
+    let last = group.and_then(|group| group.messages.last());
+    let crossed = last.is_some_and(|line| {
+        line.body.starts_with(MISSED)
+            && now_secs().saturating_sub(line.received_at) < SAME_MOMENT_SECS
+    });
+    if crossed {
+        let (call, ring_id) = (&ring.call_instance, &ring.ring_id);
+        record_call_terminal(s, call, ring_id, CallTerminalReason::Expired);
+        super::group_seen::ring_over(s, &ring, false);
+        return;
+    }
     crate::diag!("[group] a call of a group came while we were busy, and nobody took it: missed");
     let name = ring_title(s, &ring.group_name);
     eng().cancel_ring(&ring.ring_handle, &name);
@@ -189,6 +214,6 @@ fn group_missed(s: &mut Session, ring: PendingGroupOffer) {
     log_group_call_event(
         s,
         &ring.group_id,
-        &format!("📞 Missed group call from {}", ring.rang_by_username),
+        &format!("{MISSED} from {}", ring.rang_by_username),
     );
 }

@@ -1,5 +1,5 @@
 use super::auth::{
-    valid_offer_shape, verified_group_coordinator, verified_group_member, verified_sender_device,
+    valid_offer_shape, verified_group_coordinator, verified_group_member, verified_member_device,
 };
 use crate::*;
 use client_core::groupshare::{local_group_caps, supports_group_share};
@@ -39,7 +39,6 @@ pub(crate) async fn handle_group_call_offer(
     match event {
         InboundEvent::GroupCallOfferedV2 {
             sender_identity_key,
-            sender_username,
             group_id,
             call_instance_id: call_instance,
             ring_id,
@@ -56,6 +55,7 @@ pub(crate) async fn handle_group_call_offer(
             coordinator_reply_to_mailbox,
             resume,
             caps,
+            ..
         } => {
             let mut s = inner.lock().await;
             if !valid_offer_shape(
@@ -66,34 +66,49 @@ pub(crate) async fn handle_group_call_offer(
                 ring_expires_at,
                 expires_at,
                 now_secs(),
-            ) || !verified_sender_device(
-                &s.history,
-                &sender_username,
-                &sender_identity_key,
-                &caller_device_id,
             ) {
                 return;
             }
             let Some(group) = s.history.group(&group_id).cloned() else {
                 return;
             };
-            if !verified_group_member(&s.history, &group, &sender_identity_key) {
+            if !verified_group_member(&s.history, &group, &sender_identity_key)
+                || !verified_member_device(
+                    &s.history,
+                    &group,
+                    &sender_identity_key,
+                    &caller_device_id,
+                )
+                || (sender_identity_key == coordinator_identity_key
+                    && caller_device_id != coordinator_device_id)
+            {
                 return;
             }
-            let coordinator_ok = verified_group_coordinator(
-                client,
-                &s.history,
-                &group,
-                &coordinator_username,
-                &coordinator_identity_key,
-                &coordinator_device_id,
-                &coordinator_reply_to_mailbox,
-            );
-            if !coordinator_ok
-                || (sender_identity_key == coordinator_identity_key
-                    && (caller_device_id != coordinator_device_id
-                        || sender_username != coordinator_username))
-            {
+            let claimed = GroupCoordinator {
+                username: coordinator_username,
+                identity_key: coordinator_identity_key.clone(),
+                device_id: coordinator_device_id.clone(),
+                reply_to_mailbox: coordinator_reply_to_mailbox,
+            };
+            let Some(coordinator) =
+                verified_group_coordinator(client, &s.history, &group, &claimed)
+            else {
+                return;
+            };
+            // Who it is, the key says: the name the group shows them under, not the one that came
+            // along.
+            let username =
+                super::auth::member_username(&s.history, &group_id, &sender_identity_key)
+                    .unwrap_or_default();
+            // Sent before its sender left the call: not a return.
+            if super::group_left::outdated(
+                &s,
+                &call_instance,
+                &sender_identity_key,
+                created_at,
+                resume,
+            ) {
+                crate::diag!("[group] an offer older than its sender's leave: passed over");
                 return;
             }
             let active_match = s.group_call.as_ref().is_some_and(|call| {
@@ -102,23 +117,30 @@ pub(crate) async fn handle_group_call_offer(
                     && call.coordinator.identity_key == coordinator_identity_key
                     && call.coordinator.device_id == coordinator_device_id
             });
+            // A call another of our own devices started: our account is in it there. It does
+            // not ring here when a member gets in; its button gets into it (`group_seen`).
+            let my_key = s.account.as_ref().map(|a| a.ratchet_ref().identity_key());
+            let started_elsewhere = my_key.as_ref() != Some(&coordinator_identity_key)
+                && s.history.is_own_device(&coordinator_identity_key);
+            if started_elsewhere && !resume && !active_match {
+                // (A locked device may have rung for it: the wake says nothing of whose it is.)
+                if let Some(ring) = adopt_capsule_ring(&mut s, &call_instance, &ring_id) {
+                    eng().cancel_ring(&ring, "");
+                }
+                let answered = client_core::callstate::CallTerminalReason::AnsweredElsewhere;
+                record_call_terminal(&mut s, &call_instance, &ring_id, answered);
+            }
             // A `resume` offer never rings. For a call we are not in, it still says its
             // sender is in that call (a member coming back, a pair's owner bringing back a
             // pair our restart dropped): the call button joins it (`group_seen`).
             if resume && !active_match {
-                let username = offer_username(&s, &sender_username, &sender_identity_key);
                 super::group_seen::offer_seen(
                     &mut s,
                     super::group_seen::OfferSeen {
                         group_id: &group_id,
                         call_instance: &call_instance,
                         ring_id: &ring_id,
-                        coordinator: GroupCoordinator {
-                            username: coordinator_username,
-                            identity_key: coordinator_identity_key,
-                            device_id: coordinator_device_id,
-                            reply_to_mailbox: coordinator_reply_to_mailbox,
-                        },
+                        coordinator,
                         sender_key: &sender_identity_key,
                         username,
                         ticket: (&call_id, &key_b64),
@@ -161,19 +183,13 @@ pub(crate) async fn handle_group_call_offer(
                     // call): it does not ring again — and its sender, joining late, is in
                     // it (`group_seen`).
                     client_core::callstate::OfferDecision::Suppressed(_) => {
-                        let username = offer_username(&s, &sender_username, &sender_identity_key);
                         super::group_seen::offer_seen(
                             &mut s,
                             super::group_seen::OfferSeen {
                                 group_id: &group_id,
                                 call_instance: &call_instance,
                                 ring_id: &ring_id,
-                                coordinator: GroupCoordinator {
-                                    username: coordinator_username,
-                                    identity_key: coordinator_identity_key,
-                                    device_id: coordinator_device_id,
-                                    reply_to_mailbox: coordinator_reply_to_mailbox,
-                                },
+                                coordinator,
                                 sender_key: &sender_identity_key,
                                 username,
                                 ticket: (&call_id, &key_b64),
@@ -195,13 +211,6 @@ pub(crate) async fn handle_group_call_offer(
                     | client_core::callstate::OfferDecision::Capacity => return,
                 }
             }
-            let username = if sender_username.is_empty() {
-                super::auth::member_username(&s.history, &sender_identity_key)
-                    .unwrap_or_else(|| sender_identity_key.chars().take(8).collect())
-            } else {
-                sender_username
-            };
-
             // Already in this call: the offer is presence + ticket — start the leg.
             // A fresh offer also un-marks a departed member (they are rejoining); and a
             // member's, to the pair's owner, gives the owner's offers of the way back their
@@ -267,6 +276,10 @@ pub(crate) async fn handle_group_call_offer(
                 }
                 if we_own {
                     gc.reoffer_attempts.remove(&username);
+                    // They were busy when we offered them our room: they do not have it.
+                    if gc.refused.remove(&sender_identity_key) {
+                        super::group_legs::offer_again(inner, client, gc, &username);
+                    }
                     // We own the pair: the offer is presence, the room is ours.
                     eng().spawn(establish_group_leg(
                         inner.clone(),
@@ -361,139 +374,157 @@ pub(crate) async fn handle_group_call_offer(
             let peer_caps = client_core::groupshare::PeerCaps::default();
             peer_caps.learn(&sender_identity_key, &caps);
             let ring = PendingGroupOffer {
-                call_instance: call_instance.clone(),
-                ring_id: ring_id.clone(),
+                call_instance,
+                ring_id,
                 ring_handle: adopted.unwrap_or_else(client_core::callstate::random_call_id),
-                group_id: group_id.clone(),
-                group_name: group.name.clone(),
+                group_id,
+                group_name: group.name,
                 rang_by_username: username.clone(),
-                coordinator: GroupCoordinator {
-                    username: coordinator_username.clone(),
-                    identity_key: coordinator_identity_key.clone(),
-                    device_id: coordinator_device_id.clone(),
-                    reply_to_mailbox: coordinator_reply_to_mailbox,
-                },
+                coordinator,
                 deadline: GroupRingDeadline {
                     created_at,
                     ring_expires_at,
                     expires_at,
                 },
                 offers: std::collections::HashMap::from([(
-                    sender_identity_key.clone(),
-                    (username.clone(), call_id, key_b64),
+                    sender_identity_key,
+                    (username, call_id, key_b64),
                 )]),
                 peer_caps,
             };
-            // Busy with anything else, or the sender is blocked: silent decline for
-            // this instance only (mirrors the 1:1 auto-decline).
-            if !call_slot_free(&s) || s.history.peer_blocked(&sender_identity_key) {
-                let actor_device_id = s.history.self_device_id();
-                let control_expires_at =
-                    now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-                let envelope = {
-                    let sess = &mut *s;
-                    let Some(account) = sess.account.as_mut() else {
-                        return;
-                    };
-                    let contact = sess.history.device_contact(&username, &sender_identity_key);
-                    client
-                        .prepare_group_call_terminal_v2(
-                            account,
-                            &contact,
-                            &group_id,
-                            &call_instance,
-                            &ring_id,
-                            client_core::callstate::CallTerminalReason::Busy,
-                            &actor_device_id,
-                            &coordinator_username,
-                            &coordinator_identity_key,
-                            &coordinator_device_id,
-                            control_expires_at,
-                        )
-                        .ok()
-                };
-                if let Some(envelope) = envelope {
-                    let _ = post_call_controls(client, &mut s, &[envelope]);
-                }
-                // Busy in a call of the same group: the ringer is shown into it as well.
-                super::group_redirect::redirect(
-                    inner,
-                    client,
-                    &mut s,
-                    &super::group_redirect::Ring {
-                        group_id: &group_id,
-                        call_instance: &call_instance,
-                        sender_key: &sender_identity_key,
-                        sender_device: &caller_device_id,
-                        username: &username,
-                        coordinator_key: &coordinator_identity_key,
-                        coordinator_device: &coordinator_device_id,
-                    },
-                );
-                // And it leaves the trace a ring nobody took leaves, as a 1:1 call does.
-                super::busy_ring::group_told_busy(inner, &mut s, ring);
-                return;
+            // Another call of this group rings here, or is being started or joined: one of the
+            // two goes on, and the other is not refused meanwhile (`group_glare`).
+            if let Some(ring) = super::group_glare::takes_in(inner, client, &mut s, ring) {
+                ring_or_busy(inner, client, &mut s, ring);
             }
-            // Fresh ring.
-            let (group_name, ring_handle) = (group.name.clone(), ring.ring_handle.clone());
-            // (Told busy before, it rings after all: how it ends is this ring's to say.)
-            s.busy_group_rings
-                .retain(|told| told.call_instance != ring.call_instance);
-            s.group_incoming = Some(ring);
-            eng().emit(
-                "group_call",
-                serde_json::json!({ "kind": "incoming", "name": group_name, "from": username }),
-            );
-            // Native group ring — identical path to 1:1 with the group name as the
-            // display name; skipped when the app is on screen (in-app UI rings).
-            // Headset-button session starts unconditionally, same as 1:1.
-            let ring_name = ring_title(&s, &group_name);
-            eng().start_system_call(&ring_handle, &ring_name, false, true);
-            if !eng().on_screen() {
-                eng().show_ring(&ring_handle, &ring_name, true);
-            }
-            super::ring_kept::started(&mut s);
-            let inner = inner.clone();
-            eng().spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(
-                    ring_expires_at.saturating_sub(now_secs()),
-                ))
-                .await;
-                let mut s = inner.lock().await;
-                if let Some(o) = s
-                    .group_incoming
-                    .take_if(|o| o.call_instance == call_instance)
-                {
-                    eng().cancel_ring(&o.ring_handle, &ring_name);
-                    let _ = record_call_terminal(
-                        &mut s,
-                        &o.call_instance,
-                        &o.ring_id,
-                        client_core::callstate::CallTerminalReason::Expired,
-                    );
-                    // Missed, not over: the group's call button joins it (`group_seen`).
-                    super::group_seen::ring_over(&mut s, &o, false);
-                    log_group_call_event(
-                        &mut s,
-                        &o.group_id,
-                        &format!("📞 Missed group call from {}", o.rang_by_username),
-                    );
-                    eng().emit("group_call", serde_json::json!({ "kind": "missed" }));
-                }
-            });
         }
         _ => {}
     }
 }
 
-/// The name an offer's sender goes by: the one it claims (checked against its device), else
-/// the one its key has in our contacts or groups.
-fn offer_username(s: &Session, claimed: &str, key: &str) -> String {
-    if claimed.is_empty() {
-        super::auth::member_username(&s.history, key).unwrap_or_default()
-    } else {
-        claimed.to_string()
+/// A ring this device has nothing of yet, by the member whose offer is its only one, or by
+/// several (one kept beside another call of the group: `group_glare`): it rings, or this device
+/// is busy.
+pub(super) fn ring_or_busy(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    s: &mut Session,
+    ring: PendingGroupOffer,
+) {
+    // Busy with anything else, or the sender is blocked: silent decline for
+    // this instance only (mirrors the 1:1 auto-decline).
+    if call_slot_free(s) && !ring.offers.keys().any(|key| s.history.peer_blocked(key)) {
+        start_ring(inner, s, ring);
+        return;
     }
+    let by = &ring.coordinator;
+    let actor_device_id = s.history.self_device_id();
+    let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+    let mut envelopes = Vec::new();
+    for (key, (username, _, _)) in &ring.offers {
+        let Some(account) = s.account.as_mut() else {
+            return;
+        };
+        let contact = s.history.device_contact(username, key);
+        envelopes.extend(client.prepare_group_call_terminal_v2(
+            account,
+            &contact,
+            &ring.group_id,
+            &ring.call_instance,
+            &ring.ring_id,
+            client_core::callstate::CallTerminalReason::Busy,
+            &actor_device_id,
+            &by.username,
+            &by.identity_key,
+            &by.device_id,
+            expires_at,
+        ));
+    }
+    let _ = post_call_controls(client, s, &envelopes);
+    // Busy in a call of the same group: the ringer is shown into it as well.
+    if let Some((key, (username, _, _))) = ring.offers.get_key_value(&by.identity_key) {
+        super::group_redirect::redirect(
+            inner,
+            client,
+            s,
+            &super::group_redirect::Ring {
+                group_id: &ring.group_id,
+                call_instance: &ring.call_instance,
+                sender_key: key,
+                sender_device: &by.device_id,
+                username,
+                coordinator_key: &by.identity_key,
+                coordinator_device: &by.device_id,
+            },
+        );
+    }
+    // And it leaves the trace a ring nobody took leaves, as a 1:1 call does.
+    super::busy_ring::group_told_busy(inner, s, ring);
+}
+
+/// Ring.
+pub(super) fn start_ring(inner: &Arc<Mutex<Session>>, s: &mut Session, ring: PendingGroupOffer) {
+    let (group_name, ring_handle) = (ring.group_name.clone(), ring.ring_handle.clone());
+    let (from, call_instance) = (ring.rang_by_username.clone(), ring.call_instance.clone());
+    let ring_expires_at = ring.deadline.ring_expires_at;
+    // (Told busy before, it rings after all: how it ends is this ring's to say.)
+    s.busy_group_rings
+        .retain(|told| told.call_instance != ring.call_instance);
+    s.group_incoming = Some(ring);
+    eng().emit(
+        "group_call",
+        serde_json::json!({ "kind": "incoming", "name": group_name, "from": from }),
+    );
+    // Native group ring — identical path to 1:1 with the group name as the
+    // display name; skipped when the app is on screen (in-app UI rings).
+    // Headset-button session starts unconditionally, same as 1:1.
+    let ring_name = ring_title(s, &group_name);
+    eng().start_system_call(&ring_handle, &ring_name, false, true);
+    if !eng().on_screen() {
+        eng().show_ring(&ring_handle, &ring_name, true);
+    }
+    super::ring_kept::started(s);
+    spawn_ring_timeout(inner, call_instance, ring_expires_at);
+}
+
+/// The ring of `call_instance`, if it still rings at its end, is missed.
+pub(super) fn spawn_ring_timeout(
+    inner: &Arc<Mutex<Session>>,
+    call_instance: String,
+    ring_expires_at: u64,
+) {
+    let inner = inner.clone();
+    eng().spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(
+            ring_expires_at.saturating_sub(now_secs()),
+        ))
+        .await;
+        let mut s = inner.lock().await;
+        if let Some(o) = s
+            .group_incoming
+            .take_if(|o| o.call_instance == call_instance)
+        {
+            let _ = record_call_terminal(
+                &mut s,
+                &o.call_instance,
+                &o.ring_id,
+                client_core::callstate::CallTerminalReason::Expired,
+            );
+            let Some(o) = super::group_glare::ring_over(&inner, &mut s, o, "") else {
+                return;
+            };
+            let ring_name = ring_title(&s, &o.group_name);
+            eng().cancel_ring(&o.ring_handle, &ring_name);
+            // Missed, not over: the group's call button joins it (`group_seen`).
+            super::group_seen::ring_over(&mut s, &o, false);
+            log_group_call_event(
+                &mut s,
+                &o.group_id,
+                &format!("📞 Missed group call from {}", o.rang_by_username),
+            );
+            eng().emit("group_call", serde_json::json!({ "kind": "missed" }));
+        }
+    });
 }
 
 /// The pair with `peer_key` is heard (`group_recover::mark_heard`, under the session lock):

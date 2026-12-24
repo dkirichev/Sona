@@ -12,8 +12,22 @@ use super::*;
 use crate::call::group_media_tests::{page, settle};
 use crate::call::group_pump_tests::voice_call;
 use crate::call::group_test_mesh::{
-    device, device_knowing, group, offer, terminal, ticket, Device, BOB, CAROL, DAVE,
+    device, device_knowing, group, offer, offer_at, terminal, ticket, Device, Group, BOB, CAROL,
+    DAVE,
 };
+
+/// The offer of a member coming back: later than their leave, and one that does not ring.
+fn return_of(g: &Group, name: &str, key: &str) -> InboundEvent {
+    offer_at(
+        &g.group_id,
+        &g.ring,
+        name,
+        key,
+        &ticket(),
+        now_secs() + 1,
+        true,
+    )
+}
 
 /// Everybody's standing, in the page's words.
 async fn standings(dev: &Device, now: u64) -> Vec<(String, String)> {
@@ -89,8 +103,7 @@ async fn who_is_shown_from_the_answer_on() {
     }
     bob.deliver(offer(&g.group_id, &g.ring, "dave", DAVE, &ticket()))
         .await;
-    bob.deliver(offer(&g.group_id, &g.ring, "carol", CAROL, &ticket()))
-        .await;
+    bob.deliver(return_of(&g, "carol", CAROL)).await;
     assert_eq!(
         standings(&bob, now).await,
         are(&[
@@ -134,7 +147,7 @@ async fn a_member_coming_back_is_shown_before_they_are_heard() {
     }
     assert_eq!(standings(&bob, over).await, are(&[("carol", "in")]));
     crate::engine::observed::take();
-    let back = || offer(&g.group_id, &g.ring, "dave", DAVE, &ticket());
+    let back = || return_of(&g, "dave", DAVE);
     bob.deliver(back()).await;
     assert_eq!(
         standings(&bob, over).await,

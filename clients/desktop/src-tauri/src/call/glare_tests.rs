@@ -585,6 +585,7 @@ async fn the_systems_end_reaches_a_call_being_set_up() {
         let s = us.inner.lock().await;
         s.outgoing_setup.as_ref().unwrap().ring_handle.clone()
     };
+    eng().start_system_call(&ring, two.pair.owner_name, false, false);
     observed::take();
     let refused = format!(r#"{{"ring":"{ring}","event":"error","op":"add"}}"#);
     handle_telecom_event(&us.inner, &refused).await;
@@ -707,4 +708,153 @@ async fn busy_said_before_our_room_is_up_ends_the_call_once_it_is() {
     let told = r#"emit call {"kind":"no_answer"}"#;
     assert!(observed::take().iter().any(|e| e == told));
     assert_eq!(chips(us, two.second()).await, ["📞 Unanswered call"]);
+}
+
+/// The second calls us while we ring them, and is never heard of again: not from a call that rings
+/// here, but it was one all the same.
+#[tokio::test]
+async fn a_held_call_whose_caller_vanishes_is_missed() {
+    let _device = crate::test_device::share().await;
+    let two = Two::new().await;
+    two.calls(true).await;
+    let from_second = two.calls_with(false, 2).await;
+    two.hears(true, &from_second).await;
+    let us = two.first();
+    assert_eq!(us.inner.lock().await.held_offers.len(), 1);
+    let give_up = tokio::time::Instant::now() + Duration::from_secs(20);
+    while chips(us, two.second()).await.is_empty() {
+        assert!(tokio::time::Instant::now() < give_up, "left without a word");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(chips(us, two.second()).await, ["📞 Missed call"]);
+    let s = us.inner.lock().await;
+    assert!(s.call.is_some(), "ours rings on");
+    assert!(s.incoming.is_none() && s.held_offers.is_empty() && s.busy_rings.is_empty());
+}
+
+/// Locked while their call was held behind ours: ours is hung up, and theirs waits for its outcome
+/// as a ring the lock ended does. It does not ring into the lock.
+#[tokio::test]
+async fn a_held_call_is_kept_at_a_lock() {
+    let _device = crate::test_device::take().await;
+    let two = Two::new().await;
+    let us = two.first();
+    load_call_store(&mut *us.inner.lock().await);
+    two.calls(true).await;
+    let from_second = two.calls(false).await;
+    two.hears(true, &from_second).await;
+    observed::take();
+    do_lock(&us.inner).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let said = observed::take();
+    assert!(!said.iter().any(|e| e.contains("incoming")), "{said:?}");
+    let s = us.inner.lock().await;
+    assert!(s.incoming.is_none() && s.held_offers.is_empty());
+    let kept: Vec<_> = s.call_store.kept.iter().map(|r| &r.from).collect();
+    assert_eq!(kept, [two.pair.peer_name]);
+}
+
+/// The second moved their account to another device, and we have not accepted that key yet: here
+/// they go by the old one. Both ends keep the same call all the same — also with one that
+/// compares accounts, by the key it goes by itself.
+#[tokio::test]
+async fn a_key_we_have_not_accepted_yet_does_not_lose_both_calls() {
+    let _device = crate::test_device::share().await;
+    // One that sorts before everybody's, and one after.
+    for known_as in ["+", "zz"] {
+        for older in [false, true] {
+            let two = Two::new().await;
+            {
+                let mut s = two.first().inner.lock().await;
+                let second = &two.second().key;
+                let device = |id: &str, key: &str| client_core::history::RosterDevice {
+                    device_id: id.into(),
+                    identity_key: key.into(),
+                    signing_key: format!("{key} signs"),
+                };
+                // Their account's key now is the device's that calls; the one we know them by
+                // is a linked device's.
+                let devices = vec![
+                    device(client_core::PRIMARY_DEVICE_ID, second),
+                    device(&"cc".repeat(16), known_as),
+                ];
+                let resolved = client_core::multidevice::ResolvedDevices {
+                    primary_key: second.clone(),
+                    roster_seq: Some(1),
+                    devices: devices.clone(),
+                    proven: Vec::new(),
+                };
+                let update = client_core::multidevice::RosterUpdate::Verified {
+                    binding_seq: 1,
+                    seq: 1,
+                    primary_key: second.clone(),
+                    devices,
+                };
+                let name = two.pair.peer_name;
+                s.history.pin_contact(name, known_as, true);
+                s.history.apply_resolved(name, &resolved, &update).unwrap();
+                s.history.note_handed_on(known_as, second);
+                assert_eq!(s.history.attribute_device(second), known_as);
+            }
+            let (from_first, mut from_second) = (two.calls(true).await, two.calls(false).await);
+            if older {
+                compares_accounts(&mut from_second);
+            }
+            two.hears(true, &from_second).await;
+            {
+                let s = two.first().inner.lock().await;
+                assert_eq!(s.held_offers.len(), 1, "{known_as} {older}: ours went");
+            }
+            two.hears(false, &from_first).await;
+            two.settle().await;
+            let how = format!("known as {known_as}, older: {older}");
+            assert!(two.first().inner.lock().await.call.is_some(), "{how}");
+            assert!(rings(two.second()).await, "{how}");
+            two.end().await;
+        }
+    }
+}
+
+/// The offer as 0.1.74 sends it.
+fn compares_accounts(offer: &mut InboundEvent) {
+    if let InboundEvent::CallOfferedV2 { caps, .. } = offer {
+        caps.retain(|cap| cap != client_core::callglare::GLARE_DEVICES_CAP);
+    }
+}
+
+/// It is our key that changed, and the other end, which compares accounts, has not accepted it: by
+/// the old one theirs is the call to go, by the new one ours is. Both go; the one that rang here
+/// for a moment was a call to us, and we say so.
+#[tokio::test]
+async fn when_both_calls_gave_way_theirs_was_missed() {
+    let _device = crate::test_device::share().await;
+    let two = Two::new().await;
+    let us = two.first();
+    us.inner.lock().await.history.set_self_primary_key("zz");
+    let (_, mut from_second) = (two.calls(true).await, two.calls(false).await);
+    compares_accounts(&mut from_second);
+    two.hears(true, &from_second).await;
+    assert!(rings(us).await && us.inner.lock().await.call.is_none());
+    let InboundEvent::CallOfferedV2 {
+        sender_identity_key,
+        sender_username,
+        call_instance_id,
+        offer_id,
+        ..
+    } = from_second
+    else {
+        unreachable!()
+    };
+    let gave_way = InboundEvent::CallTerminalV2 {
+        sender_identity_key,
+        sender_username,
+        call_instance_id,
+        offer_id,
+        reason: CallTerminalReason::Busy,
+        actor_device_id: "0".into(),
+        expires_at: now_secs() + CALL_SIGNAL_TTL_SECS,
+    };
+    two.hears(true, &gave_way).await;
+    assert!(!rings(us).await);
+    assert_eq!(chips(us, two.second()).await, ["📞 Missed call"]);
 }

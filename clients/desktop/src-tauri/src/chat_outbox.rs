@@ -23,10 +23,14 @@
 //!
 //! **A lock** drops the history, and the queue with it. What was due then is sealed already and
 //! needs no key to be posted, so the tasks finish it from a copy handed to them
-//! ([`hand_over_at_lock`]) — once: nothing is tried again while the vault is locked, and a
-//! message's copy only for as long as the look at its recipient's devices stands. What lands is
-//! remembered and taken off the queue at the next unlock ([`landed`]); everything else is
-//! still in the vault's.
+//! ([`hand_over_at_lock`]), by the same rules: in order, one held back for its size first in its
+//! line, again after a refusal or a post that did not get through — for three minutes
+//! (`client_core::history::AFTER_LOCK_SECS`), which is longer than anything waits on a network
+//! that is there. Nobody can look at the recipient's devices meanwhile; a message for which that
+//! was due is looked at again at the unlock, before it counts as out. What lands is remembered
+//! and taken off the queue then ([`landed`]); everything else is still in the vault's. If the
+//! process ends first, so does this: the whole queue is on the disk, the next unlock posts it,
+//! and the relay knows what it has.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex as StdMutex;
@@ -41,6 +45,9 @@ use crate::*;
 const WRITE_OFF_WITHIN: Duration = Duration::from_secs(2);
 /// The longest wait between two tries of a mailbox whose posts do not get through.
 const MAX_BACKOFF_SECS: u64 = 30;
+/// The wait between two tries while the vault is locked. (Short: an unlock finds the mailbox
+/// taken until it is over.)
+const LOCKED_RETRY: Duration = Duration::from_secs(3);
 /// A post still out this long after a sign that the network is back was written into the
 /// network that went: it is given up and made again.
 const STALE_POST: Duration = Duration::from_secs(2);
@@ -96,12 +103,19 @@ fn time_to_write_off(s: &Session, client: &Arc<Client>) -> bool {
 }
 
 /// Envelopes (mailbox, id) the relay took while no session was there to take them off its
-/// outbox: a lock came between the post and its answer. Without this the next unlock posted
-/// them a second time.
-fn landed() -> &'static StdMutex<HashSet<(String, String)>> {
-    static LANDED: std::sync::OnceLock<StdMutex<HashSet<(String, String)>>> =
-        std::sync::OnceLock::new();
+/// outbox, and when: a lock came between the post and its answer, or before the post. Without
+/// this the next unlock posted them a second time.
+type Landed = HashMap<(String, String), u64>;
+
+fn landed() -> &'static StdMutex<Landed> {
+    static LANDED: std::sync::OnceLock<StdMutex<Landed>> = std::sync::OnceLock::new();
     LANDED.get_or_init(Default::default)
+}
+
+/// The relay took `env`, and there is no session to write it down in.
+fn has_landed(env: &Envelope) {
+    let which = (env.to.as_str().to_string(), env.msg_id.clone());
+    lock(landed()).insert(which, now_secs());
 }
 
 /// What a lock left each mailbox's task to finish: envelopes, oldest first, and until when
@@ -119,6 +133,7 @@ pub(crate) fn hand_over_at_lock(inner: &Arc<Mutex<Session>>, s: &mut Session) {
     let Some(client) = s.client.clone() else {
         return;
     };
+    cmd::owed::seal_all(s, &client);
     // What was taken off the queue since it was last written stays off it; and what was sealed
     // and never got to the disk must not be posted.
     if s.persist().is_err() && !s.what_was_sealed().is_on_disk() {
@@ -181,17 +196,17 @@ pub(crate) fn settle_landed(s: &mut Session) -> Vec<Settled> {
     if landed.is_empty() {
         return Vec::new();
     }
-    let here: Vec<Envelope> = landed
+    let here: Vec<(Envelope, u64)> = landed
         .iter()
-        .filter_map(|(to, id)| s.history.outbox_item(to, id))
+        .filter_map(|((to, id), at)| Some((s.history.outbox_item(to, id)?, *at)))
         .collect();
     if here.is_empty() {
         return Vec::new();
     }
     let mut settled = Vec::new();
-    for env in &here {
+    for (env, at) in &here {
         landed.remove(&(env.to.as_str().to_string(), env.msg_id.clone()));
-        settled.extend(s.history.outbox_accepted(env));
+        settled.extend(s.history.outbox_landed(env, *at, now_secs()));
     }
     let _ = s.persist();
     settled
@@ -209,6 +224,7 @@ pub(crate) async fn drain_outbox(inner: &Arc<Mutex<Session>>, client: &Arc<Clien
             return;
         }
         let settled = settle_landed(&mut s);
+        cmd::owed::seal_all(&mut s, client);
         let now = now_secs();
         if let Some(at) = s.history.outbox_next_due(now) {
             again(inner, client, at, false);
@@ -237,6 +253,8 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
     let line = client.mailbox_line(&mailbox).await;
     // The last post's envelope, and what the relay said to it.
     let mut last: Option<(Envelope, Result<(), String>)> = None;
+    // It was posted while the vault was locked: nobody had looked at its recipient's devices.
+    let mut last_locked = false;
     loop {
         let mut settled = None;
         let (env, sealed) = {
@@ -251,7 +269,7 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
                         settled
                     }
                     Some((env, Ok(()))) => {
-                        lock(landed()).insert((env.to.as_str().to_string(), env.msg_id));
+                        has_landed(&env);
                         None
                     }
                     _ => None,
@@ -266,7 +284,7 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             if s.account.is_none() {
                 let done = match last.take() {
                     Some((env, Ok(()))) => {
-                        lock(landed()).insert((env.to.as_str().to_string(), env.msg_id.clone()));
+                        has_landed(&env);
                         Some(env)
                     }
                     // Refused for good: said at the next unlock, when it is refused again.
@@ -281,24 +299,24 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
                     return;
                 };
                 drop(s);
-                match client.post_next(&line, &env).await {
-                    Posted::In => last = Some((env, Ok(()))),
-                    Posted::Refused(e) => last = Some((env, Err(e.to_string()))),
-                    Posted::Later(wait) => client.wait_for_the_relay(wait).await,
-                    Posted::Lost(_) => {
-                        lock(handed()).remove(&shift.0);
-                    }
-                }
+                last = post_locked(&client, &line, env).await;
+                last_locked = true;
                 continue;
             }
             if let Some((env, answer)) = last.take() {
                 settled = match answer {
+                    Ok(()) if last_locked => {
+                        let now = now_secs();
+                        s.history.outbox_landed(&env, now, now)
+                    }
                     Ok(()) => s.history.outbox_accepted(&env),
                     Err(why) => s.history.outbox_refused(&env, &why),
                 };
                 // With the last task to finish, or — some post is taking its time — by itself.
                 s.change_for_later().soon(&inner, WRITE_OFF_WITHIN);
             }
+            cmd::owed::seal_next(&mut s, &client, &mailbox);
+            last_locked = false;
             let now = now_secs();
             let next = s.history.outbox_next(&mailbox, now);
             // One that waited so long that its recipient may have other devices by now is not
@@ -307,7 +325,9 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
                 .as_ref()
                 .and_then(|env| s.history.unsent_needs_check(env, now));
             let large = next.as_ref().filter(|_| check.is_none());
-            if let Some(wait) = large.and_then(|env| crate::large_posts::wait(&client, env)) {
+            if let Some(wait) = large.and_then(|env| {
+                crate::large_posts::wait(&client, env, crate::large_posts::in_call(&s))
+            }) {
                 drop(s);
                 if let Some(one) = settled {
                     cmd::queue::settled(&inner, one);
@@ -375,19 +395,29 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             Some(Posted::Refused(e)) => {
                 crate::diag!("[outbox] the relay will not take an envelope: {e}");
                 let why = match e {
-                    client_core::ClientError::Status(413) => "it is too long to send".into(),
+                    client_core::ClientError::Status(413) => {
+                        client_core::ClientError::TooLong.to_string()
+                    }
+                    e @ client_core::ClientError::TooLong => e.to_string(),
                     e => format!("the relay refused it: {e}"),
                 };
                 last = Some((env, Err(why)));
             }
             // Still first, still this task's; posted again when the relay's window opens.
             Some(Posted::Later(wait)) => client.wait_for_the_relay(wait).await,
+            Some(Posted::TooMuch(wait)) => tokio::time::sleep(wait).await,
             Some(Posted::Lost(e)) => {
                 let times = lost(&client, true);
                 if times == 1 {
                     crate::diag!("[outbox] a post did not get through, trying again: {e}");
                 }
                 let s = inner.lock().await;
+                if s.account.is_none() {
+                    // Locked meanwhile: what the lock left is this task's to go on with.
+                    drop(s);
+                    locked_pause().await;
+                    continue;
+                }
                 drop(shift);
                 drop(s);
                 let wait = 2u64.saturating_pow(times.min(6)).min(MAX_BACKOFF_SECS);
@@ -397,6 +427,39 @@ async fn work(inner: Arc<Mutex<Session>>, client: Arc<Client>, shift: Shift) {
             // Made again at once, on the network that is there now.
             None => {}
         }
+    }
+}
+
+/// With the vault locked: post `env`, the first a lock left for `line`'s mailbox, or let what it
+/// has to wait for pass. The relay's answer, if there was one.
+async fn post_locked(
+    client: &Arc<Client>,
+    line: &client_core::MailboxLine,
+    env: Envelope,
+) -> Option<(Envelope, Result<(), String>)> {
+    if let Some(wait) = crate::large_posts::wait(client, &env, false) {
+        crate::large_posts::held(client, env.to.as_str(), wait).await;
+        return None;
+    }
+    let posted = tokio::select! {
+        posted = client.post_next(line, &env) => posted,
+        () = network_back_for(STALE_POST) => return None,
+    };
+    match posted {
+        Posted::In => return Some((env, Ok(()))),
+        Posted::Refused(e) => return Some((env, Err(e.to_string()))),
+        Posted::Later(wait) => client.wait_for_the_relay(wait).await,
+        Posted::TooMuch(wait) => tokio::time::sleep(wait).await,
+        Posted::Lost(_) => locked_pause().await,
+    }
+    None
+}
+
+/// Between two tries with the vault locked.
+async fn locked_pause() {
+    tokio::select! {
+        () = tokio::time::sleep(LOCKED_RETRY) => {}
+        () = eng().network_back() => {}
     }
 }
 

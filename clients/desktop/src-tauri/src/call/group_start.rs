@@ -44,6 +44,7 @@ pub(crate) async fn start_offered_group_call(
         others,
     )
     .await?;
+    let said_at;
     {
         let mut s = inner.lock().await;
         call_still_live(&s, client, call_instance)?;
@@ -63,13 +64,25 @@ pub(crate) async fn start_offered_group_call(
             created_at,
         );
         s.persist()?;
+        // Before the audio opens: another call of the group rings already, and goes on.
+        if super::group_glare::give_way(inner, client, &mut s, call_instance) {
+            return Err(super::group_glare::GAVE_WAY.into());
+        }
+        // Our other devices are in it through this one: they do not ring when a member gets in.
+        said_at = ring_terminal_selfsync(
+            client,
+            &mut s,
+            call_instance,
+            ring_id,
+            client_core::callstate::CallTerminalReason::AnsweredElsewhere,
+        );
     }
     eng().emit(
         "group_call",
         serde_json::json!({ "kind": "outgoing", "group_id": group_id, "name": group_name }),
     );
     eng().start_system_call(ring_handle, &group_name, false, false);
-    super::group::spawn_group_call(
+    let installed = super::group::spawn_group_call(
         inner,
         client,
         group_id.to_string(),
@@ -83,7 +96,9 @@ pub(crate) async fn start_offered_group_call(
         my_tickets,
         super::group_join::GroupSetup::Start,
     )
-    .await
+    .await?;
+    super::group_takeover::took_over(&mut *inner.lock().await, call_instance, said_at);
+    Ok(installed)
 }
 
 /// The start of a group call this device coordinates, recorded before its offers go out.
@@ -95,13 +110,15 @@ pub(crate) fn begin_start(
     ring_handle: &str,
     coordinator: &GroupCoordinator,
 ) {
+    let mute = super::group_glare::take_mute(s, group_id);
+    let mute = mute.unwrap_or_else(|| crate::call::switches::Mute::new(Arc::default()));
     s.group_starting = Some(GroupStarting {
         group_id: group_id.into(),
         call_instance: call_instance.into(),
         ring_id: ring_id.into(),
         ring_handle: ring_handle.into(),
         coordinator: coordinator.clone(),
-        mute: crate::call::switches::Mute::new(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+        mute,
         claims: Vec::new(),
     });
 }
@@ -204,11 +221,22 @@ pub(super) async fn wait_to_ring(
             .as_ref()
             .is_some_and(|start| start.call_instance == call_instance)
     };
-    let wanted = || async { there(&*inner.lock().await) };
+    // (Somebody else's call of this group that rings meanwhile is answered instead: `group_glare`.)
+    let crossed = |s: &Session| super::group_glare::another_rings(s, group_id);
+    let wanted = || async {
+        let s = inner.lock().await;
+        there(&s) && !crossed(&s)
+    };
     let waited = super::relay_busy::wait(&client, "group_call", give_up, wanted).await;
     let mut s = inner.lock().await;
-    if there(&s) {
-        s.group_starting = None;
+    if let Some(start) = s
+        .group_starting
+        .take_if(|g| g.call_instance == call_instance)
+    {
+        super::group_glare::keep_mute(&mut s, group_id, Some(start.mute));
+        if crossed(&s) {
+            return Ok(());
+        }
     }
     waited
 }

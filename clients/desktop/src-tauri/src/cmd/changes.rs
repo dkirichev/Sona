@@ -26,6 +26,12 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// ([`super::owed`]).
 const KEYLESS_FOR: Duration = Duration::from_secs(240);
 
+/// This device's identity key: who made an edit here ([`client_core::history::EditedAt`]).
+pub(crate) fn this_device(s: &Session) -> String {
+    let account = s.account.as_ref();
+    account.map_or_else(String::new, |a| a.ratchet_ref().identity_key())
+}
+
 /// Tell everyone of `change`, made here to the conversation with `peer`. The caller applies it
 /// to the history, writes both, lets go of the session and calls [`kick`].
 pub(crate) fn say(
@@ -35,14 +41,17 @@ pub(crate) fn say(
     change: Change,
 ) -> Result<(), String> {
     let client = s.client.clone().ok_or("not configured")?;
-    // On a relay known not to know of devices there is nobody else to ask for.
-    let complete = s.multi_device || s.prefs.relay_multi_device.is_none();
+    // On a relay known not to know of devices there is nobody else to ask for. Nor for the end of
+    // a whole conversation with someone who is blocked: the block goes with the contact.
+    let blocked = s.history.peer_blocked(peer);
+    let ends_blocked = change.msg_id.is_none() && blocked;
+    let complete = (s.multi_device || s.prefs.relay_multi_device.is_none()) && !ends_blocked;
     let account = s.account.as_mut().ok_or("locked")?;
     let contact = contact_for(username, peer);
     let told = client
         .say_change(account, &mut s.history, &contact, change, complete)
         .map_err(|e| e.to_string())?;
-    if told == 0 && !complete {
+    if told == 0 && !complete && !blocked {
         return Err(format!("no secure session with {username} yet"));
     }
     Ok(())
@@ -177,7 +186,8 @@ async fn round(inner: &Arc<Mutex<Session>>, keyless: &mut HashMap<String, Instan
         let mut names: Vec<String> = Vec::new();
         let aside = std::mem::take(&mut s.owed.changes);
         for c in s.history.pending_changes() {
-            if (aside || c.aside.is_none()) && !names.contains(&c.username) {
+            let now = c.aside.is_none() || (aside && !s.history.peer_blocked(&c.convo));
+            if now && !names.contains(&c.username) {
                 names.push(c.username.clone());
             }
         }
@@ -217,7 +227,7 @@ async fn round(inner: &Arc<Mutex<Session>>, keyless: &mut HashMap<String, Instan
         let Some(account) = sess.account.as_mut() else {
             return true;
         };
-        let convos: Vec<String> = sess
+        let convos: std::collections::HashSet<String> = sess
             .history
             .pending_changes()
             .iter()
@@ -227,15 +237,29 @@ async fn round(inner: &Arc<Mutex<Session>>, keyless: &mut HashMap<String, Instan
         for convo in convos {
             complete(&snap.client, &routes, account, &mut sess.history, &convo);
         }
-        // What is left waits for the keys of a device.
-        let left: Vec<String> = sess
-            .history
-            .pending_changes()
-            .iter()
-            .filter(|c| c.username == name && c.aside.is_none())
-            .map(|c| c.id.clone())
+        // What is left waits for the keys of a device — or, if it has some, for what is queued
+        // for it to be in.
+        let account = sess.account.as_ref().map(Account::ratchet_ref);
+        let keys = |key: &str| account.is_some_and(|a| a.has_session(key));
+        let left = sess.history.pending_changes().iter();
+        let left = left.filter(|c| c.username == name && c.aside.is_none());
+        let left: Vec<(String, bool, bool)> = left
+            .map(|c| {
+                let blocked = sess.history.peer_blocked(&c.convo);
+                let only_waits = c.without.iter().all(|(_, key)| keys(key));
+                (c.id.clone(), blocked, only_waits)
+            })
             .collect();
-        for id in left {
+        for (id, blocked, only_waits) in left {
+            if blocked {
+                // For when they are not. (The user was told.)
+                sess.history.set_change_aside(&id, now_secs());
+                continue;
+            }
+            if only_waits {
+                done = false;
+                continue;
+            }
             let since = *keyless.entry(id.clone()).or_insert_with(Instant::now);
             if since.elapsed() >= KEYLESS_FOR {
                 set_aside(sess, &id);
@@ -294,16 +318,20 @@ fn say_if_nobody_was_told(s: &Session, changes: &[PendingChange], why: &str) {
         c.sealed_for.iter().any(|(_, key)| theirs(key))
     };
     if let Some(c) = changes.iter().find(|c| !told(c)) {
-        let what = if c.change.body.is_some() {
-            "edit"
-        } else {
-            "deletion"
-        };
-        eng().emit(
-            "change_failed",
-            serde_json::json!({ "convo": c.convo, "what": what, "why": why }),
-        );
+        say_untold(&c.convo, &c.change, why);
     }
+}
+
+/// A change made here has not reached the other side: `why`.
+pub(crate) fn say_untold(convo: &str, change: &Change, why: &str) {
+    let what = match change.body {
+        Some(_) => "edit",
+        None => "deletion",
+    };
+    eng().emit(
+        "change_failed",
+        serde_json::json!({ "convo": convo, "what": what, "why": why }),
+    );
 }
 
 #[cfg(test)]

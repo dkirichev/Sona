@@ -16,7 +16,7 @@ use crate::*;
 /// Alice on her primary, with a linked device of her own and a contact Bob (in a group with
 /// her), against a stand-in relay that writes down what is posted. Her KT resolves are
 /// stood in for (`keep_routes`): the stand-in has no log.
-pub(super) struct Linked {
+pub(crate) struct Linked {
     pub(super) inner: Arc<Mutex<Session>>,
     pub(super) client: Arc<Client>,
     pub(super) asked: Asked,
@@ -76,6 +76,8 @@ pub(super) fn linked() -> Linked {
     ));
     std::fs::create_dir_all(&s.data_dir).unwrap();
     s.account = Some(alice);
+    // (Its delivery socket is another matter: nothing waits for her at the relay.)
+    crate::delivery_link::all_is_read_for_tests(&mut s);
     let linked_mailbox = client.device_mailbox("alice", &linked_id).unwrap();
     Linked {
         inner: Arc::new(Mutex::new(s)),
@@ -288,22 +290,9 @@ async fn a_group_changes_copy_to_our_linked_device_waits_for_the_copy_queued_bef
     let t = linked();
     let copy = t.queue_a_copy().await;
     t.keep_routes();
-    {
-        let mut s = t.inner.lock().await;
-        let g = s.history.group(&t.group_id).unwrap();
-        let group = group_from_record(&t.group_id, g);
-        let sess = &mut *s;
-        t.client
-            .send_group_rename_multi(
-                sess.account.as_mut().unwrap(),
-                &mut sess.history,
-                &group,
-                "renamed",
-            )
-            .await
-            .unwrap();
-        sess.persist().unwrap();
-    }
+    cmd::group_changes::rename_group_inner(&t.inner, &t.group_id, "renamed")
+        .await
+        .unwrap();
     let order = t.linked_opens(2).await;
     assert_eq!(
         order[0], copy,
@@ -312,8 +301,7 @@ async fn a_group_changes_copy_to_our_linked_device_waits_for_the_copy_queued_bef
 }
 
 /// A post to the linked device still waiting out a refusal for rate holds that device's
-/// line: a group change's copy, posted while the session lock is held (so it cannot wait in
-/// the line itself), is queued behind it and goes after it.
+/// line: a group change's copy goes after it.
 #[tokio::test]
 async fn a_group_changes_copy_does_not_overtake_a_post_waiting_in_its_devices_line() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -347,29 +335,10 @@ async fn a_group_changes_copy_does_not_overtake_a_post_waiting_in_its_devices_li
         "the post waits in its line"
     );
     t.keep_routes();
-    {
-        let mut s = t.inner.lock().await;
-        let g = s.history.group(&t.group_id).unwrap();
-        let group = group_from_record(&t.group_id, g);
-        let sess = &mut *s;
-        t.client
-            .send_group_rename_multi(
-                sess.account.as_mut().unwrap(),
-                &mut sess.history,
-                &group,
-                "renamed",
-            )
-            .await
-            .unwrap();
-        sess.persist().unwrap();
-    }
-    assert!(
-        t.inner.lock().await.history.outbox_holds(&t.linked_mailbox),
-        "queued behind the waiting post"
-    );
+    cmd::group_changes::rename_group_inner(&t.inner, &t.group_id, "renamed")
+        .await
+        .unwrap();
     post.await.unwrap().expect("waited out, then posted");
-    // The queued copy goes with the next drain.
-    drain_outbox(&t.inner, &t.client).await;
     let order = t.linked_opens(2).await;
     assert_eq!(
         order[0], waiting.msg_id,
@@ -467,7 +436,7 @@ async fn a_drain_posts_nothing_past_a_copy_that_did_not_get_in() {
     let t = linked();
     let first = queued_due_now(&t).await;
     let second = queued_due_now(&t).await;
-    t.asked.drop_posts(1);
+    t.asked.drop_posts(2); // one post: it goes a second time, at once
     drain_outbox(&t.inner, &t.client).await;
     assert!(t.at_linked().is_empty(), "posted past the copy that failed");
     drain_outbox(&t.inner, &t.client).await;

@@ -422,9 +422,14 @@ pub(crate) async fn capabilities(State(state): State<AppState>) -> Response {
     if !state.config.registration_code_hashes.is_empty() {
         caps.push(protocol_types::CAP_INVITE_REGISTER);
     }
+    let pressed = state.lock_inner().store.pressed();
+    let large = crate::room::large_bytes_per_minute(pressed);
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "capabilities": caps })),
+        Json(serde_json::json!({
+            "capabilities": caps,
+            protocol_types::LIMITS: { protocol_types::LIMIT_LARGE_BYTES: large },
+        })),
     )
         .into_response()
 }

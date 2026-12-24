@@ -105,7 +105,7 @@ impl Two {
         };
         assert_eq!(resolve.as_deref(), Some(username));
         s.attr_inflight.remove(username);
-        let events = s.pending_attr.remove(username).unwrap_or_default();
+        let events = s.history.take_waiting(username);
         s.history
             .apply_resolved(username, &resolved, &update)
             .unwrap();
@@ -150,14 +150,14 @@ async fn a_members_call_signals_are_not_held_again_after_a_resolve() {
     let mut s = t.bob.inner.lock().await;
     assert_eq!(quarantine(&mut s, &ring()), Some(Some("carol".into())));
     s.attr_inflight.remove("carol");
-    let events = s.pending_attr.remove("carol").unwrap_or_default();
+    let events = s.history.take_waiting("carol");
     let (resolved, update) = single(&t.carol.key);
     s.history
         .apply_resolved("carol", &resolved, &update)
         .unwrap();
     let _ = replay_resolved(&mut s, "carol", events, Some(&resolved));
     assert_eq!(quarantine(&mut s, &ring()), None, "held again");
-    assert!(s.pending_attr.is_empty());
+    assert!(s.history.names_waited_for().is_empty());
 }
 
 /// **(c)** A key that is not Carol's binding, claiming her name: still dropped after the

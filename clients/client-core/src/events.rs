@@ -31,6 +31,8 @@ pub enum InboundEvent {
         sender_username: String,
         msg_id: String,
         body: String,
+        /// When, as the device it was edited on says (`history::EditedAt`).
+        at: Option<u64>,
     },
     /// The sender deleted one of their earlier messages for everyone.
     MessageDeleted {
@@ -130,6 +132,8 @@ pub enum InboundEvent {
         group_id: String,
         msg_id: String,
         body: String,
+        /// As in [`InboundEvent::MessageEdited::at`].
+        at: Option<u64>,
     },
     /// A member deleted one of their earlier group messages for everyone.
     GroupMessageDeleted {
@@ -310,6 +314,8 @@ pub enum InboundEvent {
         coordinator_identity_key: String,
         coordinator_device_id: String,
         expires_at: u64,
+        /// The group's call the starter gave this one up for, if that is why it ended.
+        moved_to: String,
     },
     /// One of our OWN other devices sent a message we should show as outgoing (self-sync).
     /// `sender_identity_key` is the originating own-device's key (verified as ours).
@@ -523,8 +529,8 @@ impl InboundEvent {
     }
 
     /// Is this what only our own other devices send: a copy of something done, or received,
-    /// there? It counts only from a device our own roster lists. (A call's end is not one: it is
-    /// of use at once or not at all.)
+    /// there, or that a call is over for all of us? It counts only from a device our own roster
+    /// lists.
     pub fn is_own_copy(&self) -> bool {
         matches!(
             self,
@@ -537,6 +543,7 @@ impl InboundEvent {
                 | InboundEvent::SelfMessagePinned { .. }
                 | InboundEvent::SelfProfileUpdate { .. }
                 | InboundEvent::ForwardedIncoming { .. }
+                | InboundEvent::SelfCallTerminalV2 { .. }
         )
     }
 

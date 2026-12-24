@@ -39,51 +39,59 @@ pub(crate) async fn group_call_decline_inner(inner: &Arc<Mutex<Session>>) -> Res
     let offer = s.group_incoming.take().ok_or("no incoming group call")?;
     eng().cancel_ring(&offer.ring_handle, "");
     let client = s.client.clone().ok_or("not configured")?;
+    decline_ring(&client, &mut s, &offer);
+    s.persist()
+}
+
+/// The ring `offer`, taken out of the session, is turned down: by the button, or from its
+/// notification (`push`). With it any other call of the group that rings beside it
+/// (`group_glare`): the user sees one, and it is the group they turn down.
+pub(crate) fn decline_ring(client: &Arc<Client>, s: &mut Session, offer: &PendingGroupOffer) {
+    let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+    for other in super::group_glare::dismiss(s, &offer.group_id, reason) {
+        say_declined(client, s, &other);
+    }
+    say_declined(client, s, offer);
+    let _ = record_call_terminal(s, &offer.call_instance, &offer.ring_id, reason);
+    // The call goes on without us: the group's call button joins it later (`group_seen`).
+    super::group_seen::ring_over(s, offer, false);
+    log_group_call_event(s, &offer.group_id, "📞 Declined group call");
+}
+
+/// Everybody known in the call hears that we are not coming, and our other devices that they
+/// need not ring for it.
+pub(super) fn say_declined(client: &Arc<Client>, s: &mut Session, offer: &PendingGroupOffer) {
     let actor_device_id = s.history.self_device_id();
-    let expires_at = now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-    let envelopes = {
-        let sess = &mut *s;
-        let mut envelopes = Vec::new();
-        if let Some(account) = sess.account.as_mut() {
-            for (peer_key, (username, _, _)) in &offer.offers {
-                let contact = sess.history.device_contact(username, peer_key);
-                if let Ok(envelope) = client.prepare_group_call_terminal_v2(
-                    account,
-                    &contact,
-                    &offer.group_id,
-                    &offer.call_instance,
-                    &offer.ring_id,
-                    client_core::callstate::CallTerminalReason::DeclinedHere,
-                    &actor_device_id,
-                    &offer.coordinator.username,
-                    &offer.coordinator.identity_key,
-                    &offer.coordinator.device_id,
-                    expires_at,
-                ) {
-                    envelopes.push(envelope);
-                }
-            }
+    let now = now_secs();
+    let expires_at = now.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+    let mut envelopes = Vec::new();
+    if let Some(account) = s.account.as_mut() {
+        for (peer_key, (username, _, _)) in &offer.offers {
+            let contact = s.history.device_contact(username, peer_key);
+            envelopes.extend(client.prepare_group_call_terminal_v2(
+                account,
+                &contact,
+                &offer.group_id,
+                &offer.call_instance,
+                &offer.ring_id,
+                client_core::callstate::CallTerminalReason::DeclinedHere,
+                &actor_device_id,
+                &offer.coordinator.username,
+                &offer.coordinator.identity_key,
+                &offer.coordinator.device_id,
+                expires_at,
+            ));
         }
-        envelopes
-    };
-    let _ = post_call_controls(&client, &mut s, &envelopes);
+    }
+    let _ = post_call_controls(client, s, &envelopes);
+    super::group_left::note_ours(s, &offer.call_instance, now);
     ring_terminal_selfsync(
-        &client,
-        &mut s,
+        client,
+        s,
         &offer.call_instance,
         &offer.ring_id,
         client_core::callstate::CallTerminalReason::DeclinedElsewhere,
     );
-    let _ = record_call_terminal(
-        &mut s,
-        &offer.call_instance,
-        &offer.ring_id,
-        client_core::callstate::CallTerminalReason::DeclinedHere,
-    );
-    // The call goes on without us: the group's call button joins it later (`group_seen`).
-    super::group_seen::ring_over(&mut s, &offer, false);
-    log_group_call_event(&mut s, &offer.group_id, "📞 Declined group call");
-    s.persist()
 }
 
 /// Leave the live group call: our own pair legs end, and the others go on. The one case
@@ -123,8 +131,13 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
                 client_core::callstate::CallTerminalReason::DeclinedHere,
             );
             super::group_seen::ring_over(&mut s, &pending.offer, false);
+            quiet_elsewhere(&mut s, &pending);
             log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
+            return s.persist();
+        }
+        // On its way into the call its own was given up for.
+        if super::group_glare::hung_up(&mut s) {
             return s.persist();
         }
         // Ringing a call that is not installed yet: it ends here, for everyone it rang, and
@@ -187,7 +200,7 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     let never_heard = !gc.clock.ever_heard() && gc.connected.lock().unwrap().is_empty();
     match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
         _ if ends_call => super::group_seen::over(&mut s, &gc.call_instance),
-        Some(was) if never_heard => super::group_seen::restore(&mut s, was),
+        Some(was) if never_heard => super::group_seen::restore(&mut s, was, &gc),
         _ => super::group_seen::left_call(&mut s, &gc),
     }
     // The starter leaving a call others are in, before it heard any of them, left a call
@@ -198,6 +211,28 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     Ok(())
 }
 
+/// Our user answered and hung up again before the call was up: they have dealt with the group's
+/// call, and nothing of it rings on — here, or on our other devices, which only the
+/// coordinator's word for a winner would stop.
+fn quiet_elsewhere(s: &mut Session, claim: &PendingGroupClaim) {
+    let Some(client) = s.client.clone().filter(|client| is_current(s, client)) else {
+        return;
+    };
+    let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
+    for other in super::group_glare::dismiss(s, &claim.offer.group_id, reason) {
+        say_declined(&client, s, &other);
+    }
+    if claim.won.is_none() {
+        ring_terminal_selfsync(
+            &client,
+            s,
+            &claim.offer.call_instance,
+            &claim.offer.ring_id,
+            client_core::callstate::CallTerminalReason::DeclinedElsewhere,
+        );
+    }
+}
+
 /// Mute/unmute the group-call microphone (wire cadence unchanged, like 1:1).
 #[tauri::command]
 pub async fn group_call_set_muted(
@@ -205,16 +240,20 @@ pub async fn group_call_set_muted(
     muted: bool,
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
-    // A call still being joined has its mute already: what is pressed now is what it starts
-    // with.
-    let mute = s
-        .group_call
-        .as_ref()
-        .map(|gc| &gc.media.mute)
-        .or_else(|| s.group_claiming.as_ref().and_then(|c| c.won.as_ref()))
-        .or_else(|| s.group_starting.as_ref().map(|start| &start.mute))
-        .ok_or("no active group call")?;
-    mute.set_user(muted);
+    mute_of(&s).ok_or("no active group call")?.set_user(muted);
     crate::callwin::muted(muted); // the call's other window shows it too
     Ok(())
+}
+
+/// The microphone mute of the group call there is. One still being joined has its mute already:
+/// what is pressed now is what it starts with; so has the way from one call of the group into
+/// another (`group_glare`).
+pub(super) fn mute_of(s: &Session) -> Option<&crate::call::switches::Mute> {
+    let claiming = s.group_claiming.as_ref();
+    s.group_call
+        .as_ref()
+        .map(|gc| &gc.media.mute)
+        .or_else(|| claiming.and_then(|c| c.won.as_ref().or(c.carried.mute.as_ref())))
+        .or_else(|| s.group_starting.as_ref().map(|start| &start.mute))
+        .or_else(|| s.crossing.mute_on_the_way())
 }

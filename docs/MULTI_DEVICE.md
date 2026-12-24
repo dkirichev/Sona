@@ -266,14 +266,31 @@ approved, and uploads its first keys when its user has finished the link there �
 nobody. The message goes to every other device at once, and the copy the new one is owed is
 noted in the sealed history (`History::owed`) and sealed for it once a session can be opened:
 when it is heard from, or when its keys are found at the relay (looked for after 30 s, then
-ever more rarely, down to twice an hour, for a month). Only a recipient with no keys for *any*
-device is waited for, and the message fails after four minutes of the relay saying so.
+ever more rarely, down to twice an hour, for a month). Only a contact with no keys for *any*
+device is waited for, and the message fails after four minutes of the relay saying so. A group's
+message goes to everybody who has keys, and fails only if nobody has.
+
+**What is done to a group** (edits, deletions, reactions, pins, its name, picture and timer, its
+member list, leaving) is put down in the sealed history in the same write as the change itself
+(`History::group_changes`), for everybody it is for, and nothing is sealed or sent by the
+command. The group's own task then seals it for every device those members have by then, and for
+our own others, in the order it was done and before any message written later. It goes through
+the durable outbox like everything else, and a device without keys gets it once it has some.
+
+**Notes to self** have no recipient, so a note is in its thread at once, with or without a
+network. What the account's other devices are to be told — a note, an edit or a deletion of
+one, the timer — is noted beside it (`History::note_news`) and sealed for each of them once the
+relay has said which they are, in the order it happened. An account without other devices has
+nobody to tell, and keeps nothing.
 
 **Durable outbox:** everything sealed that must reach a device in order — messages, their
-self-sync copies (after their jitter), edits, reactions, a primary's forwards of
+self-sync copies (after their jitter), edits, reactions, what groups are told, a primary's forwards of
 legacy-sender traffic, and any receipt sealed while something for the same device waits — is
-persisted in the sealed history (`History::outbox`, capped; a copy of a message still being
-sent is never evicted) *before* it hits the network. Each mailbox's queue is posted in the
+persisted in the sealed history (`History::outbox`) *before* it hits the network. Nothing in it
+is ever dropped to make room. While it holds much, no more is sealed: messages, edits, owed
+copies, notes and forwards wait where they are recorded, unsealed, and what is to be said in
+receipts is gathered into the next one. Blocking a contact takes back what waits for their
+devices (what they are sent as a member of a group stays). Each mailbox's queue is posted in the
 order it was sealed, one envelope at a time. A call's signals do not wait behind it: they go
 round what is queued for their device, but never round so much that the device's ratchet would
 no longer open it (`sealorder::strands`) — then the oldest of the queue goes first. An in-memory jitter timer alone silently lost
@@ -446,7 +463,8 @@ in `History`, relay-backstopped per signing key on the release side). Renaming a
 takeover flow (see `docs/KEY_TRANSPARENCY.md`); a released name accepts no roster
 epochs, and a taken-over name's roster chain restarts at 0 for the new owner (clients
 require an advanced KT binding to accept the restart — the combined binding+roster view
-can never be rolled back to the old owner's era).
+can never be rolled back to the old owner's era). Groups go on by the member's key; what
+becomes of the name in their lists is in [`GROUPS.md`](GROUPS.md).
 
 ## 10. Implementation status
 
@@ -467,7 +485,7 @@ tests; wired into the Tauri desktop shell, which compiles):**
   `verify_device_revocation` (KT-verifies a relay `revoked` claim before any lockout;
   fixes up device identity when the roster moved us),
   `export_history` / `import_history`, `forward_inbound_to_devices` /
-  `forward_inbound_sync` (legacy-sender forwarding), linked-device mailbox subscribe +
+  `forward_inbound` (legacy-sender forwarding), linked-device mailbox subscribe +
   one-time-key replenish.
 * `client-core::multidevice` also has `send_group_multi` (group fan-out to every member's
   devices + own devices), and the history re-export triad `request_history_resync` /

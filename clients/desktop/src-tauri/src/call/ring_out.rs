@@ -173,15 +173,18 @@ pub(crate) async fn device_busy(inner: &Arc<Mutex<Session>>, said: InboundEvent)
 /// this is for a winner that cannot say anything — its process killed while "connecting…",
 /// its vault locked while it joined, its network gone, or the winner itself lost — which the
 /// ring-out leaves alone and the session's own wait would otherwise hold until the ring's end
-/// and 20 s more.
+/// and 20 s more. While the relay puts off our word that it won (`word`), it cannot come.
 pub(crate) fn spawn_winner_join_timer(
     inner: Arc<Mutex<Session>>,
     client: Arc<Client>,
     call_id: String,
+    word: std::collections::HashSet<crate::outbox::ControlKey>,
 ) {
     eng().spawn(async move {
-        tokio::time::sleep(client_core::media::PEER_JOIN_GIVEUP).await;
-        winner_never_joined(&inner, &client, &call_id).await;
+        let time = client_core::media::PEER_JOIN_GIVEUP;
+        if super::relay_busy::winner_waits(&inner, &call_id, &word, time).await {
+            winner_never_joined(&inner, &client, &call_id).await;
+        }
     });
 }
 

@@ -83,6 +83,7 @@ pub fn local_caps() -> Vec<String> {
         MEDIA2_CAP.to_string(),
         RESUME2_CAP.to_string(),
         crate::callglare::GLARE_CAP.to_string(),
+        crate::callglare::GLARE_DEVICES_CAP.to_string(),
     ]
 }
 

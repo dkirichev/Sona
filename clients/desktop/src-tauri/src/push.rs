@@ -750,46 +750,10 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
                 let Some(client) = s.client.clone() else {
                     return;
                 };
-                let actor_device_id = s.history.self_device_id();
-                let expires_at =
-                    now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
-                let envelopes = {
-                    let sess = &mut *s;
-                    let mut envelopes = Vec::new();
-                    if let Some(account) = sess.account.as_mut() {
-                        for (peer_key, (username, _, _)) in &offer.offers {
-                            let contact = sess.history.device_contact(username, peer_key);
-                            if let Ok(envelope) = client.prepare_group_call_terminal_v2(
-                                account,
-                                &contact,
-                                &offer.group_id,
-                                &offer.call_instance,
-                                &offer.ring_id,
-                                client_core::callstate::CallTerminalReason::DeclinedHere,
-                                &actor_device_id,
-                                &offer.coordinator.username,
-                                &offer.coordinator.identity_key,
-                                &offer.coordinator.device_id,
-                                expires_at,
-                            ) {
-                                envelopes.push(envelope);
-                            }
-                        }
-                    }
-                    envelopes
-                };
-                let _ = post_call_controls(&client, &mut s, &envelopes);
-                ring_terminal_selfsync(
-                    &client,
-                    &mut s,
-                    &offer.call_instance,
-                    &offer.ring_id,
-                    client_core::callstate::CallTerminalReason::DeclinedElsewhere,
-                );
-                let reason = client_core::callstate::CallTerminalReason::DeclinedHere;
-                record_call_terminal(&mut s, &offer.call_instance, &offer.ring_id, reason);
-                log_group_call_event(&mut s, &offer.group_id, "📞 Declined group call");
-                eng().emit("group_call", serde_json::json!({ "kind": "missed" }));
+                call::group_end::decline_ring(&client, &mut s, &offer);
+                let _ = s.persist();
+                let gone = serde_json::json!({ "kind": "missed", "quiet": true });
+                eng().emit("group_call", gone);
             }
         }
         // Mark-read / inline-reply exist only on REAL (decrypted) message

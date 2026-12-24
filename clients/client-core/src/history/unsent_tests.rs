@@ -35,6 +35,7 @@ fn typed(id: &str, convo: &str) -> Unsent {
         picture: None,
         typed_at: 100,
         sealed: None,
+        not_for: Vec::new(),
         failed: None,
         posts: Posts::default(),
     }
@@ -406,14 +407,18 @@ fn what_is_still_to_be_sent_does_not_travel_to_a_linked_device() {
     assert!(old.unsent().is_empty() && old.outbox_is_empty());
 }
 
+/// What is in the outbox is sealed, and stays until it is in: nothing makes room for anything.
 #[test]
-fn a_full_outbox_never_drops_a_message_still_sending() {
+fn a_full_outbox_drops_nothing_and_says_that_it_is_full() {
     let mut h = with(&["a"]);
     h.seal_unsent("a", "", copies("a", 200, 0, &[1]), 208);
+    let before = h.outbox_len();
     for i in 0..600 {
-        h.outbox_push(vec![env(9, &format!("receipt-{i}"))], 0);
+        h.outbox_push(vec![env(9, &format!("edit-{i}"))], 0);
+        assert_eq!(h.outbox_has_room(), h.outbox_len() < OUTBOX_FULL);
     }
-    assert_eq!(h.outbox_len(), 512);
+    assert_eq!(h.outbox_len(), before + 600);
+    assert_eq!(h.outbox_next(&mailbox(9), 300).unwrap().msg_id, "edit-0");
     assert_eq!(h.outbox_next(&mailbox(1), 300).unwrap().msg_id, "a");
 }
 
@@ -624,6 +629,32 @@ fn a_message_nobody_can_have_is_not_in_doubt() {
     assert!(h.unsent_by_id("a").unwrap().in_doubt());
 }
 
+/// A disappearing message waited so long that it is sealed afresh, its first post still out; then
+/// it fails. They may have it, and that is known after a restart as well: deleting it is told
+/// them.
+#[test]
+fn a_message_only_typed_again_is_in_doubt_after_a_restart_too() {
+    let mut h = with(&["a", "b"]);
+    h.set_timer(BOB, Some(40));
+    h.seal_unsent("a", "", copies("a", 200, 40, &[1]), 208);
+    h.outbox_posting(&env(1, "a"));
+    assert_eq!(h.renew_unsent("a", 220), Renewed::Unsealed);
+    h.fail_unsent(BOB, "blocked");
+    for mut h in [reopened(&h), h] {
+        assert!(h.unsent_by_id("a").unwrap().in_doubt());
+        assert!(!h.unsent_by_id("b").unwrap().in_doubt(), "never sealed");
+        assert_eq!(h.cancel_unsent("a"), Some(true));
+        assert_eq!(h.cancel_unsent("b"), Some(false));
+    }
+    // Written only where there is something to say, and a build that did not say it is read.
+    let bare = serde_json::to_string(&typed("a", BOB)).unwrap();
+    assert!(!bare.contains("maybe_there"));
+    assert_eq!(
+        serde_json::from_str::<Unsent>(&bare).unwrap(),
+        typed("a", BOB)
+    );
+}
+
 /// Sent again, it is sealed for every device not known to have it. The late answer of the old
 /// post does not make it "out" while the others have not been asked for.
 #[test]
@@ -783,4 +814,61 @@ fn what_is_owed_goes_before_what_is_new() {
         h.no_longer_owed(id, &mailbox(2));
     }
     assert!(!h.owed_before(BOB, "new", "key-2"));
+}
+
+/// A lock: what is sealed may go for minutes without the history, in its order — a
+/// disappearing message only while it may still go as it was sealed.
+#[test]
+fn what_a_lock_leaves_may_go_for_minutes_but_not_past_a_messages_own_time() {
+    let mut h = with(&["a", "week", "brief"]);
+    h.seal_unsent("a", "", copies("a", 200, 0, &[1]), 0);
+    h.seal_unsent("week", "", copies("week", 200, 7 * 86_400, &[1]), 0);
+    h.seal_unsent("brief", "", copies("brief", 200, 60, &[1]), 0);
+    h.outbox_push(vec![env(1, "an edit")], 0);
+    let ready = h.outbox_ready(&mailbox(1), 205);
+    let ready: Vec<_> = ready.iter().map(|(e, t)| (&*e.msg_id, *t)).collect();
+    let long = 205 + AFTER_LOCK_SECS;
+    assert_eq!(
+        ready,
+        [
+            ("a", long),
+            ("week", long),
+            ("brief", 215),
+            ("an edit", long)
+        ]
+    );
+}
+
+/// One that got in while the history was locked is out if its recipient's devices had been
+/// looked at just before; else they are compared first, and one added since gets it too.
+#[test]
+fn a_message_that_got_in_long_after_a_lock_is_out_once_its_devices_were_compared() {
+    let sealed = |expire| {
+        let mut h = with(&["a"]);
+        h.seal_unsent("a", "", copies("a", 200, expire, &[1, 2]), 0);
+        h
+    };
+    let mut h = sealed(0);
+    assert_eq!(h.outbox_landed(&env(1, "a"), 205, 5000), None);
+    let last = h.outbox_landed(&env(2, "a"), 205, 5000);
+    assert!(matches!(last, Some(Settled::Out(_))));
+
+    let mut h = sealed(0);
+    assert_eq!(h.outbox_landed(&env(1, "a"), 205, 5000), None);
+    assert_eq!(h.outbox_landed(&env(2, "a"), 260, 5000), None);
+    let mut h = reopened(&h);
+    assert_eq!(h.unsent_convos(), [(BOB.to_string(), false)]);
+    let waiting = h.sealed_unsent(BOB);
+    assert!(waiting[0].sealed.as_ref().unwrap().needs_check(5000));
+    let mut added = copies("a", 200, 0, &[3]);
+    added.ours.clear();
+    assert_eq!(h.recheck_unsent("a", &[], added, 0, 5000), None);
+    let last = h.outbox_accepted(&env(3, "a"));
+    assert!(matches!(last, Some(Settled::Out(_))));
+
+    // Most of its time is over: nobody is given it now.
+    let mut h = sealed(60);
+    assert_eq!(h.outbox_landed(&env(1, "a"), 214, 5000), None);
+    let last = h.outbox_landed(&env(2, "a"), 214, 5000);
+    assert!(matches!(last, Some(Settled::Out(_))));
 }

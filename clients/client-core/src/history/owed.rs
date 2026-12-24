@@ -71,7 +71,7 @@ impl History {
 
     /// Is the device `key` owed anything?
     pub fn owes(&self, key: &str) -> bool {
-        self.owed.iter().any(|o| o.key == key)
+        self.owed.iter().any(|o| o.key == key) || self.note_news_for(key)
     }
 
     /// The conversations in which the device at `mailbox` is owed something, `(conversation, is
@@ -82,6 +82,9 @@ impl History {
             if !out.iter().any(|(convo, _)| *convo == o.convo) {
                 out.push((o.convo.clone(), o.group));
             }
+        }
+        if self.note_news_for(mailbox) {
+            out.push((crate::NOTE_TO_SELF_PEER.to_string(), false));
         }
         out
     }
@@ -120,6 +123,7 @@ impl History {
                 own: Vec::new(),
                 after,
             }),
+            not_for: Vec::new(),
             failed: None,
             posts: Posts::default(),
         })
@@ -159,6 +163,10 @@ impl History {
                 Some((.., keys)) => keys.push(o.key.clone()),
                 None => out.push((o.convo.clone(), o.group, vec![o.key.clone()])),
             }
+        }
+        let without = self.note_news_without();
+        if !without.is_empty() {
+            out.push((crate::NOTE_TO_SELF_PEER.to_string(), false, without));
         }
         out
     }

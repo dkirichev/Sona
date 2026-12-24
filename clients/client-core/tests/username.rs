@@ -48,10 +48,10 @@ async fn username_change_re_registers_renames_at_peers_and_keeps_old_mailbox() {
         AuditOutcome::Ok
     );
     let bob_c = client_core::contact_for("bob", &bob_contact.identity_key);
-    client
-        .send_rename(&mut alice, &History::new(), &bob_c, "alicia")
-        .await
+    let told = client
+        .seal_rename(&mut alice, &History::new(), &bob_c, "alicia")
         .unwrap();
+    client.post_envelopes(&told).await.unwrap();
 
     // Bob receives the rename. Once the new name is found to be bound to her key, his address book
     // moves the pin, key unchanged.

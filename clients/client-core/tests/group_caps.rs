@@ -119,6 +119,7 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
             "0",
             &coordinator_reply,
             false,
+            "bob",
         )
         .unwrap()];
     ring.append(
@@ -142,6 +143,7 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
                 "0",
                 &coordinator_reply,
                 false,
+                "bob",
             )
             .unwrap(),
     );
@@ -151,7 +153,10 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
         .await
         .iter()
         .all(Result::is_ok));
-    let want = vec![GROUP_SHARE_CAP.to_string()];
+    let want = vec![
+        GROUP_SHARE_CAP.to_string(),
+        client_core::groupglare::GROUP_GLARE_CAP.to_string(),
+    ];
     let on_primary = client.fetch_inbox(&mut alice).await.unwrap();
     assert_eq!(
         offers_from(&on_primary, &bob_key),
@@ -190,6 +195,7 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
             "0",
             &coordinator_reply,
             false,
+            "alice",
         )
         .unwrap();
     client.post_envelope(&offer_back).await.unwrap();
@@ -222,6 +228,7 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
             "0",
             &coordinator_reply,
             true,
+            "alice",
         )
         .unwrap();
     client.post_envelope(&resume).await.unwrap();

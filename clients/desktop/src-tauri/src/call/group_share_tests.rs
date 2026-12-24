@@ -276,6 +276,7 @@ async fn caps_from_offers_held_while_ringing_go_into_the_call() {
             answering_device_id: "0".into(),
             won: None,
             offers_out: false,
+            carried: Default::default(),
         });
     }
     m.offer("bob", BOB_DESKTOP, BOB_DESKTOP_ID, caps_for(true), false)
@@ -338,6 +339,7 @@ impl Mesh {
             coordinator_identity_key: self.coordinator.identity_key.clone(),
             coordinator_device_id: self.coordinator.device_id.clone(),
             expires_at: self.deadline.expires_at,
+            moved_to: String::new(),
         };
         super::group_signal::handle_group_answer_signal(&self.inner, &self.client, event).await;
     }
@@ -483,6 +485,7 @@ async fn an_offer_in_the_join_window_does_not_ring_again() {
             answering_device_id: "0".into(),
             won: None,
             offers_out: false,
+            carried: Default::default(),
         });
         assert!(
             mark_won(&mut s, &group_id, &call_instance, &ring_id, &nonce, "0").is_some(),
@@ -582,12 +585,13 @@ async fn a_late_older_offer_does_not_overwrite_newer_caps() {
         m.caps().await.group_share(CAROL),
         "a replayed room's offer won"
     );
-    // She leaves, and comes back (a fresh offer of the ring's own stamp): learnt.
+    // She leaves, and comes back (an offer of now, later than her leave): learnt.
     m.terminal(
         CAROL,
         client_core::callstate::CallTerminalReason::DeclinedHere,
     )
     .await;
-    m.offer("carol", CAROL, "0", Vec::new(), false).await;
+    m.reoffer("carol", CAROL, Vec::new(), now_secs() + 1, &room(5))
+        .await;
     assert_eq!(m.caps().await.get(CAROL), Some(Vec::new()));
 }

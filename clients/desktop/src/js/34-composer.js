@@ -40,8 +40,10 @@ function closeMsel() {
 $('#msel-backdrop').onclick = closeMsel;
 // The one hidden <input type=file> serves both entries — the accept attr is set per
 // use (Android turns image/video accept into the photo picker).
+let pickedFor = null; // the chat the files are chosen for: a phone may hand them over later
 function pickFiles(accept) {
   const f = $('#th-file');
+  pickedFor = draftKey();
   if (accept) f.setAttribute('accept', accept);
   else f.removeAttribute('accept');
   f.click();

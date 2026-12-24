@@ -511,6 +511,7 @@ async fn another_device(b_owns: bool) {
             coordinator_identity_key: g.ring.coordinator.identity_key.clone(),
             coordinator_device_id: g.ring.coordinator.device_id.clone(),
             expires_at: g.ring.deadline.expires_at,
+            moved_to: String::new(),
         },
     )
     .await;

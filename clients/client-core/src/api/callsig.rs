@@ -320,7 +320,8 @@ impl Client {
         )
     }
 
-    /// Offer one protocol-v2 group-call pair leg.
+    /// Offer one protocol-v2 group-call pair leg. `from`: what we go by in the group's calls
+    /// ([`History::my_name_in_group`]).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_group_call_offer_v2(
         &self,
@@ -341,6 +342,7 @@ impl Client {
         coordinator_device_id: &str,
         coordinator_reply_to_mailbox: &str,
         resume: bool,
+        from: &str,
     ) -> Result<Envelope> {
         require_signal_id(call_instance_id, "call instance id")?;
         require_signal_id(ring_id, "ring id")?;
@@ -371,7 +373,7 @@ impl Client {
             created_at,
             ring_expires_at,
             expires_at,
-            from: account.account_id().to_string(),
+            from: from.to_string(),
             caller_device_id: caller_device_id.to_string(),
             coordinator_username: coordinator_username.to_string(),
             coordinator_identity_key: coordinator_identity_key.to_string(),
@@ -380,7 +382,7 @@ impl Client {
             resume,
             // Every offer this device sends says the same about it — ring, join and
             // re-offer alike — so the peer learns it whichever of them it gets.
-            caps: crate::groupshare::local_group_caps(),
+            caps: crate::groupglare::offer_caps(),
         };
         build_envelope(account, contact, &payload)
     }
@@ -406,6 +408,7 @@ impl Client {
         coordinator_reply_to_mailbox: &str,
         resume: bool,
     ) -> Result<()> {
+        let from = account.account_id().to_string();
         let envelope = self.prepare_group_call_offer_v2(
             account,
             contact,
@@ -424,6 +427,7 @@ impl Client {
             coordinator_device_id,
             coordinator_reply_to_mailbox,
             resume,
+            &from,
         )?;
         self.post_envelope(&envelope).await
     }
@@ -513,6 +517,40 @@ impl Client {
         coordinator_device_id: &str,
         expires_at: u64,
     ) -> Result<Envelope> {
+        self.prepare_group_call_moved_v2(
+            account,
+            contact,
+            group_id,
+            call_instance_id,
+            ring_id,
+            reason,
+            actor_device_id,
+            coordinator_username,
+            coordinator_identity_key,
+            coordinator_device_id,
+            expires_at,
+            "",
+        )
+    }
+
+    /// [`prepare_group_call_terminal_v2`](Self::prepare_group_call_terminal_v2) of a call its
+    /// starter gave up for the group's call `moved_to`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_group_call_moved_v2(
+        &self,
+        account: &mut Account,
+        contact: &Contact,
+        group_id: &str,
+        call_instance_id: &str,
+        ring_id: &str,
+        reason: callstate::CallTerminalReason,
+        actor_device_id: &str,
+        coordinator_username: &str,
+        coordinator_identity_key: &str,
+        coordinator_device_id: &str,
+        expires_at: u64,
+        moved_to: &str,
+    ) -> Result<Envelope> {
         require_signal_id(call_instance_id, "call instance id")?;
         require_signal_id(ring_id, "ring id")?;
         require_device_id(actor_device_id, "actor device id")?;
@@ -534,6 +572,7 @@ impl Client {
                 coordinator_identity_key: coordinator_identity_key.to_string(),
                 coordinator_device_id: coordinator_device_id.to_string(),
                 expires_at,
+                moved_to: moved_to.to_string(),
             },
         )
     }

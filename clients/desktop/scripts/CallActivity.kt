@@ -8,6 +8,9 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -58,6 +61,12 @@ class CallActivity : Activity() {
     /// because the only thing that matters here is `showWhenLocked`, and this is the one
     /// component that has it.
     const val EXTRA_UNLOCK = "sona_call_unlock"
+    /// Answer pressed on the ring's **notification** ([answerIntent]). The action, and not an
+    /// extra, so that this intent can never be the same `PendingIntent` as the one that only
+    /// shows the ring.
+    private const val ACTION_ANSWER = "app.sona.messenger.ANSWER_AND_SHOW"
+    /// How long an answer waits for a keyguard that is already on its way out.
+    private const val KEYGUARD_LEAVING_MS = 1_000L
 
     /// The screen currently up, if any, so the ring ending anywhere else takes it down.
     /// A call screen that outlives its ring is an Answer button for a call that is over.
@@ -73,6 +82,13 @@ class CallActivity : Activity() {
     /// *same* activity, replacing the ring screen mid-dismissal and cancelling the very
     /// request it was waiting on. That is the flash-then-lock-screen the tester saw.
     @Volatile private var unlockHandledAt = 0L
+
+    /// The call last answered on this screen, or through it. Whoever answers here also brings
+    /// the app forward from here, which is why [NotificationBridge.acceptCall] asks.
+    @Volatile private var answeredId = ""
+
+    @JvmStatic
+    fun answered(callId: String): Boolean = callId.isNotEmpty() && answeredId == callId
 
     /// Is the ring screen currently driving an unlock of its own? Bounded by the same
     /// window Rust gives the answer (`UNLOCK_TO_ANSWER_SECS`, plus slack), so a stale flag
@@ -97,6 +113,19 @@ class CallActivity : Activity() {
         putExtra(EXTRA_TITLE, title)
         putExtra(EXTRA_GROUP, isGroup)
       }
+
+    /// What the notification's Answer button starts: this screen, answering at once.
+    ///
+    /// An activity, because an answered call has to be seen: from Android 12 on nothing a
+    /// notification's *broadcast* sets off may open one (the "trampoline" rule), so a call
+    /// answered that way ran with the user still on their home screen. This activity and not
+    /// `MainActivity`, because the answer must not wait for the page to load, and because on a
+    /// locked phone this is the one that may stand in front of the keyguard and ask for it to go.
+    ///
+    /// Never the target of the full-screen intent: that one starts by itself.
+    @JvmStatic
+    fun answerIntent(ctx: Context, callId: String, title: String, isGroup: Boolean): Intent =
+      intent(ctx, callId, title, isGroup).setAction(ACTION_ANSWER)
 
     /// The **unlock** surface for an answer already taken (E-4, `internal/CALL_PLAN.md` §8).
     ///
@@ -149,6 +178,7 @@ class CallActivity : Activity() {
     /// down, and there is no second lifetime to get wrong.
     @JvmStatic
     fun dismissUnlock() {
+      unlockHandledAt = 0L // decided: the next answer's prompt is a prompt of its own
       val a = live ?: return
       if (!a.unlockMode || a.unlockResolved) return
       a.runOnUiThread { a.finishUnlock(open = false) }
@@ -168,6 +198,9 @@ class CallActivity : Activity() {
   /// The unlock attempt has been decided (dismissed, cancelled, or refused), so the
   /// teardown has already run and must not run twice.
   private var unlockResolved = false
+  /// Started by the notification's Answer, and the answer has not been given yet.
+  private var answerDue = false
+  private val main = Handler(Looper.getMainLooper())
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -192,7 +225,8 @@ class CallActivity : Activity() {
       WindowManager.LayoutParams.FLAG_SECURE
     )
     live = this
-    bind(intent)
+    // Put back by the system after the process died: the button was pressed for that process.
+    bind(intent, pressed = savedInstanceState == null)
   }
 
   /// The keyguard dismissal is requested **here**, not in `onCreate`.
@@ -203,6 +237,7 @@ class CallActivity : Activity() {
   /// what the first version of this did.
   override fun onResume() {
     super.onResume()
+    if (answerDue) answerWhenUncovered(SystemClock.elapsedRealtime() + KEYGUARD_LEAVING_MS)
     if (!unlockMode || unlockResolved || unlockRequested) return
     unlockRequested = true
     requestUnlock()
@@ -211,12 +246,20 @@ class CallActivity : Activity() {
   /// A re-post of the same ring, or a different call arriving while this one is up.
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    // Answer pressed twice: the first press is being carried out, by this very window.
+    if (intent.action == ACTION_ANSWER && !ringing && !unlockMode &&
+      intent.getStringExtra(EXTRA_CALL_ID) == callId
+    ) {
+      return
+    }
     setIntent(intent)
     ringing = true
-    bind(intent)
+    bind(intent, pressed = true)
   }
 
-  private fun bind(intent: Intent?) {
+  private fun bind(intent: Intent?, pressed: Boolean) {
+    main.removeCallbacksAndMessages(null)
+    answerDue = false
     unlockMode = intent?.getBooleanExtra(EXTRA_UNLOCK, false) ?: false
     if (unlockMode) {
       // Not a ring: the user has already pressed Answer and Rust has already stopped the
@@ -237,7 +280,29 @@ class CallActivity : Activity() {
     callId = intent?.getStringExtra(EXTRA_CALL_ID) ?: ""
     val title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotEmpty() } ?: "Sona"
     val isGroup = intent?.getBooleanExtra(EXTRA_GROUP, false) ?: false
-    setContentView(view(title, isGroup))
+    answerDue = pressed && intent?.action == ACTION_ANSWER && callId.isNotEmpty()
+    if (answerDue) ringing = false // decided: nothing that ends a ring closes this window now
+    setContentView(view(title, isGroup, buttons = !answerDue))
+  }
+
+  /// Give the answer the notification's button asked for (`onResume` follows both ways in).
+  ///
+  /// On a locked phone the system has the user unlock it *before* it starts an activity from
+  /// a notification, and starts it while the keyguard is still leaving. Rust asks the keyguard
+  /// whether somebody has to prove themselves first: asked in that moment it would have them
+  /// do it a second time. So a keyguard gets a moment to be gone; one that stays (a phone that
+  /// starts us in front of it) is dealt with as when the button on this screen is pressed.
+  /// The ringtone does not wait.
+  private fun answerWhenUncovered(until: Long) {
+    if (!answerDue) return
+    NotificationBridge.stopRing(callId)
+    val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    if (kg?.isKeyguardLocked == true && SystemClock.elapsedRealtime() < until) {
+      main.removeCallbacksAndMessages(null)
+      main.postDelayed({ answerWhenUncovered(until) }, 50)
+      return
+    }
+    giveAnswer()
   }
 
   // ── the screen ──
@@ -246,7 +311,7 @@ class CallActivity : Activity() {
     TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics
   ).toInt()
 
-  private fun view(title: String, isGroup: Boolean): View {
+  private fun view(title: String, isGroup: Boolean, buttons: Boolean): View {
     val root = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
       gravity = Gravity.CENTER_HORIZONTAL
@@ -278,12 +343,17 @@ class CallActivity : Activity() {
     )
     root.addView(
       TextView(this).apply {
-        text = if (isGroup) "Incoming group call" else "Incoming call"
+        text = when {
+          !buttons -> "Answering…"
+          isGroup -> "Incoming group call"
+          else -> "Incoming call"
+        }
         setTextColor(Color.parseColor("#A9B4C4"))
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
         gravity = Gravity.CENTER
       }
     )
+    if (!buttons) return root
     // Spacer: the buttons sit at the bottom, where a phone's call screen puts them and
     // where a thumb reaches them without looking.
     root.addView(
@@ -416,7 +486,15 @@ class CallActivity : Activity() {
   private fun answer() {
     if (!ringing) return
     ringing = false
-    send("answer_call")
+    giveAnswer()
+  }
+
+  private fun giveAnswer() {
+    val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    // Before the answer goes out: Rust asks for its own prompt unless this window has one.
+    if (kg?.isKeyguardLocked == true) unlockHandledAt = SystemClock.elapsedRealtime()
+    answeredId = callId
+    sendAnswer()
     // Ask for the credential prompt from **here**, and nowhere else.
     //
     // This activity is resumed and visible — the user just tapped a button on it — which is
@@ -427,9 +505,7 @@ class CallActivity : Activity() {
     //
     // There is no Sona UI in this: the bouncer is the platform's own prompt. Nothing of
     // ours is drawn over it, and nothing needs to be.
-    unlockHandledAt = android.os.SystemClock.elapsedRealtime()
-    val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    if (Build.VERSION.SDK_INT >= 26 && kg?.isKeyguardLocked == true) {
+    if (kg?.isKeyguardLocked == true) {
       try {
         kg.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
           // Unlocked. Bring the app forward from this activity, which still has a
@@ -472,6 +548,11 @@ class CallActivity : Activity() {
     finishAndRemoveTask()
   }
 
+  private fun sendAnswer() {
+    answerDue = false
+    send("answer_call")
+  }
+
   private fun send(action: String) {
     if (callId.isEmpty()) return
     // The ringtone stops now, from this process, for the same reason the shade's own
@@ -484,7 +565,7 @@ class CallActivity : Activity() {
     // beginning of an unlock wait of up to `UNLOCK_TO_ANSWER_SECS`, during which the locked
     // path has no socket either — so the hold is handed over, not dropped (E-5).
     if (action == "answer_call") {
-      NotificationBridge.acceptCall(callId)
+      NotificationBridge.stopRing(callId)
     } else {
       NotificationBridge.cancelCall(callId, "")
     }
@@ -509,10 +590,17 @@ class CallActivity : Activity() {
   override fun onStop() {
     super.onStop()
     if (unlockMode) return
+    if (answerDue) {
+      // Covered before the answer was given: it was asked for all the same. (Not `answeredId`:
+      // the app is not brought forward from here.)
+      sendAnswer()
+      return finishAndRemoveTask()
+    }
     if (ringing && !isChangingConfigurations) finishAndRemoveTask()
   }
 
   override fun onDestroy() {
+    main.removeCallbacksAndMessages(null)
     if (live === this) live = null
     super.onDestroy()
   }

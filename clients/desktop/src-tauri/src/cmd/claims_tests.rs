@@ -71,7 +71,7 @@ fn deliver(
     };
     let name = resolve.expect("no resolve is in flight");
     s.attr_inflight.remove(&name);
-    let events = s.pending_attr.remove(&name).unwrap_or_default();
+    let events = s.history.take_waiting(&name);
     s.history.apply_resolved(&name, &found.0, &found.1).unwrap();
     let replay = replay_resolved(s, &name, events, Some(&found.0));
     (true, replay.plans)
@@ -108,7 +108,7 @@ async fn a_requesters_other_device_is_a_strangers() {
             s.history
                 .apply_resolved("carol", &carols.0, &carols.1)
                 .unwrap();
-            let events = s.pending_attr.remove("max").unwrap();
+            let events = s.history.take_waiting("max");
             replay_resolved(&mut s, "max", events, Some(&found.0)).plans
         };
         assert!(s.history.messages(named).is_empty());
@@ -158,7 +158,7 @@ async fn a_requesters_ring_from_another_device_is_a_request() {
         resume_of: String::new(),
     };
     let name = quarantine(&mut s, &ring).unwrap().unwrap();
-    let events = s.pending_attr.remove(&name).unwrap();
+    let events = s.history.take_waiting(&name);
     s.history
         .apply_resolved(&name, &theirs.0, &theirs.1)
         .unwrap();
@@ -196,7 +196,7 @@ async fn a_name_that_cannot_be_looked_up_holds_nothing_of_a_placed_device() {
     let shown = s.history.messages("carol-key").iter();
     let shown: Vec<_> = shown.map(|m| m.body.as_str()).collect();
     assert_eq!(shown, ["one", "two"]);
-    let held = |name: &str| s.pending_attr.get(name).map_or(0, Vec::len);
+    let held = |name: &str| s.history.waiting_for(name).count();
     assert_eq!((held("caz"), held("carol")), (0, 1));
     // She is filed under the new name once it was found to be hers.
     assert_eq!(s.history.pinned_contact_key("caz"), None);
@@ -219,7 +219,7 @@ async fn what_turns_on_a_name_not_looked_up_yet_waits_for_it() {
         assert!(deliver(&mut s, text("carol-laptop", "caz", n), &caz).0);
     }
     assert!(s.history.messages("carol-key").is_empty());
-    assert_eq!(s.pending_attr["caz"].len(), 2);
+    assert_eq!(s.history.waiting_for("caz").count(), 2);
     let carol = roster(vec![device("0", "carol-key", "carol-signs")]);
     s.history
         .apply_resolved("carol", &carol.0, &carol.1)
@@ -336,7 +336,10 @@ async fn a_new_owner_of_an_old_name_opens_a_request() {
     for n in ["hello, zoe here", "are you there?", "hello??"] {
         told += deliver(&mut s, text("zoe-key", "carol", n), &zoes).1.len();
     }
-    assert!(s.pending_attr.is_empty(), "held, and nobody will ask");
+    assert!(
+        s.history.names_waited_for().is_empty(),
+        "held, and nobody will ask"
+    );
     assert_eq!(s.history.names_to_settle(), Vec::<String>::new());
     assert!(s.history.request_pending_for_key("zoe-key"));
     assert_eq!(s.history.messages("zoe-key").len(), 3);
@@ -360,12 +363,12 @@ async fn what_waited_through_a_lock_goes_on_at_the_unlock() {
         s.history
             .apply_resolved("carol", &carols.0, &carols.1)
             .unwrap();
-        s.pending_attr
-            .insert("carol".into(), vec![text("carol-laptop", "carol", "one")]);
+        s.history
+            .wait_for("carol", &text("carol-laptop", "carol", "one"), now_secs());
         s.client.clone().unwrap()
     };
     settle_names(&inner, &client).await;
     let s = inner.lock().await;
-    assert!(s.pending_attr.is_empty(), "nobody looked");
+    assert!(s.history.names_waited_for().is_empty(), "nobody looked");
     assert_eq!(s.history.messages("carol-key").len(), 1);
 }

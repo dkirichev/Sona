@@ -44,6 +44,10 @@ STRAY="$(cd "$ROOT" && find . -not -type d -not -path './usr/bin/*' \
 [ -z "$STRAY" ] || die "the .deb has files build-package.sh does not know what to do with: $STRAY"
 [ -x "$ROOT/usr/bin/sona-desktop" ] || die "no /usr/bin/sona-desktop in $DEB"
 install -Dm644 "$ARCH_DIR/../../LICENSE" "$ROOT/usr/share/licenses/$pkgname/LICENSE"
+# The other licenses go where Arch looks for them; Debian's `copyright` stays behind.
+[ -f "$ROOT/usr/share/doc/sona/THIRD-PARTY-LICENSES.txt" ] || die "no license texts in $DEB"
+mv "$ROOT/usr/share/doc/sona/THIRD-PARTY-LICENSES.txt" "$ROOT/usr/share/licenses/$pkgname/"
+rm "$ROOT/usr/share/doc/sona/copyright"; rmdir -p --ignore-fail-on-non-empty "$ROOT/usr/share/doc/sona"
 
 DEPENDS="$(depends_of "$ROOT/usr/bin/sona-desktop")" || exit 1
 

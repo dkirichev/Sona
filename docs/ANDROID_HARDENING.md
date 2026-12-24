@@ -103,7 +103,8 @@ cargo tauri android init          # needs the Android SDK/NDK toolchain
      runtime, started by ANY entry point: the Tauri activity, the sticky-restarted
      `DeliveryService` (which now calls `nativeStartHeadless` — a restart actually
      boots Rust, auto-unlocks, and reconnects instead of posting a "Connected" lie
-     over a dead runtime), the boot receiver, or a push wake. `SonaApp` loads the
+     over a dead runtime), the boot receiver (which also hears of an update of the
+     app), or a push wake. `SonaApp` loads the
      native library and hands ndk-context the APPLICATION context; the activity lives
      in a separate slot used only by prompt-needing flows (BiometricPrompt,
      projection consent).
@@ -144,6 +145,11 @@ cargo tauri android init          # needs the Android SDK/NDK toolchain
    open nothing the vault protects. Its bounded store is excluded from Android backup
    and destroyed on account deletion or KT-verified revocation; answering still costs a
    real unlock (`Require app unlock to answer calls`, default on).
+11. **Pictures chosen in the photo picker** (`PickedFiles.kt`). The picker answers with
+   the address of a stand-in file the webview cannot always read, so Sona copies what was
+   chosen into its own cache first and gives the page the copy. The copy is as private as
+   the rest of the app's storage, is not backed up, and is deleted ten minutes later, or
+   when Sona next starts. Documents chosen in the file dialog are not copied.
 
 Re-run the script whenever the project is regenerated; it detects an already-hardened
 tree and does nothing. If `MainActivity.kt` has drifted from the pristine template the

@@ -130,6 +130,12 @@ pub enum AccountError {
     LegacyVault,
 }
 
+/// See [`Account::changes`].
+fn next_change() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// An unlocked identity: the live ratchet engine plus the account id. Created by
 /// [`create_account`] or [`unlock`]. Re-seal it with [`Account::seal`] after the
 /// ratchet advances so the new state is persisted.
@@ -143,6 +149,8 @@ pub struct Account {
     /// [`Account::reseal`] after every ratchet advance is cheap. Means the *password*
     /// never has to be kept in memory. Zeroized on drop.
     seal_key: Option<vault::SealKey>,
+    /// See [`Account::changes`].
+    changes: u64,
 }
 
 impl Account {
@@ -157,7 +165,16 @@ impl Account {
 
     /// Mutable access to the ratchet engine for session/encrypt/decrypt operations.
     pub fn ratchet(&mut self) -> &mut RatchetEngine {
+        self.changes = next_change();
         &mut self.engine
+    }
+
+    /// Another number each time something in here may have been changed, and no other account's:
+    /// with the same one as when a vault was sealed, that vault still has all of this. (Nothing
+    /// changes but through a method that counts: the fields are private, and reading takes
+    /// `&self`.)
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Read-only access to the ratchet engine (identity keys, signing, etc.).
@@ -232,6 +249,7 @@ impl Account {
         if !strength.acceptable {
             return Err(AccountError::WeakPassword(strength.problems.join(", ")));
         }
+        self.changes = next_change();
         self.seal_key = Some(vault::derive_seal_key(new_password, device_key)?);
         self.reseal()
     }
@@ -247,6 +265,7 @@ impl Account {
                 "username must be 1..=64 characters".into(),
             ));
         }
+        self.changes = next_change();
         self.account_id = new_username.to_string();
         Ok(())
     }
@@ -273,6 +292,7 @@ pub fn unlock_with_seal_key(
         account_id: payload.account_id.clone(),
         data_key,
         seal_key: Some(seal_key),
+        changes: next_change(),
     })
 }
 
@@ -328,6 +348,7 @@ fn build_account(
         account_id,
         data_key,
         seal_key: Some(seal_key),
+        changes: next_change(),
     };
     let vault_blob = account.reseal()?;
     Ok((account, vault_blob))
@@ -375,6 +396,7 @@ pub fn unlock_bound(
         account_id: payload.account_id.clone(),
         data_key,
         seal_key: Some(seal_key),
+        changes: next_change(),
     })
 }
 
@@ -455,6 +477,30 @@ mod tests {
         // …password + device key is.
         let reopened = unlock_bound(pw, Some(&dk), &blob).unwrap();
         assert_eq!(reopened.account_id(), acct.account_id());
+    }
+
+    #[test]
+    fn whatever_may_change_a_vault_is_counted() {
+        let (mut us, _) = create_account("Correct-Horse-Battery-9").unwrap();
+        let (mut them, _) = create_account("Correct-Horse-Battery-9").unwrap();
+        let mut last = us.changes();
+        let mut counted = |us: &Account, what: &str| {
+            assert!(us.changes() > last, "{what}");
+            last = us.changes();
+        };
+        let bundle = them.ratchet().create_bundle();
+        us.ratchet().establish_outbound(&bundle).unwrap();
+        counted(&us, "a session");
+        us.ratchet().encrypt(&bundle.identity_key, "hi").unwrap();
+        counted(&us, "a key used");
+        us.rename("another").unwrap();
+        counted(&us, "a name");
+        us.rekey("Another-Password-1!", None).unwrap();
+        counted(&us, "a password");
+        // Looking at it, and sealing it, is no change.
+        us.reseal().unwrap();
+        us.ratchet_ref().identity_key();
+        assert_eq!(us.changes(), last);
     }
 
     #[test]

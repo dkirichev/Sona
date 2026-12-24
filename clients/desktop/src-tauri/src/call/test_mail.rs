@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A device's mailbox.
 #[derive(Clone, Default)]
@@ -21,6 +21,11 @@ struct Box_ {
     acked: Vec<String>,
     /// Acknowledgements are lost on their way.
     deaf: bool,
+    /// Pings heard, and how long an answer to one takes.
+    pings: usize,
+    slow: Duration,
+    /// The sockets up to this one stay open and do nothing: their network is gone.
+    frozen: usize,
     /// Sockets opened, and those to be cut.
     sockets: usize,
     cut: usize,
@@ -59,6 +64,31 @@ impl Mail {
         self.0.lock().unwrap().sockets
     }
 
+    pub(crate) fn pings(&self) -> usize {
+        self.0.lock().unwrap().pings
+    }
+
+    /// From here on a ping is answered this much later.
+    pub(crate) fn answer_after(&self, slow: Duration) {
+        self.0.lock().unwrap().slow = slow;
+    }
+
+    /// From here on every socket takes nothing and says nothing.
+    pub(crate) fn freeze(&self) {
+        self.0.lock().unwrap().frozen = usize::MAX;
+    }
+
+    /// Those there are now, that is: one opened later is not dead.
+    pub(crate) fn freeze_these(&self) {
+        let mut mail = self.0.lock().unwrap();
+        mail.frozen = mail.sockets;
+    }
+
+    /// The network of those is back.
+    pub(crate) fn thaw(&self) {
+        self.0.lock().unwrap().frozen = 0;
+    }
+
     /// Every socket there is ends.
     pub(crate) fn cut(&self) {
         let mut mail = self.0.lock().unwrap();
@@ -70,8 +100,9 @@ impl Mail {
         let _ = conn.set_nodelay(true);
         let _ = conn.set_read_timeout(Some(Duration::from_millis(5)));
         let mut read = Vec::new();
+        let mut pinged = Vec::new();
         // The signed challenge: taken as it is.
-        while client_frame(&mut read).is_none() {
+        while client_frame(&mut read, &mut pinged).is_none() {
             if gone() || !more(&mut conn, &mut read) {
                 return;
             }
@@ -89,6 +120,11 @@ impl Mail {
                 if mail.cut >= me {
                     return;
                 }
+                if mail.frozen >= me {
+                    drop(mail);
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 let new = mail.held.iter().filter(|(id, _)| !sent.contains(id));
                 new.map(|(id, frame)| (id.clone(), frame.clone()))
                     .collect::<Vec<_>>()
@@ -104,10 +140,17 @@ impl Mail {
             if !std::mem::replace(&mut ready, true) {
                 out.extend(server_frame(r#"{"type":"ready"}"#));
             }
+            let slow = self.0.lock().unwrap().slow;
+            while let Some((_, said)) = pinged.first().filter(|(at, _)| at.elapsed() >= slow) {
+                self.0.lock().unwrap().pings += 1;
+                out.extend([0x8a, said.len() as u8]); // pong, with what the ping said
+                out.extend(said);
+                pinged.remove(0);
+            }
             if gone() || conn.write_all(&out).is_err() || !more(&mut conn, &mut read) {
                 return;
             }
-            while let Some(text) = client_frame(&mut read) {
+            while let Some(text) = client_frame(&mut read, &mut pinged) {
                 let ack = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
                 let mut mail = self.0.lock().unwrap();
                 if let Some(id) = ack["msg_id"].as_str().filter(|_| !mail.deaf) {
@@ -151,8 +194,8 @@ fn server_frame(text: &str) -> Vec<u8> {
     out
 }
 
-/// The next text frame a client sent, out of what was read (others are skipped).
-fn client_frame(read: &mut Vec<u8>) -> Option<String> {
+/// The next text frame a client sent, out of what was read; others are skipped, a ping noted.
+fn client_frame(read: &mut Vec<u8>, pinged: &mut Vec<(Instant, Vec<u8>)>) -> Option<String> {
     loop {
         let (kind, short) = (*read.first()? & 0x0f, *read.get(1)? & 0x7f);
         let (len, at) = match short {
@@ -174,6 +217,10 @@ fn client_frame(read: &mut Vec<u8>) -> Option<String> {
             .map(|(b, m)| b ^ m)
             .collect();
         read.drain(..at + 4 + len);
+        if kind == 9 {
+            pinged.push((Instant::now(), text));
+            continue;
+        }
         if kind == 1 {
             return Some(String::from_utf8_lossy(&text).into_owned());
         }

@@ -263,6 +263,24 @@ mod android {
         );
     }
 
+    /// The same for one call only: a hold for any other is not touched.
+    pub fn release_call_hold_of(call_id: &str) {
+        log_err(
+            "releaseCallHoldOf",
+            with_bridge(|env, class| {
+                let id = env.new_string(call_id).map_err(|e| e.to_string())?;
+                env.call_static_method(
+                    class,
+                    "releaseCallHoldOf",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&id)],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }),
+        );
+    }
+
     /// Give back a process hold taken by an answer (E-5). No-op unless one is held, so
     /// every path that ends an answer's waiting period can call it blindly.
     pub fn release_call_hold() {
@@ -588,6 +606,12 @@ mod desktop {
 
     /// Nothing holds a desktop process up for a call, so there is nothing to give back.
     pub fn release_call_hold() {}
+
+    pub fn release_call_hold_of(call_id: &str) {
+        #[cfg(test)]
+        cancelled::record(&format!("hold {call_id}"));
+        let _ = call_id;
+    }
 
     pub fn cancel_call(call_id: &str, missed_title: &str) {
         #[cfg(test)]

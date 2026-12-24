@@ -130,11 +130,10 @@ fn a_v0_1_68_members_offer_reads_as_voice_only() {
     );
 }
 
-/// (c) With the switch off this device's offers are v0.1.68's offers, byte for byte —
-/// against the bytes that commit produced, not merely against the frozen copy — so
-/// turning the feature off is the same as never having shipped it: the plaintext that
-/// `seal_payload_to` pads and seals (`serde_json::to_vec` of the payload) is identical,
-/// and with it the padding bucket and so the ciphertext's length.
+/// (c) An offer that advertises nothing is v0.1.68's offer, byte for byte — against the bytes
+/// that commit produced, not merely against the frozen copy: the plaintext that
+/// `seal_payload_to` pads and seals (`serde_json::to_vec` of the payload) is identical. (What
+/// this version says of itself whatever is switched off is `groupglare::offer_caps`.)
 #[test]
 fn with_the_switch_off_the_offer_is_v0_1_68s_bytes() {
     let off = serde_json::to_string(&offer(caps_for(false))).unwrap();
@@ -151,6 +150,14 @@ fn with_the_switch_off_the_offer_is_v0_1_68s_bytes() {
     );
 }
 
+/// And an offer as this version sends it.
+#[test]
+fn a_v0_1_68_member_reads_what_this_version_sends() {
+    let sent = serde_json::to_vec(&offer(crate::groupglare::offer_caps())).unwrap();
+    let read: ChatPayloadV0168 = serde_json::from_slice(&sent).expect("an old client parses it");
+    assert_eq!(read, frozen());
+}
+
 /// Any later cap, or several, is just as invisible to a v0.1.68 member, and is kept here.
 #[test]
 fn caps_this_version_does_not_know_still_parse_both_ways() {
@@ -162,4 +169,46 @@ fn caps_this_version_does_not_know_still_parse_both_ways() {
     );
     let read: ChatPayload = serde_json::from_slice(&sent).unwrap();
     assert!(matches!(read, ChatPayload::GroupCallOfferV2 { caps, .. } if caps == future));
+}
+
+/// A group call's terminal: the call it was given up for is left off the wire where there is
+/// none, so every other one is what it always was; an older member reads one that has it as the
+/// cancel it also is, and a terminal of theirs reads here as one without.
+#[test]
+fn a_terminal_says_where_the_call_went_only_when_it_went_somewhere() {
+    #[derive(serde::Deserialize, serde::Serialize, PartialEq, Debug)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Older {
+        GroupCallTerminalV2 {
+            group_id: String,
+            call_instance_id: String,
+            ring_id: String,
+            reason: crate::callstate::CallTerminalReason,
+            actor_device_id: String,
+            coordinator_username: String,
+            coordinator_identity_key: String,
+            coordinator_device_id: String,
+            expires_at: u64,
+        },
+    }
+    let terminal = |moved_to: &str| ChatPayload::GroupCallTerminalV2 {
+        group_id: "g-1".into(),
+        call_instance_id: "1".repeat(32),
+        ring_id: "4".repeat(32),
+        reason: crate::callstate::CallTerminalReason::CallerCancelled,
+        actor_device_id: "0".into(),
+        coordinator_username: "alice".into(),
+        coordinator_identity_key: "key".into(),
+        coordinator_device_id: "0".into(),
+        expires_at: 1_800_000_060,
+        moved_to: moved_to.into(),
+    };
+    let plain = serde_json::to_string(&terminal("")).unwrap();
+    assert!(!plain.contains("moved_to"));
+    let moved = serde_json::to_string(&terminal(&"5".repeat(32))).unwrap();
+    let older: Older = serde_json::from_str(&moved).expect("an older client parses it");
+    assert_eq!(older, serde_json::from_str(&plain).unwrap());
+    let theirs = serde_json::to_string(&older).unwrap();
+    let read: ChatPayload = serde_json::from_str(&theirs).unwrap();
+    assert_eq!(serde_json::to_string(&read).unwrap(), plain);
 }

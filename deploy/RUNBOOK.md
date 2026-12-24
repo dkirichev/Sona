@@ -91,11 +91,16 @@ clients ── https://your.relay.domain ─▶ YOUR.VPS.IP   (DNS-only / grey c
 ```sh
 bash .claude/skills/sona-build/build.sh --check release   # can it start? writes nothing
 bash .claude/skills/sona-build/build.sh release   # one version bump, builds deb + Arch package + apk + exe
+./packaging/deb/check-package.sh <the .deb>       # installs and starts it on Ubuntu 22.04/24.04, Debian 12/13
 ./deploy/publish-updates.sh                   # sign + assemble apt repo & manifest, rsync
 ```
 
 Clients then update via Settings → "Check for updates" (Windows/Android/Arch Linux) or
 `apt upgrade` (Debian and relatives, self-enrolled by the deb).
+
+The deb is compiled in an Ubuntu 22.04 container, so that one file starts on every system the README
+names; docker has to be running. The first build with a new `packaging/deb/Dockerfile` takes some
+ten minutes more, for the image.
 
 The Arch package is made from the deb's own files by `packaging/arch/build-package.sh`: no
 docker, no network. It stops the build when the binary is linked against a library that

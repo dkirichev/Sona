@@ -105,37 +105,33 @@ pub async fn my_avatar(state: tauri::State<'_, AppState>) -> Result<Option<Strin
 
 /// Set (or clear with `None`) our own profile picture, then broadcast it to every (non-blocked)
 /// contact we share a session with so their client shows it, and durably self-sync it to our
-/// own other devices so all of them show the same picture. Stored (sanitized) locally first, so
-/// the picture sticks even if some sends fail — those recipients learn it whenever we next
-/// reach them. The value is bounded + format-checked in `History::set_my_avatar`.
+/// own other devices so all of them show the same picture. Stored (sanitized) first, so the
+/// picture sticks whatever becomes of the sends — those not told yet learn it with the next message
+/// we send them. The value is bounded + format-checked in `History::set_my_avatar`.
 #[tauri::command]
 pub async fn set_my_avatar(
     state: tauri::State<'_, AppState>,
     avatar: Option<String>,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
+    set_my_avatar_inner(&state.inner, avatar).await
+}
+
+pub(crate) async fn set_my_avatar_inner(
+    inner: &Arc<Mutex<Session>>,
+    avatar: Option<String>,
+) -> Result<(), String> {
+    cmd::checks::ensure_picture_fits(avatar.as_deref())?;
+    let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     s.history.set_my_avatar(avatar);
     // Re-read the sanitized value so recipients get exactly what we stored (never raw input).
     let stored = s.history.my_avatar().map(str::to_string);
-    // Skip blocked contacts — we drop their traffic and refuse sends, so they get no
-    // picture. Pending requests too: an unaccepted stranger is not someone to broadcast
-    // a profile picture to, and their row is keyed by identity key, not a username the
-    // send path could resolve (SP-02).
-    let notify: Vec<(String, String)> = s
-        .history
-        .contacts()
-        .into_iter()
-        .filter(|(_, p)| !p.blocked && p.request.is_none())
-        .map(|(u, p)| (u, p.identity_key))
-        .collect();
-    let multi = s.multi_device;
-    if multi {
+    if s.multi_device {
         // Durable self-sync to our own other devices (retried across restarts via the outbox).
         let sess = &mut *s;
         if let Some(account) = sess.account.as_mut() {
             match client
-                .prepare_profile_selfsync(account, &mut sess.history, stored.clone())
+                .prepare_profile_selfsync(account, &mut sess.history, stored)
                 .await
             {
                 Ok(envs) if !envs.is_empty() => sess.history.outbox_push(envs, 0),
@@ -143,33 +139,89 @@ pub async fn set_my_avatar(
             }
         }
     }
-    {
-        let sess = &mut *s;
-        if let Some(account) = sess.account.as_mut() {
-            for (username, key) in &notify {
-                if !account.ratchet_ref().has_session(key) {
-                    continue; // no session yet — reconciled on the next send to them
+    // Skip blocked contacts — we drop their traffic and refuse sends, so they get no
+    // picture. Pending requests too: an unaccepted stranger is not someone to broadcast
+    // a profile picture to, and their row is keyed by identity key, not a username the
+    // send path could resolve (SP-02). (`profile_send_needed` says no for both.)
+    let contacts = s.history.contacts().into_iter().map(|(name, _)| name);
+    let notify: Vec<String> = contacts
+        .filter(|name| s.history.profile_send_needed(name))
+        .collect();
+    s.persist()?;
+    drop(s);
+    spawn_outbox_drain(inner.clone(), client.clone(), 0);
+    eng().spawn(broadcast_picture(inner.clone(), client, notify));
+    Ok(())
+}
+
+/// How full the outbox may be (`History::outbox_load`) for another picture to go into it: they are
+/// large, and a message written meanwhile stands behind them all.
+const PICTURES_AT_ONCE: usize = 64;
+
+/// Our picture, as it is, to those of `names` who have not been sent it: a few at a time.
+async fn broadcast_picture(
+    inner: Arc<Mutex<Session>>,
+    client: Arc<Client>,
+    mut names: Vec<String>,
+) {
+    let mut waited = std::time::Duration::from_secs(1);
+    while !names.is_empty() {
+        let sealed = {
+            let mut s = inner.lock().await;
+            if s.account.is_none() || !is_current(&s, &client) {
+                return; // with the next message to each of them
+            }
+            let mut any = false;
+            while s.history.outbox_load() < PICTURES_AT_ONCE {
+                let Some(name) = names.pop() else { break };
+                any |= queue_picture(&mut s, &client, &name);
+            }
+            any.then(|| s.change())
+        };
+        match sealed {
+            Some(sealed) => {
+                waited = std::time::Duration::from_secs(1);
+                if sealed.on_disk(&inner).await.is_err() {
+                    return;
                 }
-                let contact = contact_for(username, key);
-                if client
-                    .send_profile(account, &sess.history, &contact, stored.clone())
-                    .await
-                    .is_ok()
-                {
-                    // Bookkeeping for the reconcile pass: contacts we could NOT reach
-                    // here keep their stale fingerprint and get the picture with the
-                    // next message we send them (see `spawn_profile_reconcile`).
-                    sess.history.mark_profile_sent(username);
+                drain_outbox(&inner, &client).await;
+            }
+            // No room yet.
+            None => {
+                tokio::select! {
+                    () = tokio::time::sleep(waited) => {}
+                    () = eng().network_back() => {}
                 }
+                waited = (waited * 2).min(std::time::Duration::from_secs(30));
             }
         }
     }
-    s.persist()?;
-    drop(s);
-    if multi {
-        spawn_outbox_drain(state.inner.clone(), client, 0);
+}
+
+/// Our picture as it is now into the outbox, for every device of `username` there is a session
+/// with, if they have not been sent it. The caller sees to it that it is on the disk
+/// ([`Session::change`]). From then on it goes by itself, so it counts as sent.
+fn queue_picture(s: &mut Session, client: &Client, username: &str) -> bool {
+    if !s.history.profile_send_needed(username) {
+        return false;
     }
-    Ok(())
+    let Some(key) = s.history.pinned_contact_key(username).map(str::to_string) else {
+        return false;
+    };
+    let picture = s.history.my_avatar().map(str::to_string);
+    let sess = &mut *s;
+    let Some(account) = sess.account.as_mut() else {
+        return false;
+    };
+    let contact = contact_for(username, &key);
+    match client.seal_profile(account, &sess.history, &contact, picture) {
+        Ok(copies) if !copies.is_empty() => {
+            sess.history.outbox_push_to(&key, copies);
+            sess.history.mark_profile_sent(username);
+            true
+        }
+        _ => false, // no session yet: with a later message to them
+    }
 }
 
 #[tauri::command]
@@ -178,18 +230,48 @@ pub async fn set_blocked(
     username: String,
     blocked: bool,
 ) -> Result<(), String> {
-    edit_contact(&state, &username, |c| c.blocked = blocked).await?;
-    let mut s = state.inner.lock().await;
-    if blocked {
-        // Nor does anything still on its way to them go.
-        let peer = s
-            .history
-            .pinned_contact_key(username.trim())
-            .map(str::to_string);
-        if let Some(peer) = peer {
-            let why = format!("{} is blocked — unblock them to send", username.trim());
-            cmd::queue::fail(&state.inner, &mut s, &peer, false, &why);
+    set_blocked_inner(&state.inner, username.trim(), blocked).await
+}
+
+pub(crate) async fn set_blocked_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    blocked: bool,
+) -> Result<(), String> {
+    let mut s = inner.lock().await;
+    if !s
+        .history
+        .with_contact_mut(username, |c| c.blocked = blocked)
+    {
+        return Err("no such contact".into());
+    }
+    s.persist()?;
+    let peer = s.history.pinned_contact_key(username).map(str::to_string);
+    if let Some(peer) = peer.clone().filter(|_| blocked) {
+        // Nor does anything still on its way to them go: what waits to be sent fails, and what
+        // is sealed for them otherwise is taken back.
+        let why = cmd::checks::blocked(username);
+        cmd::queue::fail(inner, &mut s, &peer, false, &why);
+        if let Some(client) = s.client.clone() {
+            match client.stop_sending_to(&mut s.history, username, &peer) {
+                Ok(untold) => {
+                    // One word for all of them, and a deletion matters more.
+                    let deletion = untold.iter().find(|c| c.body.is_none());
+                    if let Some(change) = deletion.or(untold.first()) {
+                        cmd::changes::say_untold(&peer, change, &why);
+                    }
+                }
+                Err(e) => crate::diag!("[contacts] what waits for a blocked contact stays: {e}"),
+            }
         }
+        s.persist()?;
+    } else if let Some(peer) = peer {
+        // What they were owed goes now, and what was changed meanwhile.
+        s.owed.changes = true;
+        s.owed.due.insert(peer.clone());
+        cmd::changes::kick(inner);
+        cmd::queue::kick(inner, &peer, false);
+        spawn_profile_reconcile(inner.clone(), username.to_string());
     }
     // A blocked caller must not be able to ring this device while it is locked either.
     refresh_call_screen(&mut s);
@@ -226,6 +308,9 @@ pub(crate) async fn delete_chat_inner(
     s.history.delete_conversation(peer);
     if for_both {
         let whole = client_core::history::Change::delete_conversation(Some(upto));
+        if s.history.peer_blocked(peer) {
+            cmd::changes::say_untold(peer, &whole, &cmd::checks::blocked(username));
+        }
         if let Err(e) = cmd::changes::say(&mut s, username, peer, whole) {
             crate::diag!("[contacts] deleting a chat for both could not be sealed: {e}");
         }
@@ -247,29 +332,22 @@ pub(crate) async fn delete_chat_inner(
 /// nothing is owed (one lock + a fingerprint compare, no network).
 pub(crate) fn spawn_profile_reconcile(inner: Arc<Mutex<Session>>, username: String) {
     eng().spawn(async move {
-        let mut s = inner.lock().await;
-        if !s.history.profile_send_needed(&username) {
-            return;
-        }
-        let Some(client) = s.client.clone() else {
-            return;
+        let (client, sealed) = {
+            let mut s = inner.lock().await;
+            let Some(client) = s.client.clone() else {
+                return;
+            };
+            if !queue_picture(&mut s, &client, &username) {
+                return;
+            }
+            (client, s.change())
         };
-        let Some(key) = s.history.pinned_contact_key(&username).map(str::to_string) else {
-            return;
-        };
-        let stored = s.history.my_avatar().map(str::to_string);
-        let sess = &mut *s;
-        let Some(account) = sess.account.as_mut() else {
-            return;
-        };
-        if !account.ratchet_ref().has_session(&key) {
-            return; // still no session — a later send retries
-        }
-        let contact = contact_for(&username, &key);
-        let sent = client.send_profile(account, &sess.history, &contact, stored);
-        if sent.await.is_ok() {
-            sess.history.mark_profile_sent(&username);
-            let _ = sess.persist();
+        if sealed.on_disk(&inner).await.is_ok() {
+            drain_outbox(&inner, &client).await;
         }
     });
 }
+
+#[cfg(test)]
+#[path = "contacts_tests.rs"]
+mod tests;

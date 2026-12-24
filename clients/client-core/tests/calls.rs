@@ -1013,6 +1013,7 @@ async fn group_call_meshes_three_parties_through_blind_pair_rooms() {
             "0",
             &coordinator_reply,
             false,
+            "alice",
         )
         .unwrap();
     let offer_for_carol = client
@@ -1034,6 +1035,7 @@ async fn group_call_meshes_three_parties_through_blind_pair_rooms() {
             "0",
             &coordinator_reply,
             false,
+            "alice",
         )
         .unwrap();
     let results = client

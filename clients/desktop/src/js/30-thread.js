@@ -176,7 +176,7 @@ async function openGroup(groupId, name) {
 async function renderGroupThread(groupId, anchor) {
   let t;
   try {
-    t = await invoke('group_thread', { groupId, limit: winFor(groupId), anchor: anchor || null });
+    t = await invoke('group_thread', { groupId, limit: winFor(groupId), anchor: anchor || null, haveAvatar: cur.avatarTag || null });
   } catch (e) { return; }
   // The answer of a thread that is no longer the open one must not be painted into the one
   // that is, nor written into `cur`: a group's name there became the username the next
@@ -184,16 +184,17 @@ async function renderGroupThread(groupId, anchor) {
   if (cur.kind !== 'group' || cur.peer !== groupId) return;
   curMore = t.more;
   keepWin(groupId, t.messages);
-  cur.avatar = t.avatar || null;
-  setAvatarEl($('#th-avatar'), cur.avatar, t.name, true, groupId);
+  cur.unseen = t.unseen;
   cur.username = t.name;
   // Name only in the group header (clamped) — the roster lives in group settings now.
-  $('#th-name').textContent = ell25(t.name);
+  setText($('#th-name'), ell25(t.name));
   $('#th-sub').hidden = true;
   cur.members = t.members; // roster for @mention autocomplete + highlighting
   cur.isAdmin = !!t.is_admin;
   cur.admin = t.admin || null;
-  const mset = new Set(t.members.map((u) => u.toLowerCase()));
+  // (By a username they had before as well: older messages have that one.)
+  const mset = new Set([...t.members, ...(t.former || [])].map((u) => u.toLowerCase()));
+  cur.myFormer = new Set((t.my_former || []).map((u) => u.toLowerCase()));
   // Left (or removed): the thread stays readable, everything that sends is hidden.
   cur.left = !!t.left;
   $('#th-left').hidden = !cur.left;
@@ -204,14 +205,23 @@ async function renderGroupThread(groupId, anchor) {
   // Group disappearing timer: badge over the avatar, chat-list style (no header chip).
   cur.timer = t.timer_secs ?? null;
   $('#th-timerchip').hidden = true;
-  paintGroupAvatarTimer();
+  // (Only if it changed: a picture put there anew is decoded anew. The one we have is not sent
+  // again, only named.)
+  const head = JSON.stringify([t.avatar_tag, t.name, cur.timer]);
+  if (cur.head !== head) {
+    cur.head = head;
+    if (t.avatar || !t.avatar_tag) cur.avatar = t.avatar || null;
+    cur.avatarTag = t.avatar_tag;
+    setAvatarEl($('#th-avatar'), cur.avatar, t.name, true, groupId);
+    paintGroupAvatarTimer();
+  }
   const box = $('#th-thread');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80 || !box.childElementCount;
   const keep = box.scrollTop;
   const rows = t.messages.map((m) => ({ ...m, direction: m.mine ? 'outgoing' : 'incoming' }));
   // Roster in the signature: a membership change re-renders bubbles because it can
   // re-color @mention chips, even though the messages themselves didn't change.
-  reconcileThread(box, threadItems(rows, (m, grp) => groupBubble(m, grp, mset), '|' + t.members.join(',')));
+  reconcileThread(box, threadItems(rows, (m, grp) => groupBubble(m, grp, mset), '|' + [...mset].join(',')));
   const dividerEl = box.querySelector('.unread-div');
   renderFailedSends(box);
   if (dividerEl && nearBottom) {
@@ -321,7 +331,7 @@ async function openThread(username, knownPeer, display) {
   // Re-resolve the contact (KT-verified) — establishes/refreshes the session, and detects
   // a key change before we ever show a composer the user trusts.
   try {
-    const r = await invoke('open_chat', { username });
+    const r = await invoke('open_chat', { username: cur.username });
     if (cur !== mine) return;
     cur.peer = r.peer;
     cur.safety = r.safety_number;
@@ -343,7 +353,7 @@ async function openThread(username, knownPeer, display) {
       if (!IS_ANDROID) $('#th-input').focus();
       // Blocked contact? Show the banner (their traffic is being dropped).
       try {
-        const c = (await invoke('conversations')).find((x) => x.kind === 'chat' && x.username === username);
+        const c = (await invoke('conversations', { lean: true })).find((x) => x.kind === 'chat' && x.username === cur.username);
         if (cur !== mine) return;
         cur.blocked = !!(c && c.blocked);
         $('#th-blocked').hidden = !cur.blocked;
@@ -410,12 +420,23 @@ function sameCluster(a, b) {
 // Unkeyed strays (optimistic bubbles, failed-send rows — both re-added by their
 // owners right after every repaint) are dropped; the typing bubble survives because
 // updateTypingBubble re-anchors the SAME node to the end afterwards.
+//
+// A new row's entrance (`pop`) is for one that comes by itself: with messages streaming in,
+// each would have the pane drawn again and again for the whole of it. Nor has the row of a
+// message whose "sending" bubble stood in its place: that one had it.
+const POP_APART = 700;
+let rowsCameAt = -POP_APART;
+const rowsStream = () => performance.now() - rowsCameAt < POP_APART;
 function reconcileThread(box, items) {
   const want = new Set(items.map((it) => it.key));
+  let typing = null, sent = false;
   for (const el of [...box.children]) {
-    if (el.id === 'th-typing') continue;
-    if (!el.dataset.rkey || !want.has(el.dataset.rkey)) el.remove();
+    if (el.id === 'th-typing') { typing = el; continue; }
+    if (el.dataset.rkey && want.has(el.dataset.rkey)) continue;
+    sent = sent || (!el.dataset.rkey && el.matches('.bubble.out:not(.failed)'));
+    el.remove();
   }
+  const streaming = rowsStream();
   const have = new Map();
   for (const el of box.children) if (el.dataset.rkey) have.set(el.dataset.rkey, el);
   const nodes = items.map((it) => {
@@ -430,16 +451,19 @@ function reconcileThread(box, items) {
       // genuinely NEW rows get the pop, or the whole pane appears to blink.
       el.style.animation = 'none';
       old.replaceWith(el);
+    } else {
+      if (streaming || (sent && el.classList.contains('out'))) el.style.animation = 'none';
+      if (box.id === 'th-thread') rowsCameAt = performance.now();
     }
     return el;
   });
   // Order pass: walk expected vs actual; an append-mostly repaint takes the fast
-  // path (zero moves). insertBefore with a null ref appends.
+  // path (zero moves). What comes after all of them goes above the typing bubble.
   let ptr = box.firstElementChild;
   for (const el of nodes) {
     while (ptr && ptr.id === 'th-typing') ptr = ptr.nextElementSibling;
     if (el === ptr) { ptr = ptr.nextElementSibling; continue; }
-    box.insertBefore(el, ptr);
+    box.insertBefore(el, ptr || typing);
   }
 }
 // Build the reconciler's item list from a message window (in the core's order): day
@@ -477,7 +501,8 @@ function threadItems(msgs, mkBubble, extraSig) {
     }
     const key = m.msg_id ? 'm:' + m.msg_id : 'x:' + m.sent_at + ':' + i;
     const grp = m.system ? '' : groupPos(m, msgs[i - 1], msgs[i + 1]);
-    const sig = JSON.stringify(m) + '|' + grp + (extraSig || '');
+    // (`unread` places the divider and shows in no row: being read is nothing to draw one for.)
+    const sig = JSON.stringify({ ...m, unread: undefined }) + '|' + grp + (extraSig || '');
     items.push({ key, sig, at: m.sent_at, build: m.system ? () => sysChip(m) : () => mkBubble(m, grp) });
   }
   return items;
@@ -511,18 +536,31 @@ function sysChip(m) {
   return el;
 }
 
+// The contact changed their username while the chat is open: what is sent from here on goes to
+// the name they have now. A nickname stays what the chat is called.
+function goesBy(name) {
+  const named = cur.display !== cur.username;
+  cur.username = name;
+  if (named) return;
+  cur.display = name;
+  setText($('#th-name'), ell25(name));
+  setAvatarEl($('#th-avatar'), cur.avatar, name, false, name);
+}
+
 async function renderThread(peer, anchor) {
   let msgs = [], total = 0, pins = [];
   try {
-    const t = await invoke('thread', { peer, limit: winFor(peer), anchor: anchor || null });
+    const t = await invoke('thread', { peer, username: cur.username, limit: winFor(peer), anchor: anchor || null });
     // Not the open thread any more (see `renderGroupThread`).
     if (cur.kind !== 'chat' || cur.peer !== peer) return;
     msgs = t.messages;
     total = t.total;
     pins = t.pinned;
     curMore = t.more;
+    cur.unseen = t.unseen;
     keepWin(peer, msgs);
     cur.timer = t.timer_secs ?? null;
+    if (t.renamed_to) goesBy(t.renamed_to);
     syncTimerUi();
   } catch (e) { return; }
   // Brand-new 1:1 chat (nothing ever sent): offer an explicit "Request to chat" so a
@@ -626,7 +664,8 @@ function appendTextWithMentions(frag, text, mentions) {
     if (!mentions.has(name) || (before && /[A-Za-z0-9_.@-]/.test(before))) continue;
     if (mm.index > last) frag.appendChild(document.createTextNode(text.slice(last, mm.index)));
     const sp = document.createElement('span');
-    sp.className = 'mention' + (name === (myName || '').toLowerCase() ? ' me' : '');
+    const me = name === (myName || '').toLowerCase() || !!(cur.myFormer && cur.myFormer.has(name));
+    sp.className = 'mention' + (me ? ' me' : '');
     sp.textContent = mm[0];
     frag.appendChild(sp);
     last = mm.index + mm[0].length;

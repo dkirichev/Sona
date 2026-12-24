@@ -11,15 +11,14 @@
 //! then tell a group leg from a 1:1 one by its first cells; a leg with nothing shared must
 //! stay indistinguishable from a voice call (docs/PROTOCOL.md, group calls).
 //!
-//! **One switch, read once per process ([`enabled`]); off, nothing changes on the wire.** An
+//! **One switch, read once per process ([`enabled`]); off, nothing of it is on the wire.** An
 //! explicit setting wins — the environment variable `SONA_GROUP_SHARE` (`1` on, `0` off),
 //! and on Android, where an app gets no environment, the system property
 //! `debug.sona.gshare` (`adb shell setprop debug.sona.gshare 1`, then restart the app) —
-//! else [`DEFAULT_ON`], the release's choice. Off, this device advertises no caps, the
-//! `caps` field is left out of the offer altogether, and the offer's bytes are exactly the
-//! ones v0.1.68 sends. A v0.1.68 member ignores the field when it is there (payloads are
-//! serde JSON without `deny_unknown_fields`) and sends none, which reads here as "voice
-//! only".
+//! else [`DEFAULT_ON`], the release's choice. Off, this device's offers do not advertise it
+//! (what else they say of the device: [`crate::groupglare::offer_caps`]). A v0.1.68 member
+//! ignores the `caps` field when it is there (payloads are serde JSON without
+//! `deny_unknown_fields`) and sends none, which reads here as "voice only".
 //!
 //! **Caps are per device, not per member.** Only the device that won its account's answer
 //! joins legs (docs/PROTOCOL.md, group calls), and each of a member's devices may be a
@@ -124,7 +123,7 @@ pub fn caps_for(on: bool) -> Vec<String> {
     }
 }
 
-/// The caps this device advertises in every `GroupCallOfferV2` it sends.
+/// What of group sharing this device advertises in every `GroupCallOfferV2` it sends.
 pub fn local_group_caps() -> Vec<String> {
     caps_for(enabled())
 }

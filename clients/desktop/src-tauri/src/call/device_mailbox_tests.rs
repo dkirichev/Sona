@@ -376,3 +376,53 @@ async fn a_member_listed_with_a_linked_device_is_reached_on_both() {
     .unwrap();
     assert_eq!(t.deliver(&offers).await.counts(), (0, 1, 1));
 }
+
+/// Carol's name leads to another key than Bob has accepted for her. As with a message, he is told
+/// before anything goes to it: no ring, no "typing". Once he has accepted the change, both go.
+#[tokio::test]
+async fn nothing_goes_to_a_name_whose_new_key_is_not_accepted_yet() {
+    let t = two(false).await;
+    let bob = &t.bob;
+    let carol = contact_for("carol", &t.primary.key);
+    let typing = || async {
+        let mut s = bob.inner.lock().await;
+        let sess = &mut *s;
+        let account = sess.account.as_mut().unwrap();
+        let sent = bob
+            .client
+            .prepare_typing_fanout(account, &sess.history, &carol, true);
+        sent.unwrap().len()
+    };
+    let ring = || crate::call::route::resolve_call_contact(&bob.inner, &bob.client, "carol");
+    assert_eq!(typing().await, 2);
+    assert_eq!(ring().await.unwrap().identity_key, t.primary.key);
+
+    let device = RosterDevice {
+        device_id: PRIMARY_DEVICE_ID.into(),
+        identity_key: "another-key".into(),
+        signing_key: "signs".into(),
+    };
+    let resolved = client_core::multidevice::ResolvedDevices {
+        primary_key: "another-key".into(),
+        roster_seq: Some(0),
+        devices: vec![device.clone()],
+        proven: Vec::new(),
+    };
+    let update = client_core::multidevice::RosterUpdate::Verified {
+        binding_seq: 2,
+        seq: 0,
+        primary_key: "another-key".into(),
+        devices: vec![device],
+    };
+    let mut s = bob.inner.lock().await;
+    s.history
+        .apply_resolved("carol", &resolved, &update)
+        .unwrap();
+    drop(s);
+    assert_eq!(typing().await, 0);
+    assert_eq!(ring().await.unwrap_err(), "KEY_CHANGED");
+
+    let mut s = bob.inner.lock().await;
+    s.history.pin_contact("carol", "another-key", false);
+    assert!(!s.history.key_changed("carol"));
+}

@@ -7,6 +7,10 @@
 //! at the unlock. So the lock puts it here, under the vault's key, and the unlock takes it
 //! out again: an unlocked history never holds any. No room or key material: that is gone for
 //! good.
+//!
+//! With them go the leaves this device was told of in the last minute ([`KeptLeave`]): an offer
+//! sent before a leave can still be on its way, and would otherwise put whoever left back into
+//! the call.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,17 +49,51 @@ pub struct RunningCallStarter {
     pub reply_to_mailbox: String,
 }
 
+/// A leave this device was told of: who left which call, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptLeave {
+    pub call_instance: String,
+    /// The member's account key.
+    pub member: String,
+    /// The device that said so.
+    pub device: String,
+    /// The member left with it, not only that device.
+    pub whole: bool,
+    pub at: u64,
+}
+
 /// What a lock at `at` left (`History::running_calls`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct KeptCalls {
     at: u64,
     calls: Vec<RunningCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leaves: Vec<KeptLeave>,
 }
 
 impl History {
     /// The vault is locking at `now`: keep these for the unlock.
-    pub fn keep_running_calls(&mut self, calls: Vec<RunningCall>, now: u64) {
-        self.running_calls = (!calls.is_empty()).then_some(KeptCalls { at: now, calls });
+    pub fn keep_running_calls(
+        &mut self,
+        calls: Vec<RunningCall>,
+        leaves: Vec<KeptLeave>,
+        now: u64,
+    ) {
+        let anything = !(calls.is_empty() && leaves.is_empty());
+        self.running_calls = anything.then_some(KeptCalls {
+            at: now,
+            calls,
+            leaves,
+        });
+    }
+
+    /// The leaves the lock kept. Before [`take_running_calls`](Self::take_running_calls), which
+    /// clears it all. (They need no limit of their own: an offer is refused by its age.)
+    pub fn take_kept_leaves(&mut self) -> Vec<KeptLeave> {
+        self.running_calls
+            .as_mut()
+            .map(|kept| std::mem::take(&mut kept.leaves))
+            .unwrap_or_default()
     }
 
     /// The vault opened at `now`: what the lock kept, if it is recent enough to believe.
@@ -98,7 +136,7 @@ mod tests {
         let key = [7u8; 32];
         let locked = |now: u64| {
             let mut h = History::new();
-            h.keep_running_calls(vec![call()], now);
+            h.keep_running_calls(vec![call()], Vec::new(), now);
             h.seal(&key)
         };
         let mut h = History::open(&key, &locked(1_000));
@@ -112,11 +150,45 @@ mod tests {
         assert!(h.take_running_calls(1_000).is_empty());
     }
 
+    /// Leaves go through the vault with the calls, and without any; a store without them (an
+    /// older build's) reads as none, and one with them opens there as the calls alone.
+    #[test]
+    fn leaves_go_through_the_vault() {
+        let key = [7u8; 32];
+        let leave = KeptLeave {
+            call_instance: "c".into(),
+            member: "kb".into(),
+            device: "kb2".into(),
+            whole: true,
+            at: 990,
+        };
+        for calls in [vec![call()], Vec::new()] {
+            let mut h = History::new();
+            h.keep_running_calls(calls.clone(), vec![leave.clone()], 1_000);
+            let mut h = History::open(&key, &h.seal(&key));
+            assert_eq!(h.take_kept_leaves(), vec![leave.clone()]);
+            assert_eq!(h.take_running_calls(1_010), calls);
+        }
+        let old = serde_json::json!({ "at": 1_000, "calls": [] });
+        let old: KeptCalls = serde_json::from_value(old).unwrap();
+        assert!(old.leaves.is_empty());
+        #[derive(Deserialize)]
+        struct Older {
+            at: u64,
+            calls: Vec<RunningCall>,
+        }
+        let mut h = History::new();
+        h.keep_running_calls(vec![call()], vec![leave], 1_000);
+        let json = serde_json::to_value(&h).unwrap();
+        let older: Older = serde_json::from_value(json["running_calls"].clone()).unwrap();
+        assert_eq!((older.at, older.calls), (1_000, vec![call()]));
+    }
+
     /// Nothing kept leaves the stored history as an older build writes and reads it.
     #[test]
     fn nothing_kept_writes_nothing() {
         let mut h = History::new();
-        h.keep_running_calls(Vec::new(), 1_000);
+        h.keep_running_calls(Vec::new(), Vec::new(), 1_000);
         let json = serde_json::to_value(&h).unwrap();
         assert!(json.get("running_calls").is_none());
         let mut old: History = serde_json::from_value(json).unwrap();

@@ -51,6 +51,16 @@ mod group_join_end_tests;
 mod group_leave;
 #[cfg(test)]
 mod group_leave_tests;
+// Several calls of one group at once: which of them goes on, and everybody into it.
+pub(crate) mod group_glare;
+#[cfg(test)]
+mod group_glare_tests;
+#[cfg(test)]
+mod group_world;
+// When members left, for the offers they sent before.
+mod group_left;
+#[cfg(test)]
+mod group_left_tests;
 // A pair leg dropping and coming back.
 mod group_legs;
 #[cfg(test)]
@@ -77,6 +87,9 @@ pub(crate) mod group_takeover;
 mod group_takeover_seen_tests;
 #[cfg(test)]
 mod group_takeover_tests;
+// A member who changed their username, in calls of a group that lists the old one.
+#[cfg(test)]
+mod group_rename_tests;
 // Two devices of one account answering in the same moment: every word opens where it lands.
 #[cfg(test)]
 mod group_winner_tests;
@@ -119,6 +132,9 @@ pub mod reconnect;
 pub(crate) mod ring_kept;
 #[cfg(test)]
 mod ring_kept_tests;
+// …and what ends one that rings on several devices, one of them linked a moment ago.
+#[cfg(test)]
+mod new_sibling_tests;
 // A call we placed, while it rings out: how long it waits for an answer, and its end.
 pub(crate) mod ring_out;
 // Placing a 1:1 call, from the button to its room being up.
@@ -126,7 +142,9 @@ mod start;
 #[cfg(test)]
 mod start_tests;
 // A call pressed while the relay answers "later".
-mod relay_busy;
+pub(crate) mod relay_busy;
+#[cfg(test)]
+mod relay_busy_tests;
 #[cfg(test)]
 mod ring_out_tests;
 // The vault locking during a group call: the others hear a leave.

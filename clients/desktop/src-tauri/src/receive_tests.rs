@@ -273,6 +273,8 @@ async fn a_calls_signal_ends_a_batch() {
     let first = take(&mut s, &t.client, &mut frames).unwrap();
     assert_eq!((first.acks.len(), frames.len()), (3, 2));
     assert!(first.at_once && first.after.last().unwrap().call_signal.is_some());
+    // However busy the disk is: the write it waits for is not held back.
+    s.saved.pause(Duration::from_secs(3600)).await;
     assert_eq!(bodies(&s.history, &t.bob_key), ["before"]);
     let rest = take(&mut s, &t.client, &mut frames).unwrap();
     assert_eq!((rest.acks.len(), frames.len()), (2, 0));
@@ -282,6 +284,24 @@ async fn a_calls_signal_ends_a_batch() {
     frames.push_back(frame(&last));
     let typing = take(&mut s, &t.client, &mut frames).unwrap();
     assert!(!typing.at_once && typing.change.is_some());
+}
+
+/// The page hears which conversation has something new in it, and nothing of a typing signal but
+/// the event of its own that has always said so.
+#[tokio::test]
+async fn the_page_hears_which_conversation_is_new() {
+    let mut t = two();
+    let (types, says, calls) = (t.types(), t.says("hello"), t.calls());
+    let mut s = t.inner.lock().await;
+    let mut taken = |envelope| {
+        let mut frames = VecDeque::from([frame(envelope)]);
+        take(&mut s, &t.client, &mut frames).unwrap()
+    };
+    let typing = taken(&types);
+    assert_eq!(typing.shows, News::default());
+    assert!(typing.after[0].typing.is_some());
+    assert_eq!(taken(&says).shows, News::of(&t.bob_key));
+    assert_eq!(taken(&calls).shows, News::Anything);
 }
 
 /// A moment the process could have died at: its files, and what the relay still held then.
@@ -350,7 +370,8 @@ async fn a_kill_at_any_moment_loses_nothing_and_shows_nothing_twice() {
         .seal_key_bytes();
     let moments = std::mem::take(&mut *moments.lock().unwrap());
     println!("{} moments, {} messages", moments.len(), said.len());
-    assert!(moments.len() > 40);
+    // (How many there are is up to the disk: writes that wait for one another are one.)
+    assert!(moments.len() > 20, "{}", moments.len());
     let mut again = 0;
     for (at, (dir, held)) in moments.into_iter().enumerate() {
         let mut s = Session {
@@ -460,7 +481,7 @@ async fn what_waits_for_a_name_is_looked_at_again_when_the_connection_is_back() 
     t.acked(3).await;
     let waiting = async || {
         let s = t.inner.lock().await;
-        let held = s.pending_attr.get("bob").map_or(0, Vec::len);
+        let held = s.history.waiting_for("bob").count();
         (held, s.attr_inflight.is_empty())
     };
     until("asked in vain", async || {

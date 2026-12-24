@@ -7,7 +7,8 @@ import android.os.UserManager
 import org.json.JSONObject
 import java.io.File
 
-// SONA-NOTIFY — start background delivery after a reboot (docs/NOTIFICATIONS.md §4.6), injected by
+// SONA-NOTIFY — start background delivery after a reboot, and after an update of the app, which
+// ends its process and brings nothing back (docs/NOTIFICATIONS.md §4.6); injected by
 // scripts/harden-android.sh. Gated on:
 //  * the user having unlocked the device once (Keystore keys are unavailable before
 //    the first unlock — nothing useful can start earlier),
@@ -29,7 +30,11 @@ class BootReceiver : BroadcastReceiver() {
 
   override fun onReceive(context: Context, intent: Intent) {
     val comeBack = intent.action == ACTION_COME_BACK
-    if (!comeBack && intent.action != Intent.ACTION_BOOT_COMPLETED) return
+    if (!comeBack && intent.action != Intent.ACTION_BOOT_COMPLETED &&
+      intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
+    ) {
+      return
+    }
     if (comeBack && DeliveryService.isRunning()) return
     val um = context.getSystemService(Context.USER_SERVICE) as UserManager
     if (!um.isUserUnlocked) return
@@ -42,12 +47,14 @@ class BootReceiver : BroadcastReceiver() {
       "c"
     }
     if (mode == "p") return
-    if (!comeBack) return DeliveryService.start(context)
     try {
+      // (Without asking for the battery exemption: nobody is looking, and it is asked for once
+      // in a process.)
       DeliveryService.startOnly(context)
     } catch (t: Throwable) {
-      // Not allowed from the background here: the system's own restart it is.
-      android.util.Log.i("SonaDelivery", "back by the system's restart: $t")
+      // Not allowed from the background here. (After a boot and an update it is; after a swipe
+      // the system's own restart it is.)
+      android.util.Log.i("SonaDelivery", "not started by ${intent.action}: $t")
     }
   }
 }

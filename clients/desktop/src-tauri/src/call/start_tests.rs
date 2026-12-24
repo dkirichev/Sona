@@ -55,6 +55,40 @@ async fn a_call_the_relay_put_off_rings_when_it_may() {
     assert!(left[0] >= 30, "rings for {} s", left[0]);
 }
 
+/// The offer got in, and nobody heard: the call fails here, and their phone is told that it is over
+/// instead of ringing for it.
+#[tokio::test]
+async fn an_offer_that_may_be_in_is_ended_with_the_call() {
+    let _device = crate::test_device::share().await;
+    let pair = real_pair();
+    let us = &pair.owner;
+    // (A connection that ends under a post is replaced once.)
+    us.asked.mute_posts(2);
+    let (started, held) = pressed(&pair).await;
+    assert!(started.is_err() && held);
+    crate::outbox::drain_call_outbox(&us.inner, &us.client).await;
+    let give_up = tokio::time::Instant::now() + Duration::from_secs(20);
+    let (mut rang, mut over) = (None, None);
+    while over.is_none() {
+        assert!(tokio::time::Instant::now() < give_up, "rings on: {rang:?}");
+        for envelope in us.take_posted() {
+            let envelope = serde_json::from_value(envelope).unwrap();
+            match pair.peer.open(&envelope).await {
+                Some(InboundEvent::CallOfferedV2 {
+                    call_instance_id, ..
+                }) => rang = Some(call_instance_id),
+                Some(InboundEvent::CallTerminalV2 {
+                    call_instance_id, ..
+                }) => over = Some(call_instance_id),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(rang.is_some());
+    assert_eq!(rang, over);
+}
+
 /// Hung up while it waits: nothing rings, then or later, and the line is free.
 #[tokio::test]
 async fn hanging_up_while_the_relay_puts_the_call_off_ends_it() {

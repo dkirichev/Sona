@@ -459,8 +459,17 @@ fn stands(s: &Session, call_instance: &str, install: u64) -> Stands {
         .was
         .as_ref()
         .is_some_and(|w| now_secs().saturating_sub(w.heard_at) < FRESH_SECS);
+    // Whoever we came for has left meanwhile (their leaves were still on their way), and nobody
+    // who spoke since is still there: nobody's word counts any more.
+    let gone = |key: &String| {
+        super::auth::member_username(&s.history, &gc.group_id, key)
+            .is_some_and(|name| gc.departed.contains(&name))
+    };
+    let believed = rejoin.was.iter().flat_map(|was| was.present.keys());
+    let spoke = gc.caps_seen.keys();
+    let left = !gc.departed.is_empty() && believed.chain(spoke).all(gone);
     Stands::Waiting {
-        word: rejoin.evidence || fresh,
+        word: (rejoin.evidence || fresh) && !left,
     }
 }
 
@@ -552,10 +561,12 @@ fn give_up(
     );
     if over {
         super::group_seen::over(s, &gc.call_instance);
+        let mute = gc.media.mute.for_the_next_call(); // the group is rung next, on it
+        super::group_glare::keep_mute(s, &gc.group_id, Some(mute));
         eng().emit("group_call", serde_json::json!({ "kind": "rejoin_over" }));
     } else {
-        if let Some(was) = gc.rejoin.and_then(|r| r.was) {
-            super::group_seen::restore(s, was);
+        if let Some(was) = gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
+            super::group_seen::restore(s, was, &gc);
         }
         eng().emit(
             "group_call",

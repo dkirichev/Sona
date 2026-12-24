@@ -73,6 +73,16 @@ impl Mute {
         self.why.lock().unwrap_or_else(PoisonError::into_inner).0
     }
 
+    /// The same mute for another call, which this one goes on as: its reasons, over a flag of its
+    /// own. (The flag of a call that ends is switched to silence with it: [`CaptureGuard`].)
+    pub(crate) fn for_the_next_call(&self) -> Mute {
+        let why = *self.why.lock().unwrap_or_else(PoisonError::into_inner);
+        Mute {
+            engine: Arc::new(AtomicBool::new(why.0 || why.1)),
+            why: Arc::new(Mutex::new(why)),
+        }
+    }
+
     /// The flag itself, for an engine started before these switches reach the call they
     /// belong to (a group call being joined: `PendingGroupClaim::won`).
     pub(crate) fn engine_flag(&self) -> Arc<AtomicBool> {

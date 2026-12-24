@@ -41,42 +41,6 @@ impl Client {
         self.forget_reused_route(username);
         self.resolve_account_devices(history, username).await
     }
-    /// Prepare a delivery/read receipt addressed to the DEVICE that actually sent us the
-    /// message, instead of to the account mailbox.
-    ///
-    /// [`contact_for`](crate::contact_for) addresses `IdentityHash::from_identifier(username)`
-    /// — the account mailbox, which only the PRIMARY device drains. A receipt sealed to a
-    /// **linked** device's key but posted there is undecryptable junk for the primary (which
-    /// acks and drops it), and never reaches the device that sent the message: that sender
-    /// sits on a single tick forever, while the primary logs a spurious "couldn't decrypt".
-    ///
-    /// Resolve the sender's device from the pinned roster — network-free, so this stays
-    /// cheap enough for the delivery loop — and address its own mailbox. Falls back to the
-    /// account mailbox when we have no roster; the primary needs no special case, since
-    /// `device_mailbox_hash` maps `PRIMARY_DEVICE_ID` back to the account mailbox.
-    pub fn prepare_receipt_to_sender(
-        &self,
-        account: &mut Account,
-        history: &History,
-        username: &str,
-        sender_key: &str,
-        ids: Vec<String>,
-        seen: bool,
-    ) -> Result<Option<Envelope>> {
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        let sender = history.device_contact(username, sender_key);
-        seal_payload_to(
-            account,
-            &sender.identity_hash,
-            sender_key,
-            &ChatPayload::Receipt { ids, seen },
-            &random_msg_id(),
-        )
-        .map(Some)
-    }
-
     /// Drop our ratchet sessions with EVERY device of `username`, so the next message to
     /// them performs a fresh handshake instead of continuing a dead one.
     ///
@@ -168,7 +132,7 @@ impl Client {
     ) -> Result<protocol_types::PreKeyBundle> {
         let bundle: protocol_types::PreKeyBundle = self
             .http
-            .get(format!("{}/v1/bundle/{mailbox_hash}", self.base_url))
+            .get_once(format!("{}/v1/bundle/{mailbox_hash}", self.base_url))
             .send()
             .await?
             .error_for_status()?
@@ -329,7 +293,7 @@ impl Client {
             .ok_or_else(|| ClientError::Protocol("bad link secret".into()))?;
         let resp = self
             .http
-            .get(format!("{}/v1/sync/{id}", self.base_url))
+            .get_once(format!("{}/v1/sync/{id}", self.base_url))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -485,7 +449,7 @@ impl Client {
         // Provisioning pointer (404 = primary hasn't finished authorizing yet — retry).
         let resp = self
             .http
-            .get(format!("{}/v1/sync/{}", self.base_url, req.provisioning_id))
+            .get_once(format!("{}/v1/sync/{}", self.base_url, req.provisioning_id))
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
@@ -501,7 +465,7 @@ impl Client {
         let mut history = History::new();
         let hist_resp = self
             .http
-            .get(format!(
+            .get_once(format!(
                 "{}/v1/sync/{}",
                 self.base_url, prov.history_sync_id
             ))
@@ -548,7 +512,7 @@ impl Client {
 
         // Establish a session to the PRIMARY and send a no-op hello, so the primary gains a
         // session to us and can immediately forward legacy-sender messages (see
-        // [`forward_inbound_sync`](Self::forward_inbound_sync)) without a network fetch.
+        // [`forward_inbound`](Self::forward_inbound)) without a network fetch.
         let primary_mailbox = IdentityHash::from_identifier(&prov.username)
             .as_str()
             .to_string();

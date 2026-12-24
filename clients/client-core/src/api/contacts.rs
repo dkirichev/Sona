@@ -19,7 +19,7 @@ impl Client {
 
         let resp = self
             .http
-            .get(format!("{}/v1/bundle/{hash}", self.base_url))
+            .get_once(format!("{}/v1/bundle/{hash}", self.base_url))
             .send()
             .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {

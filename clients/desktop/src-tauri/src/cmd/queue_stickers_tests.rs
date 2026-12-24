@@ -14,8 +14,11 @@ use crate::cmd::own_order_tests::{device, linked};
 use crate::cmd::stickers::send_sticker_inner;
 use crate::stickers::tests::picture;
 
+#[path = "queue_lock_tests.rs"]
+mod queue_lock_tests;
+
 /// `picture(seed)` in the collection.
-async fn have(inner: &Arc<Mutex<Session>>, seed: u8) -> Sticker {
+pub(crate) async fn have(inner: &Arc<Mutex<Session>>, seed: u8) -> Sticker {
     let s = inner.lock().await;
     let sticker = picture(seed);
     s.keep_sticker(&sticker.webp).unwrap();

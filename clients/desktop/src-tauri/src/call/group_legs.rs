@@ -32,7 +32,10 @@ pub(crate) fn leg_dropped(
 ) -> LegDropped {
     // Name resolution first (history), before the ctl borrow: the leg may have died before
     // it ever connected.
-    let name = name.or_else(|| super::auth::member_username(&s.history, peer_key));
+    let name = name.or_else(|| {
+        let group_id = &s.group_call.as_ref()?.group_id;
+        super::auth::member_username(&s.history, group_id, peer_key)
+    });
     let Some(gc) = s
         .group_call
         .as_mut()
@@ -181,7 +184,10 @@ pub(crate) async fn join_leg(
             // only) use.
             let again = {
                 let mut s = inner.lock().await;
-                let name = super::auth::member_username(&s.history, &peer_key);
+                let group_id = s.group_call.as_ref().map(|g| g.group_id.as_str());
+                let name = group_id.and_then(|group_id| {
+                    super::auth::member_username(&s.history, group_id, &peer_key)
+                });
                 let Some(gc) = s
                     .group_call
                     .as_mut()
@@ -217,3 +223,56 @@ pub(crate) async fn join_leg(
 /// One room join may take this long: the WebSocket connect has no bound of its own, and
 /// over a dead network it does not fail, it hangs.
 const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// `username`, a pair of ours, gets into the call after a device of theirs refused our offer as
+/// busy: the room we offered went with it, and they wait for it. The offer again — of the ring,
+/// while it runs, for they may still be on their way in and collect only those; once it is over
+/// the room is let go, and the pair is brought up as a dropped one is (`group_recover`).
+pub(crate) fn offer_again(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    gc: &mut GroupCallCtl,
+    username: &str,
+) {
+    let Some(ticket) = gc.my_tickets.get(username).cloned() else {
+        return;
+    };
+    if gc.deadline.ring_expires_at <= now_secs() || gc.used_call_ids.contains(&ticket.0) {
+        gc.my_tickets.remove(username);
+        return;
+    }
+    let (inner, client) = (inner.clone(), client.clone());
+    let (call_instance, install) = (gc.call_instance.clone(), gc.install);
+    let username = username.to_string();
+    eng().spawn(async move {
+        let offers = {
+            let mut s = inner.lock().await;
+            let Some(gc) = s
+                .group_call
+                .as_ref()
+                .filter(|g| is_current(&s, &client) && g.is(&call_instance, install))
+            else {
+                return;
+            };
+            let (group_id, ring_id) = (gc.group_id.clone(), gc.ring_id.clone());
+            let (coordinator, stamps) = (gc.coordinator.clone(), gc.deadline);
+            let offers = super::group_recover::seal_offer(
+                &client,
+                &mut s,
+                &group_id,
+                &call_instance,
+                &ring_id,
+                &coordinator,
+                &username,
+                &ticket,
+                stamps,
+                false,
+            );
+            let _ = s.persist();
+            offers
+        };
+        if let Some(offers) = offers {
+            let _ = post_offers(&inner, &client, &offers).await;
+        }
+    });
+}

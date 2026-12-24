@@ -5,7 +5,7 @@ use super::claims_tests::{bobs, group, learn, mispaired, own, roster};
 use super::*;
 use crate::multidevice::{ResolvedDevices, RosterUpdate};
 
-type Found = (ResolvedDevices, RosterUpdate);
+pub(super) type Found = (ResolvedDevices, RosterUpdate);
 
 const T: u64 = 100_000;
 const MEMBERS: [(&str, &str); 4] = [
@@ -15,13 +15,13 @@ const MEMBERS: [(&str, &str); 4] = [
     ("max", "max"),
 ];
 
-fn bob_reads() -> History {
+pub(super) fn bob_reads() -> History {
     let mut h = bobs();
     group(&mut h, "g", &MEMBERS);
     h
 }
 
-fn said(device: &str, id: &str, sent_at: u64) -> InboundEvent {
+pub(super) fn said(device: &str, id: &str, sent_at: u64) -> InboundEvent {
     InboundEvent::GroupMessage {
         sender_identity_key: device.into(),
         group_id: "g".into(),
@@ -45,7 +45,7 @@ fn deletes(device: &str, id: &str) -> InboundEvent {
 }
 
 /// `name`'s account: its key is the name, its laptop `<name>-laptop`.
-fn with_laptop(name: &str) -> Found {
+pub(super) fn with_laptop(name: &str) -> Found {
     let laptop = own("l1", &format!("{name}-laptop"));
     roster(0, 0, &[own("0", name), laptop])
 }
@@ -55,7 +55,7 @@ fn alone(name: &str) -> Found {
 }
 
 /// Every member with one device, but for those in `some`.
-fn answers(some: &[(&str, Found)]) -> Vec<(String, Found)> {
+pub(super) fn answers(some: &[(&str, Found)]) -> Vec<(String, Found)> {
     MEMBERS
         .iter()
         .map(|(name, _)| {
@@ -66,13 +66,13 @@ fn answers(some: &[(&str, Found)]) -> Vec<(String, Found)> {
         .collect()
 }
 
-fn look(h: &mut History, found: &[(String, Found)], now: u64) -> Vec<InboundEvent> {
+pub(super) fn look(h: &mut History, found: &[(String, Found)], now: u64) -> Vec<InboundEvent> {
     let look = h.next_look().expect("something waits for it");
     h.conclude_look(&look, Some(found), now)
 }
 
 /// Who said what in the group, system lines as they are.
-fn shown(h: &History) -> Vec<(String, String)> {
+pub(super) fn shown(h: &History) -> Vec<(String, String)> {
     let messages = &h.group("g").unwrap().messages;
     messages
         .iter()
@@ -309,6 +309,7 @@ fn what_is_done_to_a_waiting_message_waits_behind_it() {
             group_id: "g".into(),
             msg_id: "edited".into(),
             body: "better".into(),
+            at: None,
         },
         T + 2,
     );
@@ -381,8 +382,25 @@ fn a_rename_a_timer_and_a_departure_are_applied_once_their_device_is_known() {
     let mut h = bob_reads();
     h.apply_at(&renamed("carol-laptop", "Walks"), unix_now());
     h.apply_at(&renamed("carol", "Hikes"), unix_now());
+    h.apply_at(&said("carol-laptop", "one", unix_now()), unix_now());
+    // (Also if the app was started again since.)
+    let mut h: History = serde_json::from_value(serde_json::to_value(&h).unwrap()).unwrap();
     look(&mut h, &found, unix_now());
     assert_eq!(h.group("g").unwrap().name, "Hikes");
+    // …or by dave's laptop, which is known first: carol's, still nobody's, was before that.
+    let mut h = bob_reads();
+    h.apply_at(&renamed("carol-laptop", "Walks"), unix_now());
+    h.apply_at(&renamed("dave-laptop", "Hikes"), unix_now());
+    let daves = answers(&[("carol", alone("carol")), ("dave", with_laptop("dave"))]);
+    look(&mut h, &daves, unix_now());
+    assert_eq!(h.group("g").unwrap().name, "Hikes");
+    assert_eq!(h.held_group_events("g"), 0);
+    // One made after that counts, however soon.
+    let mut h = bob_reads();
+    h.apply_at(&renamed("carol", "Hikes"), unix_now());
+    h.apply_at(&renamed("carol-laptop", "Walks"), unix_now());
+    look(&mut h, &found, unix_now());
+    assert_eq!(h.group("g").unwrap().name, "Walks");
 }
 
 /// A version that does not know a change of the group's reads a deletion of no message.

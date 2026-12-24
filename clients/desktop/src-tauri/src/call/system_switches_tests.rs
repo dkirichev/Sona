@@ -256,6 +256,7 @@ pub(crate) fn a_group_call(
         my_tickets: Default::default(),
         used_call_ids: Default::default(),
         departed: Default::default(),
+        refused: Default::default(),
         returning: Default::default(),
         reoffer_attempts: Default::default(),
         held_reoffers: Default::default(),
@@ -403,6 +404,7 @@ fn a_won_group_claim(ring_handle: &str, mute: crate::call::switches::Mute) -> Pe
         answering_device_id: "0".into(),
         won: Some(mute),
         offers_out: false,
+        carried: Default::default(),
     }
 }
 

@@ -65,6 +65,14 @@ async function saveMyAvatar(avatar) {
     loadChats();
   } catch (e) { toast(say(e), 'err'); }
 }
+// One from a version that did not look at what a message can carry: nobody else ever saw it. Made
+// smaller, it goes to everybody.
+async function refitMyAvatar() {
+  try {
+    const a = await invoke('my_avatar');
+    if (isAvatar(a) && a.length > 34600) await saveMyAvatar(squareAvatar(await loadedImage(a)));
+  } catch (_) { /* at the next unlock */ }
+}
 $('#se-avatar').onclick = async () => { const a = await pickAvatar(); if (a) saveMyAvatar(a); };
 $('#se-avatar-rm').onclick = () => saveMyAvatar(null);
 
@@ -291,8 +299,10 @@ $('#se-clearmedia').onclick = () => {
 async function handleNavigate(p) {
   if (!p) return;
   if (p.open_chat) {
-    try { if (!lastConvs.length) await loadChats(); } catch (_) {}
-    const c = (lastConvs || []).find((c) => c.peer === p.open_chat);
+    const find = () => lastConvs.find((c) => c.peer === p.open_chat);
+    // (One that began while nobody looked is not in the list the page has.)
+    if (!find()) { try { await loadChats(); } catch (_) {} }
+    const c = find();
     if (c) (c.kind === 'group' ? openGroup(c.peer, c.username) : openThread(c.username, c.peer, c.nickname || c.username));
   }
   // Answer is deliberately NOT handled here any more. A tap on the ring notification
@@ -329,12 +339,12 @@ async function renderDevices() {
       const idShort = d.is_primary ? 'primary' : d.device_id.slice(0, 10) + '…';
       const acts = (iAmPrimary && !d.is_this_device && !d.is_primary)
         ? `<button class="btn btn-sm btn-ghost dev-promote" data-id="${escapeHtml(d.device_id)}">Make primary…</button>
-           <button class="btn btn-sm btn-danger dev-revoke" data-id="${escapeHtml(d.device_id)}">Revoke</button>` : '';
+           <button class="btn btn-sm btn-danger dev-revoke" data-id="${escapeHtml(d.device_id)}" data-runs="${escapeHtml(d.runs)}">Revoke</button>` : '';
       return `<div class="devrow"><span class="rowico" data-icon="${d.is_primary ? 'shield' : 'lock'}"></span>
         <div class="devrow-body"><b>${escapeHtml(label)}</b><em class="mono">${escapeHtml(idShort)}</em></div>${acts}</div>`;
     }).join('');
     $$('[data-icon]', box).forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
-    $$('.dev-revoke', box).forEach((b) => (b.onclick = () => revokeDevice(b.dataset.id)));
+    $$('.dev-revoke', box).forEach((b) => (b.onclick = () => revokeDevice(b.dataset.id, b.dataset.runs)));
     $$('.dev-promote', box).forEach((b) => (b.onclick = () => transferPrimaryModal(b.dataset.id)));
   }
   // Self-audit: surface an unknown/rogue device as a visible warning.
@@ -350,9 +360,18 @@ async function renderDevices() {
   } catch (_) { /* audit is best-effort */ }
 }
 
-async function revokeDevice(deviceId) {
+// Groups whose members only a device about to be unlinked can change: they were made on it, or it
+// was the primary then and has not handed them over yet.
+const onlyThere = (groups) =>
+  `It is the only one that can add or remove members in: ${groups}. ` +
+  'Open Sona on it first, up to date and online: what it has from being your primary device ' +
+  'moves over by itself, and in a group made on it you can make another member the admin. ' +
+  'If you go on now, nobody will be able to change the members of these groups.';
+
+async function revokeDevice(deviceId, groups) {
   if (!(await confirmModal('Revoke this device?',
-    'It stops receiving your messages immediately and can no longer act as your account.',
+    'It stops receiving your messages immediately and can no longer act as your account.' +
+      (groups ? ' ' + onlyThere(groups) : ''),
     'Revoke'))) return;
   try {
     await invoke('revoke_device', { deviceId });

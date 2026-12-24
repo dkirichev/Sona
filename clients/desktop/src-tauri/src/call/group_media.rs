@@ -187,6 +187,7 @@ impl Parts {
             my_tickets: setup.my_tickets,
             used_call_ids: Default::default(),
             departed: Default::default(),
+            refused: Default::default(),
             returning: Default::default(),
             reoffer_attempts: Default::default(),
             held_reoffers: Default::default(),

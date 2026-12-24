@@ -40,14 +40,16 @@ with the default — in front of that leg's voice, where a real network holds no
 `--loss-up` / `--loss-down` drop that share of datagrams (QUIC only; 0..1).
 
 `--conf` names a JSON file re-read four times a second: {"up": bps, "down": bps,
-"delay_ms": n, "drop": bool, "queue_ms": n, "loss_up": p, "loss_down": p}; keys left out
-keep their value. A rate of -1 is an outage (everything waits); 0 is unshaped. With
+"delay_ms": n, "drop": bool, "moved": bool, "queue_ms": n, "loss_up": p, "loss_down": p}; keys
+left out keep their value. A rate of -1 is an outage (everything waits); 0 is unshaped. With
 "drop": true an outage is a *dead* network instead of a stalled one: datagrams in that
 direction are dropped, not held; TCP connections already open still wait (as their
 retransmissions would carry them once the path is back), and ones opened during it go
-nowhere. Edit it while a call is running to make the link collapse and recover —
-{"up": -1, "down": -1, "drop": true} is a network gone silent both ways, {"up": -1,
-"drop": true} an uplink that died alone.
+nowhere. "moved": true with it is a phone that comes back on another network (or a machine that
+slept): what was open before stays open and never carries anything again. Set it to false with
+the way back, or the next change moves it once more. Edit it while a call is running to make the
+link collapse and recover — {"up": -1, "down": -1, "drop": true} is a network gone silent both
+ways, {"up": -1, "drop": true} an uplink that died alone.
 
 `--plan` does the same on a timetable, seconds after start: "30=down:300000" drops the
 downlink to 300 kb/s at 30 s; "30=down:300000;60=down:0,delay_ms:40" restores it at 60 s
@@ -89,6 +91,7 @@ class Link:
         self.conf = args.conf
         self.tcp_window = args.tcp_window
         self.drop = False
+        self.network = 0  # which one it is: TCP connections of an earlier one are dead
         self.flows = {}  # name -> [up bytes, down bytes] this second
         self.up = self.down = None
 
@@ -104,12 +107,14 @@ class Link:
         self.rate["down"] = conf.get("down", self.rate["down"])
         self.delay = conf.get("delay_ms", self.delay * 1000.0) / 1000.0
         self.drop = bool(conf.get("drop", self.drop if why == "plan" else False))
+        self.network += bool(conf.get("moved", False))
         self.queue_ms = conf.get("queue_ms", self.queue_ms)
         self.loss["up"] = conf.get("loss_up", self.loss["up"])
         self.loss["down"] = conf.get("loss_down", self.loss["down"])
         self.tcp_window = conf.get("tcp_window", self.tcp_window)
         print(f"[{time.time():.3f}] link ({why}): {self.rate} delay {self.delay * 1000:.0f} ms"
               f"{' drop' if self.drop else ''}"
+              f"{f' network {self.network}' if self.network else ''}"
               f"{f' queue {self.queue_ms} ms' if self.queue_ms else ''}"
               f"{f' loss {self.loss}' if any(self.loss.values()) else ''}"
               f" tcp window {self.tcp_window or 'default'}", flush=True)
@@ -314,13 +319,23 @@ class RealIp:
 
 
 async def tcp_side(reader, writer, pipe, flow, rewrite=None, inject=None):
+    network = pipe.link.network
     try:
         while True:
+            if pipe.link.network != network:
+                # Another network by now: read on, so that the sender notices nothing, and hand
+                # on neither what comes nor (for as long as anybody would wait) that it ends.
+                while await reader.read(4096):
+                    pass
+                await asyncio.sleep(IDLE_FLOW_S)
+                return
             while pipe.full():
                 await asyncio.sleep(0.002)
             data = await reader.read(1200)
             if not data:
                 break
+            if pipe.link.network != network:
+                continue
             if inject:
                 data = inject.feed(data)
                 if not data:

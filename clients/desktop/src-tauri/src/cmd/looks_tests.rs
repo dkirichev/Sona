@@ -149,7 +149,7 @@ async fn a_lock_during_a_look_loses_nothing() {
         settle_names(&inner, &client).await;
         let s = inner.lock().await;
         assert_eq!(bodies(&s, "carol-key"), ["one"], "{asked_already}");
-        assert!(s.pending_attr.is_empty());
+        assert!(s.history.names_waited_for().is_empty());
     }
 }
 
@@ -168,7 +168,7 @@ async fn what_comes_during_a_look_stays_behind_what_waits() {
     look.await.unwrap();
     let s = inner.lock().await;
     assert_eq!(bodies(&s, "carol-key"), ["one", "two"]);
-    assert!(s.pending_attr.is_empty() && s.attr_inflight.is_empty());
+    assert!(s.history.names_waited_for().is_empty() && s.attr_inflight.is_empty());
 }
 
 /// Nothing of an account that was wiped is left for the next one, nor is a look for it
@@ -186,7 +186,7 @@ async fn a_wiped_account_leaves_nothing_to_look_for() {
         s.group_look = Some(old);
         s.owed.due.insert("carol-key".into());
         wipe_local_account(&mut s);
-        assert!(s.pending_attr.is_empty() && s.attr_inflight.is_empty());
+        assert!(s.history.names_waited_for().is_empty() && s.attr_inflight.is_empty());
         assert!(s.group_look.is_none() && s.owed.due.is_empty());
         assert_ne!(s.unlock_seq, old, "the old one's steps go on");
         s.account = Some(crate::call::group_test_mesh::account("eve"));
@@ -291,7 +291,7 @@ async fn what_was_done_on_a_device_linked_since_is_here_too() {
     client.keep_resolve_for_tests("bob", since);
     assert!(resolve_attr_and_replay(&inner, &client, "bob").await);
     let mut s = inner.lock().await;
-    assert!(s.pending_attr.is_empty() && s.attr_inflight.is_empty());
+    assert!(s.history.names_waited_for().is_empty() && s.attr_inflight.is_empty());
     assert_eq!(bodies(&s, "carol-key"), ["theirs", "one, edited", "three"]);
     let one = s.history.message("carol-key", "one").unwrap();
     assert!(one.edited && one.pinned && one.direction == Direction::Outgoing);
@@ -323,7 +323,7 @@ async fn a_device_that_is_not_ours_is_looked_at_once() {
         assert_eq!(quarantine(&mut s, &copy(device)), None, "{device}");
         s.history.apply(&copy(device));
     }
-    assert!(s.pending_attr.is_empty());
+    assert!(s.history.names_waited_for().is_empty());
     assert_eq!(bodies(&s, "carol-key"), ["theirs"]);
     s.history.set_self_device(PHONE.0, true);
     assert_eq!(quarantine(&mut s, &copy("eve")), None);
@@ -339,7 +339,7 @@ async fn a_new_device_of_ours_waits_for_a_relay_that_answers() {
     assert!(!resolve_attr_and_replay(&inner, &client, "bob").await);
     {
         let s = inner.lock().await;
-        assert_eq!(s.pending_attr["bob"].len(), 1);
+        assert_eq!(s.history.waiting_for("bob").count(), 1);
         assert_eq!(bodies(&s, "carol-key"), ["theirs"]);
     }
     asked.kt_silent.store(false, SeqCst);
@@ -348,7 +348,7 @@ async fn a_new_device_of_ours_waits_for_a_relay_that_answers() {
     assert!(resolve_attr_and_replay(&inner, &client, "bob").await);
     let s = inner.lock().await;
     assert_eq!(bodies(&s, "carol-key"), ["theirs", "one"]);
-    assert!(s.pending_attr.is_empty());
+    assert!(s.history.names_waited_for().is_empty());
 }
 
 /// A device that is linked, and writes, when the relay has just answered for somebody else's:
@@ -370,8 +370,9 @@ async fn an_answer_older_than_a_device_is_not_held_against_it() {
     let s = inner.lock().await;
     assert_eq!(bodies(&s, "carol-key"), ["theirs", "one"]);
     // (The other's waits on: the stand-in had no answer about dave.)
-    let waiting = s.pending_attr.values().flatten();
-    let waiting: Vec<_> = waiting.map(|e| e.sender_identity_key()).collect();
+    assert_eq!(s.history.names_waited_for(), ["bob"]);
+    let waiting = s.history.waiting_for("bob");
+    let waiting: Vec<_> = waiting.map(|w| w.device()).collect();
     assert_eq!(waiting, ["mallory"]);
     assert!(s.attr_inflight.is_empty());
 }

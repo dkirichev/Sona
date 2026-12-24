@@ -168,6 +168,12 @@ async fn an_offer_reaches_the_call_at_every_step_of_joining_it() {
         }
         let start = bob.starting(&g, &nonce).await.unwrap();
         let (held, _) = bob.install(&g, start, &HashMap::new()).await;
+        // The call is up: nothing stands there "answering" it any more.
+        let ring = {
+            let s = bob.inner.lock().await;
+            s.group_call.as_ref().unwrap().ring_handle.clone()
+        };
+        assert!(notifier::cancelled::contains(&format!("hold {ring}")));
         join_held_offers(
             &bob.inner,
             &bob.client,
@@ -411,6 +417,7 @@ fn terminal_from(
         coordinator_identity_key: ring.coordinator.identity_key.clone(),
         coordinator_device_id: ring.coordinator.device_id.clone(),
         expires_at: ring.deadline.expires_at,
+        moved_to: String::new(),
     }
 }
 

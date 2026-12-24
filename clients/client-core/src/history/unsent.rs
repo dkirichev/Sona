@@ -35,6 +35,12 @@ use protocol_types::Envelope;
 /// ([`Sealed::needs_check`]).
 pub const RECHECK_SECS: u64 = 10;
 
+/// How long after a lock what was sealed before it is still posted. No copy waits for its size,
+/// or for a relay that refuses, longer than two of the relay's minutes. Nobody can look at the
+/// recipient's devices meanwhile: that is made up for at the unlock
+/// ([`History::outbox_landed`]).
+pub const AFTER_LOCK_SECS: u64 = 180;
+
 /// A message sent from this device that is not out yet (see the module docs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unsent {
@@ -67,12 +73,21 @@ pub struct Unsent {
     pub typed_at: u64,
     #[serde(default)]
     pub sealed: Option<Sealed>,
+    /// For a group: the keys of members who were let in here after it was written. It is not for
+    /// them, however long it waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_for: Vec<String>,
     /// Why it will not go out by itself (`None`: it is waiting to).
     #[serde(default)]
     pub failed: Option<String>,
-    /// What is known of its posts. Not at rest: whatever was sealed when the history was
-    /// opened may have been posted (`History::unsent_reopened`).
-    #[serde(skip)]
+    /// What is known of its posts. At rest: whether the relay may have a copy
+    /// (`posts::at_rest`).
+    #[serde(
+        default,
+        rename = "maybe_there",
+        skip_serializing_if = "Posts::nowhere",
+        with = "super::posts::at_rest"
+    )]
     pub posts: Posts,
 }
 
@@ -196,7 +211,7 @@ impl Unsent {
     }
 
     /// Is `env` one of its copies to our own devices?
-    fn is_ours(&self, env: &Envelope) -> bool {
+    pub(super) fn is_ours(&self, env: &Envelope) -> bool {
         self.sealed.as_ref().is_some_and(|s| {
             s.own
                 .iter()
@@ -738,24 +753,6 @@ impl History {
         }
     }
 
-    /// Make room in the outbox: the oldest envelopes go first, but never a copy of a message
-    /// the thread shows as still sending.
-    pub(super) fn trim_outbox(&mut self, max: usize) {
-        let mut excess = self.outbox.len().saturating_sub(max);
-        if excess == 0 {
-            return;
-        }
-        let unsent = std::mem::take(&mut self.unsent);
-        self.outbox.retain(|i| {
-            if excess == 0 || unsent.iter().any(|m| m.carries(&i.envelope)) {
-                return true;
-            }
-            excess -= 1;
-            false
-        });
-        self.unsent = unsent;
-    }
-
     /// The next envelope for `mailbox`: the first queued for it, if it is due.
     pub fn outbox_next(&self, mailbox: &str, now: u64) -> Option<Envelope> {
         self.outbox
@@ -765,22 +762,22 @@ impl History {
             .map(|i| i.envelope.clone())
     }
 
-    /// The run of `mailbox`'s envelopes that are due, oldest first, each with until when it may
-    /// be posted without looking at the queue again: a waiting message's copy for as long as
-    /// the last look at its recipient's devices stands, anything else for a minute.
+    /// For a lock: the run of `mailbox`'s envelopes that are due, oldest first, each with until
+    /// when it may be posted without the history ([`AFTER_LOCK_SECS`]) — a disappearing
+    /// message's copy only while so much of its time is left that it may go as it was sealed.
     pub fn outbox_ready(&self, mailbox: &str, now: u64) -> Vec<(Envelope, u64)> {
+        let goes_stale = |env: &Envelope| {
+            let m = self.unsent.iter().find(|m| m.carries(env))?;
+            let sealed = m.sealed.as_ref().filter(|s| s.expire_secs > 0)?;
+            Some(sealed.at.saturating_add(sealed.expire_secs / 4))
+        };
         self.outbox
             .iter()
             .filter(|i| i.envelope.to.as_str() == mailbox)
             .take_while(|i| due(i.due_at, now))
             .map(|i| {
-                let until = self
-                    .unsent
-                    .iter()
-                    .find(|m| m.carries(&i.envelope))
-                    .and_then(|m| m.sealed.as_ref())
-                    .map_or(now + 60, |s| s.checked_at + s.check_within());
-                (i.envelope.clone(), until)
+                let until = goes_stale(&i.envelope).unwrap_or(u64::MAX);
+                (i.envelope.clone(), until.min(now + AFTER_LOCK_SECS))
             })
             .collect()
     }
@@ -825,6 +822,12 @@ impl History {
             .iter()
             .find(|i| i.envelope.to.as_str() == mailbox && i.envelope.msg_id == id)
             .map(|i| i.envelope.clone())
+    }
+
+    /// How many envelopes are queued for `mailbox`, due or not.
+    pub fn outbox_count(&self, mailbox: &str) -> usize {
+        let its = |i: &&OutboxItem| i.envelope.to.as_str() == mailbox;
+        self.outbox.iter().filter(its).count()
     }
 
     /// Everything queued for `mailbox`, due or not, oldest first.

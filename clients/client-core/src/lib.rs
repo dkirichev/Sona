@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use http::{build_http, Traffic};
+use http::{build_http, Http, Traffic};
 
 mod api;
 pub mod attest;
@@ -54,10 +54,12 @@ pub mod callstore;
 pub mod devicekey;
 mod events;
 pub mod groupcall;
+pub mod groupglare;
 pub mod groupshare;
 pub mod history;
 mod http;
 pub mod keptring;
+mod large;
 mod mailline;
 pub mod media;
 pub mod multidevice;
@@ -81,10 +83,11 @@ pub use history::{
     ContactPin, Conversation, DeliveryStatus, Direction, GroupAdmin, GroupEpochOutcome,
     GroupRecord, History, Settled, StoredMessage, Unsent,
 };
+pub use large::{is_large, OF_ANY_RELAY as LARGE_OF_ANY_RELAY};
 pub use mailline::{MailboxLine, Placed, Posted};
 pub use patience::{Reuse, PATIENCE, ROUTE_REUSE};
 pub use subscribe::{
-    SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
+    Heard, SocketChallenge, Subscription, KEEPALIVE_IDLE_SECS, URGENT_KEEPALIVE, URGENT_WATCHDOG,
     WATCHDOG_IDLE_SECS,
 };
 pub(crate) use types::KtProofResponse;
@@ -134,6 +137,23 @@ pub enum ClientError {
     /// ([`history::PinRefused::OtherSigner`]). Like a rollback: nothing goes out to it.
     #[error("{0}")]
     OtherSigner(String),
+    /// More than one message carries ([`textlimit`]): the relay would refuse it.
+    #[error("it is too long to send")]
+    TooLong,
+}
+
+impl ClientError {
+    /// This came of a post: may the relay have what was posted, for all that is known here? Not if
+    /// there was no connection to it, if it (or its access gate) turned the post away, or if it was
+    /// not posted at all (`Protocol`).
+    pub fn may_be_in(&self) -> bool {
+        match self {
+            ClientError::Http(e) => !e.is_connect(),
+            ClientError::Protocol(_) | ClientError::TooLong => false,
+            ClientError::Status(status) => !matches!(status, 400 | 401 | 403 | 404 | 407 | 429),
+            _ => true,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
@@ -326,9 +346,9 @@ fn effective_proxy(base_url: &str, proxy: Option<String>) -> Option<String> {
 /// shipped to the client out-of-band (config/build) — the root of all key-binding trust.
 pub struct Client {
     /// Ordinary requests: connect and answer bounded (see [`http`]).
-    http: reqwest::Client,
+    http: Http,
     /// Uploads of unbounded size: only the connect is bounded.
-    bulk: reqwest::Client,
+    bulk: Http,
     base_url: String,
     ws_url: String,
     pinned_kt_key: String,
@@ -345,6 +365,8 @@ pub struct Client {
     /// Rate refusals seen from this relay, and the short reuse of resolved device routes
     /// (see `patience`).
     rate: patience::RateState,
+    /// What the relay takes of large envelopes.
+    large: large::LargeRoom,
     /// What was found out about usernames that lead to another key than a group lists (see
     /// `multidevice::members`).
     owners: multidevice::members::Owners,
@@ -374,15 +396,17 @@ impl Client {
         // Call deadlines are spoken in this relay's time (see `relayclock`); a reading
         // taken from some other relay must not carry over to it.
         relayclock::global().bind(&base_url);
+        let http = Http::new(access_token.as_deref(), proxy.as_deref(), Traffic::Ordinary);
         Self {
-            http: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Ordinary),
-            bulk: build_http(access_token.as_deref(), proxy.as_deref(), Traffic::Bulk),
+            bulk: http.beside(Traffic::Bulk),
+            http,
             base_url,
             ws_url: ws_url.into(),
             pinned_kt_key: pinned_kt_key.into(),
             access_token,
             proxy,
             rate: Default::default(),
+            large: Default::default(),
             owners: Default::default(),
         }
     }
@@ -394,17 +418,36 @@ impl Client {
     /// `proxy` field for the QUIC-disable side effect.
     pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
         self.proxy = effective_proxy(&self.base_url, proxy);
-        self.http = build_http(
-            self.access_token.as_deref(),
-            self.proxy.as_deref(),
-            Traffic::Ordinary,
-        );
-        self.bulk = build_http(
-            self.access_token.as_deref(),
-            self.proxy.as_deref(),
-            Traffic::Bulk,
-        );
+        let (token, proxy) = (self.access_token.as_deref(), self.proxy.as_deref());
+        self.http = Http::new(token, proxy, Traffic::Ordinary);
+        self.bulk = self.http.beside(Traffic::Bulk);
         self
+    }
+
+    /// The shell has word that the network changed, or is back: connections made before are not
+    /// used any more, and a request that waits for its answer goes out again at once if the relay
+    /// may see it twice (see [`http`]).
+    pub fn network_changed(&self) {
+        self.http.network_changed();
+    }
+
+    /// The same, seen by a socket that came up: it was begun at `begun`, and is not one of those from
+    /// before.
+    pub fn network_back(&self, begun: tokio::time::Instant) {
+        self.http.network_back(Some(begun));
+    }
+
+    /// Hears (as the time of it) when connections made before were found to be dead: a fresh one
+    /// answered a request that one of them had swallowed, or [`network_changed`]
+    /// (Self::network_changed) said so. The delivery socket is as old, and should prove itself
+    /// ([`Subscription::set_urgent`]): nothing else would tell for more than a minute.
+    pub fn doubts(&self) -> tokio::sync::watch::Receiver<Option<tokio::time::Instant>> {
+        self.http.doubts()
+    }
+
+    /// A request got no answer: what was made before now may be as dead ([`doubts`](Self::doubts)).
+    pub fn doubt(&self) {
+        self.http.doubt();
     }
 
     /// Is a SOCKS proxy configured?
@@ -526,8 +569,8 @@ pub(crate) fn seal_payload_to(
     // signal, and for a device whose clock already agrees with the relay.
     let rebased = payload.in_relay_time(relayclock::offset_secs());
     let payload = rebased.as_ref().unwrap_or(payload);
-    let json = serde_json::to_vec(payload).map_err(|e| ClientError::Protocol(e.to_string()))?;
-    let wire = STANDARD_NO_PAD.encode(padding::pad(&json));
+    let padded = textlimit::padded(payload)?;
+    let wire = STANDARD_NO_PAD.encode(padded);
     let cipher = account
         .ratchet()
         .encrypt(device_identity_key, &wire)

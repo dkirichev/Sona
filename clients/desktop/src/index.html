@@ -791,6 +791,7 @@
 
           <h2 class="section-h">Members</h2>
           <div class="card" id="gs-members"></div>
+          <p class="hint" id="gs-admin-note" hidden></p>
           <div class="card" id="gs-add-card">
             <button class="rowbtn" id="gs-add"><span class="rowico" data-icon="users"></span>Add members</button>
           </div>
@@ -966,10 +967,11 @@
             nothing is ever written to disk — and the cache is capped and dropped on lock or
             exit. Clearing frees that memory now; media re-downloads when viewed again.</p>
 
-          <h2 class="section-h">Updates</h2>
+          <h2 class="section-h">Updates &amp; about</h2>
           <div class="card">
             <button class="rowbtn" id="se-update"><span class="rowico" data-icon="clock"></span>Check for updates<em id="se-update-state"></em></button>
             <button class="rowbtn" id="se-crash" hidden><span class="rowico" data-icon="file"></span>Crash reports<em id="se-crash-state"></em></button>
+            <button class="rowbtn" id="se-licenses"><span class="rowico" data-icon="file"></span>Open-source licenses<em></em></button>
           </div>
           <p class="hint" id="se-update-hint">Updates come from your relay operator's channel and
             are signature-verified on this device before anything installs.</p>
@@ -1019,6 +1021,7 @@
     <script src="js/62-callsettings.js"></script>
     <script src="js/63-delivery.js"></script>
     <script src="js/64-crash.js"></script>
+    <script src="js/65-licenses.js"></script>
     <script src="js/70-applock.js"></script>
     <script src="js/78-calltones.js"></script>
     <script src="js/79-callvideo.js"></script>
@@ -1029,6 +1032,7 @@
     <script src="js/84-callunlock.js"></script>
     <script src="js/85-callclock.js"></script>
     <script src="js/85-callhandled.js"></script>
+    <script src="js/85-sync.js"></script>
     <script src="js/86-callstage.js"></script>
     <script src="js/87-shareapps.js"></script>
     <script src="js/88-calltiles.js"></script>

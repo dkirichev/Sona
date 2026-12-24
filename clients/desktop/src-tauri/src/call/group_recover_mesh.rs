@@ -57,6 +57,8 @@ pub(crate) struct Engines {
 }
 
 pub(crate) struct Mesh {
+    /// Its engines and mailboxes stand still: another driver plays them (`group_world`).
+    pub(crate) parked: std::sync::atomic::AtomicBool,
     pub(crate) g: Group,
     /// By key, smallest first: 0 owns both its pairs, 2 neither.
     pub(crate) nodes: Vec<Node>,
@@ -237,6 +239,7 @@ pub(crate) async fn mesh_of_with(
         }
     }
     let mesh = Mesh {
+        parked: Default::default(),
         g,
         nodes,
         engines: StdMutex::new(Engines {
@@ -341,6 +344,9 @@ impl Mesh {
 
     /// One step of the engines and the mailboxes.
     pub(crate) async fn tick(&self) {
+        if self.parked.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         // The legs each shell handed its engine.
         for (me, node) in self.nodes.iter().enumerate() {
             let mut legs = Vec::new();
@@ -441,13 +447,20 @@ impl Mesh {
     /// not found (its events stay held). Then the replay, as after a real resolve.
     pub(crate) async fn kt_resolve(&self, k: usize, username: &str) {
         let dev = &self.nodes[k].dev;
+        let mut bound = self.nodes.iter().find(|n| n.name == username);
+        for node in &self.nodes {
+            // (One that changed its username.)
+            let s = node.dev.inner.lock().await;
+            let name = s.account.as_ref().map(|a| a.account_id());
+            bound = bound.or((name == Some(username)).then_some(node));
+        }
         let replay = {
             let mut s = dev.inner.lock().await;
             s.attr_inflight.remove(username);
-            let Some(bound) = self.nodes.iter().find(|n| n.name == username) else {
+            let Some(bound) = bound else {
                 return;
             };
-            let events = s.pending_attr.remove(username).unwrap_or_default();
+            let events = s.history.take_waiting(username);
             let resolved = client_core::multidevice::ResolvedDevices {
                 primary_key: bound.dev.key.clone(),
                 roster_seq: None,

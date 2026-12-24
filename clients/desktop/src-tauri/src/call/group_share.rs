@@ -166,7 +166,7 @@ fn stage_status_in(
         connected
             .get(key)
             .cloned()
-            .or_else(|| super::auth::member_username(history, key))
+            .or_else(|| super::auth::member_username(history, &g.group_id, key))
             .unwrap_or_else(|| key.chars().take(8).collect())
     };
     let toggles = &g.media.toggles;

@@ -10,7 +10,14 @@
 //!   peer withdraws it when our offer reaches them. Until that word comes it is kept, not
 //!   refused, because it may be all that is left: if our own call ends first — turned down, hung
 //!   up, never placed after all — a call the peer has *not* withdrawn is a call that rings.
-//!   (Someone who turns our call down and at once calls back is exactly that.)
+//!   (Someone who turns our call down and at once calls back is exactly that.) And if nobody says
+//!   anything more — they vanished, or this device is locked — it was a missed call.
+//!
+//! **Whose keys are compared** is `callglare`'s too: the calling devices', and towards a version
+//! that compares accounts the two accounts' as they know themselves ([`sides`]). Such a peer may
+//! not have accepted a key of ours that changed, and then both calls may give way: theirs, which
+//! rings here because ours went, is given up as well. That is not left without a trace
+//! ([`both_gave_way`]).
 //!
 //! Ours can go at any point of its start. The start ([`super::cmd`]) runs with the session
 //! unlocked across its network waits, so it holds a reservation; taking the reservation away
@@ -19,10 +26,11 @@
 
 use std::time::Duration;
 
-use client_core::callglare::{decide, Glare, OwnCall};
+use client_core::callglare::{decide, Glare, OwnCall, Side};
 use client_core::callstate::{CallTerminalReason, CALL_CLOCK_SKEW_SECS, CALL_SIGNAL_TTL_SECS};
 
 use super::auth::{same_peer, valid_offer_shape, verified_sender_route};
+use super::busy_ring::BusyRing;
 use crate::*;
 
 /// How often a held call looks whether ours still rings.
@@ -106,12 +114,23 @@ pub(super) async fn meets_ours(
     {
         return true; // its other copy
     }
-    let theirs = s.history.attribute_device(sender_identity_key);
-    match decide(own, s.history.self_primary_key(), &theirs, caps) {
+    let Some((ours, theirs)) = sides(&s, sender_username, sender_identity_key) else {
+        return false;
+    };
+    let ours = Side {
+        device: &ours,
+        account: s.history.self_primary_key(),
+    };
+    let theirs = Side {
+        device: sender_identity_key,
+        account: Some(&theirs),
+    };
+    match decide(own, ours, theirs, caps) {
         Glare::Busy => false,
         Glare::Withdraw => {
             crate::diag!("[call] they are calling us too: our call goes ({own:?}), theirs rings");
             withdraw(client, &mut s, CallTerminalReason::Busy);
+            s.gave_way_to = Some(call_instance_id.clone());
             let _ = s.persist();
             false
         }
@@ -133,6 +152,26 @@ pub(super) async fn meets_ours(
             true
         }
     }
+}
+
+/// The key of this device, and the key the account behind `sender_key` goes by itself. (Which is
+/// not always what it is known by here: see the module docs.)
+fn sides(s: &Session, sender_username: &str, sender_key: &str) -> Option<(String, String)> {
+    let ours = s.account.as_ref()?.ratchet_ref().identity_key();
+    let roster = s.history.pinned_roster(sender_username);
+    let theirs = roster
+        .filter(|r| r.devices.iter().any(|d| d.identity_key == sender_key))
+        .map_or_else(
+            || s.history.attribute_device(sender_key),
+            |r| r.primary_key.clone(),
+        );
+    Some((ours, theirs))
+}
+
+/// The caller gave up the call `call_instance_id`, which rings here, for one of ours: is it the
+/// one that ours was given up for? Then nothing is left of either.
+pub(super) fn both_gave_way(s: &Session, call_instance_id: &str) -> bool {
+    s.gave_way_to.as_deref() == Some(call_instance_id)
 }
 
 /// Where a 1:1 call of ours to the person `sender_key` belongs to stands, if there is one.
@@ -260,8 +299,51 @@ pub(crate) fn over(s: &mut Session, call_instance_id: &str) {
         .retain(|held| held.call_instance_id != call_instance_id);
 }
 
+/// The held calls as rings told busy, for what becomes of a call that never rang here, each with
+/// the time its ring runs out: nobody is going to answer them on this device.
+pub(super) fn as_busy_rings(s: &mut Session) -> Vec<(BusyRing, u64)> {
+    let held = std::mem::take(&mut s.held_offers);
+    held.into_iter()
+        .filter_map(|held| as_busy_ring(s, held))
+        .collect()
+}
+
+fn as_busy_ring(s: &mut Session, held: HeldOffer) -> Option<(BusyRing, u64)> {
+    let InboundEvent::CallOfferedV2 {
+        sender_identity_key,
+        sender_username,
+        call_instance_id,
+        offer_id,
+        created_at,
+        ring_expires_at,
+        ..
+    } = held.event
+    else {
+        return None;
+    };
+    // As the ordinary path notes an offer: known from here on, and when it rang.
+    let (retention, now) = (call_retention_secs(s), now_secs());
+    let _ = s.calls().registry.receive_offer(
+        &call_instance_id,
+        &offer_id,
+        created_at,
+        ring_expires_at,
+        now,
+        retention,
+    );
+    let ring = BusyRing {
+        call_instance_id,
+        offer_id,
+        ring_handle: client_core::callstate::random_call_id(),
+        username: sender_username,
+        peer_key: sender_identity_key,
+    };
+    Some((ring, ring_expires_at))
+}
+
 /// Wait with the held call until it is over, or ours no longer rings, or its own ring's time is
-/// up; the last two hand it to the ordinary path, which rings it, calls it missed, or drops it.
+/// up. If ours is over, theirs goes to the ordinary path, and rings. If its time is up nobody has
+/// said anything for as long as a ring lasts: whoever called is gone, and it was missed.
 fn watch(inner: Arc<Mutex<Session>>, client: Arc<Client>, call: String, ring_expires_at: u64) {
     eng().spawn(async move {
         let event = loop {
@@ -274,10 +356,19 @@ fn watch(inner: Arc<Mutex<Session>>, client: Arc<Client>, call: String, ring_exp
             else {
                 return;
             };
-            if now_secs() < ring_expires_at && ours_rings(&s, &s.held_offers[at].event) {
+            let time_is_up = now_secs() >= ring_expires_at;
+            if !time_is_up && ours_rings(&s, &s.held_offers[at].event) {
                 continue;
             }
-            break s.held_offers.swap_remove(at).event;
+            let held = s.held_offers.swap_remove(at);
+            if !time_is_up {
+                break held.event;
+            }
+            if let Some((ring, until)) = as_busy_ring(&mut s, held) {
+                super::busy_ring::told_busy(&inner, &mut s, ring, until);
+            }
+            let _ = s.persist();
+            return;
         };
         handle_again(&inner, &client, event).await;
     });

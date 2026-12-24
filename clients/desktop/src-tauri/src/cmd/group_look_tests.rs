@@ -307,7 +307,7 @@ async fn nothing_of_a_contact_who_moved_is_lost_while_it_is_asked() {
     }
     crate::attr_heal::resolve_attr_and_replay(&t.inner, &t.client, "bob").await;
     let mut s = t.inner.lock().await;
-    assert_eq!(s.pending_attr["bob"].len(), 2);
+    assert_eq!(s.history.waiting_for("bob").count(), 2);
     assert!(crate::attr_heal::quarantine(&mut s, &writes("three")).is_some());
     let change = s.history.parted_contact("bob").unwrap();
     s.history.note_handed_on(&change.from, &change.to);

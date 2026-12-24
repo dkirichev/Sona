@@ -3,11 +3,11 @@
 use super::changes::{EARLY_KEPT, MAX_ID};
 use super::*;
 
-const BOB: &str = "bob-key";
+pub(super) const BOB: &str = "bob-key";
 const LAPTOP: &str = "bob-laptop";
-const PHONE: &str = "my-phone";
+pub(super) const PHONE: &str = "my-phone";
 
-fn device(id: &str, key: &str) -> RosterDevice {
+pub(super) fn device(id: &str, key: &str) -> RosterDevice {
     RosterDevice {
         device_id: id.into(),
         identity_key: key.into(),
@@ -16,7 +16,7 @@ fn device(id: &str, key: &str) -> RosterDevice {
 }
 
 /// This is our laptop; our primary device is the phone. Bob is a contact.
-fn mine() -> History {
+pub(super) fn mine() -> History {
     let mut h = History::new();
     h.set_self_device("ab", false);
     h.set_self_primary_key("me");
@@ -37,7 +37,7 @@ fn bob_links_a_laptop(h: &mut History) {
     .unwrap();
 }
 
-fn text(from: &str, id: &str, body: &str) -> InboundEvent {
+pub(super) fn text(from: &str, id: &str, body: &str) -> InboundEvent {
     InboundEvent::Message {
         sender_identity_key: from.into(),
         sender_username: "bob".into(),
@@ -88,10 +88,11 @@ fn edited(from: &str, id: &str, body: &str) -> InboundEvent {
         sender_username: "bob".into(),
         msg_id: id.into(),
         body: body.into(),
+        at: None,
     }
 }
 
-fn deleted(from: &str, id: &str) -> InboundEvent {
+pub(super) fn deleted(from: &str, id: &str) -> InboundEvent {
     InboundEvent::MessageDeleted {
         sender_identity_key: from.into(),
         sender_username: "bob".into(),
@@ -99,7 +100,7 @@ fn deleted(from: &str, id: &str) -> InboundEvent {
     }
 }
 
-fn told(from: &str, change: Change, theirs: bool) -> InboundEvent {
+pub(super) fn told(from: &str, change: Change, theirs: bool) -> InboundEvent {
     InboundEvent::SelfChanged {
         sender_identity_key: from.into(),
         peer_key: BOB.into(),
@@ -108,7 +109,7 @@ fn told(from: &str, change: Change, theirs: bool) -> InboundEvent {
     }
 }
 
-fn reopened(h: &History) -> History {
+pub(super) fn reopened(h: &History) -> History {
     History::open(&[7; 32], &h.seal(&[7; 32]))
 }
 
@@ -209,6 +210,7 @@ fn a_message_deleted_on_another_device_goes_no_further() {
         forwarded: false,
         typed_at: 1,
         sealed: None,
+        not_for: Vec::new(),
         failed: None,
         posts: Posts::default(),
         sticker: None,
@@ -501,7 +503,11 @@ fn a_change_set_aside_waits_for_its_device() {
         aside: None,
     };
     h.queue_change(pending(0));
-    assert!(h.changes_wait_for(10).is_empty() && !h.change_waits_for(LAPTOP));
+    assert!(
+        h.changes_wait_for(10).is_empty(),
+        "not looked for by itself yet"
+    );
+    assert!(h.change_waits_for(LAPTOP), "told once it is heard from");
     h.set_change_aside("c0", 10);
     h.set_change_aside("c0", 20);
     let mut h = reopened(&h);
@@ -519,4 +525,139 @@ fn a_change_set_aside_waits_for_its_device() {
     assert_eq!(h.pending_changes()[0].id, "c10");
     assert!(h.changes_wait_for(10 + 31 * 24 * 3600).is_empty());
     assert!(h.pending_changes().is_empty());
+}
+
+/// Bob is blocked while the deletion of a message, and an edit of another, still wait for one of
+/// his devices: neither goes, whether or not the change is on record, and both are set aside for
+/// that device alone. What waits for our own devices does.
+#[test]
+fn a_change_taken_back_by_a_block_waits_for_its_end() {
+    for on_record in [true, false] {
+        let mut h = mine();
+        let (phone, laptop) = (
+            ("ab".repeat(32), BOB.to_string()),
+            ("cd".repeat(32), LAPTOP.to_string()),
+        );
+        let theirs = [phone.clone(), laptop.clone()];
+        for id in ["gone", "kept"] {
+            h.record(BOB, Direction::Outgoing, id, id, 1);
+        }
+        let edit = h.new_edit(BOB, "kept", "better");
+        h.edit_local(BOB, &edit, "me");
+        h.delete_message_for_everyone(BOB, "gone");
+        let to = |mailbox: &str, id: &str| protocol_types::Envelope {
+            to: protocol_types::IdentityHash::from_hex(mailbox).unwrap(),
+            ciphertext: "sealed".into(),
+            kind: protocol_types::PayloadKind::Message,
+            msg_id: id.into(),
+            expires_at: None,
+            wake: protocol_types::WakeClass::None,
+            raw_identifier: None,
+        };
+        for change in [Change::delete("gone"), edit.clone()] {
+            let id = change.msg_id.clone().unwrap();
+            let about = As {
+                about: Some(&id),
+                ..As::default()
+            };
+            let peer = Some(BOB);
+            h.outbox_push_as(
+                vec![to(&laptop.0, &format!("{id} to him"))],
+                0,
+                As { peer, ..about },
+            );
+            h.outbox_push_as(vec![to(&"ee".repeat(32), &format!("{id} to us"))], 0, about);
+            if on_record {
+                h.queue_change(PendingChange {
+                    id: id.clone(),
+                    convo: BOB.into(),
+                    username: "bob".into(),
+                    change,
+                    sealed_for: theirs.to_vec(),
+                    without: Vec::new(),
+                    aside: None,
+                });
+            }
+        }
+        h.with_contact_mut("bob", |c| c.blocked = true);
+        let untold = h.withdraw_from(BOB, "bob", &theirs);
+        assert_eq!(untold, [Change::delete("gone"), edit.clone()]);
+        let left = h.outbox_due(0).into_iter().map(|e| e.msg_id);
+        assert_eq!(left.collect::<Vec<_>>(), ["gone to us", "kept to us"]);
+        let mut h = reopened(&h);
+        for (c, change) in h.pending_changes().iter().zip(&untold) {
+            assert_eq!((&c.change, &c.without), (change, &vec![laptop.clone()]));
+            assert_eq!(c.sealed_for, std::slice::from_ref(&phone));
+        }
+        assert_eq!(h.pending_changes().len(), 2);
+        assert!(h.changes_wait_for(unix_now()).is_empty() && !h.change_waits_for(LAPTOP));
+        h.with_contact_mut("bob", |c| c.blocked = false);
+        assert!(h.change_waits_for(LAPTOP));
+        assert_eq!(h.changes_wait_for(unix_now()), [LAPTOP, LAPTOP]);
+    }
+}
+
+/// Bob is blocked while our picture waits for him: it is not marked as sent, and goes when he is
+/// not blocked any more. So does that we have none by now.
+#[test]
+fn a_picture_a_block_takes_back_is_still_to_be_sent() {
+    let bobs = ("dd".repeat(32), BOB.to_string());
+    let mut h = History::new();
+    h.pin_contact("bob", BOB, true);
+    for picture in [Some("data:image/png;base64,iVBORw0KGgo="), None] {
+        h.set_my_avatar(picture.map(str::to_string));
+        assert!(h.profile_send_needed("bob"));
+        for receipt in [true, false] {
+            let envelope = protocol_types::Envelope {
+                to: protocol_types::IdentityHash::from_hex(&bobs.0).unwrap(),
+                ciphertext: "sealed".into(),
+                kind: protocol_types::PayloadKind::Message,
+                msg_id: "p".into(),
+                expires_at: None,
+                wake: protocol_types::WakeClass::None,
+                raw_identifier: None,
+            };
+            let what = As {
+                peer: Some(BOB),
+                receipt,
+                ..As::default()
+            };
+            h.outbox_push_as(vec![envelope], 0, what);
+            h.mark_profile_sent("bob");
+            h.with_contact_mut("bob", |c| c.blocked = true);
+            h.withdraw_from(BOB, "bob", std::slice::from_ref(&bobs));
+            assert!(h.outbox_is_empty() && !h.profile_send_needed("bob"));
+            h.with_contact_mut("bob", |c| c.blocked = false);
+            assert_eq!(h.profile_send_needed("bob"), !receipt, "{picture:?}");
+        }
+        h.mark_profile_sent("bob");
+    }
+}
+
+/// Bob changes his username while one of his devices is still without an edit: it is asked for
+/// under the name he has now.
+#[test]
+fn what_a_renamed_contact_is_still_to_be_told_goes_to_the_name_of_now() {
+    let mut h = History::new();
+    h.pin_contact("bob", BOB, true);
+    h.pin_contact("carol", "carol-key", true);
+    for (convo, username) in [(BOB, "bob"), ("carol-key", "carol")] {
+        h.queue_change(PendingChange {
+            id: username.into(),
+            convo: convo.into(),
+            username: username.into(),
+            change: Change::edit("m", "better"),
+            sealed_for: Vec::new(),
+            without: Vec::new(),
+            aside: None,
+        });
+    }
+    assert!(h.rename_contact(BOB, "robert"));
+    let names = |h: &History| -> Vec<String> {
+        let its = h.pending_changes().iter();
+        its.map(|c| c.username.clone()).collect()
+    };
+    assert_eq!(names(&h), ["robert", "carol"]);
+    assert!(!h.rename_contact("carol-key", "robert"));
+    assert_eq!(names(&h), ["robert", "carol"]);
 }

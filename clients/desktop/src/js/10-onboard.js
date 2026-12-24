@@ -42,6 +42,7 @@ async function afterUnlock() {
   probeGif(); // fire-and-forget capability probe (shows the composer GIF button)
   resyncCall();
   resumeDemotionWatch(); // primary transfer offered before a restart? (fire-and-forget)
+  refitMyAvatar(); // fire-and-forget
   if (remindPin && sec && sec.pin_set) {
     remindPin = false;
     pinReminderModal();
@@ -505,7 +506,9 @@ async function doLock(auto) {
 //
 // Unsent text is the user's own and is kept: the composer is stashed as a draft (in
 // memory, never on disk) and comes back when the conversation is reopened.
+let scrubs = 0;
 function scrubDecryptedUi() {
+  scrubs++;
   try { stopTyping(); } catch (_) {}
   try { saveDraft(); } catch (_) {}
   try { clearReply(); } catch (_) {}
@@ -530,6 +533,7 @@ function scrubDecryptedUi() {
   const pinbar = $('#th-pinbar');
   if (pinbar) pinbar.hidden = true;
   lastConvs = [];
+  convPictures.clear();
   curPins = [];
   typingState.clear();
   // No conversation is open any more; a sync that lands while locked has nothing to

@@ -320,6 +320,18 @@ impl History {
             .filter(|signer| !signer.is_empty())
     }
 
+    /// Does `signer` go with `key`? By its holder's proof, or by what any name was bound to:
+    /// `None` if nothing is known of it.
+    pub(super) fn pair_known(&self, key: &str, signer: &str) -> Option<bool> {
+        if let Some(proven) = self.proven_signer(key) {
+            return Some(proven == signer);
+        }
+        let known = |name| self.signer_of(name, key).filter(|known| !known.is_empty());
+        let mut known = self.names_of(key).filter_map(known).peekable();
+        known.peek()?;
+        Some(known.all(|known| known == signer))
+    }
+
     /// Was `name` seen bound to `key`?
     pub(super) fn was_bound(&self, name: &str, key: &str) -> bool {
         let mut pairs = self.bound_keys.get(name).into_iter().flatten();
@@ -344,9 +356,12 @@ impl History {
         device: &str,
     ) -> Option<&'a GroupMember> {
         let under = |key: &str| group.members.iter().find(|m| m.identity_key == key);
-        if self.is_own_device(device) {
-            // Or the list has this very device: our primary role moved since it was made.
-            return under(self.self_primary_key.as_deref()?).or_else(|| under(device));
+        if self.is_own_device(device) || self.self_primary_key.as_deref() == Some(device) {
+            // Or the list has this very device, or the one that was our primary then: the role
+            // moved since it was made.
+            return under(self.self_primary_key.as_deref()?)
+                .or_else(|| under(device))
+                .or_else(|| group.members.iter().find(|m| self.is_ours(&m.identity_key)));
         }
         if let Some(member) = under(device) {
             return Some(member);
@@ -624,6 +639,14 @@ impl History {
         })
     }
 
+    /// Is the roster pinned under `username` the contact's of that name, if there is one? (Any
+    /// other name's is whoever's it is.)
+    pub(crate) fn roster_is_contacts(&self, username: &str) -> bool {
+        self.accepted_key(username).is_none()
+            || self.pinned_roster(username).is_none()
+            || self.contact_roster(username).is_some()
+    }
+
     /// The accepted contacts, other than `username`, pinned under `key`.
     pub fn contacts_sharing(&self, username: &str, key: &str) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -659,9 +682,15 @@ impl History {
     /// Our account's primary key pair (`signing_key` empty: not known). With it our own roster
     /// is told from any other, and its devices are ours, wherever another put them before.
     pub fn set_self_keys(&mut self, identity_key: &str, signing_key: &str) {
+        let before = self.self_primary_key.clone();
         self.set_self_primary_key(identity_key);
         if signing_key.is_empty() {
             return;
+        }
+        // The role moved to another device of ours: a group may go on listing us by the key of
+        // the one that had it.
+        if let Some(before) = before.filter(|before| before != identity_key) {
+            self.note_handed_on(&before, identity_key);
         }
         self.self_signing_key = Some(signing_key.to_string());
         let ours: Vec<String> = self
@@ -679,6 +708,7 @@ impl History {
         for device in ours {
             self.device_owner.insert(device, identity_key.to_string());
         }
+        self.stay_where_listed();
     }
 
     /// This device's own key pair, at unlock. On the primary it is the account's. A linked

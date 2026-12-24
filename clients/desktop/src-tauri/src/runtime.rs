@@ -246,12 +246,17 @@ pub(crate) fn spawn_delivery_loop(
         let _drain_guard = drain.then(|| DrainGuard);
         // A call being resumed makes this socket prove itself (see `delivery_link`).
         let mut urgent_rx = crate::delivery_link::watch();
+        // Nor are the connections of its requests what they were once the network changed.
+        let _told = (alias.is_none()).then(|| crate::delivery_link::tell_of_network(&client));
+        let mut doubts = (client.doubts(), tokio::time::Instant::now());
+        let mut was_away = false;
         'reconnect: loop {
             if *stop_rx.borrow() {
                 break;
             }
             // (Re)establish the subscription. The lock is held for the signature only — never
             // across the network, where a dead path can hang for minutes.
+            let begun = tokio::time::Instant::now();
             let sub = crate::delivery_link::subscribe(&inner, &client, subscribe_hash.as_deref());
             let Some(sub) = sub.await else {
                 break;
@@ -306,6 +311,7 @@ pub(crate) fn spawn_delivery_loop(
                     if drain {
                         break 'reconnect; // next wake re-drains
                     }
+                    was_away = true;
                     emit_conn(&alias, false);
                     tokio::select! {
                         _ = eng().backoff_sleep(backoff.next_delay()) => continue 'reconnect,
@@ -316,9 +322,14 @@ pub(crate) fn spawn_delivery_loop(
             backoff.reset();
             emit_conn(&alias, true);
             if alias.is_none() {
+                // Where the platform says nothing (a desktop), this is the word that it is back.
+                if std::mem::replace(&mut was_away, true) {
+                    client.network_back(begun);
+                }
                 crate::attr_heal::look_again(&inner, &client);
             }
 
+            crate::delivery_link::opened(&mut doubts);
             // The relay's clock, for the call deadlines in the frames to come (`call/route.rs`).
             sync_clock_on_connect(&client, drain, alias.is_none()).await;
 
@@ -339,7 +350,7 @@ pub(crate) fn spawn_delivery_loop(
                     // and the timeouts below can only ever cancel the WAIT, never a
                     // decrypted-but-unacked frame).
                     let frame = tokio::select! {
-                        f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &inner),
+                        f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &mut doubts, &inner),
                             if ended.is_none() => f,
                         _ = std::future::ready(()), if ended.is_some() => {
                             ended.take().unwrap_or(Ok(None))
@@ -372,6 +383,7 @@ pub(crate) fn spawn_delivery_loop(
                             if drain {
                                 break 'reconnect;
                             }
+                            drop(sub); // what is asked of it (`delivery_link::caught_up`) is over
                             emit_conn(&alias, false);
                             tokio::select! {
                                 _ = eng().backoff_sleep(backoff.next_delay()) => continue 'reconnect,
@@ -396,8 +408,22 @@ pub(crate) fn spawn_delivery_loop(
                 let taken = {
                     let mut s = inner.lock().await;
                     let taken = crate::receive::take(&mut s, &client, &mut frames);
+                    let up = alias.is_none() && taken.as_ref().is_some_and(|t| t.caught_up);
+                    if up {
+                        s.caught_up = Some(crate::delivery_link::CaughtUp {
+                            unlock: s.unlock_seq,
+                            heard: sub.heard(),
+                        });
+                        // What was done to a group may have waited for this.
+                        for group in s.history.groups_to_tell() {
+                            cmd::queue::kick(&inner, &group, true);
+                        }
+                    }
                     if taken.as_ref().is_some_and(|t| t.news) {
                         crate::group_look::kick(&inner, &client, &mut s);
+                    }
+                    if up || taken.as_ref().is_some_and(|t| t.news) {
+                        crate::group_list::kick(&inner, &client, &mut s);
                     }
                     taken
                 };
@@ -415,9 +441,7 @@ pub(crate) fn spawn_delivery_loop(
                     );
                 }
                 // It shows at once…
-                if taken.news {
-                    eng().emit("sync", ());
-                }
+                taken.shows.tell();
                 // Something addressed to us arrived that we could not open. Surface it so a
                 // silently-dead conversation is diagnosable instead of looking like silence.
                 if taken.undecryptable {

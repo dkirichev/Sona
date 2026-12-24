@@ -225,6 +225,11 @@ pub async fn complete_link_cmd(
         let inner = state.inner.clone();
         eng().spawn(async move {
             ensure_call_identity(&inner, &client).await;
+            // As an unlock does: only the primary has heard of this device and has a session
+            // with it. The account's others are told of a call taken here over one of their own,
+            // and who may ring this device while it is locked is known from rosters, which do
+            // not come with the history.
+            warm_call_screen(&inner, &client).await;
         });
     }
     Ok(view)
@@ -315,6 +320,7 @@ pub async fn list_devices(state: tauri::State<'_, AppState>) -> Result<Vec<Devic
             device_id: d.device_id.clone(),
             is_this_device: d.device_id == this,
             is_primary: d.device_id == "0",
+            runs: s.history.groups_run_by(&d.identity_key).join(", "),
         })
         .collect())
 }
@@ -482,6 +488,8 @@ pub(crate) async fn check_transfer(inner: &Arc<Mutex<Session>>) -> Result<String
     }
     s.persist()?;
     spawn_subscriber(inner, &mut s);
+    // The groups we are the admin of go over to the device that is the primary now.
+    crate::group_list::kick(inner, &client, &mut s);
     Ok("demoted".into())
 }
 

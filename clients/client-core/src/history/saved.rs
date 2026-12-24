@@ -8,13 +8,15 @@
 //! history is there: complete, beside the old one, under its other name. Each history names the
 //! vault it was written with, so that the one that belongs to the vault can be told.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use sha2::{Digest, Sha256};
 
 use super::*;
 
 /// What a sealed vault is known by (each sealing of one is different).
-fn mark(vault: &[u8]) -> String {
+pub fn vault_mark(vault: &[u8]) -> String {
     STANDARD_NO_PAD.encode(&Sha256::digest(vault)[..16])
 }
 
@@ -22,18 +24,30 @@ fn mark(vault: &[u8]) -> String {
 struct WrittenWith<'a> {
     #[serde(flatten)]
     history: &'a History,
-    written_with: String,
+    written_with: &'a str,
 }
 
 impl History {
     /// [`seal`](Self::seal), to be written together with the sealed `vault`.
     pub fn seal_with(&self, data_key: &[u8; 32], vault: &[u8]) -> Vec<u8> {
+        self.seal_beside(data_key, &vault_mark(vault))
+    }
+
+    /// [`seal_with`](Self::seal_with) for a vault that is on the disk already, by its
+    /// [`vault_mark`].
+    pub fn seal_beside(&self, data_key: &[u8; 32], vault: &str) -> Vec<u8> {
         let whole = WrittenWith {
             history: self,
-            written_with: mark(vault),
+            written_with: vault,
         };
-        let plain = serde_json::to_vec(&whole).expect("History serializes");
-        crypto_core::localbox::seal(data_key, &plain)
+        // It is about as long as the last time.
+        static SIZE: AtomicUsize = AtomicUsize::new(0);
+        let size = SIZE.load(Relaxed);
+        let blob = crypto_core::localbox::seal_written(data_key, size + size / 32, |out| {
+            serde_json::to_writer(out, &whole).expect("History serializes")
+        });
+        SIZE.store(blob.len(), Relaxed);
+        blob
     }
 
     /// Open the history that belongs to `vault`, of the two there may be on the disk: under its
@@ -49,7 +63,7 @@ impl History {
         own: Option<&[u8]>,
         beside: impl FnOnce() -> Option<Vec<u8>>,
     ) -> (Self, bool) {
-        let mark = mark(vault);
+        let mark = vault_mark(vault);
         let belongs = |h: &Self| h.written_with.as_deref() == Some(mark.as_str());
         let own = own.and_then(|blob| Self::read(data_key, blob));
         if !own.as_ref().is_some_and(belongs) {

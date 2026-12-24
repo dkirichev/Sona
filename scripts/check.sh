@@ -20,4 +20,5 @@ if compgen -G "clients/desktop/src/js/*.js" > /dev/null; then
          clients/desktop/src/js/*.js | awk '{print $NF}' | sort | uniq -d)
   [ -z "$dups" ] || { echo "duplicate top-level bindings: $dups"; exit 1; }
 fi
+./scripts/test-licenses.sh
 echo "ALL GREEN"

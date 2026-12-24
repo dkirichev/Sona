@@ -1,0 +1,7 @@
+The client libraries for Google Play services (com.google.android.gms: base, basement,
+cloud-messaging, stats, tasks; com.google.firebase: iid-interop, measurement-connector) are
+distributed by Google under the Android Software Development Kit License Agreement:
+
+    https://developer.android.com/studio/terms.html
+
+They carry Google's push messages.

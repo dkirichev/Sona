@@ -596,7 +596,10 @@ impl Pump {
         connected
             .get(key)
             .cloned()
-            .or_else(|| super::auth::member_username(&s.history, key))
+            .or_else(|| {
+                let group_id = &s.group_call.as_ref()?.group_id;
+                super::auth::member_username(&s.history, group_id, key)
+            })
             .unwrap_or_else(|| key.chars().take(8).collect())
     }
 }

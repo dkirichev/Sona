@@ -109,10 +109,20 @@ impl History {
     /// Out of the pinned roster, so network-free. A key that is not in it, or an account with
     /// none pinned: the account's mailbox, as `contact_for`.
     pub fn device_contact(&self, username: &str, identity_key: &str) -> Contact {
+        let lists = |name: &str| {
+            let devices = self.pinned_roster(name).map(|pin| pin.devices.iter());
+            devices
+                .into_iter()
+                .flatten()
+                .find(|d| d.identity_key == identity_key)
+        };
+        // (One linked since they changed their username is on the new name's roster only.)
+        let account = self.device_owner(identity_key).unwrap_or(identity_key);
+        let now = self.present_name(account);
+        let now = now.filter(|now| lists(username).is_none() && lists(now).is_some());
+        let username = now.unwrap_or(username);
         let mut contact = crate::contact_for(username, identity_key);
-        let device = self
-            .pinned_roster(username)
-            .and_then(|pin| pin.devices.iter().find(|d| d.identity_key == identity_key));
+        let device = lists(username);
         if let Some(mailbox) =
             device.and_then(|d| device_mailbox_hash(&contact.identity_hash, &d.device_id))
         {
@@ -289,19 +299,37 @@ impl Client {
         &self,
         routes: &[DeviceRoute],
     ) -> Vec<(DeviceRoute, protocol_types::PreKeyBundle)> {
+        self.fetch_device_keys(routes).await.0
+    }
+
+    /// [`fetch_device_bundles`](Self::fetch_device_bundles), and the devices (their identity
+    /// keys) of which the relay said that it has nothing.
+    #[allow(clippy::type_complexity)]
+    pub async fn fetch_device_keys(
+        &self,
+        routes: &[DeviceRoute],
+    ) -> (
+        Vec<(DeviceRoute, protocol_types::PreKeyBundle)>,
+        Vec<String>,
+    ) {
         use futures_util::{stream, StreamExt};
-        stream::iter(routes.iter().cloned())
+        let answers: Vec<_> = stream::iter(routes.iter().cloned())
             .map(|route| async move {
-                let bundle = self
-                    .fetch_device_bundle(&route.mailbox, &route.identity_key)
-                    .await
-                    .ok()?;
-                Some((route, bundle))
+                let bundle = self.fetch_device_bundle(&route.mailbox, &route.identity_key);
+                (bundle.await, route)
             })
             .buffer_unordered(8)
-            .filter_map(|fetched| async move { fetched })
             .collect()
-            .await
+            .await;
+        let (mut fetched, mut none) = (Vec::new(), Vec::new());
+        for (answer, route) in answers {
+            match answer {
+                Ok(bundle) => fetched.push((route, bundle)),
+                Err(e) if e.is_not_found() => none.push(route.identity_key),
+                Err(_) => {}
+            }
+        }
+        (fetched, none)
     }
 
     /// Install the sessions for already-fetched bundles. Network-free; returns how many

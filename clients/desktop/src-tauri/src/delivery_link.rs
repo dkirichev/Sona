@@ -112,27 +112,71 @@ pub(crate) fn watch() -> watch::Receiver<Option<tokio::time::Instant>> {
     urgency().subscribe()
 }
 
+/// What is heard of other connections to the relay ([`Client::doubts`]), and since when the socket
+/// is open: only a doubt newer than that concerns it. (Or since a moment to come, see
+/// [`PROVED_ENOUGH`].)
+pub(crate) type Doubts = (
+    watch::Receiver<Option<tokio::time::Instant>>,
+    tokio::time::Instant,
+);
+
+/// The socket was opened just now.
+pub(crate) fn opened((_, since): &mut Doubts) {
+    *since = (*since).max(tokio::time::Instant::now());
+}
+
+/// Once another connection to the relay was found dead ([`Client::doubts`]), the socket proves
+/// itself for this long after: a few seconds may have gone by until they were, then a ping, and
+/// the time an answer to it may take.
+const PROVE_FOR: Duration = Duration::from_secs(18);
+
+/// A socket given up because it could not prove itself, and no resume waiting: those opened for this
+/// long after are not asked to. On a link slow enough for a large message to take longer than the
+/// proof allows, a request that got its second answer first would otherwise cost one socket after
+/// the other, and the message with them, which arrives if it is given the ordinary watchdog's time.
+const PROVED_ENOUGH: Duration = Duration::from_secs(90);
+
 /// The next frame from the delivery socket, proving the socket while a call is being
-/// resumed. Cancel-safe, as `Subscription::next_frame` is: everything it keeps is in `sub`.
+/// resumed, and when the connections of its age were found dead: a call that is ringing out
+/// over a fresh one waits for its answer here. Cancel-safe, as `Subscription::next_frame` is:
+/// everything it keeps is in `sub`.
 pub(crate) async fn next_frame(
     sub: &mut Subscription,
     urgent_rx: &mut watch::Receiver<Option<tokio::time::Instant>>,
+    (doubts, open_since): &mut Doubts,
     inner: &Arc<Mutex<Session>>,
 ) -> client_core::Result<Option<String>> {
     loop {
-        let until =
-            (*urgent_rx.borrow_and_update()).filter(|until| tokio::time::Instant::now() < *until);
+        let resumes_until = *urgent_rx.borrow_and_update();
+        // (Whether or not it has to prove itself: what is read by now is asked for again.)
+        if let Some(at) = *doubts.borrow() {
+            sub.ping_after(at);
+        }
+        // (One opened since has proved itself by that, and a slow link must not have to do it
+        // over and over: the time a large message takes there is more than the proof allows.)
+        let doubted = doubts.borrow_and_update().filter(|at| *at > *open_since);
+        let proves_until = doubted.map(|at| at + PROVE_FOR);
+        let until = resumes_until
+            .max(proves_until)
+            .filter(|until| tokio::time::Instant::now() < *until);
         sub.set_urgent(until.is_some());
         tokio::select! {
             frame = sub.next_frame() => {
                 match &frame {
-                    Err(e) => crate::diag!("[delivery] socket lost: {e}"),
+                    Err(e) => {
+                        crate::diag!("[delivery] socket lost: {e}");
+                        let now = tokio::time::Instant::now();
+                        if until.is_some() && resumes_until.is_none_or(|until| until <= now) {
+                            *open_since = now + PROVED_ENOUGH;
+                        }
+                    }
                     Ok(None) => crate::diag!("[delivery] socket closed by the relay"),
                     Ok(Some(_)) => {}
                 }
                 return frame;
             }
             _ = urgent_rx.changed() => {}
+            Ok(()) = doubts.changed() => {}
             // (The window closing ends it too, whether or not anything says so.)
             _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)),
                 if until.is_some() => {}
@@ -145,6 +189,65 @@ pub(crate) async fn next_frame(
             }
         }
     }
+}
+
+/// The relay said that everything which had waited there is in, and that was read.
+pub(crate) struct CaughtUp {
+    /// The unlock it was in, …
+    pub(crate) unlock: u64,
+    /// … and the socket it came over.
+    pub(crate) heard: client_core::Heard,
+}
+
+/// Is everything read that waited at the relay, over a connection that is still there? Up to when,
+/// if so.
+pub(crate) fn caught_up(s: &Session) -> Option<tokio::time::Instant> {
+    let it = s.caught_up.as_ref().filter(|c| c.unlock == s.unlock_seq);
+    it?.heard.last()
+}
+
+/// And is that so up to now? Not once a request got no answer, or the network changed: the socket is
+/// from before, what was sent here since may be stuck in it, and it proves itself first.
+pub(crate) fn all_is_read(s: &Session) -> bool {
+    let doubted = s.client.as_ref().and_then(|c| *c.doubts().borrow());
+    caught_up(s).is_some_and(|heard| doubted.is_none_or(|at| at <= heard))
+}
+
+/// Is everything read that was at the relay at `at`? Else the relay is asked how far that is.
+pub(crate) fn read_since(s: &Session, at: tokio::time::Instant) -> bool {
+    let read = caught_up(s).is_some_and(|heard| heard >= at);
+    if let Some(it) = s.caught_up.as_ref().filter(|_| !read) {
+        it.heard.ask(at);
+    }
+    read
+}
+
+#[cfg(test)]
+pub(crate) fn all_is_read_for_tests(s: &mut Session) {
+    s.caught_up = Some(CaughtUp {
+        unlock: s.unlock_seq,
+        heard: client_core::Heard::always_for_tests(),
+    });
+}
+
+/// While this lives, a client is told when the platform says that the network changed: its pooled
+/// connections were made in the one before (`Client::network_changed`).
+pub(crate) struct ToldOfNetwork(tokio::task::JoinHandle<()>);
+
+impl Drop for ToldOfNetwork {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn tell_of_network(client: &Arc<Client>) -> ToldOfNetwork {
+    let client = client.clone();
+    ToldOfNetwork(tokio::spawn(async move {
+        loop {
+            crate::eng().network_changed().await;
+            client.network_changed();
+        }
+    }))
 }
 
 /// Open the delivery subscription — of `hash`, or the account's own mailbox — with the
@@ -292,6 +395,137 @@ async fn challenge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The network changed under the delivery socket, which says nothing of it: found out in
+    /// seconds, not when the ordinary watchdog's minute and a quarter is over.
+    #[tokio::test]
+    async fn a_socket_from_before_the_network_changed_proves_itself() {
+        let (client, asked) = crate::call::test_relay::room_recorder();
+        asked.mail.open();
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        inner.lock().await.account = Some(crate::call::group_test_mesh::account("alice"));
+        // Opened after a change of network, as after every loss: nothing to prove.
+        client.network_changed();
+        let sub = subscribe(&inner, &client, None).await.unwrap();
+        let mut sub = sub.expect("the socket opens");
+        let mut resumes = watch();
+        let mut doubts = (client.doubts(), tokio::time::Instant::now());
+        let mut next = async |within: Duration| {
+            let frame = next_frame(&mut sub, &mut resumes, &mut doubts, &inner);
+            tokio::time::timeout(within, frame).await
+        };
+        let ready = next(Duration::from_secs(20)).await;
+        assert!(ready.expect("ready").unwrap().is_some());
+        assert!(next(Duration::from_secs(4)).await.is_err());
+        assert_eq!(asked.mail.pings(), 0, "asked to prove itself for nothing");
+        // Alive, it stays.
+        client.network_changed();
+        assert!(next(Duration::from_secs(12)).await.is_err(), "given up");
+        assert!(asked.mail.pings() > 0);
+        asked.mail.freeze();
+        client.network_changed();
+        let lost = next(Duration::from_secs(40)).await;
+        assert!(lost.expect("still believed in").is_err());
+    }
+
+    /// Everything is read once the relay says so, for as long as the socket it said it over is there,
+    /// and not while there is a doubt that it is: then it has to be heard from again.
+    #[tokio::test]
+    async fn all_is_read_while_the_socket_is_there_and_not_in_doubt() {
+        let (client, asked) = crate::call::test_relay::room_recorder();
+        asked.mail.open();
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        inner.lock().await.account = Some(crate::call::group_test_mesh::account("alice"));
+        inner.lock().await.client = Some(client.clone());
+        let sub = subscribe(&inner, &client, None).await.unwrap();
+        let mut sub = sub.expect("the socket opens");
+        let mut resumes = watch();
+        let mut doubts = (client.doubts(), tokio::time::Instant::now());
+        let mut next = async |sub: &mut Subscription, within: Duration| {
+            let frame = next_frame(sub, &mut resumes, &mut doubts, &inner);
+            tokio::time::timeout(within, frame).await
+        };
+        let read = async || {
+            let s = inner.lock().await;
+            (caught_up(&s).is_some(), all_is_read(&s))
+        };
+        assert_eq!(read().await, (false, false));
+        let ready = next(&mut sub, Duration::from_secs(20)).await;
+        assert!(ready.expect("ready").unwrap().is_some());
+        {
+            let mut s = inner.lock().await;
+            let (unlock, heard) = (s.unlock_seq, sub.heard());
+            s.caught_up = Some(CaughtUp { unlock, heard });
+        }
+        assert_eq!(read().await, (true, true));
+        client.doubt();
+        assert_eq!(read().await, (true, false));
+        // It proves itself by an answer to a ping, which goes out at once.
+        assert!(next(&mut sub, Duration::from_secs(1)).await.is_err());
+        assert_eq!(read().await, (true, true));
+        inner.lock().await.unlock_seq += 1;
+        assert_eq!(read().await, (false, false), "after another unlock");
+        inner.lock().await.unlock_seq -= 1;
+        drop(sub);
+        assert_eq!(read().await, (false, false), "with the socket gone");
+    }
+
+    /// The relay's answer proves what it sent before it to be read once that is handled, not
+    /// already when both are here.
+    #[tokio::test]
+    async fn a_frame_that_is_here_is_not_yet_read() {
+        let (client, asked) = crate::call::test_relay::room_recorder();
+        asked.mail.open();
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        inner.lock().await.account = Some(crate::call::group_test_mesh::account("alice"));
+        let sub = subscribe(&inner, &client, None).await.unwrap();
+        let mut sub = sub.expect("the socket opens");
+        assert!(sub.next_frame().await.unwrap().is_some(), "ready");
+        asked.mail.freeze();
+        let (heard, now) = (sub.heard(), tokio::time::Instant::now());
+        heard.ask(now);
+        // (Within this wait the ping goes out.)
+        let wait = Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, sub.next_frame()).await.is_err());
+        let news = serde_json::json!({
+            "to": crate::identity_hash_for("alice"), "ciphertext": "b", "kind": "message",
+            "msg_id": "m", "expires_at": null,
+        });
+        asked.mail.put(&serde_json::from_value(news).unwrap());
+        asked.mail.thaw();
+        let frame = tokio::time::timeout(Duration::from_secs(20), sub.next_frame()).await;
+        assert!(frame.expect("a frame").unwrap().unwrap().contains("\"m\""));
+        tokio::time::sleep(wait).await;
+        assert!(sub.arrived().is_none(), "the answer is no frame");
+        assert!(
+            heard.last().unwrap() < now,
+            "the message is not handled yet"
+        );
+        assert!(tokio::time::timeout(wait, sub.next_frame()).await.is_err());
+        assert!(heard.last().unwrap() >= now);
+    }
+
+    /// On a very slow link a socket may be given up for a doubt while a large message is on its way.
+    /// It costs one, not every one after it too: the next has the ordinary watchdog's time.
+    #[tokio::test]
+    async fn sockets_are_not_given_up_one_after_the_other() {
+        let (client, asked) = crate::call::test_relay::room_recorder();
+        asked.mail.open();
+        asked.mail.freeze(); // nothing arrives whole
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        inner.lock().await.account = Some(crate::call::group_test_mesh::account("alice"));
+        let mut resumes = watch();
+        let mut doubts = (client.doubts(), tokio::time::Instant::now());
+        for (within, given_up) in [(40, true), (12, false)] {
+            let sub = subscribe(&inner, &client, None).await.unwrap();
+            let mut sub = sub.expect("the socket opens");
+            opened(&mut doubts);
+            client.network_changed();
+            let frame = next_frame(&mut sub, &mut resumes, &mut doubts, &inner);
+            let lost = tokio::time::timeout(Duration::from_secs(within), frame).await;
+            assert_eq!(lost.is_ok_and(|l| l.is_err()), given_up);
+        }
+    }
 
     /// Urgent only while a resume is pending — waiting, joining, or in a room whose peer has
     /// not been heard; ended any way at all, the socket rests again.

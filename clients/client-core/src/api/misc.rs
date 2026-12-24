@@ -2,17 +2,21 @@ use super::keyproof;
 use crate::*;
 
 impl Client {
-    /// The optional protocol surfaces the relay supports. Empty on an old relay (404).
+    /// The optional protocol surfaces the relay supports. Empty on an old relay (404). What it
+    /// says of its limits is kept ([`Client::large_per_minute`]).
     pub async fn server_capabilities(&self) -> Result<Vec<String>> {
+        self.large.asking();
         let resp = self
             .http
             .get(format!("{}/v1/capabilities", self.base_url))
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
+            self.large.heard(&Value::Null);
             return Ok(Vec::new());
         }
         let v: Value = resp.error_for_status()?.json().await?;
+        self.large.heard(&v);
         Ok(v["capabilities"]
             .as_array()
             .map(|a| {
@@ -28,7 +32,7 @@ impl Client {
     pub async fn gif_search(&self, query: &str, pos: Option<&str>) -> Result<Value> {
         let mut req = self
             .http
-            .get(format!("{}/v1/gif/search", self.base_url))
+            .get_once(format!("{}/v1/gif/search", self.base_url))
             .query(&[("q", query)]);
         if let Some(pos) = pos.filter(|p| !p.is_empty()) {
             req = req.query(&[("pos", pos)]);
@@ -42,7 +46,7 @@ impl Client {
     pub async fn gif_trending(&self) -> Result<Value> {
         let resp = self
             .http
-            .get(format!("{}/v1/gif/trending", self.base_url))
+            .get_once(format!("{}/v1/gif/trending", self.base_url))
             .send()
             .await?
             .error_for_status()?;
@@ -53,7 +57,7 @@ impl Client {
     pub async fn gif_fetch(&self, url: &str) -> Result<Vec<u8>> {
         let resp = self
             .http
-            .get(format!("{}/v1/gif/proxy", self.base_url))
+            .get_once(format!("{}/v1/gif/proxy", self.base_url))
             .query(&[("url", url)])
             .send()
             .await?
@@ -164,7 +168,7 @@ impl Client {
     pub async fn download_sync_blob(&self, sync_id: &str) -> Result<Vec<u8>> {
         Ok(self
             .http
-            .get(format!("{}/v1/sync/{sync_id}", self.base_url))
+            .get_once(format!("{}/v1/sync/{sync_id}", self.base_url))
             .send()
             .await?
             .error_for_status()?

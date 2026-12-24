@@ -132,7 +132,9 @@ fn capsule_terminal_allowed(
         .map(|account| account.account_id().to_string())
         .unwrap_or_else(|| s.call_store.username.clone());
     if !me.is_empty() && capsule.from == me {
-        return true;
+        // But not end a group call this one is in: turning down a ring for it ends that ring,
+        // and which of our devices has the call is the encrypted word's to settle.
+        return !super::self_signal::in_group_call(s, &capsule.call_instance_id);
     }
     if !matches!(
         reason,
@@ -170,7 +172,9 @@ fn capsule_terminal_allowed(
         .map(|(_, coordinator)| coordinator);
         return match coordinator {
             Some(coordinator) => {
-                coordinator.username == capsule.from
+                let from = &capsule.from;
+                (coordinator.username == *from
+                    || s.history.goes_by_name(&coordinator.identity_key, from))
                     && coordinator.device_id == capsule.caller_device_id
             }
             // A pending capsule ring but no live group state: the coordinator's offer fan

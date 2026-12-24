@@ -75,6 +75,10 @@ function onSendFailed(p) {
 
 // An edit or a deletion that could be told to nobody: here it is made, there it is not.
 function onChangeFailed(p) {
+  // (A group's change stays put down, and is tried again.)
+  if (p.group !== undefined) {
+    return toast(`What you changed in ${p.group || 'a group'} has not reached the others yet: ${say(p.why)}`, 'err');
+  }
   const c = lastConvs.find((x) => x.peer === p.convo && x.kind !== 'group');
   toast(`Your ${p.what} did not reach ${c ? c.nickname || c.username : 'them'}: ${say(p.why)}`, 'err');
 }
@@ -205,6 +209,7 @@ async function sendTextMessage(text, rt) {
   const { username } = cur;
   // Shown at once; the thread has it (as "sending") as soon as the app has recorded it.
   const optimistic = bubble({ direction: 'outgoing', body: text, sent_at: Math.floor(Date.now() / 1000) }, true);
+  if (rowsStream()) optimistic.style.animation = 'none';
   box.appendChild(optimistic);
   box.scrollTop = box.scrollHeight;
   notePendingSend(sentFromKey, optimistic);
@@ -213,9 +218,10 @@ async function sendTextMessage(text, rt) {
     if (isGroup) await invoke('send_group_msg', { groupId: peer, text, replyTo: rt || null });
     else await invoke('send', { username, text, replyTo: rt || null });
     dropPendingSend(sentFromKey, optimistic, true);
+    countRepaint();
     await repaint();
     optimistic.remove();
-    loadChats();
+    if (listBeside()) refreshListBeside(); else loadChats();
   } catch (err) {
     dropPendingSend(sentFromKey, optimistic);
     if (say(err) === 'KEY_CHANGED') { input.value = text; updateCmp(); return openThread(username, peer); }

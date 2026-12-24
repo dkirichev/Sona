@@ -40,6 +40,8 @@ object TelecomBridge {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
   private val jobs = ConcurrentHashMap<String, Job>()
   private val controls = ConcurrentHashMap<String, CallControlScope>()
+  /// The calls the platform knows to be answered.
+  private val answered: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
   @Volatile private var manager: CallsManager? = null
   @Volatile private var registered = false
@@ -114,6 +116,7 @@ object TelecomBridge {
         manager.addCall(
           attributes,
           onAnswer = { callType ->
+            answered.add(ringId) // the platform has it already; it is not told again
             // Report and return. Rust decides whether this device may answer (unlock
             // gating, the caller's winner acknowledgement) and calls back.
             event(ringId, "answer") { it.put("video", callType == CallAttributesCompat.CALL_TYPE_VIDEO_CALL) }
@@ -172,12 +175,19 @@ object TelecomBridge {
 
   /// Rust accepted the platform's answer action: tell Telecom this call is connecting,
   /// then active once media is up (`setActive`).
+  ///
+  /// Once per call. An answer that waits for an unlock comes through here twice — when the
+  /// button is pressed, and when the call is taken up — and one given on a headset has been
+  /// told *by* the platform.
   @JvmStatic
-  fun answer(ringId: String, video: Boolean) = control(ringId, "answer") {
-    answer(
-      if (video) CallAttributesCompat.CALL_TYPE_VIDEO_CALL
-      else CallAttributesCompat.CALL_TYPE_AUDIO_CALL
-    )
+  fun answer(ringId: String, video: Boolean) {
+    if (controls.containsKey(ringId) && !answered.add(ringId)) return
+    control(ringId, "answer") {
+      answer(
+        if (video) CallAttributesCompat.CALL_TYPE_VIDEO_CALL
+        else CallAttributesCompat.CALL_TYPE_AUDIO_CALL
+      )
+    }
   }
 
   /// Media is flowing.
@@ -335,6 +345,7 @@ object TelecomBridge {
 
   private fun forget(ringId: String) {
     controls.remove(ringId)
+    answered.remove(ringId)
     lastEndpoints.remove(ringId)
     lastRoute.remove(ringId)
     jobs.remove(ringId)?.cancel()

@@ -43,9 +43,14 @@ pub(crate) async fn handle_telecom_event(inner: &Arc<Mutex<Session>>, json: &str
     if ring.is_empty() {
         return;
     }
+    // Ended by the shell itself: that comes back from the system as an end, or as a call it did
+    // not take, and is nobody's wish. Taken for one, an answer given up on a locked phone would
+    // decline the call for the caller and for our other devices.
+    let ended_here = !eng().system_calls().contains(&ring);
     match value["event"].as_str().unwrap_or_default() {
         // The user answered on some surface Telecom owns.
         "answer" => answered(inner, &ring).await,
+        "disconnect" if ended_here => {}
         // Telecom ended the call: the shade's Decline, a hang-up from a headset or watch,
         // or the platform taking the call away.
         "disconnect" => {
@@ -70,6 +75,7 @@ pub(crate) async fn handle_telecom_event(inner: &Arc<Mutex<Session>>, json: &str
         // button did not take would be the wrong response to it. Report the route the
         // platform actually has instead.
         "error" => match value["op"].as_str().unwrap_or_default() {
+            "add" | "answer" if ended_here => {}
             "add" | "answer" => disconnected(inner, &ring).await,
             "route" => route_changed("unknown"),
             op => eprintln!(
@@ -90,17 +96,20 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
     // shows as connecting — but *acting* on it may need the vault first (§3.3).
     let plan = {
         let mut s = inner.lock().await;
+        if answered_already(&s, ring) {
+            return;
+        }
         answer_plan(&mut s, ring)
     };
     match plan {
         AnswerPlan::Direct => {
             if call_accept_inner(inner).await.is_err() {
-                eng().end_system_call(ring, telecom::cause::LOCAL);
+                end_unanswerable(inner, ring).await;
             }
         }
         AnswerPlan::Group => {
             if group_call_accept_inner(inner).await.is_err() {
-                eng().end_system_call(ring, telecom::cause::LOCAL);
+                end_unanswerable(inner, ring).await;
             }
         }
         AnswerPlan::Unlock {
@@ -142,9 +151,28 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
         AnswerPlan::Nothing => {
             // Nothing answers to that handle any more (it expired, or another device won).
             // Take the system call down rather than leaving it connecting forever.
-            eng().end_system_call(ring, telecom::cause::LOCAL);
+            end_unanswerable(inner, ring).await;
         }
     }
+}
+
+/// An answer that found nothing to answer ends the system's call and takes down what is posted
+/// of the ring ("Answering…"): unless that is because the call was answered a moment ago (the
+/// button pressed twice, or here and on the headset). Then the system's call is the one we are in.
+async fn end_unanswerable(inner: &Arc<Mutex<Session>>, ring: &str) {
+    if !answered_already(&*inner.lock().await, ring) {
+        eng().cancel_ring(ring, "");
+    }
+}
+
+fn answered_already(s: &Session, ring: &str) -> bool {
+    let claim = s.claiming.as_ref().or(s.answering.as_ref());
+    let group_claim = s.group_claiming.as_ref();
+    s.call.as_ref().is_some_and(|c| c.ring_handle == ring)
+        || claim.is_some_and(|c| c.offer.ring_handle == ring)
+        || s.group_call.as_ref().is_some_and(|c| c.ring_handle == ring)
+        || group_claim.is_some_and(|c| c.offer.ring_handle == ring)
+        || s.crossing.waits_under(ring).is_some()
 }
 
 /// The user ended, from the system's surfaces, a 1:1 call we are still setting up. (A system
@@ -166,7 +194,7 @@ async fn ended_in_setup(inner: &Arc<Mutex<Session>>, ring: &str) -> bool {
 /// ringing, hang up when live. Those buttons take the call off the page themselves; here nobody
 /// has, so the page is told, before anything else can ring there. (Of a group call that is not
 /// up yet the hang-up path says so.)
-async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
+pub(super) async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
     let (incoming, group_incoming, live, group_live, claiming, group_not_up) = {
         let s = inner.lock().await;
         let found = (
@@ -191,7 +219,8 @@ async fn disconnected(inner: &Arc<Mutex<Session>>, ring: &str) {
                 .is_some_and(|p| p.offer.ring_handle == ring)
                 || s.group_starting
                     .as_ref()
-                    .is_some_and(|start| start.ring_handle == ring),
+                    .is_some_and(|start| start.ring_handle == ring)
+                || s.crossing.waits_under(ring).is_some(),
         );
         let page = |event, kind: &str| eng().emit(event, serde_json::json!({ "kind": kind }));
         match found {
@@ -243,13 +272,15 @@ async fn set_muted(inner: &Arc<Mutex<Session>>, ring: &str, muted: bool) {
         .group_claiming
         .as_ref()
         .filter(|c| c.offer.ring_handle == ring)
-        .and_then(|c| c.won.as_ref())
+        .and_then(|c| c.won.as_ref().or(c.carried.mute.as_ref()))
     {
         // A group call being joined: the hold is in force from its first frame.
         joining.set_held(muted);
     } else if let Some(start) = s.group_starting.as_ref().filter(|s| s.ring_handle == ring) {
         // Or one being started (on Android, perhaps waiting on the microphone prompt).
         start.mute.set_held(muted);
+    } else if let Some(mute) = s.crossing.waits_under(ring).and_then(|c| c.mute.as_ref()) {
+        mute.set_held(muted);
     }
 }
 
@@ -276,6 +307,27 @@ fn route_changed(route: &str) {
 pub(crate) mod tests {
     use super::*;
     use client_core::callstate::CallTerminalReason as R;
+
+    /// An answer to `ring` that waits for the caller's word.
+    fn claim_of(ring: &str) -> PendingClaim {
+        PendingClaim {
+            offer: PendingOffer {
+                call_instance_id: client_core::callstate::random_call_id(),
+                offer_id: client_core::callstate::random_call_id(),
+                ring_handle: ring.to_string(),
+                call_id: "room".into(),
+                key_b64: String::new(),
+                username: "bob".into(),
+                peer_key: "bob-key".into(),
+                caller_device_id: "0".into(),
+                caller_reply_to_mailbox: "b".repeat(64),
+                expires_at: now_secs() + 60,
+                caps: Vec::new(),
+            },
+            claim_nonce: client_core::callstate::random_call_id(),
+            answering_device_id: "0".into(),
+        }
+    }
 
     /// The invariant A-2 broke: a presentation handle must never outlive its call. The
     /// engine tracks what it handed the platform, so "the shell forgot to disconnect"
@@ -350,23 +402,7 @@ pub(crate) mod tests {
         eng().start_system_call(&ring, "Peer", false, true);
         {
             let mut s = inner.lock().await;
-            s.claiming = Some(PendingClaim {
-                offer: PendingOffer {
-                    call_instance_id: client_core::callstate::random_call_id(),
-                    offer_id: client_core::callstate::random_call_id(),
-                    ring_handle: ring.clone(),
-                    call_id: "room".into(),
-                    key_b64: String::new(),
-                    username: "bob".into(),
-                    peer_key: "bob-key".into(),
-                    caller_device_id: "0".into(),
-                    caller_reply_to_mailbox: "b".repeat(64),
-                    expires_at: now_secs() + 60,
-                    caps: Vec::new(),
-                },
-                claim_nonce: client_core::callstate::random_call_id(),
-                answering_device_id: "0".into(),
-            });
+            s.claiming = Some(claim_of(&ring));
             assert!(!call_slot_free(&s));
         }
         // No client in this session, so the terminal cannot go out — the slot must still
@@ -376,6 +412,28 @@ pub(crate) mod tests {
         assert!(s.claiming.is_none());
         assert!(call_slot_free(&s));
         assert!(!eng().system_calls().contains(&ring));
+        // Nor does the answered ring's service stay up under "Answering…".
+        assert!(notifier::cancelled::contains(&format!("hold {ring}")));
+    }
+
+    /// Answer pressed twice, or on the phone and on the headset: the second one finds no ring,
+    /// and must leave the call the first one took up standing in the system.
+    #[tokio::test]
+    async fn a_second_answer_leaves_the_answered_call_alone() {
+        let ring = client_core::callstate::random_call_id();
+        let inner: Arc<Mutex<Session>> = Arc::default();
+        eng().start_system_call(&ring, "Peer", false, true);
+        inner.lock().await.claiming = Some(claim_of(&ring));
+
+        answered(&inner, &ring).await;
+        assert!(eng().system_calls().contains(&ring));
+
+        // With no such call here (it ended, or another device has it), it goes.
+        assert!(!notifier::cancelled::contains(&ring));
+        inner.lock().await.claiming = None;
+        answered(&inner, &ring).await;
+        assert!(!eng().system_calls().contains(&ring));
+        assert!(notifier::cancelled::contains(&ring));
     }
 
     /// A-17: the same invariant on the paths a dropped mobile leg actually reaches.
@@ -788,6 +846,15 @@ pub(crate) mod tests {
             inner.lock().await.incoming.is_some(),
             "a route Telecom would not take is not a call that failed"
         );
+        // Nor does what the system says of a call the shell took from it (an answer given up
+        // on a locked phone): the caller rings on, and so do our other devices.
+        let end = serde_json::json!({ "ring": ring, "event": "disconnect" }).to_string();
+        eng().end_system_call(&ring, telecom::cause::LOCAL);
+        for echo in [&error("add"), &end] {
+            handle_telecom_event(&inner, echo).await;
+            assert!(inner.lock().await.incoming.is_some(), "{echo}");
+        }
+        eng().start_system_call(&ring, "Peer", false, true);
         // An `add` failure is: the system never accepted the call, so there is nothing to
         // keep ringing for.
         handle_telecom_event(&inner, &error("add")).await;

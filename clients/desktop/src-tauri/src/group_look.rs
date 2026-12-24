@@ -130,15 +130,22 @@ pub(crate) fn conclude(s: &mut Session, look: &Look, answers: Option<Answers>) {
     if answers.is_some() {
         let _ = s.persist();
     }
+    show(s, &released);
+}
+
+/// These waited, and were just applied: show them, and tell about them.
+pub(crate) fn show(s: &mut Session, released: &[InboundEvent]) {
     if released.is_empty() {
         return;
     }
+    let me = s.account.as_ref().map(|a| a.account_id().to_string());
+    let me = me.unwrap_or_default();
     crate::diag!(
         "client: {} group event(s) shown: they came from a device a member linked since",
         released.len()
     );
     let mut plan = None;
-    for event in &released {
+    for event in released {
         timer_chip(&mut s.history, event);
         plan = notif_for_event(&s.history, event, &s.prefs.notif_level, &me).or(plan);
     }
@@ -151,7 +158,7 @@ pub(crate) fn conclude(s: &mut Session, look: &Look, answers: Option<Answers>) {
 }
 
 /// A member changed a group's disappearing timer: say so in its thread. Not for a change that
-/// waits, or that is nobody's.
+/// waits, or that is nobody's, or that one of ours replaces.
 pub(crate) fn timer_chip(history: &mut History, event: &InboundEvent) {
     let InboundEvent::GroupTimerUpdate {
         sender_identity_key,
@@ -162,8 +169,10 @@ pub(crate) fn timer_chip(history: &mut History, event: &InboundEvent) {
         return;
     };
     let applied = history.group(group_id).is_some_and(|g| {
-        history.is_own_device(sender_identity_key)
-            || history.member_speaking(g, sender_identity_key).is_some()
+        // (Not if one set here replaces it, which nobody has been told of yet.)
+        g.disappearing_secs == *disappearing_secs
+            && (history.is_own_device(sender_identity_key)
+                || history.member_speaking(g, sender_identity_key).is_some())
     });
     if applied {
         let label = timer_label(*disappearing_secs);

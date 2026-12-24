@@ -1,9 +1,11 @@
 //! Message pinning. A pin is shared conversation metadata (both sides / all members
 //! already hold the plaintext), so either side of a 1:1 and any group member may pin.
 //! 1:1 pins fan out to the peer's devices + self-sync to our own (reaction-shaped);
-//! group pins ride the standard group fan-out. Note-to-self pins are purely local.
+//! group pins are told to the group as anything done to it is. Note-to-self pins are purely local.
 
+use super::group_news::{change, ours, tell};
 use crate::*;
+use client_core::history::GroupNews;
 use client_core::NOTE_TO_SELF_PEER;
 
 /// Pin (or unpin) a 1:1 message: flip it locally, then sync the peer (and our own
@@ -18,6 +20,7 @@ pub async fn set_msg_pinned(
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
     cmd::checks::ensure_out(&s, msg_id.trim())?;
+    cmd::checks::ensure_not_blocked(&s, username.trim(), peer.trim())?;
     let was = s
         .history
         .message(peer.trim(), msg_id.trim())
@@ -61,9 +64,8 @@ pub async fn set_msg_pinned(
         // Same durability shape as reactions: every copy — the peer's and our own
         // devices' — is queued in the outbox and persisted before anything is posted,
         // so a pin made offline is delivered later rather than lost.
-        let mut queued = fan.immediate;
-        queued.extend(fan.deferred);
-        sess.history.outbox_push(queued, 0);
+        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        sess.history.outbox_push(fan.deferred, 0);
         sess.persist()?;
         drop(s);
         spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
@@ -89,31 +91,23 @@ pub async fn set_group_msg_pinned(
     msg_id: String,
     pin: bool,
 ) -> Result<(), String> {
-    let mut s = state.inner.lock().await;
-    cmd::checks::ensure_out(&s, msg_id.trim())?;
-    let client = s.client.clone().ok_or("not configured")?;
-    let g = s.history.group(&group_id).ok_or("no such group")?;
-    crate::cmd::groups::ensure_in_group(g)?;
-    let group = group_from_record(&group_id, g);
-    if !s
-        .history
-        .set_group_msg_pinned(&group_id, msg_id.trim(), pin)
-    {
-        return Err("no such message".into());
-    }
-    if s.multi_device {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_pin_multi(account, &mut sess.history, &group, msg_id.trim(), pin)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else {
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .send_group_pin(account, &group, msg_id.trim(), pin)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    s.persist()
+    pin_group_inner(&state.inner, &group_id, msg_id.trim(), pin).await
+}
+
+pub(crate) async fn pin_group_inner(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+    msg_id: &str,
+    pin: bool,
+) -> Result<(), String> {
+    change(inner, group_id, |s| {
+        cmd::checks::ensure_out(s, msg_id)?;
+        ours(s, group_id)?;
+        if !s.history.set_group_msg_pinned(group_id, msg_id, pin) {
+            return Err("no such message".into());
+        }
+        tell(s, group_id, GroupNews::Pinned { msg_id, pin });
+        Ok(())
+    })
+    .await
 }

@@ -338,16 +338,19 @@ async fn a_ringer_on_0170_is_offered_the_call_after_its_ring() {
     assert!(!watch.await.unwrap());
 }
 
-/// Two members press call at the same moment and no call runs: each is rung by the other
-/// while it rings alone, and nobody shows anybody anywhere — both rings stay as they always
-/// did (a device ringing alone redirects nobody).
+/// Two members press call at the same moment, no call runs, and everybody is of a version before
+/// one of such calls gave way (`group_glare`, tested in the module's own tests): each is rung by
+/// the other while it rings alone, and nobody shows anybody anywhere — both rings stay (a device
+/// ringing alone redirects nobody).
 #[tokio::test]
-async fn two_rings_at_once_with_no_call_running_stay_as_before() {
+async fn two_rings_at_once_of_older_versions_stay_as_before() {
     let _device = crate::test_device::share().await;
     let mesh = mesh_for(1, CADENCE).await;
     // Nobody is in any call.
     for node in &mesh.nodes {
-        node.dev.inner.lock().await.group_call = None;
+        let mut s = node.dev.inner.lock().await;
+        s.group_call = None;
+        s.crossing.unaware = true;
     }
     let (y1, y2) = tokio::join!(
         rings(&mesh, 1, CADENCE, |_| {}),

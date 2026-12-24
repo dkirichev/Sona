@@ -4,7 +4,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use client_core::history::RosterDevice;
+use client_core::history::{Change, RosterDevice};
 use client_core::multidevice::{ResolvedDevices, RosterUpdate};
 
 use super::queue_tests::{came_back, ids, out, rows, send, shown, until};
@@ -14,7 +14,7 @@ use crate::call::test_relay::Net;
 use crate::cmd::own_order_tests::{device, linked, Linked};
 
 /// Bob on `devices`, as a verified resolve made just now would give him.
-pub(super) fn bobs_devices(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
+pub(in crate::cmd) fn bobs_devices(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
     let bob = ResolvedDevices {
         primary_key: t.bob_key.clone(),
         roster_seq: Some(seq),
@@ -31,7 +31,7 @@ pub(super) fn bobs_devices(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
 }
 
 /// The same for our own account.
-fn keep_ours(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
+pub(in crate::cmd) fn keep_ours(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
     let alice = ResolvedDevices {
         primary_key: t.alice_key.clone(),
         roster_seq: Some(seq),
@@ -48,7 +48,7 @@ fn keep_ours(t: &Linked, seq: u64, devices: Vec<RosterDevice>) {
 }
 
 /// A device of Bob's that alice has a session with: its roster row and its mailbox.
-pub(super) async fn bobs_new_device(t: &Linked) -> (RosterDevice, String) {
+pub(crate) async fn bobs_new_device(t: &Linked) -> (RosterDevice, String) {
     let mut ratchet = crypto_core::ratchet::RatchetEngine::new();
     let bundle = ratchet.create_bundle();
     let mut s = t.inner.lock().await;
@@ -59,7 +59,7 @@ pub(super) async fn bobs_new_device(t: &Linked) -> (RosterDevice, String) {
     (row, t.client.device_mailbox("bob", &id).unwrap())
 }
 
-pub(super) fn to(asked: &Asked, mailbox: &str) -> Vec<String> {
+pub(crate) fn to(asked: &Asked, mailbox: &str) -> Vec<String> {
     let posted = asked.posted.lock().unwrap();
     let there: Vec<_> = posted
         .iter()
@@ -285,7 +285,7 @@ async fn a_group_message_written_offline_goes_out_once_to_everyone() {
 }
 
 /// An account's device that has uploaded no keys: its roster row, and itself.
-pub(super) fn without_keys(of: &str) -> (RosterDevice, Account) {
+pub(crate) fn without_keys(of: &str) -> (RosterDevice, Account) {
     let account = crate::call::group_test_mesh::account(of);
     let id = client_core::callstate::random_call_id();
     let row = device(&id, &account.ratchet_ref().identity_key());
@@ -293,7 +293,7 @@ pub(super) fn without_keys(of: &str) -> (RosterDevice, Account) {
 }
 
 /// It has some now: a session with it can be opened.
-pub(super) async fn has_keys(t: &Linked, device: &mut Account) {
+pub(crate) async fn has_keys(t: &Linked, device: &mut Account) {
     let bundle = device.ratchet().create_bundle();
     let mut s = t.inner.lock().await;
     let alice = s.account.as_mut().unwrap();
@@ -341,7 +341,9 @@ async fn a_device_without_keys_holds_up_nobody_and_gets_its_copies_later() {
     assert!(to(&t.asked, &mailbox).is_empty());
     {
         let mut s = t.inner.lock().await;
-        assert!(s.history.edit_local(&t.bob_key, &sent[1], "two, edited"));
+        assert!(s
+            .history
+            .edit_local(&t.bob_key, &Change::edit(&sent[1], "two, edited"), ""));
         s.history.delete_message(&t.bob_key, &sent[2]);
         s.persist().unwrap();
         s.history = s.read_history(s.account.as_ref().unwrap());
@@ -607,6 +609,7 @@ async fn the_chat_list_shows_a_waiting_message_and_not_an_old_failed_one() {
             nickname: None,
             blocked: false,
             avatar: None,
+            avatar_tag: None,
             members: 0,
             archived: false,
             manual_unread: false,

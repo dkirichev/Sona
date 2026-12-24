@@ -105,24 +105,24 @@ async fn a_call_signal_does_not_wait_for_a_sticker_that_is_held_back() {
         {
             let mut s = t.inner.lock().await;
             let sess = &mut *s;
-            let picture = client_core::sticker::Sticker {
+            let picture = Arc::new(client_core::sticker::Sticker {
                 w: 100,
                 h: 100,
                 webp: vec![7; client_core::sticker::MADE_BYTES],
-            };
-            let copy = t.client.prepare_note_text_selfsync(
-                sess.account.as_mut().unwrap(),
-                &mut sess.history,
-                "a sticker",
-                client_core::sticker::FALLBACK,
-                now_secs(),
-                None,
-                false,
-                Some(picture),
-            );
-            let copy = copy.await.unwrap();
-            assert_eq!(copy.len(), 1);
-            sess.history.outbox_push(copy, 0);
+            });
+            let me = t.client.fetch_routes(&[], "alice", Reuse::IfUnchanged);
+            let me = me.await.unwrap();
+            let (sticker, at) = (picture.reference(), now_secs());
+            let history = &mut sess.history;
+            history.record_sticker_note("a sticker", sticker, at, None);
+            history.tell_of_note("a sticker");
+            let account = sess.account.as_mut().unwrap();
+            let sealed = t.client.seal_notes(&me, account, history, |mut m| {
+                m.picture = Some(picture.clone());
+                m
+            });
+            sealed.unwrap();
+            assert_eq!(history.outbox_len(), 1);
         }
         copies_wait(&t, behind_it).await;
         spawn_outbox_drain(t.inner.clone(), t.client.clone(), 0);

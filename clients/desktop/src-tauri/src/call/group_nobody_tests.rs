@@ -260,7 +260,7 @@ async fn a_return_seen_while_ringing_still_offers_the_call() {
             &from.name,
             &from.dev.key,
             &ticket(),
-            now_secs(),
+            now_secs() + 1, // later than the leave, as a return's offers are
             true,
         ))
         .await;

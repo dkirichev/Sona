@@ -220,7 +220,9 @@ can never lie:
   room can take tens of seconds) does not count as silence, and frames that have arrived
   are read before any watchdog is believed.
 - **Boot receiver**: mode C/CP + `isUserUnlocked` → `startForegroundService`
-  (`specialUse` FGS type — not boot-restricted, no `dataSync` 6 h cap).
+  (`specialUse` FGS type — not boot-restricted, no `dataSync` 6 h cap). The same
+  receiver, on the same conditions, hears `MY_PACKAGE_REPLACED`: an update of the app
+  ends its process, and Android starts nothing of it again by itself.
 - `onTaskRemoved` never stops it, and starts it where a restarted service is told nothing
   else (after a swipe from recents). As the process ends, one alarm five seconds on starts it
   again: a service that waits out Android's growing restart delay is restarted at once when
@@ -250,8 +252,11 @@ ringtone until the notification is cancelled — no MediaPlayer to babysit),
 `notif_level` (generic level rings as "Sona — Incoming call"). Group calls take the
 identical path with the group name.
 
-**Answer** — the notification's Answer action goes to Rust, which is the single answer
-path Core-Telecom, a headset, a watch and the lock screen all share. Rust decides
+**Answer** — the notification's Answer action starts `CallActivity`, which hands the
+answer to Rust and then brings the app forward: an answered call is always on screen.
+(It has to be an activity: since Android 12 nothing a notification's broadcast sets off
+may open one. On a locked phone the system asks for the unlock first.) Rust is the single
+answer path Core-Telecom, a headset, a watch and the lock screen all share. It decides
 whether this device may answer now or must open the vault first;
 when it must, it brings the app forward itself and holds the answer against the exact
 `call_instance_id` + `ring_handle` until the unlock completes, bounded at 45 s
@@ -483,6 +488,7 @@ auto-unlock; it is never enabled silently.
 | 6 | NAT/carrier silently drops TCP | 75 s watchdog + 55 s client pings → reconnect |
 | 7 | Network flap / VPN toggle | connectivity callback → immediate reconnect |
 | 8 | Reboot | boot receiver (C, after first unlock); FCM works from boot (P); before first unlock → generics only (OS design) |
+| 8a | The app is updated | as after a reboot, at once: the receiver is told of the update |
 | 9 | Force-stop from app settings | Android contract: nothing runs until the user opens the app (unfixable, Signal included); health panel reports it |
 | 10 | Call, screen locked | CallStyle + FSI + insistent ringtone over the lock screen |
 | 11 | Call while vault locked (P/C+P) | call-control capsule decides: live ring → generic insistent ring; terminal → the ring is cancelled. Answer → unlock → the held claim is submitted for that exact call |

@@ -226,6 +226,13 @@ echo "===== End of payload output ====="
 
 # --- Verdict -------------------------------------------------------------------------
 
+# The tests that failed, as the Rust test harness lists them at its end (other payloads: none).
+failed_tests=""
+if [[ -f $results/payload.log ]]; then
+  failed_tests=$(tr -d '\r' <"$results/payload.log" |
+    awk '/^failures:$/ { f = 1; next } f && /^    [^ ]+$/ { print $1; next } /^test result/ { f = 0 }' | sort -u)
+fi
+
 total=$((SECONDS - started))
 row() { if [[ -n $2 ]]; then echo "| $1 | $(clock $(($2 - started))) |"; else echo "| $1 | - |"; fi; }
 {
@@ -240,6 +247,12 @@ row() { if [[ -n $2 ]]; then echo "| $1 | $(clock $(($2 - started))) |"; else ec
   row "payload exit code reported" "$t_end"
   echo "| verdict | $(clock "$total") |"
   if [[ -n ${JOB_T0:-} ]]; then echo "| (job start to verdict) | $(clock $(($(date +%s) - JOB_T0))) |"; fi
+  if [[ -n $failed_tests ]]; then
+    echo
+    echo "Tests that failed:"
+    echo
+    sed 's/.*/- `&`/' <<<"$failed_tests"
+  fi
   if [[ -f $results/payload.log ]]; then
     echo
     echo "Last lines of the payload output:"
@@ -253,7 +266,8 @@ echo
 echo "outcome: $outcome: $detail"
 case $outcome in
   passed) exit 0 ;;
-  payload-failed) echo "::error title=Payload failed::$detail" ;;
+  payload-failed)
+    echo "::error title=Payload failed::$detail${failed_tests:+; failed: ${failed_tests//$'\n'/, }}" ;;
   timed-out) echo "::error title=Timed out::$detail" ;;
   never-up) echo "::error title=Guest never came up::$detail" ;;
   harness-failed) echo "::error title=Guest harness failed::$detail" ;;

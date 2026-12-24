@@ -247,6 +247,7 @@ running a bigger relay or a deliberately tiny one.
 | `CALL_WAKES_PER_HOUR` | 120 | Ring wakes per recipient mailbox per hour. A ceiling, not a rate: the first offer still rings instantly through Doze, only a sustained flood is capped. Each wake costs the victim a foreground service, a TLS handshake and a mailbox drain — invisible to them except as a flat battery |
 | `CONTROL_WAKES_PER_HOUR` | 900 | Call-control wakes per recipient per hour. Deliberately far looser than the ring ceiling: dropping a ring costs a missed call, but dropping a control can leave a phone ringing with nothing to stop it |
 | `MAX_STORAGE_BYTES` | 10 GiB | Global attachment + sync-blob ceiling. Over it, uploads get `507`; the TTL reaper frees space. Sealed-sender uploads can't be attributed, so there is no per-user reclamation |
+| `MAX_QUEUE_BYTES` | half of the memory the relay may use, 256 MiB – 4 GiB | Global ceiling on the messages waiting in mailboxes, which are held in memory. Over it the oldest are shed, large ones (stickers) before any other; new ones are still taken. From half of it on, an address may post fewer large ones a minute. The relay prints the ceiling at start |
 | `BLOB_TTL_DAYS` | 30 | Hard attachment retention. Every upload is stamped `now + this` and deleted on schedule regardless of chat activity — deletion signals are end-to-end encrypted and uploads are sealed-sender, so the relay *cannot* tie a blob to a message. Scheduled deletion is the only one it can honestly perform |
 
 ## Being auditable (do not skip)

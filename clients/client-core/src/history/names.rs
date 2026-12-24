@@ -51,6 +51,8 @@ impl History {
         let theirs = |key: &str| key == device || key == account;
         let connected = claimed.is_empty()
             || self.own_signer(device).is_some()
+            || self.has_had_name(device, claimed)
+            || self.listed_so(device, claimed)
             || self
                 .contact_rosters
                 .get(claimed)
@@ -158,10 +160,10 @@ impl History {
         self.asked_now(names)
     }
 
-    /// Names to look up because a contact goes by them now, by their own word: the contact is
-    /// filed under a new name only once key transparency says it is theirs
-    /// ([`remember_name`](Self::remember_name) takes the answer). A name is given once in
-    /// [`KT_BINDING_TTL`].
+    /// Names to look up because a contact goes by them now, by their own word, or a member of a
+    /// group does (`known_names`): the contact is filed, and the member shown, under a new name
+    /// only once key transparency says it is theirs ([`remember_name`](Self::remember_name)
+    /// takes the answer). A name is given once in [`KT_BINDING_TTL`].
     pub fn names_to_remember(&mut self) -> Vec<String> {
         let mut names: Vec<String> = self
             .introduced
@@ -173,6 +175,7 @@ impl History {
             })
             .map(|(_, said)| said.clone())
             .collect();
+        names.extend(self.member_names_to_look_up());
         names.sort();
         names.dedup();
         self.asked_now(names)
@@ -194,23 +197,32 @@ impl History {
         accepted(device).or_else(|| accepted(self.account_of(device)?))
     }
 
-    /// Key transparency said `resolved` of `name`, which a contact goes by now: if the name is
-    /// bound to the key of the device that said so, or of its account, the pair is kept and the
-    /// contact filed under it. Nothing else is taken from it: no roster is pinned, nobody's
-    /// devices change hands. Whether the contact has the name.
+    /// Key transparency said `resolved` of `name`, which a contact or a group's member goes by
+    /// now: if the name is bound to the key of the device that said so, or of its account, the
+    /// pair is kept, the contact filed under it and the member shown so. Nothing else is taken
+    /// from it: no roster is pinned, nobody's devices change hands. Whether it is somebody's here.
     pub fn remember_name(&mut self, name: &str, resolved: &ResolvedDevices) -> bool {
         self.note_proven(&resolved.proven);
         let (key, _) = bound_pair(resolved);
-        if self.goes_by(name, key).is_none() || self.check_signer(name, resolved).is_err() {
+        let theirs = self.goes_by(name, key).is_some();
+        if (!theirs && self.members_called(name, resolved).is_empty())
+            || self.check_signer(name, resolved).is_err()
+        {
+            self.note_name_given_up(name, Some(&resolved.primary_key));
             return false;
         }
         self.remember_bound_keys(name, resolved);
         // (Asked again with the pair known: a device that a contact's roster lists with another
         // signing key than its own is not the contact's.)
-        let Some(contact) = self.goes_by(name, key) else {
-            return false;
+        let contact = self.goes_by(name, key);
+        let members = self.members_called(name, resolved);
+        for listed in &members {
+            self.note_present_name(listed, key, name);
+        }
+        let Some(contact) = contact else {
+            return !members.is_empty();
         };
-        self.take_name(&contact, key, name)
+        self.take_name(&contact, key, name) || !members.is_empty()
     }
 
     /// The key of the contact who said they go by `name` now, on the device `key` or one of its
@@ -226,7 +238,7 @@ impl History {
     /// File the contact known by `contact` under `name`, which is bound to `key`: theirs, or that
     /// of a device of theirs, which is the account now.
     pub(super) fn take_name(&mut self, contact: &str, key: &str, name: &str) -> bool {
-        self.note_handed_on(contact, key);
+        self.note_present_name(contact, key, name);
         // What their devices called themselves until now is no news any more.
         let theirs = |device: &str| {
             [device, self.account_of(device).unwrap_or(device)]

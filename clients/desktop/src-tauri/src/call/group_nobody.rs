@@ -24,29 +24,40 @@ use client_core::callstate::CallTerminalReason;
 
 use crate::*;
 
-/// How long a ring with no offer left waits for one on its way before it stops.
+/// How long after the last leave a ring with no offer left waits for one on its way before it
+/// stops.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
+/// At least this long, however long ago the leave was said: a device handed its mail together (it
+/// was locked, or offline) may have the offer a moment later in the same delivery.
+const AT_LEAST: Duration = Duration::from_millis(700);
 
 /// The leave of a member took the last offer out of our ring (or our answer still waiting
-/// for its winner) of `call_instance`: look again after [`GRACE`]. On the runtime the
-/// terminal is handled on (the engine's, from the delivery loop).
+/// for its winner) of `call_instance`: look again [`GRACE`] after it was said (`left_at`) — a
+/// phone unlocked after everybody left does not start to ring for a grace of its own. On the
+/// runtime the terminal is handled on (the engine's, from the delivery loop).
 pub(crate) fn arm(
     inner: &Arc<Mutex<Session>>,
     client: &Arc<Client>,
     call_instance: &str,
     ring_id: &str,
+    left_at: u64,
 ) {
+    // (Whole seconds: it may be up to one less.)
+    let ago = Duration::from_secs(now_secs().saturating_sub(left_at + 1));
+    let wait = GRACE.saturating_sub(ago).max(AT_LEAST);
     let (inner, client) = (inner.clone(), client.clone());
     let (call_instance, ring_id) = (call_instance.to_string(), ring_id.to_string());
     tokio::spawn(async move {
-        tokio::time::sleep(GRACE).await;
-        nobody_left(&mut *inner.lock().await, &client, &call_instance, &ring_id);
+        tokio::time::sleep(wait).await;
+        let mut s = inner.lock().await;
+        nobody_left(&inner, &mut s, &client, &call_instance, &ring_id);
     });
 }
 
 /// Our ring, or our answer still waiting for its winner, of `call_instance` holds no offer:
 /// it ends here. `true` if it did.
 pub(crate) fn nobody_left(
+    inner: &Arc<Mutex<Session>>,
     s: &mut Session,
     client: &Arc<Client>,
     call_instance: &str,
@@ -60,9 +71,13 @@ pub(crate) fn nobody_left(
             "[group] call {}: everyone who was in it has left — the ring stops",
             short(call_instance)
         );
+        let _ = record_call_terminal(s, call_instance, ring_id, CallTerminalReason::Expired);
+        // (Another call of the group may ring: then the ring is that one's.)
+        let Some(offer) = super::group_glare::ring_over(inner, s, offer, "") else {
+            return true;
+        };
         let name = ring_title(s, &offer.group_name);
         eng().cancel_ring(&offer.ring_handle, &name);
-        let _ = record_call_terminal(s, call_instance, ring_id, CallTerminalReason::Expired);
         super::group_seen::ring_over(s, &offer, false);
         log_group_call_event(
             s,
@@ -82,8 +97,11 @@ pub(crate) fn nobody_left(
         );
         // Its starter may still be naming winners for the ring: it stops waiting for us.
         super::group_join::tell_coordinator(client, s, &claim, CallTerminalReason::DeclinedHere);
-        eng().end_system_call(&claim.offer.ring_handle, telecom::cause::REMOTE);
         let _ = record_call_terminal(s, call_instance, ring_id, CallTerminalReason::DeclinedHere);
+        if super::group_glare::claim_over(inner, client, s, &claim, "") {
+            return true;
+        }
+        eng().end_system_call(&claim.offer.ring_handle, telecom::cause::REMOTE);
         super::group_seen::ring_over(s, &claim.offer, false);
         log_group_call_event(s, &claim.offer.group_id, "📞 Group call ended");
         eng().emit("group_call", serde_json::json!({ "kind": "ended" }));

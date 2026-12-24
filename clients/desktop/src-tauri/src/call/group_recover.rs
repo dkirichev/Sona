@@ -211,8 +211,9 @@ fn back(gc: &GroupCallCtl, pair: &Pair, recovery: &Recovery) -> bool {
 /// connected for this device (`GroupCallCtl::clock`: the history chip's duration,
 /// and what tells the no-answer timeout this call was answered). Returns the member's name.
 pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -> String {
-    let name = super::auth::member_username(&s.history, peer_key)
-        .unwrap_or_else(|| peer_key.chars().take(8).collect());
+    let group_id = live(s, call_instance).map_or(String::new(), |gc| gc.group_id.clone());
+    let name_of = |s: &Session, key: &str| super::auth::member_username(&s.history, &group_id, key);
+    let name = name_of(s, peer_key).unwrap_or_else(|| peer_key.chars().take(8).collect());
     // Another device of theirs that is down — being brought back, or about to be — has
     // nothing to come back for now: the member moved the call to this one (`group_takeover`).
     let siblings: Vec<String> = live(s, call_instance)
@@ -228,10 +229,7 @@ pub(crate) fn mark_heard(s: &mut Session, call_instance: &str, peer_key: &str) -
         })
         .unwrap_or_default()
         .into_iter()
-        .filter(|key| {
-            key != peer_key
-                && super::auth::member_username(&s.history, key).as_deref() == Some(name.as_str())
-        })
+        .filter(|key| key != peer_key && name_of(s, key).as_deref() == Some(name.as_str()))
         .collect();
     if let Some(gc) = live(s, call_instance) {
         for key in &siblings {
@@ -317,10 +315,9 @@ pub(crate) async fn peer_left(
         // Its member is heard on another device that has just come: the call moved there,
         // nothing comes back (and no room of theirs held for this device is joined). Nor
         // for a device that said it left while the other was heard.
-        let member = name
-            .clone()
-            .or_else(|| super::auth::member_username(&s.history, peer_key))
-            .unwrap_or_default();
+        let group_id = live(&mut s, call_instance).map_or(String::new(), |g| g.group_id.clone());
+        let name_of = |s: &Session| super::auth::member_username(&s.history, &group_id, peer_key);
+        let member = name.clone().or_else(|| name_of(&s)).unwrap_or_default();
         if let Some(gc) = live(&mut s, call_instance) {
             let left = gc.takeover.left.contains(peer_key);
             let moved = !left && sibling_just_came(gc, peer_key, &member);
@@ -339,7 +336,7 @@ pub(crate) async fn peer_left(
         // and ask for one if it does not come.
         let member_waits = (dropped.rejoin.is_none() && dropped.reoffer_as.is_none())
             .then(|| {
-                let name = name.or_else(|| super::auth::member_username(&s.history, peer_key))?;
+                let name = name.or_else(|| name_of(&s))?;
                 let gc = live(&mut s, call_instance)?;
                 (gc.my_key.as_str() > peer_key && !gc.departed.contains(&name))
                     .then(|| register(gc, peer_key).map(|r| (r, name)))
@@ -745,7 +742,7 @@ async fn finish(pair: &Pair, recovery: &Recovery) {
 }
 
 /// Seal our resume-flagged offer of `ticket` for the pair with `username` (and, on a
-/// multi-device account, its other devices), stamped now. `None` when the member is not
+/// multi-device account, its other devices), stamped now (later than a leave: `group_left`). `None` when the member is not
 /// reachable.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seal_group_offer(
@@ -758,15 +755,53 @@ pub(crate) fn seal_group_offer(
     username: &str,
     ticket: &(String, String),
 ) -> Option<Vec<client_core::Envelope>> {
+    let created_at = super::group_left::stamp(s, call_instance);
+    let now = GroupRingDeadline {
+        created_at,
+        ring_expires_at: created_at + client_core::callstate::CALL_RING_TIMEOUT_SECS,
+        expires_at: created_at + client_core::callstate::CALL_SIGNAL_TTL_SECS,
+    };
+    seal_offer(
+        client,
+        s,
+        group_id,
+        call_instance,
+        ring_id,
+        coordinator,
+        username,
+        ticket,
+        now,
+        true,
+    )
+}
+
+/// Seal an offer of ours: `resume`, or one of the call's ring with the ring's `stamps` (as every
+/// member sends when it answers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_offer(
+    client: &Arc<Client>,
+    s: &mut Session,
+    group_id: &str,
+    call_instance: &str,
+    ring_id: &str,
+    coordinator: &GroupCoordinator,
+    username: &str,
+    ticket: &(String, String),
+    stamps: GroupRingDeadline,
+    resume: bool,
+) -> Option<Vec<client_core::Envelope>> {
     let offer_id = client_core::callstate::random_call_id();
-    let created_at = now_secs();
-    let ring_expires_at = created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS);
-    let expires_at = created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+    let GroupRingDeadline {
+        created_at,
+        ring_expires_at,
+        expires_at,
+    } = stamps;
     let member = s
         .history
         .group(group_id)
         .and_then(|g| g.members.iter().find(|m| m.username == username).cloned())?;
     let caller_device_id = s.history.self_device_id();
+    let me = super::group_control::my_name_in(s, group_id, coordinator);
     let multi = s.multi_device;
     let sess = &mut *s;
     let account = sess.account.as_mut()?;
@@ -790,7 +825,8 @@ pub(crate) fn seal_group_offer(
             &coordinator.identity_key,
             &coordinator.device_id,
             &coordinator.reply_to_mailbox,
-            true,
+            resume,
+            &me,
         )
         .ok()?;
     let mut offers = vec![primary];
@@ -813,7 +849,8 @@ pub(crate) fn seal_group_offer(
             &coordinator.identity_key,
             &coordinator.device_id,
             &coordinator.reply_to_mailbox,
-            true,
+            resume,
+            &me,
         ) {
             offers.append(&mut extras);
         }

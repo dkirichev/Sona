@@ -39,20 +39,42 @@ pub(crate) async fn call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         client_core::callstate::CallPhase::Claiming,
         now_secs(),
     );
-    send_call_claim_to_origin(
-        &client,
-        &mut s,
-        &offer.peer_key,
-        &offer.caller_reply_to_mailbox,
-        &offer.call_instance_id,
-        &offer.offer_id,
-        &claim_nonce,
-        &answering_device_id,
-        &reply_to_mailbox,
-        expires_at,
-    )?;
-    s.persist()?;
+    let (sent, claim) = crate::outbox::sends(&mut s, |s| {
+        send_call_claim_to_origin(
+            &client,
+            s,
+            &offer.peer_key,
+            &offer.caller_reply_to_mailbox,
+            &offer.call_instance_id,
+            &offer.offer_id,
+            &claim_nonce,
+            &answering_device_id,
+            &reply_to_mailbox,
+            expires_at,
+        )
+    });
+    if let Err(error) = sent {
+        // Not on the disk, so not to be posted; and the ring is not up any more.
+        crate::diag!("[call] our answer cannot go out: {error}");
+        let why = match claim.is_empty() {
+            true => error, // not even sealed
+            false => crate::outbox::NOT_SAVED.to_string(),
+        };
+        // (Which tells the page, whoever pressed Answer: the page, a headset, the system.)
+        super::relay_busy::unanswerable(&mut s, &offer, &claim, &why);
+        return Ok(());
+    }
     crate::diag!("[call] answered here: claim sent to the caller, waiting for its winner");
+    // The caller takes it until its ring has run out.
+    let mut calls = s.call_store.registry.records().iter();
+    let ring_ends = calls
+        .find(|call| call.call_instance_id == offer.call_instance_id)
+        .map_or(offer.expires_at, |call| call.expires_at);
+    let (waits, call) = (inner.clone(), offer.call_instance_id.clone());
+    eng().spawn(async move {
+        let until = super::ring_out::ring_out_ends_at(ring_ends);
+        super::relay_busy::answer_waits(&waits, &call, &claim, until).await;
+    });
     let timeout = ClaimTimeout {
         claim_nonce: claim_nonce.clone(),
         call_instance_id: offer.call_instance_id.clone(),

@@ -199,6 +199,17 @@ pub struct Subscription {
     ws: WsStream,
     /// When anything last arrived (frame, ping, pong) — feeds the read watchdog.
     last_inbound: tokio::time::Instant,
+    /// For whoever holds a [`Heard`].
+    proof: std::sync::Arc<Proof>,
+    /// Hears when a [`Heard`] wants a newer one.
+    wanted: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    /// When we last sent a ping.
+    pinged: tokio::time::Instant,
+    /// The newest ping that was answered, as [`Proof::ns`]. It counts once the frames before the
+    /// answer are handled.
+    answered: u64,
+    /// Frames were given out that nobody has come back from yet.
+    ahead: bool,
     /// When we last sent anything — schedules the client keepalive ping.
     last_send: tokio::time::Instant,
     /// Since when this socket has been asked to prove itself (see [`Subscription::set_urgent`]).
@@ -208,6 +219,70 @@ pub struct Subscription {
     /// called again, is time nobody was listening, and does not count as silence.
     stopped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     epoch: tokio::time::Instant,
+}
+
+/// Up to when everything is read that the relay sent over a socket.
+#[derive(Debug)]
+struct Proof {
+    /// The moment, as ns after the socket was opened: that, or when the last ping was sent whose
+    /// answer is here. The relay answers behind what it sent before, on one connection, in order.
+    /// (Exact: it is compared with moments that can be next to it.)
+    ns: std::sync::atomic::AtomicU64,
+    /// Ping again if that was before this.
+    wanted: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+}
+
+impl Proof {
+    fn ask(&self, at: tokio::time::Instant) {
+        self.wanted.send_if_modified(|wanted| {
+            let newer = wanted.is_none_or(|was| was < at);
+            if newer {
+                *wanted = Some(at);
+            }
+            newer
+        });
+    }
+}
+
+/// Up to when everything is read that came over a delivery socket, for as long as there is that
+/// socket ([`Subscription::heard`]).
+#[derive(Debug, Clone)]
+pub struct Heard {
+    proof: std::sync::Weak<Proof>,
+    epoch: tokio::time::Instant,
+}
+
+impl Heard {
+    /// What the relay had for us before this is read. (Ask once the `ready` frame is handled: what
+    /// waited there comes before that.) `None`: the socket is gone.
+    pub fn last(&self) -> Option<tokio::time::Instant> {
+        let ns = &self.proof.upgrade()?.ns;
+        let ns = ns.load(std::sync::atomic::Ordering::Relaxed);
+        Some(self.epoch + std::time::Duration::from_nanos(ns))
+    }
+
+    /// Have the relay asked how far that is, unless it was since `at`.
+    pub fn ask(&self, at: tokio::time::Instant) {
+        if let Some(proof) = self.proof.upgrade() {
+            proof.ask(at);
+        }
+    }
+
+    /// Of a socket that is there and never behind. For a shell's tests only.
+    #[cfg(feature = "test-hooks")]
+    pub fn always_for_tests() -> Self {
+        let year = std::time::Duration::from_secs(365 * 24 * 3600);
+        let proof = std::sync::Arc::new(Proof {
+            ns: (year.as_nanos() as u64).into(),
+            wanted: Default::default(),
+        });
+        let held = std::sync::Arc::downgrade(&proof);
+        std::mem::forget(proof);
+        Self {
+            proof: held,
+            epoch: tokio::time::Instant::now(),
+        }
+    }
 }
 
 /// Marks the frame wait stopped when [`Subscription::next_frame`]'s future ends, whichever
@@ -246,14 +321,41 @@ pub const KEEPALIVE_IDLE_SECS: u64 = 55;
 impl Subscription {
     pub(crate) fn new(ws: WsStream) -> Self {
         let now = tokio::time::Instant::now();
+        let wanted = tokio::sync::watch::Sender::new(None);
         Subscription {
             ws,
             last_inbound: now,
+            wanted: wanted.subscribe(),
+            proof: std::sync::Arc::new(Proof {
+                ns: Default::default(),
+                wanted,
+            }),
+            pinged: now,
+            answered: 0,
+            ahead: false,
             last_send: now,
             urgent_since: None,
             stopped: Default::default(),
             epoch: now,
         }
+    }
+
+    /// Up to when everything that came over this socket is read, for somebody who does not have it.
+    pub fn heard(&self) -> Heard {
+        Heard {
+            proof: std::sync::Arc::downgrade(&self.proof),
+            epoch: self.epoch,
+        }
+    }
+
+    /// Ping at the next wait for a frame, unless that was done since `at`.
+    pub fn ping_after(&self, at: tokio::time::Instant) {
+        self.proof.ask(at);
+    }
+
+    fn give_proof(&self) {
+        let ns = &self.proof.ns;
+        ns.fetch_max(self.answered, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Prove the socket is alive, now and for as long as this stays on: ping as soon as
@@ -284,6 +386,13 @@ impl Subscription {
     /// out after [`WATCHDOG_IDLE_SECS`] of inbound silence, and a keepalive ping goes
     /// out after [`KEEPALIVE_IDLE_SECS`] of send-idle.
     pub async fn next_frame(&mut self) -> Result<Option<String>> {
+        // Whoever waits for the next one has handled those before.
+        self.ahead = false;
+        self.give_proof();
+        self.wait_for_frame().await
+    }
+
+    async fn wait_for_frame(&mut self) -> Result<Option<String>> {
         // The caller was away (handling the last frame — joining a resumed call's room can
         // take tens of seconds): the watchdog runs from now, not from before that.
         let stopped = self.stopped.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -313,6 +422,11 @@ impl Subscription {
                     self.last_send.max(self.last_inbound) + URGENT_KEEPALIVE,
                 ),
             };
+            let wanted = *self.wanted.borrow_and_update();
+            let keepalive = match wanted.is_some_and(|at| self.pinged < at) {
+                true => tokio::time::Instant::now(),
+                false => keepalive,
+            };
             tokio::select! {
                 // Biased: what has arrived is read before any timer is believed.
                 biased;
@@ -326,11 +440,21 @@ impl Subscription {
                             let _ = self.ws.send(WsMessage::Pong(p)).await;
                         }
                         WsMessage::Close(_) => return Ok(None),
-                        // Pong (answer to our keepalive) and binary frames: activity
-                        // only — `last_inbound` above already recorded them.
+                        WsMessage::Pong(to) => {
+                            // (Said back as it was sent, or else it is the last one's.)
+                            let last = (self.pinged - self.epoch).as_nanos() as u64;
+                            let ping = to.as_slice().try_into().map_or(last, u64::from_be_bytes);
+                            self.answered = self.answered.max(ping.min(last));
+                            if !self.ahead {
+                                self.give_proof();
+                            }
+                        }
+                        // Binary frames: activity only — `last_inbound` above already
+                        // recorded them.
                         _ => continue,
                     }
                 }
+                Ok(()) = self.wanted.changed() => {}
                 _ = tokio::time::sleep_until(watchdog) => {
                     return Err(ClientError::Ws(format!(
                         "read watchdog: no inbound traffic for {}s",
@@ -343,8 +467,10 @@ impl Subscription {
                 }
                 _ = tokio::time::sleep_until(keepalive) => {
                     self.last_send = tokio::time::Instant::now();
+                    self.pinged = self.last_send;
+                    let ns = (self.pinged - self.epoch).as_nanos() as u64;
                     self.ws
-                        .send(WsMessage::Ping(Vec::new()))
+                        .send(WsMessage::Ping(ns.to_be_bytes().to_vec()))
                         .await
                         .map_err(|e| ClientError::Ws(format!("keepalive ping: {e}")))?;
                 }
@@ -354,7 +480,8 @@ impl Subscription {
 
     /// The next frame, if one has arrived already: never waits.
     pub fn arrived(&mut self) -> Option<Result<Option<String>>> {
-        self.next_frame().now_or_never()
+        self.ahead = true;
+        self.wait_for_frame().now_or_never()
     }
 
     /// [`ack`](Self::ack) several at once.

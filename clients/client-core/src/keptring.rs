@@ -15,8 +15,8 @@ use crate::callstate::valid_call_id;
 
 /// Most kept at once: one is up at a time, and each is settled within a minute of the unlock.
 pub const MAX_KEPT_RINGS: usize = 8;
-/// Longest name or key kept.
-const MAX_FIELD: usize = 256;
+/// Longest name or key kept, in bytes: a ring with a longer one is not.
+pub const MAX_FIELD: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptRing {

@@ -6,6 +6,7 @@ use client_core::NOTE_TO_SELF_PEER;
 use tauri::http::HeaderMap;
 use tauri::ipc::{InvokeBody, Request, Response};
 
+use super::notes::What;
 use crate::cutout::{find_subject, find_within, make_sticker};
 use crate::*;
 
@@ -185,7 +186,12 @@ pub(crate) async fn send_sticker_inner(
     reply_to: Option<String>,
 ) -> Result<(), String> {
     if group_id.is_none() && username == NOTE_TO_SELF_PEER {
-        note(inner, id, reply_to, false).await?;
+        {
+            let mut s = inner.lock().await;
+            let sticker = What::Sticker(held(&s, id)?);
+            super::notes::write(&mut s, sticker, reply_to, false)?;
+        }
+        super::notes::tell(inner);
     } else {
         let draft = cmd::queue::Draft {
             convo: group_id.clone().unwrap_or_default(),
@@ -204,54 +210,6 @@ pub(crate) async fn send_sticker_inner(
     }
     // The last one used comes first. (Sent all the same if that cannot be written down.)
     let _ = inner.lock().await.raise_my_sticker(id);
-    Ok(())
-}
-
-/// A sticker as a note to oneself: recorded here, and copied to our own other devices.
-pub(crate) async fn note(
-    inner: &Arc<Mutex<Session>>,
-    id: &str,
-    reply_to: Option<String>,
-    forwarded: bool,
-) -> Result<(), String> {
-    let mut s = inner.lock().await;
-    let sticker = held(&s, id)?;
-    let client = s.client.clone().ok_or("not configured")?;
-    let webp = s.sticker_picture(&sticker.hash)?.read();
-    let picture = webp.map(|webp| client_core::sticker::Sticker {
-        w: sticker.w,
-        h: sticker.h,
-        webp,
-    });
-    let reply = super::notes::quote(&s, reply_to);
-    let msg_id = super::notes::note_msg_id();
-    let sent_at = now_secs();
-    s.history
-        .record_sticker_note(&msg_id, sticker, sent_at, reply.clone());
-    if forwarded {
-        s.history.set_forwarded(NOTE_TO_SELF_PEER, &msg_id);
-    }
-    if s.multi_device {
-        let sess = &mut *s;
-        if let Some(account) = sess.account.as_mut() {
-            let copies = client.prepare_note_text_selfsync(
-                account,
-                &mut sess.history,
-                &msg_id,
-                FALLBACK,
-                sent_at,
-                reply,
-                forwarded,
-                picture,
-            );
-            if let Ok(copies) = copies.await {
-                sess.history.outbox_push(copies, 0);
-            }
-        }
-    }
-    s.persist()?;
-    drop(s);
-    spawn_outbox_drain(inner.clone(), client, 0);
     Ok(())
 }
 

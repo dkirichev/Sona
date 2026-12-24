@@ -73,6 +73,7 @@ impl History {
     pub fn has_opened(&self, id: &str) -> bool {
         let shown = |thread: &[StoredMessage]| thread.iter().any(|m| m.msg_id == id);
         self.opened.0.contains(&tag(id))
+            || self.waits(id)
             || self.conversations.values().any(|c| shown(&c.messages))
             || self.groups.values().any(|g| shown(&g.messages))
     }

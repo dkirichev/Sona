@@ -270,8 +270,8 @@ fn a_linked_device_is_given_the_key_pairs_and_an_empty_history_is_as_before() {
 }
 
 /// Our primary role moved to our laptop, and the group's list still has the key of the phone
-/// that had it before: seen from that phone, it is still the member (its calls are checked by
-/// this). The new primary is not on the list, for us as for the others.
+/// that had it before: seen from our devices, it is still the member (its calls are checked by
+/// this), and so is the new primary, whose calls are ours too.
 #[test]
 fn the_phone_that_was_our_primary_is_still_the_member_the_group_lists() {
     let mut h = bobs();
@@ -290,7 +290,7 @@ fn the_phone_that_was_our_primary_is_still_the_member_the_group_lists() {
     h.set_self_device("b0", false);
     h.adopt_self(&moved.0);
     assert_eq!(speaks(&h, "bob"), Some("bob".into()));
-    assert_eq!(speaks(&h, "bob-laptop"), None);
+    assert_eq!(speaks(&h, "bob-laptop"), Some("bob".into()));
 }
 
 /// A contact who told us of a new username and then linked a laptop, in a group that lists the

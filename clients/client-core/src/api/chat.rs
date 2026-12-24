@@ -84,9 +84,12 @@ impl Client {
             .http
             .post(format!("{}/v1/messages", self.base_url))
             .json(envelope)
+            .again_is_the_same()
             .send()
             .await?;
-        self.note_rate_refusal(&resp);
+        if !self.large.apart(envelope) {
+            self.note_rate_refusal(&resp);
+        }
         ensure_ok(resp).await
     }
     /// Gossip transport: send our current Key Transparency tree head to a contact, so they

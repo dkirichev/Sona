@@ -17,7 +17,8 @@
 //! * **The ringer** reads that offer as any device outside a call reads one (the sender is in
 //!   it: `group_seen::offer_seen`). If it is ringing, as the ring's coordinator, a call of that
 //!   group that nobody else is in yet, it moves: its ring is cancelled (the coordinator's
-//!   terminal — every device it rang stops ringing), and it gets into the running call the way
+//!   terminal, saying where the call went — every device it rang stops ringing, and none records
+//!   a missed call), and it gets into the running call the way
 //!   the call button does once it knows of one (`group_rejoin`). A ring someone already
 //!   joined stays as it is.
 //!
@@ -237,7 +238,7 @@ async fn follow(inner: Arc<Mutex<Session>>, client: Arc<Client>, group_id: Strin
     let Some(slot) = slot else {
         return;
     };
-    if cfg!(test) {
+    if cfg!(test) && !super::group::has_an_engine(&inner) {
         // The rest is the call button's own path (`group_call_start_inner`), which opens the
         // audio: the tests play it with the rejoin they run against.
         moved::record(&group_id);
@@ -255,47 +256,24 @@ async fn follow(inner: Arc<Mutex<Session>>, client: Arc<Client>, group_id: Strin
     }
 }
 
-/// Cancel our ring `ours` (installed, nobody else in it) for everyone it rang, without a word
-/// in the chat — the call this device is about to be in is the one it will record — and take
-/// the account's call slot for the way into the running call. The page is told at once that
-/// we are joining. Under the session lock.
+/// Cancel our ring `ours` (installed, nobody else in it) for everyone it rang, and take the
+/// account's call slot for the way into the running call. The page is told at once that we are
+/// joining. Under the session lock.
 fn leave_ring(
     inner: &Arc<Mutex<Session>>,
     client: &Arc<Client>,
     s: &mut Session,
     ours: &str,
 ) -> Option<CallSlot> {
-    let gc = s.group_call.take_if(|g| g.call_instance == ours)?;
-    super::group_end::log_group_end(
-        &gc,
-        "a call of the group runs that we did not know of: our ring moves into it",
-    );
-    let _ = gc.stop.send(true);
-    gc.media.end_capture();
-    eng().end_system_call(&gc.ring_handle, telecom::cause::LOCAL);
-    let reason = client_core::callstate::CallTerminalReason::CallerCancelled;
-    if is_current(s, client) {
-        super::group_control::send_group_call_terminal_everywhere(
-            client,
-            s,
-            &gc.group_id,
-            &gc.call_instance,
-            &gc.ring_id,
-            &gc.coordinator,
-            reason,
-        );
-    }
-    let _ = record_call_terminal(s, &gc.call_instance, &gc.ring_id, reason);
-    super::group_seen::over(s, &gc.call_instance);
-    let _ = s.persist();
+    let gc = s.group_call.as_ref().filter(|g| g.call_instance == ours)?;
+    let (group_id, name) = (gc.group_id.clone(), gc.group_name.clone());
+    let running = s.group_seen.get(&group_id)?.call_instance.clone();
+    let (ring_handle, mute) = cancel_ours(client, s, ours, &running)?;
+    super::group_glare::keep_mute(s, &group_id, Some(mute));
+    eng().end_system_call(&ring_handle, telecom::cause::LOCAL);
     eng().emit(
         "group_call",
-        serde_json::json!({
-            "kind": "outgoing",
-            "group_id": gc.group_id,
-            "name": gc.group_name,
-            "rejoin": true,
-        }),
+        serde_json::json!({ "kind": "outgoing", "group_id": group_id, "name": name, "rejoin": true }),
     );
     let slot = CallSlot::reserve_locked(inner, s);
     if slot.is_none() {
@@ -306,6 +284,67 @@ fn leave_ring(
         );
     }
     slot
+}
+
+/// End our call `ours` — ringing, up or still being started, nobody else in it — for everyone it
+/// rang, because this device goes to the group's call `moved_to` instead, and say so. Without a
+/// word in the chat: the call this device is about to be in is the one it will record. Its
+/// system call is left to the caller (the handle), and its microphone mute goes along. Under
+/// the session lock.
+pub(super) fn cancel_ours(
+    client: &Arc<Client>,
+    s: &mut Session,
+    ours: &str,
+    moved_to: &str,
+) -> Option<(String, crate::call::switches::Mute)> {
+    let (group_id, ring_id, ring_handle, coordinator, mute) =
+        if let Some(gc) = s.group_call.take_if(|g| g.call_instance == ours) {
+            super::group_end::log_group_end(&gc, "we go to another call of the group");
+            let _ = gc.stop.send(true);
+            gc.media.end_capture();
+            let mute = gc.media.mute.for_the_next_call();
+            // (Rung only, it leaves no line. Somebody was in it and has left: a call like any.)
+            if gc.clock.ever_heard() {
+                log_group_call_end(s, &gc.group_id, false, &gc.clock);
+            }
+            (
+                gc.group_id,
+                gc.ring_id,
+                gc.ring_handle,
+                gc.coordinator,
+                mute,
+            )
+        } else {
+            let start = s.group_starting.take_if(|g| g.call_instance == ours)?;
+            let mute = start.mute.for_the_next_call();
+            (
+                start.group_id,
+                start.ring_id,
+                start.ring_handle,
+                start.coordinator,
+                mute,
+            )
+        };
+    let reason = client_core::callstate::CallTerminalReason::CallerCancelled;
+    if is_current(s, client) {
+        super::group_control::send_group_call_terminal_to(
+            client,
+            s,
+            &group_id,
+            ours,
+            &ring_id,
+            &coordinator,
+            reason,
+            super::group_control::Told {
+                moved_to,
+                ..Default::default()
+            },
+        );
+    }
+    let _ = record_call_terminal(s, ours, &ring_id, reason);
+    super::group_seen::over(s, ours);
+    let _ = s.persist();
+    Some((ring_handle, mute))
 }
 
 /// Moves that reached the call button's path, for the tests (which play that path).

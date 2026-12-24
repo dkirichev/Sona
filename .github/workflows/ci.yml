@@ -121,6 +121,10 @@ jobs:
       # Three policy copies is three things that can drift, and a policy that silently
       # covers one workspace reads like coverage without being it.
       - run: ./scripts/check-deny-sync.sh
+      # Everything the packages hold has its license text, and the app's list is current.
+      - run: cargo fetch --locked
+        working-directory: clients/desktop/src-tauri
+      - run: ./scripts/test-licenses.sh
 
   # The Android build is edge-to-edge: screen-anchored UI that forgets
   # env(safe-area-inset-*) ends up under the status bar / gesture bar. Keep that mechanical.

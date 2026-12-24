@@ -129,6 +129,18 @@ pub(crate) async fn establish_group_leg(
     }
 }
 
+/// Whether a group call of the device `inner` has a media engine: always, but in a unit test only
+/// if the test brought one.
+pub(super) fn has_an_engine(inner: &Arc<Mutex<Session>>) -> bool {
+    #[cfg(test)]
+    return super::group_world::seat_of(inner).is_some();
+    #[cfg(not(test))]
+    {
+        let _ = inner;
+        true
+    }
+}
+
 /// Start local audio + the mesh engine and install the [`GroupCallCtl`]. Legs are fed
 /// in later as presence is learned (see [`start_group_leg`]). Returns what was held for the
 /// call meanwhile (see `group_join::install_group_call`).
@@ -152,13 +164,38 @@ pub(crate) async fn spawn_group_call(
     // The caps its members' devices advertised are the ones its ring, claim and join
     // collected (a call we ring starts knowing none).
     let (mute, peer_caps) = {
-        let s = inner.lock().await;
+        let mut s = inner.lock().await;
         let mute = super::group_join::starting_mute(&s, &call_instance, &setup)?;
+        // (On from another call of the group: as it was there.)
+        let carried = matches!(setup, super::group_join::GroupSetup::Rejoin)
+            .then(|| super::group_glare::take_mute(&mut s, &group_id));
+        let mute = carried.flatten().unwrap_or(mute);
         (
             mute,
             super::group_join::starting_caps(&s, &call_instance, &setup),
         )
     };
+    // A unit test never opens the machine's sound devices: its engine is the test's, if it has one.
+    #[cfg(test)]
+    if let Some(seat) = super::group_world::seat_of(inner) {
+        let call = super::group_media::Setup {
+            group_id,
+            group_name,
+            call_instance,
+            ring_id,
+            ring_handle,
+            coordinator,
+            deadline,
+            my_key,
+            my_tickets,
+            media: crate::call::switches::CallMedia::inert_over_mute(mute),
+            peer_caps,
+        };
+        return super::group_world::play(seat, inner, client, call, &setup).await;
+    }
+    if cfg!(test) {
+        return Err("a unit test does not start a call's audio".into());
+    }
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
     let (audio, aux_tx) = eng()
@@ -227,11 +264,34 @@ pub async fn group_call_start(
     state: tauri::State<'_, AppState>,
     group_id: String,
 ) -> Result<(), String> {
-    let inner = state.inner.clone();
-    let slot = CallSlot::reserve(&inner).await?;
-    let started = group_call_start_inner(&inner, &group_id).await;
+    call_pressed(&state.inner, &group_id)
+        .await
+        .map_err(super::relay_busy::in_words)
+}
+
+/// The press on the group's call button. Somebody else's ring of the group can have got here a
+/// moment before it, and the page not have shown it yet: then the press answers that ring.
+pub(crate) async fn call_pressed(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+) -> Result<(), String> {
+    let slot = {
+        let mut s = inner.lock().await;
+        // (A call of its own, whatever an earlier way in left behind.)
+        super::group_glare::keep_mute(&mut s, group_id, None);
+        let rings = s.group_incoming.as_ref();
+        if rings.is_some_and(|ring| ring.group_id == group_id) {
+            let pressed = super::group_glare::Carried {
+                mute: None,
+                started: true,
+            };
+            return accept_shown(inner, &mut s, pressed);
+        }
+        CallSlot::reserve_locked(inner, &mut s).ok_or("already in a call")?
+    };
+    let started = group_call_start_inner(inner, group_id).await;
     slot.release().await;
-    started.map_err(super::relay_busy::in_words)
+    started
 }
 
 /// What the group's call button does: get into the group's running call when this device
@@ -270,7 +330,29 @@ pub(crate) async fn start_fresh_group_call(
     }
 }
 
+/// The members of `group_id` besides us, `me`.
+fn others_in(s: &Session, group_id: &str, me: &str) -> Vec<client_core::GroupMember> {
+    let members = s.history.group(group_id).map(|g| g.members.iter());
+    let others = members.into_iter().flatten();
+    others
+        .filter(|m| !s.history.is_me(m, me))
+        .cloned()
+        .collect()
+}
+
+/// [`ring_every_member`], unless somebody else's ring of this group comes before our offers are
+/// out: then we answer that one (`group_glare`).
 async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
+    super::group_glare::prepares(&mut *inner.lock().await, Some(group_id));
+    let rung = ring_every_member(inner, group_id).await;
+    super::group_glare::prepares(&mut *inner.lock().await, None);
+    match rung {
+        Err(gave_way) if gave_way == super::group_glare::GAVE_WAY => Ok(()),
+        rung => rung,
+    }
+}
+
+async fn ring_every_member(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
     let (client, me, my_key, group_name, others) = {
         let s = inner.lock().await;
         let client = s.client.clone().ok_or("not configured")?;
@@ -279,12 +361,7 @@ async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(
         let my_key = account.ratchet_ref().identity_key();
         let group = s.history.group(group_id).ok_or("unknown group")?;
         crate::cmd::groups::ensure_in_group(group)?;
-        let others: Vec<client_core::GroupMember> = group
-            .members
-            .iter()
-            .filter(|m| !s.history.is_me(m, &me))
-            .cloned()
-            .collect();
+        let others = others_in(&s, group_id, &me);
         (client, me, my_key, group.name.clone(), others)
     };
     if others.is_empty() {
@@ -314,33 +391,40 @@ async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(
         ring_expires_at: created_at.saturating_add(client_core::callstate::CALL_RING_TIMEOUT_SECS),
         expires_at: created_at.saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS),
     };
-    let coordinator = {
-        let s = inner.lock().await;
+    // The call is the session's from before a single offer leaves: a member's claim that
+    // beats the install is held for it, and a hang-up finds it (`group_start`). In one hold with
+    // the names it begins with (who is who may have been learnt while the relay was asked):
+    // from here on they stay.
+    let ring_handle = client_core::callstate::random_call_id();
+    let (coordinator, others) = {
+        let mut s = inner.lock().await;
         if !is_current(&s, &client) {
             return Err("not configured".into());
         }
+        if super::group_glare::before_ours(inner, &client, &mut s, group_id) {
+            return Err(super::group_glare::GAVE_WAY.into());
+        }
         let coordinator_device_id = s.history.self_device_id();
-        GroupCoordinator {
-            username: me.clone(),
+        let name = super::group_control::my_name(&s, group_id);
+        let coordinator = GroupCoordinator {
             identity_key: my_key.clone(),
             reply_to_mailbox: client
-                .device_mailbox(&me, &coordinator_device_id)
+                .device_mailbox(&name, &coordinator_device_id)
                 .map_err(|error| error.to_string())?,
+            username: name,
             device_id: coordinator_device_id,
-        }
+        };
+        super::group_start::begin_start(
+            &mut s,
+            group_id,
+            &call_instance,
+            &ring_id,
+            &ring_handle,
+            &coordinator,
+        );
+        crate::group_list::follow_calls(&mut s);
+        (coordinator, others_in(&s, group_id, &me))
     };
-
-    // The call is the session's from before a single offer leaves: a member's claim that
-    // beats the install is held for it, and a hang-up finds it (`group_start`).
-    let ring_handle = client_core::callstate::random_call_id();
-    super::group_start::begin_start(
-        &mut *inner.lock().await,
-        group_id,
-        &call_instance,
-        &ring_id,
-        &ring_handle,
-        &coordinator,
-    );
     let started = super::group_start::start_offered_group_call(
         inner,
         &client,
@@ -357,6 +441,17 @@ async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(
     .await;
     match started {
         Ok(installed) => {
+            // Another call of the group goes on instead: whoever has answered ours is told, and
+            // answers that one.
+            let gave_way = super::group_glare::give_way(
+                inner,
+                &client,
+                &mut *inner.lock().await,
+                &call_instance,
+            );
+            if gave_way {
+                return Ok(());
+            }
             super::group_start::decide_held_claims(inner, &client, installed.claims).await;
             // Ring timeout: nobody joined → tear down and tell everyone we're gone.
             spawn_group_no_answer_timeout(inner.clone(), client, call_instance);
@@ -364,6 +459,7 @@ async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(
         }
         // Not one member was rung: the start waits for the relay (`wait_to_ring`).
         Err(error) if super::relay_busy::refused(&error) => Err(error),
+        Err(gave_way) if gave_way == super::group_glare::GAVE_WAY => Err(gave_way),
         Err(error) => {
             super::group_start::abandon_start(&client, &mut *inner.lock().await, &call_instance);
             Err(error)
@@ -380,7 +476,14 @@ pub async fn group_call_accept(state: tauri::State<'_, AppState>) -> Result<(), 
 
 /// See [`call_accept_inner`] — same rationale, group flavor.
 pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(), String> {
-    let mut s = inner.lock().await;
+    accept_shown(inner, &mut *inner.lock().await, Default::default())
+}
+
+fn accept_shown(
+    inner: &Arc<Mutex<Session>>,
+    s: &mut Session,
+    carried: super::group_glare::Carried,
+) -> Result<(), String> {
     let offer = s.group_incoming.take().ok_or("no incoming group call")?;
     eng().accept_ring(&offer.ring_handle, false);
     if s.call.is_some()
@@ -393,8 +496,24 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         return Err("already in a call".into());
     }
     let client = s.client.clone().ok_or("not configured")?;
+    claim_ring(inner, &client, s, offer, carried)?;
+    eng().emit("group_call", serde_json::json!({ "kind": "claiming" }));
+    Ok(())
+}
+
+/// Answer the ring `offer`: this device's claim goes to its coordinator and waits in the session
+/// for the winner. `carried`: what comes along from another call of the group this device was
+/// getting into, or had started (`group_glare`).
+pub(super) fn claim_ring(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    s: &mut Session,
+    offer: PendingGroupOffer,
+    carried: super::group_glare::Carried,
+) -> Result<(), String> {
     let answering_device_id = s.history.self_device_id();
-    let my_username = s.account.as_ref().ok_or("locked")?.account_id().to_string();
+    s.account.as_ref().ok_or("locked")?;
+    let my_username = super::group_control::my_name(s, &offer.group_id);
     let reply_to_mailbox = client
         .device_mailbox(&my_username, &answering_device_id)
         .map_err(|error| error.to_string())?;
@@ -405,7 +524,7 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         .min(now_secs().saturating_add(client_core::callstate::CALL_SIGNAL_TTL_SECS));
     if expires_at <= now_secs() {
         let _ = record_call_terminal(
-            &mut s,
+            s,
             &offer.call_instance,
             &offer.ring_id,
             client_core::callstate::CallTerminalReason::Expired,
@@ -419,8 +538,8 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         now_secs(),
     );
     send_group_call_claim_to_coordinator(
-        &client,
-        &mut s,
+        client,
+        s,
         &offer.coordinator,
         &offer.group_id,
         &offer.call_instance,
@@ -438,11 +557,11 @@ pub(crate) async fn group_call_accept_inner(inner: &Arc<Mutex<Session>>) -> Resu
         answering_device_id,
         won: None,
         offers_out: false,
+        carried,
     });
-    eng().emit("group_call", serde_json::json!({ "kind": "claiming" }));
     // No winner within seconds (the starter's device off, locked, cut off): we get in by
     // ourselves (`group_fallback`), long before the claim's own deadline.
-    super::group_fallback::arm(inner, &client, &call_instance, &claim_nonce);
+    super::group_fallback::arm(inner, client, &call_instance, &claim_nonce);
     super::group_join::spawn_claim_timeout(inner, call_instance, claim_nonce, expires_at);
     Ok(())
 }

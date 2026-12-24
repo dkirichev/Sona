@@ -58,6 +58,9 @@ pub(crate) struct ConvView {
     /// Profile picture (`data:` image URI) for this row: the peer's broadcast picture for a
     /// 1:1, or the group's picture for a group. `None` ⇒ the UI renders a generated initial.
     pub(crate) avatar: Option<String>,
+    /// …or, in a lean list, the tag that picture is to be asked for by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) avatar_tag: Option<String>,
     /// Group only: member count.
     pub(crate) members: usize,
     /// Hidden behind the collapsed "Archived" row (1:1 only).
@@ -415,6 +418,10 @@ pub(crate) struct ThreadView {
     pub(crate) more: bool,
     /// Every pinned message, oldest first, regardless of the window.
     pub(crate) pinned: Vec<MsgView>,
+    /// There is something in it to mark as seen (`mark_seen`).
+    pub(crate) unseen: bool,
+    /// The name its contact goes by now, if the page has the chat open under another.
+    pub(crate) renamed_to: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -461,19 +468,32 @@ pub(crate) struct GroupMsgView {
 pub(crate) struct GroupThreadView {
     pub(crate) name: String,
     pub(crate) members: Vec<String>,
+    /// Their keys, in the same order: two members may go by one name, as far as is known here.
+    pub(crate) keys: Vec<String>,
+    /// Usernames members had before, and those of them that were ours: an older message may
+    /// mention somebody by one.
+    pub(crate) former: Vec<String>,
+    pub(crate) my_former: Vec<String>,
     pub(crate) messages: Vec<GroupMsgView>,
     /// The group's disappearing-messages timer (drives the header chip + settings).
     pub(crate) timer_secs: Option<u64>,
     /// The group's picture (`data:` image URI), or `None` for the generated fallback.
     pub(crate) avatar: Option<String>,
+    /// What that picture is known by: one the page said it has is named and not sent again.
+    pub(crate) avatar_tag: Option<String>,
+    /// There is something in it to mark as seen (`mark_group_seen`).
+    pub(crate) unseen: bool,
     /// We left (or were removed from) this group: thread readable, composer disabled.
     pub(crate) left: bool,
     /// For an admin-model group, the admin's username; `None` for a legacy (egalitarian)
     /// group. Drives the "Admin: <name>" affordance.
     pub(crate) admin: Option<String>,
-    /// This device is the group's admin (may add/remove members and transfer the role). The
-    /// UI gates the add/remove/transfer affordances on this.
+    pub(crate) admin_key: Option<String>,
+    /// This device can add/remove members and transfer the role: it has the key that signs for
+    /// it. The UI gates the add/remove/transfer affordances on this.
     pub(crate) is_admin: bool,
+    /// Our account is the admin, and this device cannot change the members: why, in words.
+    pub(crate) admin_note: Option<String>,
     /// Total messages in the group (drives the new-arrivals counter).
     pub(crate) total: usize,
     /// Older messages exist above the returned window (drives load-earlier).
@@ -524,6 +544,9 @@ pub(crate) struct DeviceView {
     pub(crate) device_id: String,
     pub(crate) is_this_device: bool,
     pub(crate) is_primary: bool,
+    /// The groups whose members only this device can change, by name: "" as a rule, for a linked
+    /// one.
+    pub(crate) runs: String,
 }
 
 /// Hardware-attestation verdict for a scanned link request (advisory, shown in the

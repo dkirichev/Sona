@@ -294,7 +294,11 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "name": pending.offer.group_name,
                 "members": crate::call::group_people::people_joining(&s, &pending.offer, now_secs()),
             })
-        }),
+        })
+        // On its way into another call of the group than the one pressed (`group_glare`).
+        .or(s.crossing.waits_for().map(|(group_id, name)| {
+            serde_json::json!({ "group_id": group_id, "name": name, "members": [] })
+        })),
         unlock_credential: s
             .pending_unlock
             .as_ref()

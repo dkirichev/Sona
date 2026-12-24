@@ -390,7 +390,13 @@ impl Client {
         crate::sealorder::posting(envelope);
         let url = format!("{}/v1/messages", self.base_url);
         let resp = self
-            .patiently(|| self.http.post(&url).json(envelope).send())
+            .patiently(|| {
+                self.http
+                    .post(&url)
+                    .json(envelope)
+                    .again_is_the_same()
+                    .send()
+            })
             .await?;
         crate::ensure_ok(resp).await
     }
@@ -471,7 +477,12 @@ impl Client {
         let resp = self
             .patiently(|| async {
                 let _slot = slots.acquire().await;
-                self.http.post(&url).json(envelope).send().await
+                self.http
+                    .post(&url)
+                    .json(envelope)
+                    .again_is_the_same()
+                    .send()
+                    .await
             })
             .await?;
         crate::ensure_ok(resp).await
@@ -783,7 +794,8 @@ impl ClientError {
             | ClientError::KtVerification(_)
             | ClientError::DeviceRevoked
             | ClientError::RosterRollback(_)
-            | ClientError::OtherSigner(_) => false,
+            | ClientError::OtherSigner(_)
+            | ClientError::TooLong => false,
         }
     }
 

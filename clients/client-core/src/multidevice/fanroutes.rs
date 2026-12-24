@@ -27,6 +27,8 @@ pub struct FanRoutes {
     reused: bool,
     /// For a message to a group (see `members`).
     group: Option<OfGroup>,
+    /// The devices (their identity keys) the relay has no keys for, as it said just now.
+    no_keys: Vec<String>,
 }
 
 /// What a group's routes know besides the rosters.
@@ -37,6 +39,8 @@ struct OfGroup {
     /// The names (theirs, or ours) whose roster is an earlier resolve.
     reused: Vec<String>,
     left_out: Vec<LeftOut>,
+    /// Those that are ourselves, under a username we had.
+    us: Vec<GroupMember>,
 }
 
 impl Client {
@@ -112,6 +116,7 @@ impl Client {
             me,
             reused,
             group: None,
+            no_keys: Vec::new(),
         })
     }
 }
@@ -135,6 +140,7 @@ impl FanRoutes {
                     .collect(),
                 ..OfGroup::default()
             }),
+            no_keys: Vec::new(),
         }
     }
 
@@ -156,6 +162,45 @@ impl FanRoutes {
     pub(super) fn leave_out(&mut self, member: &GroupMember, why: WhyLeftOut) {
         let group = self.group.get_or_insert_default();
         group.left_out.push(LeftOut::new(member, why));
+    }
+
+    /// `member` of the group is ourselves.
+    pub(super) fn is_us(&mut self, member: &GroupMember) {
+        self.group.get_or_insert_default().us.push(member.clone());
+    }
+
+    /// The members of the group that are reached.
+    pub(super) fn members(&self) -> &[GroupMember] {
+        self.group.as_ref().map_or(&[], |g| &g.members)
+    }
+
+    /// What was found for the member of the group with the key `key`: the name they were asked
+    /// for under, and their devices; or that nothing goes to them (`Some(None)`: left out, or
+    /// ourselves). `None` if they were not asked about.
+    pub(super) fn found(&self, key: &str) -> Option<Option<(&str, &ResolvedDevices)>> {
+        let group = self.group.as_ref()?;
+        let is = |m: &&GroupMember| m.identity_key == key;
+        if let Some(member) = group.members.iter().find(is) {
+            let found = self.theirs.iter().find(|(n, _)| *n == member.username);
+            return found.map(|(name, (devices, _))| Some((name.as_str(), devices)));
+        }
+        let left_out = group.left_out.iter().any(|l| l.identity_key == key);
+        (left_out || group.us.iter().any(|m| is(&m))).then_some(None)
+    }
+
+    /// The relay has just said that it has no keys for these devices
+    /// ([`Client::fetch_device_keys`]).
+    pub fn set_without_keys(&mut self, keys: Vec<String>) {
+        self.no_keys = keys;
+    }
+
+    pub(super) fn has_no_keys(&self, key: &str) -> bool {
+        self.no_keys.iter().any(|k| k == key)
+    }
+
+    /// Does this reach somebody of a group: is there a session with a device of any member's?
+    pub fn reaches_somebody(&self, account: &Account) -> bool {
+        self.unreachable(account).len() < self.theirs.len()
     }
 
     /// The members of the group that nothing goes to, and why.
@@ -243,19 +288,6 @@ impl FanRoutes {
             .filter(|(_, (r, _))| !r.devices.is_empty() && !r.devices.iter().any(has))
             .map(|(name, _)| name.as_str())
             .collect()
-    }
-
-    /// The same rosters for a fan-out of what a device without keys does without (a tick): only
-    /// the devices there is a session with are sealed for. What is pinned is as before.
-    pub fn with_sessions(mut self, account: &Account) -> Self {
-        let has =
-            |d: &crate::history::RosterDevice| account.ratchet_ref().has_session(&d.identity_key);
-        let me = account.ratchet_ref().identity_key();
-        for (_, (resolved, _)) in &mut self.theirs {
-            resolved.devices.retain(has);
-        }
-        self.me.0.devices.retain(|d| d.identity_key == me || has(d));
-        self
     }
 
     /// Pin the rosters against the live history now (fail-closed on rollback), as the

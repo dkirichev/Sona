@@ -55,6 +55,7 @@ mod delivery_service;
 mod device_key;
 mod diag;
 pub(crate) mod engine;
+mod group_list;
 mod group_look;
 mod hw_attest;
 // Hardware H.264 encoding, desktop only. Android has none: its camera and screen frames
@@ -66,6 +67,7 @@ mod hwenc;
 mod jni_entry;
 mod large_posts;
 mod media_shell;
+mod news;
 mod notif;
 pub(crate) mod notifier;
 mod opened;
@@ -609,6 +611,7 @@ pub fn run() {
             cmd::setup::unlock,
             cmd::setup::lock,
             cmd::chat::conversations,
+            cmd::pictures::conversation_pictures,
             cmd::search::search_messages,
             cmd::chat::thread,
             cmd::chat::open_chat,
@@ -669,21 +672,21 @@ pub fn run() {
             cmd::stickers::sticker_delete,
             cmd::stickers::send_sticker,
             cmd::contacts::delete_chat,
-            cmd::groups::create_group,
-            cmd::groups::add_to_group,
+            cmd::group_members::create_group,
+            cmd::group_members::add_to_group,
             cmd::groups::group_thread,
-            cmd::groups::set_group_avatar,
+            cmd::group_changes::set_group_avatar,
             cmd::groups::send_group_msg,
-            cmd::groups::mark_group_seen,
+            cmd::receipts::mark_group_seen,
             cmd::groups::delete_group,
             cmd::groups::my_groups,
-            cmd::groups::edit_group_message,
+            cmd::group_changes::edit_group_message,
             cmd::groups::delete_group_message,
-            cmd::groups::delete_group_message_everyone,
-            cmd::groups::rename_group,
-            cmd::groups::remove_group_member,
-            cmd::groups::transfer_group_admin,
-            cmd::groups::leave_group,
+            cmd::group_changes::delete_group_message_everyone,
+            cmd::group_changes::rename_group,
+            cmd::group_members::remove_group_member,
+            cmd::group_members::transfer_group_admin,
+            cmd::group_changes::leave_group,
             cmd::groups::set_group_pinned,
             cmd::groups::set_group_archived,
             cmd::groups::set_group_unread,

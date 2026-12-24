@@ -53,6 +53,9 @@ pub struct Change {
     /// Its new text; `None`: it is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// When the text was changed ([`EditedAt::at`]); `None` from v0.1.74 and before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
     /// With the whole conversation: how far. `None` (from v0.1.73): all there is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upto: Option<Upto>,
@@ -102,10 +105,12 @@ impl Upto {
 }
 
 impl Change {
+    /// An edit that does not say when it was made ([`History::new_edit`] does).
     pub fn edit(msg_id: &str, body: &str) -> Self {
         Self {
             msg_id: Some(msg_id.to_string()),
             body: Some(body.to_string()),
+            at: None,
             upto: None,
         }
     }
@@ -114,6 +119,7 @@ impl Change {
         Self {
             msg_id: Some(msg_id.to_string()),
             body: None,
+            at: None,
             upto: None,
         }
     }
@@ -123,6 +129,7 @@ impl Change {
         Self {
             msg_id: None,
             body: None,
+            at: None,
             upto,
         }
     }
@@ -140,7 +147,8 @@ pub struct PendingChange {
     /// The devices it was sealed for, theirs and ours: mailbox and identity key.
     #[serde(default)]
     pub sealed_for: Vec<(String, String)>,
-    /// The devices there was no session with when they were last compared.
+    /// The devices it could not be sealed for when they were last compared: there was no session
+    /// with them, or enough waited for them already.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<(String, String)>,
     /// Since when it waits only for the keys of those, asked for ever more rarely.
@@ -163,6 +171,9 @@ pub(super) struct Early {
     msg_id: String,
     #[serde(default)]
     body: Option<String>,
+    /// When it was edited ([`Change::at`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edited: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upto: Option<Upto>,
     at: u64,
@@ -212,6 +223,7 @@ impl History {
         self.outbox.retain(|i| i.about.as_deref() != Some(msg_id));
         self.changes
             .retain(|c| c.change.msg_id.as_deref() != Some(msg_id));
+        self.withdraw_group_changes_of(msg_id);
     }
 
     /// The changes some device may be without, oldest first.
@@ -253,15 +265,17 @@ impl History {
         });
         let aside = self.changes.iter().filter(|c| c.aside.is_some());
         aside
+            .filter(|c| !self.peer_blocked(&c.convo))
             .flat_map(|c| c.without.iter().map(|(_, key)| key.clone()))
             .collect()
     }
 
-    /// Does a change set aside wait for `device` (its key, or its mailbox)?
+    /// Is `device` (its key, or its mailbox) without a change it is to be told of? (Not while the
+    /// contact it is said to is blocked.)
     pub fn change_waits_for(&self, device: &str) -> bool {
         let is = |(mailbox, key): &(String, String)| mailbox == device || key == device;
-        let mut aside = self.changes.iter().filter(|c| c.aside.is_some());
-        aside.any(|c| c.without.iter().any(is))
+        let mut without = self.changes.iter().filter(|c| c.without.iter().any(is));
+        without.any(|c| !self.peer_blocked(&c.convo))
     }
 
     /// The conversation with the contact `from` goes on under their key `to`, and with it what
@@ -272,6 +286,13 @@ impl History {
         }
         for g in self.gone.iter_mut().filter(|g| g.convo == from) {
             g.convo = to.to_string();
+        }
+    }
+
+    /// The contact `peer` goes by `username` now: their devices are asked for under that name.
+    pub(super) fn changes_go_to(&mut self, peer: &str, username: &str) {
+        for c in self.changes.iter_mut().filter(|c| c.convo == peer) {
+            c.username = username.to_string();
         }
     }
 
@@ -331,6 +352,7 @@ impl History {
                 theirs,
                 msg_id: change.msg_id.clone().unwrap_or_default(),
                 body: change.body.clone(),
+                edited: change.at,
                 upto,
                 at: now,
             },
@@ -441,11 +463,16 @@ impl History {
     }
 
     fn apply_or_keep(&mut self, e: Early, now: u64) {
-        // The last word on a message is the one that counts.
-        self.early_changes.retain(|k| {
-            now.saturating_sub(k.at) < KEEP_SECS
-                && !(k.device == e.device && k.peer == e.peer && k.msg_id == e.msg_id)
-        });
+        self.early_changes
+            .retain(|k| now.saturating_sub(k.at) < KEEP_SECS);
+        // One word on a message from one device: that it is deleted, or its latest edit.
+        let same = |k: &Early| k.device == e.device && k.peer == e.peer && k.msg_id == e.msg_id;
+        let stands = |k: &Early| k.body.is_none() || (e.edited.is_some() && k.edited > e.edited);
+        let mut before = self.early_changes.iter().filter(|k| same(k));
+        if e.body.is_some() && before.any(stands) {
+            return;
+        }
+        self.early_changes.retain(|k| !same(k));
         let named = |peer: &String| peer.len() <= MAX_ID;
         if e.msg_id.len() > MAX_ID
             || !e.peer.as_ref().is_none_or(named)
@@ -510,10 +537,8 @@ impl History {
         };
         match &e.body {
             Some(body) => {
-                m.body = body.clone();
-                m.edited = true;
-                m.sticker = None; // the words replace it
-                if !theirs {
+                let edited = m.edit(body, EditedAt::said(e.edited, &e.device));
+                if edited && !theirs {
                     self.edit_sealed(&e.msg_id, body);
                 }
             }
@@ -587,7 +612,7 @@ impl History {
     }
 
     /// Was this message deleted here? It is not recorded again, whoever brings it.
-    fn is_gone(&self, convo: &str, msg_id: &str, theirs: bool) -> bool {
+    pub(super) fn is_gone(&self, convo: &str, msg_id: &str, theirs: bool) -> bool {
         self.gone
             .iter()
             .any(|g| g.msg_id == msg_id && g.theirs == theirs && g.convo == convo)

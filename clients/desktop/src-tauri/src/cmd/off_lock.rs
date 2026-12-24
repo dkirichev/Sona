@@ -108,6 +108,8 @@ pub(crate) enum To {
         id: String,
         members: Vec<client_core::history::Listed>,
     },
+    /// Nobody but our own other devices (a note to self).
+    Ourselves,
 }
 
 /// [`fan_routes_to`] one contact.
@@ -162,6 +164,7 @@ pub(crate) async fn fan_routes_to<'a>(
         let fetched = match to {
             To::Contact(name) => snap.client.fetch_routes(&[name], &me, reuse).await,
             To::Group { members, .. } => snap.client.fetch_member_routes(members, &me, reuse).await,
+            To::Ourselves => snap.client.fetch_routes(&[], &me, reuse).await,
         };
         let mut routes = match fetched {
             Ok(routes) => routes,
@@ -190,7 +193,8 @@ pub(crate) async fn fan_routes_to<'a>(
             return Ok((routes, s));
         }
         drop(s);
-        let fetched = snap.client.fetch_device_bundles(&missing).await;
+        let (fetched, none) = snap.client.fetch_device_keys(&missing).await;
+        routes.set_without_keys(none);
         let mut s = inner.lock().await;
         snap.holds(&s).map_err(Halt::Over)?;
         let account = s.account.as_mut().ok_or_else(locked)?;
@@ -229,4 +233,60 @@ fn ask_again(
         eng().emit("sync", ());
     }
     Ok(!refused.is_empty())
+}
+
+/// On a relay without multi-device: a session with the contact itself, opened if there is
+/// none (the relay asked with the lock released). The lock is held on return.
+pub(super) async fn open_session<'a>(
+    inner: &'a Arc<Mutex<Session>>,
+    snap: &Snapshot,
+    username: &str,
+    peer: &str,
+) -> Result<tokio::sync::MutexGuard<'a, Session>, Halt> {
+    let (me, my_key) = {
+        let s = inner.lock().await;
+        snap.holds(&s).map_err(Halt::Over)?;
+        let account = s
+            .account
+            .as_ref()
+            .ok_or_else(|| Halt::Over("locked".into()))?;
+        let ratchet = account.ratchet_ref();
+        if ratchet.has_session(peer) {
+            return Ok(s);
+        }
+        (account.account_id().to_string(), ratchet.identity_key())
+    };
+    let found = match snap.client.discover_as(&my_key, username).await {
+        Ok(found) => found,
+        Err(e) => return Err(snap.why(e, &me).await),
+    };
+    if found.identity_key != peer {
+        return Err(Halt::Never(super::queue::key_changed(username)));
+    }
+    let mut s = inner.lock().await;
+    snap.holds(&s).map_err(Halt::Over)?;
+    let account = s
+        .account
+        .as_mut()
+        .ok_or_else(|| Halt::Over("locked".into()))?;
+    snap.client.start_session(account, &found)?;
+    s.persist().map_err(Halt::Never)?;
+    Ok(s)
+}
+
+/// Does the relay know of devices? Asked now if it has not said yet (`None`: it could not be), and
+/// then remembered.
+pub(super) async fn knows_devices(inner: &Arc<Mutex<Session>>, snap: &Snapshot) -> Option<bool> {
+    {
+        let s = inner.lock().await;
+        if s.multi_device || s.prefs.relay_multi_device.is_some() {
+            return Some(s.multi_device);
+        }
+    }
+    let multi = super::unlock_steps::probe_multi_device(&snap.client).await?;
+    let mut s = inner.lock().await;
+    if snap.holds(&s).is_ok() {
+        super::unlock_steps::remember_multi_device(&mut s, multi);
+    }
+    Some(multi)
 }

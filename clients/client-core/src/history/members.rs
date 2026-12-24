@@ -22,6 +22,10 @@ pub enum WhyLeftOut {
     Unknown,
     /// What the relay says of the username cannot be believed.
     Refused,
+    /// The relay has no keys for any device of theirs: the account was deleted, or its device was
+    /// never set up. They are owed what is said meanwhile. (0.1.74 reads a list with this in it
+    /// without the entry.)
+    NoKeys,
 }
 
 /// A member nothing is sent to.
@@ -76,6 +80,11 @@ impl LeftOut {
                 "What the relay says about “{name}” does not add up, so this group's messages are \
                  not sent to them for now. Everybody else gets them."
             ),
+            WhyLeftOut::NoKeys => format!(
+                "The relay has no keys for “{name}”: their account may be deleted, or their device \
+                 not set up yet. Until it has, this group's messages do not reach them. Everybody \
+                 else gets them."
+            ),
         }
     }
 }
@@ -95,6 +104,17 @@ pub struct Listed {
 }
 
 impl Listed {
+    /// Their name leads to the key `to` now: the question that raises.
+    pub(crate) fn moved_to(&self, to: &str) -> KeyChange {
+        KeyChange {
+            username: self.member.username.clone(),
+            from: self.member.identity_key.clone(),
+            signer: self.signer.clone(),
+            bound: self.bound,
+            to: to.to_string(),
+        }
+    }
+
     /// A member of whom nothing more is known.
     pub fn only(member: &GroupMember) -> Self {
         Listed {
@@ -129,7 +149,7 @@ pub struct KeyChange {
 }
 
 impl KeyChange {
-    fn question(&self) -> String {
+    pub(super) fn question(&self) -> String {
         format!("key {} to {}", self.from, self.to)
     }
 }
@@ -138,9 +158,16 @@ impl History {
     /// The account that was known here by the key `from` has the key `to` now, and it was the
     /// holder of `from` who handed it on (`Client::handed_on` found the signatures).
     pub fn note_handed_on(&mut self, from: &str, to: &str) {
-        if from != to {
-            self.handed_on.insert(from.to_string(), to.to_string());
+        if from == to {
+            return;
         }
+        // Who had handed theirs on to `from` has `to` now as well.
+        for now in self.handed_on.values_mut().filter(|now| *now == from) {
+            *now = to.to_string();
+        }
+        self.handed_on.insert(from.to_string(), to.to_string());
+        self.handed_on.retain(|known, now| known != now); // back where it was
+        self.carry_in_groups(from, to);
     }
 
     /// Is `now` the key of the account that is known here by `known`?
@@ -178,6 +205,8 @@ impl History {
         self.join_conversation(to, before);
         self.owed_moves(from, to);
         self.changes_move(from, to);
+        self.forwards_move(from, to);
+        self.outbox_moves(from, to);
     }
 
     /// `more` is part of the conversation with `peer`.
@@ -259,25 +288,71 @@ impl History {
         }
     }
 
-    /// Is `member` of a group our own account, `my_username` by now? By the key too: a group
-    /// goes on listing whoever changed their username under the one they were added with.
+    /// Is `member` of a group our own account, `my_username` by now? The key says so: a group
+    /// goes on listing whoever changed their username under the one they were added with, and
+    /// ours may have been somebody else's when they were added. The name decides only while
+    /// nobody is known by that key.
     pub fn is_me(&self, member: &GroupMember, my_username: &str) -> bool {
-        member.username == my_username || self.has_our_key(member)
-    }
-
-    fn has_our_key(&self, member: &GroupMember) -> bool {
         let key = member.identity_key.as_str();
-        self.self_primary_key.as_deref() == Some(key) || self.is_own_device(key)
+        self.is_ours(key) || (member.username == my_username && !self.is_somebodys(key))
     }
 
-    /// The members of `group_id`, for a message to them: not ourselves, as far as our key says
-    /// which of them that is.
+    /// Is `key` our account's, one it had before its primary role moved, or that of another
+    /// device of ours?
+    pub fn is_ours(&self, key: &str) -> bool {
+        let me = self.self_primary_key.as_deref();
+        me.is_some_and(|me| self.same_account(key, me)) || self.is_own_device(key)
+    }
+
+    /// Those of the keys `group_id`'s messages were sent under that are ours.
+    pub fn our_keys_in(&self, group_id: &str) -> HashSet<&str> {
+        let messages = self.groups.get(group_id).map(|g| g.messages.iter());
+        let senders = messages.into_iter().flatten();
+        let mut keys: HashSet<&str> = senders.filter_map(|m| m.sender.as_deref()).collect();
+        keys.retain(|key| self.is_ours(key));
+        keys
+    }
+
+    pub(super) fn has_our_key(&self, member: &GroupMember) -> bool {
+        self.is_ours(&member.identity_key)
+    }
+
+    /// Is somebody other than us known here by `key`?
+    fn is_somebodys(&self, key: &str) -> bool {
+        self.self_primary_key.is_some()
+            && (self.contacts.values().any(|pin| pin.identity_key == key)
+                || self.introduced.contains_key(key)
+                || self.known_names.contains_key(key))
+    }
+
+    /// Does one of `members` have our key?
+    pub(super) fn lists_us(&self, members: &[GroupMember]) -> bool {
+        // (By the key we have now, as nearly always: asked for every group at every message.)
+        let me = self.self_primary_key.as_deref();
+        members.iter().any(|m| me == Some(m.identity_key.as_str()))
+            || members.iter().any(|m| self.is_ours(&m.identity_key))
+    }
+
+    /// `member` under the name they go by now, for something sent to them. (A group shows them
+    /// under the one before while a call of theirs runs, and a list may still have it.)
+    pub(super) fn listed_now(&self, member: &GroupMember) -> Listed {
+        let key = &member.identity_key;
+        let now = self.present_name(key);
+        let now = now.filter(|_| self.has_had_name(key, &member.username));
+        self.listed(&GroupMember {
+            username: now.unwrap_or(&member.username).to_string(),
+            identity_key: key.clone(),
+        })
+    }
+
+    /// The members of `group_id`, for a message to them, under the names they go by now: not
+    /// ourselves, as far as our key says which of them that is.
     pub fn members_listed(&self, group_id: &str) -> Vec<Listed> {
         let members = self.groups.get(group_id).map(|g| g.members.as_slice());
         let others = members.unwrap_or_default().iter();
         others
-            .filter(|m| !self.has_our_key(m))
-            .map(|m| self.listed(m))
+            .filter(|m| !self.is_ours(&m.identity_key))
+            .map(|m| self.listed_now(m))
             .collect()
     }
 
@@ -288,7 +363,7 @@ impl History {
         members
             .unwrap_or_default()
             .iter()
-            .filter(|m| self.self_primary_key.as_deref() != Some(m.identity_key.as_str()))
+            .filter(|m| !self.is_ours(&m.identity_key))
             .filter_map(|m| {
                 let now = self.name_leads_to(&m.username)?;
                 (!self.same_account(&m.identity_key, now))
@@ -299,11 +374,40 @@ impl History {
 
     /// Something was sent to `group_id`, or made ready for it: these members were left out, and
     /// these reached. Says so in the thread where it is news. Returns whether it was.
+    /// (Reached is whoever has devices. Whether those have keys: [`Self::note_without_keys`].)
     pub fn note_left_out(
         &mut self,
         group_id: &str,
         left_out: &[LeftOut],
         reached: &[GroupMember],
+        at: u64,
+    ) -> bool {
+        let there = |l: &LeftOut| l.why != WhyLeftOut::NoKeys && reached.iter().any(|m| l.is(m));
+        self.note(group_id, left_out, there, at)
+    }
+
+    /// The relay has said for long enough that it has no keys for these members of `group_id`;
+    /// those `with` keys can be sent to. As [`note_left_out`](Self::note_left_out).
+    pub(crate) fn note_without_keys(
+        &mut self,
+        group_id: &str,
+        without: &[GroupMember],
+        with: &[GroupMember],
+        at: u64,
+    ) -> bool {
+        let without = without.iter();
+        let without: Vec<LeftOut> = without
+            .map(|m| LeftOut::new(m, WhyLeftOut::NoKeys))
+            .collect();
+        let there = |l: &LeftOut| l.why == WhyLeftOut::NoKeys && with.iter().any(|m| l.is(m));
+        self.note(group_id, &without, there, at)
+    }
+
+    fn note(
+        &mut self,
+        group_id: &str,
+        left_out: &[LeftOut],
+        reached: impl Fn(&LeftOut) -> bool,
         at: u64,
     ) -> bool {
         let me = self.self_primary_key.clone().unwrap_or_default();
@@ -317,7 +421,7 @@ impl History {
         let members = &group.members;
         group
             .left_out
-            .retain(|l| members.iter().any(|m| l.is(m)) && !reached.iter().any(|m| l.is(m)));
+            .retain(|l| members.iter().any(|m| l.is(m)) && !reached(l));
         let mut news = Vec::new();
         for l in left_out {
             if group.members.iter().any(|m| l.is(m)) && !group.left_out.contains(l) {

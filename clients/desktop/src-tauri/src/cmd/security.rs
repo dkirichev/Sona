@@ -501,16 +501,16 @@ pub async fn change_username(
             .resolve_account_devices(&mut sess.history, &username)
             .await
             .map_err(|e| e.to_string())?;
-        let linked: Vec<String> = me
-            .devices
-            .iter()
-            .filter(|d| d.device_id != client_core::PRIMARY_DEVICE_ID)
-            .map(|d| d.device_id.clone())
-            .collect();
+        let others = me.devices.iter();
+        let others = others.filter(|d| d.device_id != client_core::PRIMARY_DEVICE_ID);
+        let linked: Vec<String> = others.clone().map(|d| d.device_id.clone()).collect();
         if !linked.is_empty() {
             if !confirm_unlink {
-                // Structured refusal the UI turns into an "are you sure" dialog.
-                return Err(format!("confirm_unlink:{}", linked.len()));
+                // Structured refusal the UI turns into an "are you sure" dialog: how many, and
+                // the groups whose members only one of them can change.
+                let run = others.flat_map(|d| sess.history.groups_run_by(&d.identity_key));
+                let run = run.collect::<Vec<_>>().join(", ");
+                return Err(format!("confirm_unlink:{}:{run}", linked.len()));
             }
             // Confirmed: revoke every linked device (each gets kicked onto the relink
             // screen), then re-verify the roster really is primary-only before the
@@ -545,34 +545,43 @@ pub async fn change_username(
         return Err(format!("could not claim that username: {e}"));
     }
 
-    // Point of no return: new name registered. Old mailbox stays ours (same keys) and
-    // keeps draining; the release starts the 7-day clock after which the old name
-    // becomes claimable by anyone (we can take it back any time before that).
-    let release_failed = client
-        .release_username(account, &old_username)
-        .await
-        .is_err();
+    // Point of no return: new name registered. On record first, with what the contacts are told.
     s.history.note_own_rename(&old_username, &new_username);
+    s.history.note_own_name(&new_username);
     s.history.note_rename_time(now_secs());
     let sess = &mut *s;
     let account = sess.account.as_mut().ok_or("locked")?;
     let mut failed = 0usize;
+    // The members of our groups as well, contacts or not: the group shows them by it.
+    let mut notify = notify;
+    notify.extend(sess.history.members_to_tell());
+    notify.sort_by(|a, b| a.1.cmp(&b.1));
+    notify.dedup_by(|a, b| a.1 == b.1);
     for (username, key) in &notify {
         if !account.ratchet_ref().has_session(key) {
             continue; // they'll learn the new name from the next message's `from` field
         }
         let contact = contact_for(username, key);
-        if client
-            .send_rename(account, &sess.history, &contact, &new_username)
-            .await
-            .is_err()
-        {
-            failed += 1;
+        // (Nor is there room for everybody of a very long list in the outbox.)
+        let told = (sess.history.outbox_has_room())
+            .then(|| client.seal_rename(account, &sess.history, &contact, &new_username));
+        match told {
+            Some(Ok(copies)) => sess.history.outbox_push_to(key, copies),
+            _ => failed += 1,
         }
     }
-    s.persist()?;
+    let saved = s.persist();
+    // Old mailbox stays ours (same keys) and keeps draining; the release starts the 7-day clock
+    // after which the old name becomes claimable by anyone (we can take it back any time before
+    // that).
+    let account = s.account.as_ref().ok_or("locked")?;
+    let released = client.release_username(account, &old_username).await;
+    let release_failed = released.is_err();
     // Re-subscribe: main loop moves to the new hash; the old name joins the alias drains.
     spawn_subscriber(&state.inner, &mut s);
+    saved?;
+    // The groups we are the admin of list us by it from now on.
+    crate::group_list::kick(&state.inner, &client, &mut s);
     let mut notes = Vec::new();
     if failed > 0 {
         notes.push(format!(
@@ -651,6 +660,7 @@ pub(super) fn wipe_local_account(s: &mut Session) {
     s.group_incoming = None;
     s.group_claiming = None;
     s.group_starting = None;
+    crate::call::group_glare::clear(s);
     crate::call::group_seen::clear(s);
     s.pending_link = None;
     s.last_presence_ok = None;

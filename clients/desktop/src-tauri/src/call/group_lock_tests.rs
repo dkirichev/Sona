@@ -15,7 +15,7 @@ use crate::engine::observed;
 use crate::*;
 
 /// Device `k` unlocks: its vault opened from disk and installed, as the unlock does.
-async fn unlock(mesh: &Mesh, k: usize) {
+pub(super) async fn unlock(mesh: &Mesh, k: usize) {
     let dev = &mesh.nodes[k].dev;
     let mut s = dev.inner.lock().await;
     assert!(s.account.is_none(), "locked");
@@ -165,9 +165,8 @@ async fn a_lock_with_the_network_gone_waits_on_nothing() {
         .expect("the lock waited on the network");
     mesh.legs_gone(bob).await;
     for _ in 0..20 {
-        tokio::time::timeout(Duration::from_millis(500), dev.inner.lock())
-            .await
-            .expect("something holds the session after the lock");
+        let free = tokio::time::timeout(Duration::from_millis(500), dev.inner.lock()).await;
+        drop(free.expect("something holds the session after the lock"));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     dev.asked.set_net(super::test_relay::Net::Up);

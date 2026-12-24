@@ -37,18 +37,22 @@ pub(crate) async fn until(what: &str, mut is: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// Posts to mute for one that gets no answer at all: a connection that ends under it is replaced
+/// once, with the same bytes (`client_core`'s `http`).
+const UNHEARD: usize = 2;
+
 pub(super) async fn until_asked(what: &str, asked: &Asked, is: impl Fn(&Asked) -> usize, n: usize) {
     until(what, async || is(asked) >= n).await;
 }
 
-pub(super) async fn send(inner: &Arc<Mutex<Session>>, to: &str, text: &str) -> MsgView {
+pub(crate) async fn send(inner: &Arc<Mutex<Session>>, to: &str, text: &str) -> MsgView {
     cmd::chat::send_inner(inner, to.into(), text.into(), None)
         .await
         .expect("recorded")
 }
 
 /// Wait for `msg_id` to be out.
-pub(super) async fn out(inner: &Arc<Mutex<Session>>, msg_id: &str) {
+pub(crate) async fn out(inner: &Arc<Mutex<Session>>, msg_id: &str) {
     let outcome = outcome(inner, msg_id, Duration::from_secs(40)).await;
     assert_eq!(outcome, Outcome::Out);
 }
@@ -100,21 +104,21 @@ pub(super) async fn restarted(device: &Device) -> Arc<Mutex<Session>> {
 }
 
 /// The history as a restart would find it.
-pub(super) async fn on_disk(inner: &Arc<Mutex<Session>>) -> History {
+pub(crate) async fn on_disk(inner: &Arc<Mutex<Session>>) -> History {
     let s = inner.lock().await;
     let sealed = std::fs::read(s.history_path()).unwrap();
     History::open(&s.account.as_ref().unwrap().data_key(), &sealed)
 }
 
 /// As the session's loop does at an unlock and when the network is back.
-pub(super) async fn came_back(inner: &Arc<Mutex<Session>>) {
+pub(crate) async fn came_back(inner: &Arc<Mutex<Session>>) {
     let client = inner.lock().await.client.clone().unwrap();
     let inner = inner.clone();
     tokio::spawn(async move { resume(&inner, &client).await });
 }
 
 /// The old process's session: what is left of its tasks finds nothing to do.
-pub(super) async fn ended(inner: &Arc<Mutex<Session>>) {
+pub(crate) async fn ended(inner: &Arc<Mutex<Session>>) {
     let mut s = inner.lock().await;
     if let Some(client) = s.client.take() {
         client.retire();
@@ -198,19 +202,20 @@ async fn messages_written_offline_survive_a_restart_and_go_out_once_in_order() {
 async fn a_post_that_landed_unanswered_is_repeated_as_the_same_envelope() {
     let pair = pair().await;
     let owner = &pair.owner;
-    owner.asked.mute_posts(1);
+    owner.asked.mute_posts(UNHEARD);
     let sent = send(&owner.inner, pair.peer_name, "once").await;
     until_asked(
         "landed",
         &owner.asked,
         |a| a.arrived.load(Ordering::SeqCst),
-        1,
+        UNHEARD,
     )
     .await;
     // Killed before it was tried again.
     let again = restarted(owner).await;
     ended(&owner.inner).await;
-    let first = owner.take_posted();
+    let mut first = owner.take_posted();
+    first.dedup();
     let client = again.lock().await.client.clone().unwrap();
     drain_outbox(&again, &client).await;
     out(&again, &sent.msg_id).await;
@@ -233,14 +238,14 @@ async fn a_post_without_an_answer_is_made_again_by_itself() {
 }
 
 /// Lock the session as `do_lock` does, as far as sending goes; hand back what unlocks it.
-async fn locked(inner: &Arc<Mutex<Session>>) -> Account {
+pub(super) async fn locked(inner: &Arc<Mutex<Session>>) -> Account {
     let mut s = inner.lock().await;
     crate::chat_outbox::hand_over_at_lock(inner, &mut s);
     s.history = History::new();
     s.account.take().unwrap()
 }
 
-async fn unlock(inner: &Arc<Mutex<Session>>, account: Account) {
+pub(super) async fn unlock(inner: &Arc<Mutex<Session>>, account: Account) {
     let client = {
         let mut s = inner.lock().await;
         let sealed = std::fs::read(s.history_path()).unwrap();
@@ -356,13 +361,13 @@ async fn deleting_a_waiting_message_for_everyone_tells_whoever_may_have_it() {
             .unwrap();
     };
     // It landed, and we do not know.
-    owner.asked.mute_posts(1);
+    owner.asked.mute_posts(UNHEARD);
     let there = send(&owner.inner, pair.peer_name, "there").await;
     until_asked(
         "landed",
         &owner.asked,
         |a| a.arrived.load(Ordering::SeqCst),
-        1,
+        UNHEARD,
     )
     .await;
     delete(&there.msg_id).await;
@@ -370,11 +375,12 @@ async fn deleting_a_waiting_message_for_everyone_tells_whoever_may_have_it() {
         "the deletion",
         &owner.asked,
         |a| a.arrived.load(Ordering::SeqCst),
-        2,
+        UNHEARD + 1,
     )
     .await;
     assert!(shown(&owner.inner, &peer).await.is_empty());
-    let posted = owner.take_posted();
+    let mut posted = owner.take_posted();
+    posted.dedup();
     let mut events = Vec::new();
     for e in &posted {
         events.push(
@@ -592,7 +598,8 @@ async fn failure(inner: &Arc<Mutex<Session>>, msg_id: &str) -> Option<(String, b
 
 /// They are blocked while the post of a message to them is out: until its answer comes nobody
 /// can say whether they have it, and nobody says it was not sent; then they have it, and it is
-/// shown as what it is. Deleted, it is deleted there.
+/// shown as what it is. While they are blocked nothing more goes to them, and deleting it for
+/// everyone says so instead of doing half of it; after that it is deleted there.
 #[tokio::test]
 async fn a_message_that_fails_while_its_post_is_out_is_not_called_unsent() {
     let pair = pair().await;
@@ -622,6 +629,13 @@ async fn a_message_that_fails_while_its_post_is_out_is_not_called_unsent() {
         shown(&owner.inner, &peer).await == rows(&[("oops", "sent")])
     })
     .await;
+    let refused =
+        cmd::chat::delete_everyone_inner(&owner.inner, pair.peer_name, &peer, &m.msg_id).await;
+    assert!(refused.unwrap_err().contains("unblock"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(owner.asked.arrived.load(Ordering::SeqCst), 1);
+    assert_eq!(shown(&owner.inner, &peer).await, rows(&[("oops", "sent")]));
+    block(&owner.inner, pair.peer_name, &peer, false).await;
     cmd::chat::delete_everyone_inner(&owner.inner, pair.peer_name, &peer, &m.msg_id)
         .await
         .unwrap();
@@ -642,32 +656,30 @@ async fn a_message_that_fails_while_its_post_is_out_is_not_called_unsent() {
     );
 }
 
-/// The same with a post that landed and was never answered. Edited, the edit goes to them — at
-/// once, and behind the message sent again, which the relay takes for the one it has. Deleted,
-/// its deletion goes to them.
+/// The same with a post that landed and was never answered. Edited while they are blocked, the
+/// edit goes to them behind the message sent again after that, which the relay takes for the one
+/// it has. Deleted while they are blocked, it is gone here, and the user hears that they were not
+/// told.
 #[tokio::test]
 async fn a_failed_message_they_may_have_is_edited_and_deleted_there_too() {
     let pair = pair().await;
     let owner = &pair.owner;
     let peer = key_of(&owner.inner, pair.peer_name).await;
     let landed = |a: &Asked| a.arrived.load(Ordering::SeqCst);
-    owner.asked.mute_posts(1);
+    owner.asked.mute_posts(UNHEARD);
     let m = send(&owner.inner, pair.peer_name, "tpyo").await;
-    until_asked("landed", &owner.asked, landed, 1).await;
+    until_asked("landed", &owner.asked, landed, UNHEARD).await;
     block(&owner.inner, pair.peer_name, &peer, true).await;
     assert!(failure(&owner.inner, &m.msg_id).await.expect("failed").1);
     cmd::chat::edit_inner(&owner.inner, pair.peer_name, &peer, &m.msg_id, "typo")
         .await
         .unwrap();
-    until_asked("the edit", &owner.asked, landed, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(landed(&owner.asked), UNHEARD, "nothing goes to them now");
     assert_eq!(
         shown(&owner.inner, &peer).await,
         rows(&[("typo", "failed")])
     );
-    until("the edit is off the disk's outbox", async || {
-        on_disk(&owner.inner).await.outbox_is_empty()
-    })
-    .await;
     // It is as much in doubt after a restart.
     let again = restarted(owner).await;
     ended(&owner.inner).await;
@@ -675,39 +687,35 @@ async fn a_failed_message_they_may_have_is_edited_and_deleted_there_too() {
     block(&again, pair.peer_name, &peer, false).await;
     retry_send_inner(&again, &m.msg_id).await.unwrap();
     out(&again, &m.msg_id).await;
-    until_asked("the edit behind it", &owner.asked, landed, 4).await;
+    until_asked("the edit behind it", &owner.asked, landed, UNHEARD + 2).await;
     assert_eq!(shown(&again, &peer).await, rows(&[("typo", "sent")]));
-    let posted = owner.take_posted();
+    let mut posted = owner.take_posted();
+    posted.dedup();
     assert_eq!(ids(&posted)[0], m.msg_id);
-    assert_eq!(ids(&posted)[2], m.msg_id, "the same message again");
+    assert_eq!(ids(&posted)[1], m.msg_id, "the same message again");
     let events = opened_by_peer(&pair, &posted).await;
     assert!(
         matches!(&events[..], [
             InboundEvent::Message { body: first, .. },
-            InboundEvent::MessageEdited { msg_id, body: edited, .. },
             InboundEvent::Message { body: again, .. },
-            InboundEvent::MessageEdited { .. },
+            InboundEvent::MessageEdited { msg_id, body: edited, .. },
         ] if first == "tpyo" && edited == "typo" && again == "typo" && *msg_id == m.msg_id),
         "{events:?}"
     );
     // Another one, deleted while it stands as failed.
-    owner.asked.mute_posts(1);
+    owner.asked.mute_posts(UNHEARD);
     let had = landed(&owner.asked);
     let m = send(&again, pair.peer_name, "no").await;
-    until_asked("landed", &owner.asked, landed, had + 1).await;
+    until_asked("landed", &owner.asked, landed, had + UNHEARD).await;
     block(&again, pair.peer_name, &peer, true).await;
-    cmd::chat::delete_everyone_inner(&again, pair.peer_name, &peer, &m.msg_id)
-        .await
-        .unwrap();
-    until_asked("the deletion", &owner.asked, landed, had + 2).await;
-    let events = opened_by_peer(&pair, &owner.take_posted()).await;
+    let deleted = cmd::chat::delete_everyone_inner(&again, pair.peer_name, &peer, &m.msg_id).await;
+    let why = deleted.unwrap_err();
     assert!(
-        matches!(&events[..], [
-            InboundEvent::Message { .. },
-            InboundEvent::MessageDeleted { msg_id, .. },
-        ] if *msg_id == m.msg_id),
-        "{events:?}"
+        why.contains("Removed here") && why.contains("not told"),
+        "{why}"
     );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(landed(&owner.asked), had + UNHEARD);
     assert_eq!(shown(&again, &peer).await, rows(&[("typo", "sent")]));
 }
 

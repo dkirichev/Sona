@@ -135,8 +135,6 @@ impl Client {
         my_username: &str,
         reuse: Reuse,
     ) -> Result<FanRoutes> {
-        let mut members = members.to_vec();
-        members.retain(|m| m.member.username != my_username);
         let names = members.iter().map(|m| m.member.username.as_str());
         let mut names: Vec<&str> = names.collect();
         names.push(my_username);
@@ -152,10 +150,12 @@ impl Client {
             let why = match answer {
                 Ok((answer, reused)) => {
                     let now = &answer.0.primary_key;
-                    if *now == me_key {
-                        continue; // us, under a username we had
+                    let theirs = self.name_still_theirs(listed, now, true).await?;
+                    if *now == me_key && theirs.is_ok() {
+                        routes.is_us(member); // under a username we had
+                        continue;
                     }
-                    match self.name_still_theirs(listed, now, true).await? {
+                    match theirs {
                         Ok(()) => {
                             routes.add_member(member, answer, reused);
                             continue;

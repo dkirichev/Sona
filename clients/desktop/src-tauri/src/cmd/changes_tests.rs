@@ -290,6 +290,37 @@ async fn deleting_a_chat_for_both_goes_everywhere_and_before_what_is_new() {
     assert_eq!(shown, ["new"]);
 }
 
+/// "Delete for both" with somebody who is blocked: our own devices hear of it and they do not,
+/// though the block goes with the contact.
+#[tokio::test]
+async fn deleting_a_chat_for_both_tells_a_blocked_contact_nothing() {
+    let t = linked();
+    t.keep_routes();
+    bob_has(&t, 1, &[]);
+    send_out(&t, "old").await;
+    until("our copy", async || had(&t, &t.linked_mailbox) == 1).await;
+    let bob = identity_hash_for("bob");
+    let before = had(&t, &bob);
+    cmd::contacts::set_blocked_inner(&t.inner, "bob", true)
+        .await
+        .unwrap();
+    cmd::contacts::delete_chat_inner(&t.inner, "bob", &t.bob_key, true)
+        .await
+        .unwrap();
+    until("our other device", async || {
+        let s = t.inner.lock().await;
+        let done = s.history.pending_changes().is_empty() && s.history.outbox_is_empty();
+        done && had(&t, &t.linked_mailbox) == 2
+    })
+    .await;
+    assert_eq!(had(&t, &bob), before);
+    let mut h = our_other(&t);
+    h.record(&t.bob_key, Direction::Outgoing, "older", "older", 1);
+    let mut ours = t.linked.lock().await;
+    let shown = shows(&t, &mut ours, &t.linked_mailbox, &mut h, &t.bob_key).await;
+    assert!(shown.is_empty(), "{shown:?}");
+}
+
 /// A text longer than a message can be is refused where it is written, in words that say how
 /// much fits: nothing is recorded and nothing goes out.
 #[tokio::test]

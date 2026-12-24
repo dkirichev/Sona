@@ -4,6 +4,12 @@
 //! no answer, only one thing is certain: that the relay may have it. A message that fails then
 //! (its recipient was blocked, say) has perhaps been read already. It must not be shown as not
 //! sent, deleting it has to be said to them, and an edit cannot simply change what was typed.
+//!
+//! That is known after a restart, too. A sealed message may have been posted since the history was
+//! last written, whatever that says: it counts as perhaps there. (To know better, each post would
+//! have to wait for a write that says it is about to be made.) One that is only typed again may
+//! have got there all the same, when its post was out as it was taken back: that is written with
+//! it.
 
 use super::*;
 use protocol_types::Envelope;
@@ -18,7 +24,29 @@ pub struct Posts {
     unanswered: bool,
 }
 
+/// `Unsent::posts` as it is stored: whether a copy may be at the relay.
+pub(super) mod at_rest {
+    use super::Posts;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(posts: &Posts, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(!posts.nowhere())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Posts, D::Error> {
+        Ok(Posts {
+            unanswered: bool::deserialize(d)?,
+            ..Posts::default()
+        })
+    }
+}
+
 impl Posts {
+    /// The relay has no copy that nothing here says it has.
+    pub(super) fn nowhere(&self) -> bool {
+        !self.unanswered && self.out.is_empty()
+    }
+
     /// These mailboxes are no longer its recipient's.
     pub(super) fn forget(&mut self, gone: &[String]) {
         self.out.retain(|(mailbox, _)| !gone.contains(mailbox));
@@ -28,7 +56,7 @@ impl Posts {
 impl Unsent {
     /// May a copy of it be at the relay that nothing here says is?
     pub(super) fn may_be_there(&self) -> bool {
-        self.posts.unanswered || !self.posts.out.is_empty()
+        !self.posts.nowhere()
     }
 
     /// It failed, and all the same somebody has it, or may: "not sent" would not be true.
@@ -57,8 +85,8 @@ impl Unsent {
 }
 
 impl History {
-    /// The history was opened from the disk. A post that was out, or ended without an answer,
-    /// when it was last written is not on record there: any sealed copy may be at the relay.
+    /// The history was opened from the disk: any sealed copy may have been posted since it was
+    /// written.
     pub(super) fn unsent_reopened(&mut self) {
         for m in self.unsent.iter_mut().filter(|m| m.sealed.is_some()) {
             m.posts.unanswered = true;
@@ -133,6 +161,19 @@ impl History {
             return None; // who else is to get it is found out first
         }
         self.settle_unsent(&id)
+    }
+
+    /// [`outbox_accepted`](Self::outbox_accepted) for one that got in at `at`, while the history
+    /// was locked. If the last look at its recipient's devices was long over by then, one may
+    /// have been added that has no copy: the message is not out before they are compared. (Not
+    /// one about to disappear: whoever has it has seen most of its time go by.)
+    pub fn outbox_landed(&mut self, env: &Envelope, at: u64, now: u64) -> Option<Settled> {
+        let m = self.unsent.iter_mut().find(|m| m.carries(env));
+        let sealed = m.and_then(|m| m.sealed.as_mut());
+        if let Some(sealed) = sealed.filter(|s| s.needs_check(at) && !s.outlived(now)) {
+            sealed.checked_at = 0;
+        }
+        self.outbox_accepted(env)
     }
 
     /// The relay will never take `env` (`why`): it leaves the outbox. If it carried a waiting

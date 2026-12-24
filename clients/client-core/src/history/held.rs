@@ -32,7 +32,7 @@ const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
 /// What the picture of a sticker that waits is counted for: the most one may have.
-const STICKER_ROOM: usize = 24_000;
+pub(super) const STICKER_ROOM: usize = 24_000;
 
 /// What key transparency answered for one name.
 type Resolved = (
@@ -41,7 +41,7 @@ type Resolved = (
 );
 
 /// A setting of a group's that a waiting change may be older than by now.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Setting {
     Name,
     Timer,
@@ -56,8 +56,6 @@ pub(super) struct Looks {
     nobodys: Vec<(String, String, u64)>,
     pause: Duration,
     not_before: Option<Instant>,
-    /// When a group's setting was last changed here.
-    set_at: HashMap<(String, Setting), u64>,
     /// How often in a row a look at a group got no answer: another group goes first then.
     unanswered: HashMap<String, u32>,
 }
@@ -169,9 +167,9 @@ impl HeldGroupEvent {
                 emoji,
                 add,
             },
-            InboundEvent::GroupMessageEdited { msg_id, body, .. } => {
-                HeldGroupContent::Edit { msg_id, body }
-            }
+            InboundEvent::GroupMessageEdited {
+                msg_id, body, at, ..
+            } => HeldGroupContent::Edit { msg_id, body, at },
             InboundEvent::GroupMessageDeleted { msg_id, .. } => HeldGroupContent::Delete { msg_id },
             other => {
                 change = Some(match other {
@@ -285,11 +283,12 @@ impl HeldGroupEvent {
                 emoji,
                 add,
             },
-            HeldGroupContent::Edit { msg_id, body } => InboundEvent::GroupMessageEdited {
+            HeldGroupContent::Edit { msg_id, body, at } => InboundEvent::GroupMessageEdited {
                 sender_identity_key,
                 group_id,
                 msg_id,
                 body,
+                at,
             },
             HeldGroupContent::Delete { msg_id } => InboundEvent::GroupMessageDeleted {
                 sender_identity_key,
@@ -561,6 +560,15 @@ impl History {
         released
     }
 
+    /// The devices of `group_id`'s members were just looked up for something else: apply what waits
+    /// from them, and return it for the shell to tell about.
+    pub fn release_known(&mut self, group_id: &str, now: u64) -> Vec<InboundEvent> {
+        match self.held_group_content.contains_key(group_id) {
+            true => self.release_held(group_id, None, now),
+            false => Vec::new(),
+        }
+    }
+
     /// Apply what waits in `group_id` from devices that speak for a member by now, in the
     /// order it came. (`before`: see [`release_after_epoch`](Self::release_after_epoch).)
     /// Returns what was applied.
@@ -593,8 +601,12 @@ impl History {
             }
             let let_in = before.is_some_and(|b| b.iter().all(|m| m.identity_key != sender));
             let late = now.saturating_sub(h.received_at) > HELD_GROUP_CONTENT_TTL_SECS;
-            if (let_in && late) || self.peer_blocked(&sender) || self.overtaken(group_id, &h) {
+            if (let_in && late) || self.peer_blocked(&sender) {
                 continue;
+            }
+            // One from before, of a device still nobody's, is older than this one.
+            if let Some(setting) = h.setting() {
+                keep.retain(|k| k.setting().as_ref() != Some(&setting));
             }
             // (An id that is there already is another message's: it stays what it is.)
             let sticker = match h.content {
@@ -618,19 +630,14 @@ impl History {
         released
     }
 
-    /// Was what `h` changes set again since it came?
-    fn overtaken(&self, group_id: &str, h: &HeldGroupEvent) -> bool {
-        h.setting()
-            .and_then(|setting| self.looks.set_at.get(&(group_id.to_string(), setting)))
-            .is_some_and(|at| *at >= h.received_at)
-    }
-
-    /// A setting of `group_id` is being changed: a change to it that waits is older.
+    /// A setting of `group_id` is being changed: a change to it that waits is older, and comes
+    /// to nothing.
     pub(super) fn note_setting(&mut self, group_id: &str, setting: Setting) {
-        // Only what waits can be overtaken.
-        if self.held_group_content.contains_key(group_id) {
-            let key = (group_id.to_string(), setting);
-            self.looks.set_at.insert(key, unix_now());
+        if let Some(held) = self.held_group_content.get_mut(group_id) {
+            held.retain(|h| h.setting().as_ref() != Some(&setting));
+            if held.is_empty() {
+                self.held_group_content.remove(group_id);
+            }
         }
     }
 

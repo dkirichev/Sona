@@ -23,6 +23,20 @@ impl Client {
         name: &str,
         members: &[Contact],
     ) -> Result<(Group, GroupEpoch)> {
+        let (group, epoch) = self.new_group(account, name, members);
+        // A brand-new group starts with the timer off and no picture.
+        self.send_group_roster(account, &group.members, &epoch, name, Some(0), None)
+            .await?;
+        Ok((group, epoch))
+    }
+    /// The group [`create_group`](Self::create_group) makes, and its first epoch, of which nobody
+    /// is told yet: hand both to [`History::start_group`](crate::History::start_group).
+    pub fn new_group(
+        &self,
+        account: &Account,
+        name: &str,
+        members: &[Contact],
+    ) -> (Group, GroupEpoch) {
         let group_id = random_msg_id();
         let mut roster: Vec<GroupMember> = members
             .iter()
@@ -46,17 +60,12 @@ impl Client {
             now(),
             |p| account.ratchet_ref().sign(p),
         );
-        // A brand-new group starts with the timer off and no picture.
-        self.send_group_roster(account, &roster, &epoch, name, Some(0), None)
-            .await?;
-        Ok((
-            Group {
-                id: group_id,
-                name: name.to_string(),
-                members: roster,
-            },
-            epoch,
-        ))
+        let group = Group {
+            id: group_id,
+            name: name.to_string(),
+            members: roster,
+        };
+        (group, epoch)
     }
     /// Build a **successor** membership epoch keeping us as admin (add/remove a member).
     /// `admin` is our pinned admin state for the group; `new_members` is the intended full
@@ -82,6 +91,38 @@ impl Client {
             admin.admin_key.clone(), // signed by us, the current admin
             now(),
             |p| account.ratchet_ref().sign(p),
+        ))
+    }
+    /// Build the epoch that hands a group over to `us`, our own account with the key it has now:
+    /// its primary role moved to another device, and the group's admin key stayed with this one.
+    /// `new_members` has `us` in the place of this device's key; `signing_key` is the account's,
+    /// as key transparency has it. After this, only that device can extend the chain.
+    pub fn group_handover_epoch(
+        &self,
+        account: &Account,
+        admin: &GroupAdmin,
+        group_id: &str,
+        new_members: &[GroupMember],
+        us: &GroupMember,
+        signing_key: &str,
+    ) -> Result<GroupEpoch> {
+        let ratchet = account.ratchet_ref();
+        if admin.admin_identity_key != ratchet.identity_key()
+            || admin.admin_key != ratchet.signing_key()
+        {
+            return Err(ClientError::Protocol(
+                "only the device with the group's admin key can hand it over".into(),
+            ));
+        }
+        Ok(GroupEpoch::next(
+            admin.epoch_seq + 1,
+            group_id.to_string(),
+            new_members.iter().map(member_entry).collect(),
+            signing_key.to_string(),
+            us.identity_key.clone(),
+            admin.admin_key.clone(),
+            now(),
+            |p| ratchet.sign(p),
         ))
     }
     /// Build an **admin-transfer** epoch: hand the admin role to `new_admin` (a current
@@ -187,7 +228,7 @@ impl Client {
         self.fan_group(account, group, &payload).await
     }
     /// Fan one payload out pairwise to every other member (the single-device delivery
-    /// shape shared by every group send/control message in this file).
+    /// shape). What is done to a group is told by [`tell_group`](Self::tell_group) instead.
     async fn fan_group(
         &self,
         account: &mut Account,
@@ -216,70 +257,6 @@ impl Client {
         }
         Ok(())
     }
-    /// Edit one of OUR OWN group messages for everyone (recipients enforce ownership by
-    /// matching the stored sender). Pair with [`History::edit_group_local`].
-    pub async fn send_group_edit(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        msg_id: &str,
-        body: &str,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupEdit {
-            group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-            body: body.to_string(),
-        };
-        self.fan_group(account, group, &payload).await
-    }
-    /// Delete one of OUR OWN group messages for everyone (recipients enforce ownership).
-    pub async fn send_group_delete_msg(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        msg_id: &str,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupDeleteMsg {
-            group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-        };
-        self.fan_group(account, group, &payload).await
-    }
-    /// Rename the group for everyone (any member may — same trust model as the roster).
-    pub async fn send_group_rename(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        name: &str,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupRename {
-            group_id: group.id.clone(),
-            name: name.to_string(),
-        };
-        self.fan_group(account, group, &payload).await
-    }
-    /// Tell every member we left the group (their clients drop us from the roster).
-    pub async fn send_group_leave(&self, account: &mut Account, group: &Group) -> Result<()> {
-        let payload = ChatPayload::GroupLeave {
-            group_id: group.id.clone(),
-        };
-        self.fan_group(account, group, &payload).await
-    }
-    /// Pin (or unpin) a group message for everyone (any member may — roster trust model).
-    pub async fn send_group_pin(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        msg_id: &str,
-        pin: bool,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupPinMsg {
-            group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-            pin,
-        };
-        self.fan_group(account, group, &payload).await
-    }
     /// Fan an attachment reference out pairwise to every other member (legacy
     /// single-device path; the multi-device shell uses
     /// [`send_group_file_multi`](Self::send_group_file_multi)). The blob was uploaded
@@ -300,21 +277,6 @@ impl Client {
             expire_secs,
             fwd: forwarded,
             after: None,
-        };
-        self.fan_to_members(account, &group.members, &payload).await
-    }
-    /// Fan a group disappearing-timer change out pairwise to every other member (legacy
-    /// single-device path; the multi-device shell uses
-    /// [`send_group_timer_multi`](Self::send_group_timer_multi)).
-    pub async fn send_group_timer(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        secs: Option<u64>,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupTimer {
-            group_id: group.id.clone(),
-            secs,
         };
         self.fan_to_members(account, &group.members, &payload).await
     }
@@ -353,61 +315,13 @@ impl Client {
         history: &History,
         member: &GroupMember,
     ) -> Option<Contact> {
-        if !account.ratchet_ref().has_session(&member.identity_key) {
+        let key = history.key_to_reach(member);
+        if !account.ratchet_ref().has_session(key) {
             return None;
         }
         Some(Contact {
-            safety_number: safety_number(
-                &account.ratchet_ref().identity_key(),
-                &member.identity_key,
-            ),
-            ..history.device_contact(&member.username, &member.identity_key)
+            safety_number: safety_number(&account.ratchet_ref().identity_key(), key),
+            ..history.device_contact(&member.username, key)
         })
-    }
-    /// Toggle a group emoji reaction, fanned out over every other member's 1:1 session
-    /// (same transport as [`send_group`](Self::send_group)).
-    pub async fn send_group_reaction(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        target_msg_id: &str,
-        emoji: &str,
-        add: bool,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupReaction {
-            group_id: group.id.clone(),
-            target_msg_id: target_msg_id.to_string(),
-            emoji: emoji.to_string(),
-            add,
-            ts: now(),
-        };
-        self.fan_to_members(account, &group.members, &payload).await
-    }
-    /// Ephemeral group typing signal, fanned out over each other member's 1:1 session.
-    pub async fn send_group_typing(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        typing: bool,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupTyping {
-            group_id: group.id.clone(),
-            typing,
-        };
-        self.fan_to_members(account, &group.members, &payload).await
-    }
-    /// Fan a group picture change out pairwise to every other member (`avatar == None`
-    /// clears it). Same transport + trust model as [`send_group_timer`](Self::send_group_timer).
-    pub async fn send_group_avatar(
-        &self,
-        account: &mut Account,
-        group: &Group,
-        avatar: Option<String>,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupAvatar {
-            group_id: group.id.clone(),
-            avatar,
-        };
-        self.fan_to_members(account, &group.members, &payload).await
     }
 }

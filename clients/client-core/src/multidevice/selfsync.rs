@@ -1,6 +1,5 @@
 use super::*;
-use crate::history::LeftOut;
-use crate::sticker::Sticker;
+use crate::history::{Change, LeftOut};
 
 impl Client {
     /// Prepare a fan-out of a text message to `contact` across all its devices, plus a
@@ -297,6 +296,9 @@ impl Client {
         contact: &Contact,
         typing: bool,
     ) -> Result<Vec<Envelope>> {
+        if history.key_changed(&contact.username) {
+            return Ok(Vec::new()); // as with a message to them
+        }
         self.prepare_ephemeral_fanout(
             account,
             history,
@@ -356,6 +358,9 @@ impl Client {
         fallback_key: &str,
         payload: &ChatPayload,
     ) -> Result<Vec<Envelope>> {
+        if !history.roster_is_contacts(username) {
+            return Ok(Vec::new());
+        }
         let msg_id = random_msg_id();
         let rec_hash = IdentityHash::from_identifier(username).as_str().to_string();
         let targets: Vec<(String, String)> = match history.pinned_roster(username) {
@@ -604,193 +609,17 @@ impl Client {
         account: &mut Account,
         history: &mut History,
         group: &crate::Group,
-        msg_id: &str,
-        body: &str,
+        edit: &Change,
     ) -> Result<()> {
         let payload = ChatPayload::GroupEdit {
             group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-            body: body.to_string(),
+            msg_id: edit.msg_id.clone().unwrap_or_default(),
+            body: edit.body.clone().unwrap_or_default(),
+            at: edit.at,
         };
         self.fan_group_payload(account, history, group, &payload)
             .await
             .map(|_| ())
-    }
-    /// Fan a group "delete for everyone" to every device of every member and ours.
-    pub async fn send_group_delete_msg_multi(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        group: &crate::Group,
-        msg_id: &str,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupDeleteMsg {
-            group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-        };
-        self.fan_group_payload(account, history, group, &payload)
-            .await
-            .map(|_| ())
-    }
-    /// Fan a group rename to every device of every member and ours.
-    pub async fn send_group_rename_multi(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        group: &crate::Group,
-        name: &str,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupRename {
-            group_id: group.id.clone(),
-            name: name.to_string(),
-        };
-        self.fan_group_payload(account, history, group, &payload)
-            .await
-            .map(|_| ())
-    }
-    /// Tell every device of every member (and our own other devices, which mark the
-    /// group left) that we left the group.
-    pub async fn send_group_leave_multi(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        group: &crate::Group,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupLeave {
-            group_id: group.id.clone(),
-        };
-        self.fan_group_payload(account, history, group, &payload)
-            .await
-            .map(|_| ())
-    }
-    /// Fan a group message-pin toggle to every device of every member and our own other
-    /// devices (any member may pin — roster trust model).
-    pub async fn send_group_pin_multi(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        group: &crate::Group,
-        msg_id: &str,
-        pin: bool,
-    ) -> Result<()> {
-        let payload = ChatPayload::GroupPinMsg {
-            group_id: group.id.clone(),
-            msg_id: msg_id.to_string(),
-            pin,
-        };
-        self.fan_group_payload(account, history, group, &payload)
-            .await
-            .map(|_| ())
-    }
-    /// Seal a note-to-self text to each of our OTHER devices (the special
-    /// [`crate::NOTE_TO_SELF_PEER`] conversation). Notes never touch a recipient — this
-    /// self-sync is their only wire presence; single-device accounts get an empty list.
-    /// Push the result onto the durable outbox like any other self-sync. With a `sticker`,
-    /// `body` is its fallback.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn prepare_note_text_selfsync(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        msg_id: &str,
-        body: &str,
-        ts: u64,
-        reply: Option<ReplyRef>,
-        forwarded: bool,
-        sticker: Option<Sticker>,
-    ) -> Result<Vec<Envelope>> {
-        // Carry the note timer at send time (same rule as 1:1 sends): the copy on our
-        // other devices stamps the identical delete_at even if the SelfTimer control
-        // message races behind.
-        let expire_secs = Some(history.timer(crate::NOTE_TO_SELF_PEER).unwrap_or(0));
-        let payload = ChatPayload::SelfText {
-            peer_key: crate::NOTE_TO_SELF_PEER.to_string(),
-            peer_username: String::new(),
-            msg_id: msg_id.to_string(),
-            body: body.to_string(),
-            ts,
-            reply,
-            expire_secs,
-            fwd: forwarded,
-            sticker,
-            // The note is already recorded here: it followed whatever is above it.
-            after: history.anchor_for(crate::NOTE_TO_SELF_PEER, Some(msg_id)),
-        };
-        self.prepare_self_only(account, history, &payload, msg_id)
-            .await
-    }
-    /// Self-sync a note-to-self disappearing-timer change to our own other devices
-    /// (notes have no peer — the timer is pure self state, `SelfTimer` carries it).
-    pub async fn prepare_note_timer_selfsync(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        secs: Option<u64>,
-    ) -> Result<Vec<Envelope>> {
-        let payload = ChatPayload::SelfTimer {
-            peer_key: crate::NOTE_TO_SELF_PEER.to_string(),
-            secs,
-        };
-        self.prepare_self_only(account, history, &payload, &random_msg_id())
-            .await
-    }
-    /// Seal a note-to-self attachment reference to each of our other devices (see
-    /// [`prepare_note_text_selfsync`](Self::prepare_note_text_selfsync)).
-    pub async fn prepare_note_file_selfsync(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        msg_id: &str,
-        attachment: AttachmentRef,
-        forwarded: bool,
-    ) -> Result<Vec<Envelope>> {
-        let payload = ChatPayload::SelfFile {
-            peer_key: crate::NOTE_TO_SELF_PEER.to_string(),
-            peer_username: String::new(),
-            msg_id: msg_id.to_string(),
-            attachment,
-            expire_secs: Some(history.timer(crate::NOTE_TO_SELF_PEER).unwrap_or(0)),
-            fwd: forwarded,
-            after: history.anchor_for(crate::NOTE_TO_SELF_PEER, Some(msg_id)),
-        };
-        self.prepare_self_only(account, history, &payload, msg_id)
-            .await
-    }
-    /// One sealed copy of `payload` per own OTHER device (roster-resolved). The shared
-    /// delivery shape of every pure self-sync (profile picture, notes).
-    async fn prepare_self_only(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        payload: &ChatPayload,
-        msg_id: &str,
-    ) -> Result<Vec<Envelope>> {
-        let my_username = account.account_id().to_string();
-        let me = self
-            .resolve_account_devices_reusing(history, &my_username)
-            .await?;
-        history.adopt_self(&me);
-        let my_hash = IdentityHash::from_identifier(&my_username)
-            .as_str()
-            .to_string();
-        let my_device = history.self_device_id();
-        let mut out = Vec::new();
-        for d in &me.devices {
-            if d.device_id == my_device {
-                continue; // never sync to ourselves
-            }
-            let mailbox = self.device_mailbox_from_hash(&my_hash, &d.device_id)?;
-            self.ensure_device_session(account, &mailbox, &d.identity_key)
-                .await?;
-            out.push(seal_payload_to(
-                account,
-                &mailbox,
-                &d.identity_key,
-                payload,
-                msg_id,
-            )?);
-        }
-        Ok(out)
     }
     /// Fan a signed membership epoch (+ group meta) to every device of every member AND
     /// our own other devices — the multi-device variant of
@@ -1011,6 +840,9 @@ impl Client {
         resume_of: &str,
     ) -> Result<Vec<Envelope>> {
         let reply_to_mailbox = self.device_mailbox(account.account_id(), caller_device_id)?;
+        if !history.roster_is_contacts(&contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::CallOfferV2 {
             call_instance_id: call_instance_id.to_string(),
             offer_id: offer_id.to_string(),
@@ -1052,6 +884,7 @@ impl Client {
         coordinator_device_id: &str,
         coordinator_reply_to_mailbox: &str,
         resume: bool,
+        from: &str,
     ) -> Result<Vec<Envelope>> {
         if history.name_taken(group_id, &contact.username) {
             return Ok(Vec::new());
@@ -1066,18 +899,19 @@ impl Client {
             created_at,
             ring_expires_at,
             expires_at,
-            from: account.account_id().to_string(),
+            from: from.to_string(),
             caller_device_id: caller_device_id.to_string(),
             coordinator_username: coordinator_username.to_string(),
             coordinator_identity_key: coordinator_identity_key.to_string(),
             coordinator_device_id: coordinator_device_id.to_string(),
             coordinator_reply_to_mailbox: coordinator_reply_to_mailbox.to_string(),
             resume,
-            caps: crate::groupshare::local_group_caps(),
+            caps: crate::groupglare::offer_caps(),
         };
         self.extra_signal_envelopes(account, history, contact, payload)
     }
-    /// Sealed copies of one explicit group terminal/leave outcome.
+    /// Sealed copies of one explicit group terminal/leave outcome (`moved_to`: see
+    /// [`Client::prepare_group_call_moved_v2`]).
     #[allow(clippy::too_many_arguments)]
     pub fn extra_group_call_terminal_envelopes_v2(
         &self,
@@ -1093,6 +927,7 @@ impl Client {
         coordinator_identity_key: &str,
         coordinator_device_id: &str,
         expires_at: u64,
+        moved_to: &str,
     ) -> Result<Vec<Envelope>> {
         if history.name_taken(group_id, &contact.username) {
             return Ok(Vec::new());
@@ -1107,6 +942,7 @@ impl Client {
             coordinator_identity_key: coordinator_identity_key.to_string(),
             coordinator_device_id: coordinator_device_id.to_string(),
             expires_at,
+            moved_to: moved_to.to_string(),
         };
         self.extra_signal_envelopes(account, history, contact, payload)
     }
@@ -1150,6 +986,9 @@ impl Client {
         actor_device_id: &str,
         expires_at: u64,
     ) -> Result<Vec<Envelope>> {
+        if !history.roster_is_contacts(&contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::CallTerminalV2 {
             call_instance_id: call_instance_id.to_string(),
             offer_id: offer_id.to_string(),
@@ -1173,6 +1012,9 @@ impl Client {
         winner_device_id: &str,
         expires_at: u64,
     ) -> Result<Vec<Envelope>> {
+        if !history.roster_is_contacts(&contact.username) {
+            return Ok(Vec::new());
+        }
         let payload = ChatPayload::CallWinnerV2 {
             call_instance_id: call_instance_id.to_string(),
             offer_id: offer_id.to_string(),
@@ -1332,7 +1174,7 @@ impl Client {
             .ok_or_else(|| ClientError::Protocol("bad link secret".into()))?;
         let resp = self
             .http
-            .get(format!("{}/v1/sync/{provisioning_id}", self.base_url))
+            .get_once(format!("{}/v1/sync/{provisioning_id}", self.base_url))
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
@@ -1368,103 +1210,6 @@ impl Client {
             .send()
             .await?;
         crate::ensure_ok(resp).await
-    }
-    /// Build forward envelopes for a legacy-sender inbound message **without any network**:
-    /// targets only our linked devices we already hold a session with (the link-time hello
-    /// establishes it). Lock-friendly for the delivery loop; misses only devices with no
-    /// session yet, which pick the message up once a session exists. Idempotent by msg_id.
-    /// So with an edit or a deletion only this device was sent (`forward_change`).
-    pub fn forward_inbound_sync(
-        &self,
-        account: &mut Account,
-        history: &History,
-        event: &InboundEvent,
-    ) -> Result<Vec<Envelope>> {
-        if !history.is_primary_device() {
-            return Ok(Vec::new());
-        }
-        if history.brings_back_gone(event) {
-            return Ok(Vec::new()); // its deletion was here first
-        }
-        let (from_key, from_username, msg_id, body, ts, reply, attachment, expire_secs, sticker) =
-            match event {
-                InboundEvent::Message {
-                    sender_identity_key,
-                    sender_username,
-                    msg_id,
-                    body,
-                    sent_at,
-                    reply,
-                    expire_secs,
-                    sticker,
-                    ..
-                } => (
-                    sender_identity_key.clone(),
-                    sender_username.clone(),
-                    msg_id.clone(),
-                    body.clone(),
-                    *sent_at,
-                    reply.clone(),
-                    None,
-                    *expire_secs,
-                    sticker.clone(),
-                ),
-                InboundEvent::Attachment {
-                    sender_identity_key,
-                    sender_username,
-                    msg_id,
-                    attachment,
-                    sent_at,
-                    expire_secs,
-                    ..
-                } => (
-                    sender_identity_key.clone(),
-                    sender_username.clone(),
-                    msg_id.clone(),
-                    attachment.filename.clone(),
-                    *sent_at,
-                    None,
-                    Some(attachment.clone()),
-                    *expire_secs,
-                    None,
-                ),
-                _ => return self.forward_change(account, history, event),
-            };
-        let my_username = account.account_id().to_string();
-        let Some(pin) = history.pinned_roster(&my_username) else {
-            return Ok(Vec::new());
-        };
-        let devices = pin.devices.clone();
-        let my_hash = IdentityHash::from_identifier(&my_username)
-            .as_str()
-            .to_string();
-        let my_device = history.self_device_id();
-        let payload = ChatPayload::ForwardIncoming {
-            from_key,
-            from_username,
-            msg_id: msg_id.clone(),
-            body,
-            ts,
-            reply,
-            attachment,
-            expire_secs,
-            sticker,
-        };
-        let mut out = Vec::new();
-        for d in &devices {
-            if d.device_id == my_device || !account.ratchet_ref().has_session(&d.identity_key) {
-                continue;
-            }
-            let mailbox = self.device_mailbox_from_hash(&my_hash, &d.device_id)?;
-            out.push(seal_payload_to(
-                account,
-                &mailbox,
-                &d.identity_key,
-                &payload,
-                &msg_id,
-            )?);
-        }
-        Ok(out)
     }
     /// (Primary device) Forward a message that arrived from a **legacy** sender (one that
     /// only addressed our account mailbox) to our own linked devices, so they see it too.

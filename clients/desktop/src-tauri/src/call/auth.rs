@@ -1,3 +1,5 @@
+use client_core::GroupRecord;
+
 use crate::{Client, GroupCoordinator, History, Session};
 
 #[allow(clippy::too_many_arguments)]
@@ -58,31 +60,72 @@ pub(super) fn same_peer(history: &History, left_device_key: &str, right_device_k
     history.attribute_device(left_device_key) == history.attribute_device(right_device_key)
 }
 
+/// Is `key`, which sent this over its own session, the device `device_id` of a member of `group`?
+/// Whatever name it gives itself: the group's list may have another one for it.
+pub(super) fn verified_member_device(
+    history: &History,
+    group: &GroupRecord,
+    key: &str,
+    device_id: &str,
+) -> bool {
+    client_core::callstate::valid_device_id(device_id)
+        && history.member_speaking(group, key).is_some_and(|member| {
+            let name = history.member_device(group, member, "", key, device_id);
+            name.is_some()
+        })
+}
+
+/// The coordinator a call signal names (`claimed`), as this device knows them: the key says which
+/// member it is, and the name counts only if it is known to be, or to have been, theirs. Under
+/// one that is, the mailbox has to be the one it leads to; else they are reached under the name
+/// known here.
 pub(super) fn verified_group_coordinator(
     client: &Client,
     history: &History,
-    group: &client_core::history::GroupRecord,
-    username: &str,
-    identity_key: &str,
+    group: &GroupRecord,
+    claimed: &GroupCoordinator,
+) -> Option<GroupCoordinator> {
+    let (key, device_id) = (&claimed.identity_key, &claimed.device_id);
+    if !client_core::callstate::valid_device_id(device_id) {
+        return None;
+    }
+    let member = history.member_speaking(group, key)?;
+    let username = history.member_device(group, member, &claimed.username, key, device_id)?;
+    let reply_to_mailbox = client.device_mailbox(&username, device_id).ok()?;
+    if username == claimed.username && reply_to_mailbox != claimed.reply_to_mailbox {
+        return None;
+    }
+    Some(GroupCoordinator {
+        username,
+        reply_to_mailbox,
+        ..claimed.clone()
+    })
+}
+
+/// The mailbox to answer a member's device at: the one it `stated`, if one of the names known to be
+/// theirs leads there, else the one the name known here leads to. `None` if `key` is not the
+/// device `device_id` of a member of `group`.
+pub(super) fn member_reply_mailbox(
+    client: &Client,
+    history: &History,
+    group: &GroupRecord,
+    key: &str,
     device_id: &str,
-    reply_to_mailbox: &str,
-) -> bool {
-    history
-        .member_speaking(group, identity_key)
-        .is_some_and(|member| member.username == username)
-        && verified_sender_route(
-            client,
-            history,
-            username,
-            identity_key,
-            device_id,
-            reply_to_mailbox,
-        )
+    stated: &str,
+) -> Option<String> {
+    let member = history.member_speaking(group, key)?;
+    let name = history.member_device(group, member, "", key, device_id)?;
+    let of = |name: &str| client.device_mailbox(name, device_id).ok();
+    let mut names = history.names_of_member(group, member).into_iter();
+    if names.any(|name| of(name).as_deref() == Some(stated)) {
+        return Some(stated.to_string());
+    }
+    of(&name)
 }
 
 pub(super) fn verified_group_member(
     history: &History,
-    group: &client_core::history::GroupRecord,
+    group: &GroupRecord,
     identity_key: &str,
 ) -> bool {
     history.member_speaking(group, identity_key).is_some()
@@ -95,21 +138,21 @@ pub(super) fn local_group_coordinator(session: &Session, coordinator: &GroupCoor
     })
 }
 
-/// The username of the account a device key belongs to: a contact's own (primary) key, or
-/// one of the devices of their verified roster. A group call knows each member by the key
-/// of the device on their leg — the one that won their account's answer — and a member who
-/// answered on a linked device is a key no contact is pinned under; looked up as a contact
-/// key alone, they were nameless: their leave and their end of a call they rang were
-/// ignored, and the page and the leg's re-offer named them by a key prefix.
+/// What the member of `group_id` with the device key `key` is called in its calls: the name the
+/// group shows them under, by whichever of their devices, their account's key or the one that won
+/// their account's answer. Everything a call keeps by name goes by this one, and it stays the
+/// same for as long as the call runs (`group_list::follow_calls`): a member is not somebody else
+/// for having changed their username, nor for giving another one with an offer.
 ///
-/// Else the name a group we are in lists the key (or its account) under: a member who is
-/// nobody's contact here is known by the group alone — by contacts alone they were
-/// nameless just the same (their leave ignored, and no room could be sealed for them, so
-/// their pair never came back after a drop). Naming only: what a member may do is checked
-/// against the group's members (`verified_group_member`).
-pub(crate) fn member_username(history: &History, key: &str) -> Option<String> {
-    history
-        .username_for_peer(key)
+/// Somebody the group does not list (any more) has the name they have as a contact, or in another
+/// group. Naming only: what a member may do is checked against the group's members
+/// (`verified_group_member`).
+pub(crate) fn member_username(history: &History, group_id: &str, key: &str) -> Option<String> {
+    let group = history.group(group_id);
+    let member = group.and_then(|group| history.member_speaking(group, key));
+    member
+        .map(|member| member.username.clone())
+        .or_else(|| history.username_for_peer(key))
         .or_else(|| {
             let account = history.attribute_device(key);
             (account != key)

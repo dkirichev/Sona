@@ -17,10 +17,22 @@ const HANDLED_TEXT = {
   declined_elsewhere: 'Declined on another device',
   caller_cancelled: 'Caller hung up',
   expired: 'Call expired',
-  busy: 'Busy on another device',
+  busy: 'You are calling them from another device',
   transport_error: 'Call ended — connection problem',
 };
 const handledText = (p) => HANDLED_TEXT[p && p.reason] || 'Ended on another device';
+
+// The ring that `handled` closes, and what is said about it. `busy` is the caller's own word that
+// they gave the call up: they and we were calling each other at the same moment, and it is our call,
+// on another of our devices, that goes on. The ring here is over before anybody can have reached
+// for it, and there is nothing to tell whoever is on the phone with them. Only somebody who did
+// press Answer is owed a reason.
+function ringHandled(p) {
+  if (!handledClosesUi()) return;
+  if (p.reason !== 'busy') toast(handledText(p));
+  else if (callUi.mode === 'connecting') toast(callUi.group ? 'Call ended' : handledText(p));
+  hideCall();
+}
 
 // Which overlay states a `handled` event may close (A-21). `incoming` is the obvious one;
 // `connecting` is the one that was missing, and it is the case this project exists for:
@@ -36,10 +48,16 @@ const handledText = (p) => HANDLED_TEXT[p && p.reason] || 'Ended on another devi
 const handledClosesUi = () => callUi.mode === 'incoming' || callUi.mode === 'connecting';
 
 // The relay takes no more from us just now (it counts by the minute): the call rings as soon as
-// it does, `secs` from now. Hanging up meanwhile is hanging up.
+// it does, `secs` from now. Hanging up meanwhile is hanging up. The same for an answer (`what:
+// 'connect'`), ours to them or our word that theirs was taken: it was given, and the call connects
+// as soon as the relay takes it. (`secs: 0`: it has.)
 function callWaiting(p) {
-  if (callUi.mode !== 'connecting' || callUi.reconnecting) return;
-  paintCallState(`<span class="spinner-sm"></span> the relay is busy, ringing in ${Math.max(1, p.secs | 0)} s`);
+  const answered = p.what === 'connect';
+  if (callUi.reconnecting) return;
+  if (callUi.mode !== 'connecting' && !(answered && callUi.mode === 'outgoing')) return;
+  const spinner = '<span class="spinner-sm"></span>';
+  if (answered && !p.secs) paintCallState(`${spinner} establishing secure connection…`);
+  else paintCallState(`${spinner} relay is busy, ${answered ? 'connecting' : 'ringing'} in ${Math.max(1, p.secs | 0)} s`);
 }
 
 // Somebody we are calling was calling us at the same moment, and it is their call that goes on
@@ -49,9 +67,11 @@ function crossingCall(p) {
 }
 
 // `call_start` / `group_call_start` came back with an error. One that ends because the user hung
-// up has nothing to tell them.
+// up has nothing to tell them. Nor does one that was turned down for a call that has just come in:
+// that rings by now, and is what there is to see.
 function startFailed(e) {
   if (callUi.cancelled && !callUi.mode) return;
+  if (callUi.mode === 'incoming') return;
   toast(say(e), 'err');
   hideCall();
 }

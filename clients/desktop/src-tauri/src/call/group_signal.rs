@@ -1,6 +1,6 @@
 use crate::*;
 
-use super::auth::verified_sender_device;
+use super::auth::{member_reply_mailbox, verified_member_device};
 use super::group_control::send_group_call_winner_everywhere;
 
 pub(super) async fn handle_group_answer_signal(
@@ -78,21 +78,19 @@ pub(super) async fn handle_group_answer_signal(
                 }
                 return;
             };
-            if !ring_matches
-                || !verified_sender_device(
-                    &s.history,
-                    &member.username,
-                    &sender_identity_key,
-                    &answering_device_id,
-                )
-                || client
-                    .device_mailbox(&member.username, &answering_device_id)
-                    .ok()
-                    .as_deref()
-                    != Some(reply_to_mailbox.as_str())
-            {
+            if !ring_matches || !client_core::callstate::valid_device_id(&answering_device_id) {
                 return;
             }
+            let Some(reply_to_mailbox) = member_reply_mailbox(
+                client,
+                &s.history,
+                &group,
+                &sender_identity_key,
+                &answering_device_id,
+                &reply_to_mailbox,
+            ) else {
+                return;
+            };
             let claim = client_core::callstate::AnswerClaim {
                 call_instance_id: call_instance_id.clone(),
                 offer_id: ring_id.clone(),
@@ -192,12 +190,10 @@ pub(super) async fn handle_group_answer_signal(
             let Some(origin) = origin else {
                 return;
             };
-            if !verified_sender_device(
-                &s.history,
-                &origin.coordinator.username,
-                &sender_identity_key,
-                &origin.coordinator.device_id,
-            ) {
+            let device_id = &origin.coordinator.device_id;
+            if !s.history.group(&group_id).is_some_and(|group| {
+                verified_member_device(&s.history, group, &sender_identity_key, device_id)
+            }) {
                 return;
             }
             if winner_device_id == my_device_id {
@@ -258,12 +254,9 @@ pub(super) async fn handle_group_answer_signal(
                     eng().end_system_call(&pending.offer.ring_handle, telecom::cause::REMOTE);
                     super::group_seen::ring_over(&mut s, &pending.offer, true);
                 }
-                let _ = record_call_terminal(
-                    &mut s,
-                    &call_instance_id,
-                    &ring_id,
-                    client_core::callstate::CallTerminalReason::AnsweredElsewhere,
-                );
+                let answered = client_core::callstate::CallTerminalReason::AnsweredElsewhere;
+                let _ = record_call_terminal(&mut s, &call_instance_id, &ring_id, answered);
+                super::group_glare::dismiss(&mut s, &group_id, answered);
                 if let Some(ring_handle) = cancelled_ring {
                     eng().cancel_ring(&ring_handle, "");
                 }
@@ -280,14 +273,15 @@ pub(super) async fn handle_group_answer_signal(
             ring_id,
             reason,
             actor_device_id,
-            coordinator_username,
+            coordinator_username: _,
             coordinator_identity_key,
             coordinator_device_id,
             expires_at,
+            moved_to,
         } => {
             let mut s = inner.lock().await;
             let Some(sender_username) =
-                super::auth::member_username(&s.history, &sender_identity_key)
+                super::auth::member_username(&s.history, &group_id, &sender_identity_key)
             else {
                 return;
             };
@@ -297,27 +291,14 @@ pub(super) async fn handle_group_answer_signal(
             let member = s.history.member_speaking(group, &sender_identity_key);
             let sender_account = member.map(|m| m.identity_key.clone()).unwrap_or_default();
             let is_member = member.is_some();
-            let coordinator_is_member = s
-                .history
-                .member_speaking(group, &coordinator_identity_key)
-                .is_some_and(|m| m.username == coordinator_username);
+            // (By their keys: a name either goes by may not be the one the group has for them.)
+            let device = |key: &str, id: &str| verified_member_device(&s.history, group, key, id);
             if !client_core::callstate::valid_call_id(&call_instance)
                 || !client_core::callstate::valid_call_id(&ring_id)
                 || !client_core::callstate::valid_control_expiry(expires_at, now_secs())
                 || !is_member
-                || !coordinator_is_member
-                || !verified_sender_device(
-                    &s.history,
-                    &sender_username,
-                    &sender_identity_key,
-                    &actor_device_id,
-                )
-                || !verified_sender_device(
-                    &s.history,
-                    &coordinator_username,
-                    &coordinator_identity_key,
-                    &coordinator_device_id,
-                )
+                || !device(&sender_identity_key, &actor_device_id)
+                || !device(&coordinator_identity_key, &coordinator_device_id)
             {
                 return;
             }
@@ -339,6 +320,8 @@ pub(super) async fn handle_group_answer_signal(
             {
                 return;
             }
+            // When its sender said it.
+            let left_at = expires_at.saturating_sub(client_core::callstate::CALL_SIGNAL_TTL_SECS);
             // What we know of calls we are not in (`group_seen`): the coordinator's terminal
             // ends this one for everyone; a member's takes them out of it. (From 0.1.70 the
             // starter sends the coordinator's terminal only while nobody else is in the call;
@@ -346,13 +329,30 @@ pub(super) async fn handle_group_answer_signal(
             // starter's hang-up is still honoured as the end: its v0.1.69 members all end.)
             if coordinator_terminal {
                 super::group_seen::over(&mut s, &call_instance);
-                super::busy_ring::over(&mut s, &call_instance, reason);
+                super::group_left::note(
+                    &mut s,
+                    &call_instance,
+                    &sender_identity_key,
+                    true,
+                    left_at,
+                );
+                if moved_to.is_empty() {
+                    super::busy_ring::over(&mut s, &call_instance, reason);
+                } else {
+                    super::busy_ring::given_up(&mut s, &call_instance);
+                }
             } else if s
                 .group_call
                 .as_ref()
                 .is_none_or(|call| call.call_instance != call_instance)
             {
                 s.group_seen.note_refusal(&call_instance, &sender_username);
+                // (A device that is busy was not in it: no leave.)
+                if reason != client_core::callstate::CallTerminalReason::Busy {
+                    let device = &sender_identity_key;
+                    super::group_left::note(&mut s, &call_instance, device, true, left_at);
+                }
+                super::group_glare::left(&mut s, &call_instance, &sender_identity_key);
                 super::group_seen::terminal_seen(
                     &mut s,
                     &group_id,
@@ -384,12 +384,32 @@ pub(super) async fn handle_group_answer_signal(
                     );
                     let _ = call.stop.send(true);
                     call.media.end_capture(); // before the platform hears it is over
+
+                    // Given up for another call of the group: this device goes there too. Or
+                    // called off before anybody was heard in it: into another that rings.
+                    let never_in = call.rejoin.is_none() && !call.clock.ever_heard();
+                    if never_in || !moved_to.is_empty() {
+                        let gone = super::group_glare::Gone {
+                            group_id: &group_id,
+                            group_name: &call.group_name,
+                            ring_handle: &call.ring_handle,
+                            moved_to: &moved_to,
+                            carried: super::group_glare::Carried {
+                                mute: Some(call.media.mute.for_the_next_call()),
+                                started: false,
+                            },
+                        };
+                        if super::group_glare::carry_on(inner, client, &mut s, gone) {
+                            return;
+                        }
+                    }
                     eng().end_system_call(&call.ring_handle, disconnect_cause(reason));
                     log_group_call_end(&mut s, &call.group_id, false, &call.clock);
                     eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
                     return;
                 }
             }
+            let mut left = None;
             if let Some(call) = s.group_call.as_mut().filter(|call| {
                 call.call_instance == call_instance
                     && call.ring_id == ring_id
@@ -430,6 +450,11 @@ pub(super) async fn handle_group_answer_signal(
                 if !sender_username.is_empty() && !still_in {
                     call.departed.insert(sender_username.clone());
                     call.returning.remove(&sender_username);
+                }
+                if reason == client_core::callstate::CallTerminalReason::Busy {
+                    call.refused.insert(sender_identity_key.clone());
+                } else {
+                    left = Some(!still_in);
                 }
                 // That device's own leave: it is neither brought back nor kept out — a word of
                 // it later is a deliberate return (`group_takeover`).
@@ -473,6 +498,10 @@ pub(super) async fn handle_group_answer_signal(
                         && pending.coordinator.identity_key == coordinator_identity_key
                         && pending.coordinator.device_id == coordinator_device_id
                 }) {
+                    let over = super::group_glare::ring_over(inner, &mut s, pending, &moved_to);
+                    let Some(pending) = over else {
+                        return;
+                    };
                     let name = ring_title(&s, &pending.group_name);
                     eng().cancel_ring(&pending.ring_handle, &name);
                     log_group_call_event(
@@ -488,6 +517,9 @@ pub(super) async fn handle_group_answer_signal(
                         && pending.offer.coordinator.identity_key == coordinator_identity_key
                         && pending.offer.coordinator.device_id == coordinator_device_id
                 }) {
+                    if super::group_glare::claim_over(inner, client, &mut s, &pending, &moved_to) {
+                        return;
+                    }
                     eng().end_system_call(&pending.offer.ring_handle, disconnect_cause(reason));
                     log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
                     eng().emit("group_call", handled_event(reason));
@@ -501,7 +533,7 @@ pub(super) async fn handle_group_answer_signal(
                 if pending.offers.remove(&sender_identity_key).is_some()
                     && pending.offers.is_empty()
                 {
-                    super::group_nobody::arm(inner, client, &call_instance, &ring_id);
+                    super::group_nobody::arm(inner, client, &call_instance, &ring_id, left_at);
                 }
             } else if let Some(pending) = s.group_claiming.as_mut().filter(|pending| {
                 pending.offer.call_instance == call_instance
@@ -512,8 +544,12 @@ pub(super) async fn handle_group_answer_signal(
                     && pending.offer.offers.is_empty()
                     && pending.won.is_none()
                 {
-                    super::group_nobody::arm(inner, client, &call_instance, &ring_id);
+                    super::group_nobody::arm(inner, client, &call_instance, &ring_id, left_at);
                 }
+            }
+            if let Some(whole) = left {
+                let device = &sender_identity_key;
+                super::group_left::note(&mut s, &call_instance, device, whole, left_at);
             }
         }
         _ => {}

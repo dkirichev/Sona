@@ -20,11 +20,20 @@ pub(crate) fn send_group_call_terminal_everywhere(
         ring_id,
         coordinator,
         reason,
-        None,
+        Told::default(),
     );
 }
 
-/// The same, to one member only (`only`, by username) — or to every member (`None`).
+/// Whom a terminal is for, and what else it says.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Told<'a> {
+    /// One member only, by the key of a device of theirs; else every member.
+    pub(crate) only: Option<&'a str>,
+    /// The call of the group our own is given up for.
+    pub(crate) moved_to: &'a str,
+}
+
+/// The same, to those `told` names.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_group_call_terminal_to(
     client: &Arc<Client>,
@@ -34,13 +43,14 @@ pub(crate) fn send_group_call_terminal_to(
     ring_id: &str,
     coordinator: &GroupCoordinator,
     reason: client_core::callstate::CallTerminalReason,
-    only: Option<&str>,
+    Told { only, moved_to }: Told<'_>,
 ) {
     let Some(mut group) = s.history.group(group_id).cloned() else {
         return;
     };
     if let Some(only) = only {
-        group.members.retain(|member| member.username == only);
+        let member = s.history.member_speaking(&group, only).cloned();
+        group.members.retain(|m| Some(m) == member.as_ref());
     }
     let multi = s.multi_device;
     let actor_device_id = s.history.self_device_id();
@@ -60,7 +70,7 @@ pub(crate) fn send_group_call_terminal_to(
         let Some(contact) = client.member_contact_pinned(account, &sess.history, member) else {
             continue;
         };
-        let Ok(primary) = client.prepare_group_call_terminal_v2(
+        let Ok(primary) = client.prepare_group_call_moved_v2(
             account,
             &contact,
             group_id,
@@ -72,6 +82,7 @@ pub(crate) fn send_group_call_terminal_to(
             &coordinator.identity_key,
             &coordinator.device_id,
             expires_at,
+            moved_to,
         ) else {
             continue;
         };
@@ -90,12 +101,15 @@ pub(crate) fn send_group_call_terminal_to(
                 &coordinator.identity_key,
                 &coordinator.device_id,
                 expires_at,
+                moved_to,
             ) {
                 envelopes.append(&mut extras);
             }
         }
     }
     let _ = post_call_controls(client, s, &envelopes);
+    let at = expires_at - client_core::callstate::CALL_SIGNAL_TTL_SECS;
+    super::group_left::note_ours(s, call_instance, at);
     // The same outcome on the capsule layer, exactly as the 1:1 terminal fan does it.
     // Without this a member's locked phone adopts the group ring from the offer capsule
     // (`c11aa4c`) and then never hears it end — the only terminal it gets is one it
@@ -139,6 +153,23 @@ pub(crate) fn send_group_call_terminal_to(
     spawn_capsule_posts(client, capsules);
 }
 
+/// What we go by in the calls of `group_id` ([`History::my_name_in_group`]).
+pub(crate) fn my_name(s: &Session, group_id: &str) -> String {
+    let account = s.account.as_ref();
+    account.map_or(String::new(), |account| {
+        s.history.my_name_in_group(group_id, account.account_id())
+    })
+}
+
+/// The same for an offer in the call of `coordinator`. In one we started it stays the name the
+/// call began with, whatever list comes meanwhile: older versions compare the two.
+pub(crate) fn my_name_in(s: &Session, group_id: &str, coordinator: &GroupCoordinator) -> String {
+    match local_group_coordinator(s, coordinator) {
+        true => coordinator.username.clone(),
+        false => my_name(s, group_id),
+    }
+}
+
 /// Prepare and send one isolated pair ticket per group member.
 ///
 /// Sealing happens under the session lock; the relay batch runs with it released, so a
@@ -164,6 +195,7 @@ pub(crate) async fn send_offers_for_group(
         }
         let multi = s.multi_device;
         let caller_device_id = s.history.self_device_id();
+        let me = my_name_in(&s, group_id, coordinator);
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
         for member in members {
@@ -194,6 +226,7 @@ pub(crate) async fn send_offers_for_group(
                 &coordinator.device_id,
                 &coordinator.reply_to_mailbox,
                 false,
+                &me,
             ) else {
                 continue;
             };
@@ -218,6 +251,7 @@ pub(crate) async fn send_offers_for_group(
                     &coordinator.device_id,
                     &coordinator.reply_to_mailbox,
                     false,
+                    &me,
                 ) {
                     prepared.append(&mut extras);
                 }

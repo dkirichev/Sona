@@ -76,6 +76,7 @@ fn waiting(id: &str, group: bool, seed: u8) -> Unsent {
         picture: Some(Arc::new(picture(seed))),
         typed_at: 100,
         sealed: None,
+        not_for: Vec::new(),
         failed: None,
         posts: Posts::default(),
     }
@@ -131,12 +132,14 @@ fn words_put_in_its_place_replace_it() {
         sender_username: "bob".into(),
         msg_id: "m1".into(),
         body: "words".into(),
+        at: None,
     });
     h.apply(&InboundEvent::GroupMessageEdited {
         sender_identity_key: BOB.into(),
         group_id: GROUP.into(),
         msg_id: "g1".into(),
         body: "words".into(),
+        at: None,
     });
     assert_eq!(h.message(BOB, "m1").unwrap().text(), "words");
     assert_eq!(h.group_message(GROUP, "g1").unwrap().text(), "words");
@@ -247,6 +250,7 @@ fn one_held_back_in_a_group_is_edited_or_deleted_like_any_other() {
             group_id: GROUP.into(),
             msg_id: id.into(),
             body: body.into(),
+            at: None,
         },
         None => InboundEvent::GroupMessageDeleted {
             sender_identity_key: BOB.into(),
@@ -331,6 +335,7 @@ fn an_edit_that_came_first_replaces_it_too() {
         sender_username: "bob".into(),
         msg_id: "m1".into(),
         body: "words".into(),
+        at: None,
     });
     h.apply(&from_bob("m1", Some(picture(1))));
     let m = h.message(BOB, "m1").unwrap();
@@ -341,7 +346,7 @@ fn an_edit_that_came_first_replaces_it_too() {
 /// A message and one on its way as v0.1.73 keeps them. **Frozen: it stands for the
 /// installed clients**, which open a history written here and write one that opens here.
 #[derive(Debug, Serialize, Deserialize)]
-struct MessageV0173 {
+pub(super) struct MessageV0173 {
     msg_id: String,
     direction: Direction,
     body: String,
@@ -411,11 +416,18 @@ fn v0_1_73_opens_a_history_with_stickers_and_shows_the_words() {
     let old: UnsentV0173 = serde_json::from_str(&written).expect("v0.1.73 reads it");
     assert_eq!(old.body, FALLBACK);
 
-    // A message without one is written in v0.1.73's very bytes.
+    // A message without one comes back from v0.1.73 as it was. (Not in the same bytes: that
+    // version also writes down what a message does not have.)
     h.record(BOB, Direction::Outgoing, "m3", "hello", 100);
-    let plain = serde_json::to_string(h.message(BOB, "m3").unwrap()).unwrap();
-    let old: MessageV0173 = serde_json::from_str(&plain).unwrap();
-    assert_eq!(serde_json::to_string(&old).unwrap(), plain);
+    let plain = h.message(BOB, "m3").unwrap();
+    let written = serde_json::to_string(plain).unwrap();
+    assert!(!written.contains("sticker"));
+    let old: MessageV0173 = serde_json::from_str(&written).unwrap();
+    let back = serde_json::to_string(&old).unwrap();
+    assert_eq!(
+        &serde_json::from_str::<StoredMessage>(&back).unwrap(),
+        plain
+    );
 }
 
 /// The history handed to a linked device names the pictures and does not carry them.

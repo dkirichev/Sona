@@ -17,8 +17,8 @@ impl History {
     }
 
     /// The pictures of every sticker anything here shows or has still to send, by their hash:
-    /// messages in threads, those on their way out, and those of a group held back until their
-    /// sender is known to be a member.
+    /// messages in threads, those on their way out, those of a group held back until their
+    /// sender is known to be a member, and those that wait for a name to be looked up.
     pub fn sticker_pictures(&self) -> HashSet<&str> {
         let threads = self.conversations.values().map(|c| &c.messages);
         let threads = threads.chain(self.groups.values().map(|g| &g.messages));
@@ -32,6 +32,7 @@ impl History {
         shown
             .chain(waiting)
             .chain(held)
+            .chain(self.waiting_stickers())
             .map(|s| s.hash.as_str())
             .collect()
     }

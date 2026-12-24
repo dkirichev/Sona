@@ -651,13 +651,16 @@ pub(crate) fn end_local_call_state(
         // (`transport_error`) — each a ring nobody here answered, the same missed call this
         // device's own ring timer records, notification included. Any other end is not one: it
         // was taken or turned down elsewhere, or the caller gave it up for our own call to them
-        // (`busy`: `glare`).
-        let missed = matches!(
-            terminal,
+        // (`busy`: `glare`) — unless that one is gone too.
+        let missed = match terminal {
             client_core::callstate::CallTerminalReason::CallerCancelled
-                | client_core::callstate::CallTerminalReason::Expired
-                | client_core::callstate::CallTerminalReason::TransportError
-        );
+            | client_core::callstate::CallTerminalReason::Expired
+            | client_core::callstate::CallTerminalReason::TransportError => true,
+            client_core::callstate::CallTerminalReason::Busy => {
+                super::glare::both_gave_way(s, call_instance_id)
+            }
+            _ => false,
+        };
         let name = if missed {
             ring_title(s, &offer.username)
         } else {

@@ -9,11 +9,13 @@
 //!
 //! The relay counts all of a client's posts together. Once it refuses one for rate, none is
 //! tried for any mailbox until the time it named (or, from a relay that names none, for a
-//! while that doubles): a queue for a dozen mailboxes would otherwise knock a dozen times.
+//! while that doubles): a queue for a dozen mailboxes would otherwise knock a dozen times. A
+//! relay that measures large envelopes apart ([`crate::large`]) refuses only those with them.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::history::As;
 use crate::patience::{retry_after, Waiting};
 use crate::{Client, ClientError, Envelope, History, Result};
 
@@ -41,6 +43,8 @@ pub enum Posted {
     /// The relay is refusing for rate: again after this long. (It may not have been asked: see
     /// the module docs.)
     Later(Duration),
+    /// The relay takes no more **large** envelopes for this long: everything else goes.
+    TooMuch(Duration),
     /// It did not get through, or the relay is down. It may have landed all the same.
     Lost(ClientError),
     /// The relay will never take it.
@@ -48,18 +52,12 @@ pub enum Posted {
 }
 
 impl Posted {
-    /// May the relay have the envelope, for all that is known here? Not if there was no
-    /// connection to it, or its access gate turned the post away.
+    /// May the relay have the envelope, for all that is known here ([`ClientError::may_be_in`])?
     pub fn may_be_in(&self) -> bool {
         match self {
             Posted::In => true,
-            Posted::Later(_) | Posted::Refused(_) => false,
-            Posted::Lost(ClientError::Http(e)) => !e.is_connect(),
-            // (`Protocol`: not posted at all, see `post_next`.)
-            Posted::Lost(e) => !matches!(
-                e,
-                ClientError::Protocol(_) | ClientError::Status(401 | 403 | 404 | 407)
-            ),
+            Posted::Later(_) | Posted::TooMuch(_) | Posted::Refused(_) => false,
+            Posted::Lost(e) => e.may_be_in(),
         }
     }
 }
@@ -73,23 +71,25 @@ impl Client {
         }
     }
 
-    /// Give envelopes sealed just now their places: what is sealed for a device that something
-    /// waits for, or is being posted to, joins the outbox behind it; any other has its
-    /// mailbox's line from here on, so nothing sealed after it can go before it however late
-    /// it is posted ([`post_placed`](Self::post_placed)). Called in the same hold of the account
-    /// as the sealing; the caller writes the history.
-    pub fn place(&self, history: &mut History, envelopes: Vec<Envelope>) -> Placed {
-        let mut placed = Placed::default();
-        for env in envelopes {
-            match self.free_line(history, env.to.as_str()) {
-                Some(line) => placed.now.push((line, env)),
-                None => {
-                    history.outbox_push(vec![env], 0);
-                    placed.queued = true;
-                }
+    /// Give an envelope sealed just now its place, noted in `placed`: sealed for a device that
+    /// something waits for, or is being posted to, it joins the outbox behind that, as `what`;
+    /// any other has its mailbox's line from here on, so nothing sealed after it can go before
+    /// it however late it is posted ([`post_placed`](Self::post_placed)). Called in the same hold
+    /// of the account as the sealing; the caller writes the history.
+    pub(crate) fn place(
+        &self,
+        history: &mut History,
+        env: Envelope,
+        what: As,
+        placed: &mut Placed,
+    ) {
+        match self.free_line(history, env.to.as_str()) {
+            Some(line) => placed.now.push((line, env)),
+            None => {
+                history.outbox_push_as(vec![env], 0, what);
+                placed.queued = true;
             }
         }
-        placed
     }
 
     /// [`place`](Self::place) for what is worth nothing later (a typing signal): what cannot go
@@ -124,7 +124,12 @@ impl Client {
             let resp = self
                 .patiently(|| async {
                     let _slot = self.rate.posts.acquire().await;
-                    self.http.post(&url).json(&env).send().await
+                    self.http
+                        .post(&url)
+                        .json(&env)
+                        .again_is_the_same()
+                        .send()
+                        .await
                 })
                 .await;
             drop(line);
@@ -137,11 +142,21 @@ impl Client {
     /// Post `envelope` once, at the head of its mailbox's `line`.
     pub async fn post_next(&self, line: &MailboxLine, envelope: &Envelope) -> Posted {
         debug_assert_eq!(line.mailbox, envelope.to.as_str());
+        // Known without asking: and what is on the way there might cut the request off instead of
+        // answering it, which would be tried again for ever, with everything behind it waiting.
+        // (Nothing this long is sealed; it is from an earlier version.)
+        if envelope.ciphertext.len() > crate::textlimit::RELAY_TAKES {
+            return Posted::Refused(ClientError::TooLong);
+        }
+        let apart = self.large.apart(envelope);
         let url = format!("{}/v1/messages", self.base_url);
         let answer = {
             let _slot = self.rate.posts.acquire().await;
             if let Some(left) = self.rate.post_refusals.lock().unwrap().left() {
                 return Posted::Later(left);
+            }
+            if let Some(left) = self.large.left().filter(|_| apart) {
+                return Posted::TooMuch(left);
             }
             if self.is_retired() {
                 return Posted::Lost(ClientError::Protocol(
@@ -149,7 +164,12 @@ impl Client {
                 ));
             }
             crate::sealorder::posting(envelope);
-            self.http.post(&url).json(envelope).send().await
+            self.http
+                .post(&url)
+                .json(envelope)
+                .again_is_the_same()
+                .send()
+                .await
         };
         let resp = match answer {
             Ok(resp) => resp,
@@ -157,6 +177,9 @@ impl Client {
         };
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let asked = retry_after(&resp);
+            if apart {
+                return Posted::TooMuch(self.large.refused(asked));
+            }
             let wait = self.rate.post_refusals.lock().unwrap().refused(asked);
             self.rate.note_refusal(wait);
             return Posted::Later(wait);
@@ -164,6 +187,9 @@ impl Client {
         match crate::ensure_ok(resp).await {
             Ok(()) => {
                 self.rate.post_refusals.lock().unwrap().taken();
+                if apart {
+                    self.large.taken();
+                }
                 Posted::In
             }
             // The relay takes a message for any mailbox: a 404 here is its access gate (it may
@@ -210,14 +236,21 @@ mod tests {
         let client = Client::new("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/ws", "");
         let mut history = History::new();
         history.outbox_push(vec![to(1, "waits")], 0);
-        let first = client.place(
+        let place = |history: &mut History, envelopes: Vec<Envelope>| {
+            let mut placed = Placed::default();
+            for env in envelopes {
+                client.place(history, env, As::default(), &mut placed);
+            }
+            placed
+        };
+        let first = place(
             &mut history,
             vec![to(1, "behind"), to(2, "free"), to(2, "second")],
         );
         let now: Vec<_> = first.now.iter().map(|(_, e)| e.msg_id.as_str()).collect();
         assert_eq!(now, ["free"], "one at a time to a mailbox");
         assert!(first.queued);
-        let later = client.place(&mut history, vec![to(2, "later"), to(3, "elsewhere")]);
+        let later = place(&mut history, vec![to(2, "later"), to(3, "elsewhere")]);
         let now: Vec<_> = later.now.iter().map(|(_, e)| e.msg_id.as_str()).collect();
         assert_eq!(now, ["elsewhere"]);
         let queued: Vec<_> = history

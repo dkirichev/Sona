@@ -278,6 +278,18 @@ impl ByteBudget {
         Err(window_left(start, self.window_secs, now))
     }
 
+    /// Would `bytes` more fit into `key`'s window if it took no more than `limit`? Charges
+    /// nothing; on a refusal, as [`admit`](Self::admit).
+    pub fn fits(&self, key: &str, bytes: u64, limit: u64, now: u64) -> Result<(), u64> {
+        let open = self.buckets.get(key);
+        let open = open.filter(|(start, _)| now.saturating_sub(*start) < self.window_secs);
+        let (start, used) = open.copied().unwrap_or((now, 0));
+        match used.checked_add(bytes) {
+            Some(total) if total <= limit => Ok(()),
+            _ => Err(window_left(start, self.window_secs, now)),
+        }
+    }
+
     /// Evict buckets whose window has elapsed. Called by the relay's periodic reaper.
     pub fn sweep(&mut self, now: u64) {
         let window = self.window_secs;

@@ -3,8 +3,12 @@
 //! A reaction is applied to this device's copy and synced to everyone else's. The rule
 //! that shapes this file: the two must not come apart. 1:1 reactions are queued in the
 //! durable outbox before anything is posted, so they survive being offline; where a send
-//! can still fail outright, the local change is undone rather than left showing.
+//! can still fail outright, the local change is undone rather than left showing. A group's
+//! are done and put down for everybody in one write ([`super::group_news`]).
 
+use client_core::history::GroupNews;
+
+use super::group_news::{change, ours, tell};
 use crate::*;
 
 /// Toggle an emoji reaction on a 1:1 message: update our own copy and send the E2E
@@ -24,6 +28,7 @@ pub async fn react(
     }
     let mut s = state.inner.lock().await;
     cmd::checks::ensure_out(&s, msg_id.trim())?;
+    cmd::checks::ensure_not_blocked(&s, username.trim(), peer.trim())?;
     let client = s.client.clone().ok_or("not configured")?;
     // Did this toggle change anything? Needed to undo it exactly if the send below
     // cannot even be prepared — a reaction this device shows and nobody else will ever
@@ -73,9 +78,8 @@ pub async fn react(
         // Queued and persisted first, the reaction now survives being offline, a relay
         // hiccup or the app being closed, and goes out on the next drain (immediately,
         // on reconnect, or on the next wake).
-        let mut queued = fan.immediate;
-        queued.extend(fan.deferred);
-        sess.history.outbox_push(queued, 0);
+        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        sess.history.outbox_push(fan.deferred, 0);
         sess.persist()?;
         drop(s);
         spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
@@ -101,7 +105,8 @@ fn own_reaction(m: &client_core::StoredMessage, emoji: &str) -> bool {
         .any(|r| r.reactor.is_empty() && r.emoji == emoji)
 }
 
-/// Toggle an emoji reaction on a group message (pairwise fan-out to each other member).
+/// Toggle an emoji reaction on a group message, for every device of every member and our own
+/// others.
 #[tauri::command]
 pub async fn react_group(
     state: tauri::State<'_, AppState>,
@@ -110,45 +115,27 @@ pub async fn react_group(
     emoji: String,
     add: bool,
 ) -> Result<(), String> {
-    let emoji = emoji.trim().to_string();
+    react_group_inner(&state.inner, &group_id, msg_id.trim(), emoji.trim(), add).await
+}
+
+pub(crate) async fn react_group_inner(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+    msg_id: &str,
+    emoji: &str,
+    add: bool,
+) -> Result<(), String> {
     if emoji.is_empty() || emoji.chars().count() > 8 {
         return Err("bad emoji".into());
     }
-    let mut s = state.inner.lock().await;
-    cmd::checks::ensure_out(&s, msg_id.trim())?;
-    let client = s.client.clone().ok_or("not configured")?;
-    {
-        let g = s.history.group(&group_id).ok_or("no such group")?;
-        crate::cmd::groups::ensure_in_group(g)?;
-    }
-    let changed = s
-        .history
-        .group_message(&group_id, msg_id.trim())
-        .map(|m| own_reaction(m, &emoji) != add);
-    if !s
-        .history
-        .react_group(&group_id, msg_id.trim(), "", &emoji, add)
-    {
-        return Err("no such message".into());
-    }
-    let g = s.history.group(&group_id).ok_or("no such group")?;
-    let group = group_from_record(&group_id, g);
-    let account = s.account.as_mut().ok_or("locked")?;
-    if let Err(e) = client
-        .send_group_reaction(account, &group, msg_id.trim(), &emoji, add)
-        .await
-    {
-        // Put the thread back the way it was. Leaving the reaction applied would show
-        // it here while some or all members never received it, and the next unrelated
-        // save would make that permanent. Whoever did receive it converges when the
-        // user taps again: a reaction toggle is idempotent on the receiving side.
-        if changed == Some(true) {
-            s.history
-                .react_group(&group_id, msg_id.trim(), "", &emoji, !add);
+    change(inner, group_id, |s| {
+        cmd::checks::ensure_out(s, msg_id)?;
+        ours(s, group_id)?;
+        if !s.history.react_group(group_id, msg_id, "", emoji, add) {
+            return Err("no such message".into());
         }
-        // The ratchets of the members that were reached have advanced.
-        let _ = s.persist();
-        return Err(e.to_string());
-    }
-    s.persist()
+        tell(s, group_id, GroupNews::Reaction { msg_id, emoji, add });
+        Ok(())
+    })
+    .await
 }

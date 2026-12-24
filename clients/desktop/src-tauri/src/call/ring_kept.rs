@@ -13,6 +13,16 @@
 //! if this device could have been told otherwise: word that another of our devices took the
 //! call lives a minute, so a vault opened later, or a device without a connection, cannot
 //! know. Then the line says only that a call came in ([`Outcome::Unknown`]).
+//!
+//! **A lock ends a ring as the process does**: by hand, or by the timer, while it rings. Nothing of
+//! it can be written into a history that is being closed, and nobody knows yet how the call will
+//! end; so it is kept the same way ([`keep_at_lock`]), and so are the calls that never rang here
+//! and wait for their outcome (`busy_ring`, `glare`).
+//!
+//! **Called back while it still rings at the other end** ([`called_back`]), the kept call is turned
+//! down first. This device cannot answer it any more, but its caller goes on calling, sees a call
+//! that crosses its own, and holds it, waiting for a word that nobody here would say
+//! (`glare`): for as long as a ring lasts.
 
 use std::time::Duration;
 
@@ -21,6 +31,7 @@ use client_core::callstate::{
 };
 use client_core::keptring::KeptRing;
 
+use super::busy_ring::BusyRing;
 use crate::*;
 
 /// How long past the ring's end another of our devices' answer may take to be told here.
@@ -57,28 +68,142 @@ pub(crate) fn up(s: &Session) -> Option<KeptRing> {
             ring_expires_at: 0,
         }
     } else {
-        let o = s.group_incoming.as_ref()?;
-        KeptRing {
-            call_instance_id: o.call_instance.clone(),
-            offer_id: o.ring_id.clone(),
-            ring_handle: o.ring_handle.clone(),
-            convo: o.group_id.clone(),
-            group: true,
-            from: o.rang_by_username.clone(),
-            name: o.group_name.clone(),
-            rang_at: 0,
-            ring_expires_at: 0,
-        }
+        of_group(s.group_incoming.as_ref()?)
     };
+    with_its_times(s, ring)
+}
+
+/// `ring` with when it rang and until when, as the registry has it. `None`: it is over.
+fn with_its_times(s: &Session, ring: KeptRing) -> Option<KeptRing> {
     let mut records = s.call_store.registry.records().iter();
     let record = records
         .find(|r| r.call_instance_id == ring.call_instance_id)
-        .filter(|r| matches!(r.state, CallRecordState::Live { .. }))?; // else just over
+        .filter(|r| matches!(r.state, CallRecordState::Live { .. }))?;
     Some(KeptRing {
         rang_at: record.updated_at,
         ring_expires_at: record.expires_at,
         ..ring
     })
+}
+
+/// A call told busy here, as a ring that was up.
+fn of_busy(ring: &BusyRing) -> KeptRing {
+    KeptRing {
+        call_instance_id: ring.call_instance_id.clone(),
+        offer_id: ring.offer_id.clone(),
+        ring_handle: ring.ring_handle.clone(),
+        convo: ring.peer_key.clone(),
+        group: false,
+        from: ring.username.clone(),
+        name: ring.username.clone(),
+        rang_at: 0,
+        ring_expires_at: 0,
+    }
+}
+
+fn of_group(o: &PendingGroupOffer) -> KeptRing {
+    // A group's name has no bound of its own. What it is shown under for a missed call may end.
+    let mut name = o.group_name.clone();
+    while name.len() > client_core::keptring::MAX_FIELD {
+        name.pop();
+    }
+    KeptRing {
+        call_instance_id: o.call_instance.clone(),
+        offer_id: o.ring_id.clone(),
+        ring_handle: o.ring_handle.clone(),
+        convo: o.group_id.clone(),
+        group: true,
+        from: o.rang_by_username.clone(),
+        name,
+        rang_at: 0,
+        ring_expires_at: 0,
+    }
+}
+
+/// The vault is locking: the ring that is up ends on this device, and what became of its call —
+/// and of those that wait for their outcome — is for the next unlock to find out ([`settle`]).
+/// The caller writes the store.
+pub(crate) fn keep_at_lock(s: &mut Session) {
+    let mut kept: Vec<KeptRing> = up(s).into_iter().collect();
+    if let Some(offer) = s.incoming.take() {
+        eng().cancel_ring(&offer.ring_handle, "");
+    }
+    if let Some(offer) = s.group_incoming.take() {
+        eng().cancel_ring(&offer.ring_handle, "");
+    }
+    let busy = std::mem::take(&mut s.busy_rings);
+    let groups = std::mem::take(&mut s.busy_group_rings);
+    let waiting = busy.iter().map(of_busy).chain(groups.iter().map(of_group));
+    kept.extend(waiting.filter_map(|ring| with_its_times(s, ring)));
+    keep(s, kept);
+}
+
+/// The same for the calls held behind our own (`glare`), before that one ends with the lock and
+/// they ring.
+pub(crate) fn keep_held_at_lock(s: &mut Session) {
+    let held = super::glare::as_busy_rings(s);
+    let held = held.iter().map(|(ring, _)| of_busy(ring));
+    let kept = held.filter_map(|ring| with_its_times(s, ring)).collect();
+    keep(s, kept);
+}
+
+fn keep(s: &mut Session, rings: Vec<KeptRing>) {
+    for ring in rings {
+        known_here(s, &ring.call_instance_id); // once
+        s.call_store.kept.push(ring);
+        s.mark_calls_dirty();
+    }
+}
+
+/// This device is about to call the person `peer_key` belongs to. If a call of theirs is known here
+/// that may still be ringing at their end — its ring went with the process or the lock, or was told
+/// busy and our other devices ring for it — that one is over first: its caller and our other
+/// devices are told it was declined, and the thread that it was missed. Returns what was queued
+/// for the caller.
+pub(crate) fn called_back(
+    client: &Arc<Client>,
+    s: &mut Session,
+    peer_key: &str,
+) -> std::collections::HashSet<crate::outbox::ControlKey> {
+    let person = s.history.attribute_device(peer_key);
+    let waiting = s.busy_rings.iter().map(of_busy);
+    let waiting = waiting.filter_map(|ring| with_its_times(s, ring));
+    let theirs: Vec<KeptRing> = (s.call_store.kept.iter().cloned())
+        .chain(waiting)
+        .filter(|r| !r.group && s.history.attribute_device(&r.convo) == person)
+        .filter(|r| {
+            let registry = &s.call_store.registry;
+            now_secs() < r.ring_expires_at
+                && registry.terminal_reason(&r.call_instance_id).is_none()
+        })
+        .collect();
+    let mut told = std::collections::HashSet::new();
+    for ring in theirs {
+        crate::diag!("[call] calling back somebody whose own call may still ring: declined first");
+        let (call, offer) = (&ring.call_instance_id, &ring.offer_id);
+        known_here(s, call);
+        s.busy_rings.retain(|r| r.call_instance_id != *call);
+        let caller = s.history.device_contact(&ring.from, &ring.convo);
+        let (declined, elsewhere) = (
+            CallTerminalReason::DeclinedHere,
+            CallTerminalReason::DeclinedElsewhere,
+        );
+        let (_, sent) = crate::outbox::sends(s, |s| {
+            let to = (&caller.identity_key, &caller.identity_hash);
+            send_call_terminal_to_device(client, s, to.0, to.1, call, offer, declined)
+        });
+        told.extend(sent);
+        ring_terminal_selfsync(client, s, call, offer, elsewhere);
+        record_call_terminal(s, call, offer, declined);
+        s.history
+            .record_past_call(&person, false, "📞 Missed call", ring.rang_at);
+        eng().cancel_ring(&ring.ring_handle, "");
+    }
+    if !told.is_empty() {
+        let _ = s.persist();
+        eng().emit("sync", ());
+    }
+    told
 }
 
 /// A ring starts in this process, with its state in `s`: have it on disk now, before anything

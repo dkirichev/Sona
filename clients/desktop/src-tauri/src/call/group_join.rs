@@ -131,6 +131,10 @@ pub(crate) fn install_group_call(
         _ => call_still_live(s, client, &call.call_instance),
     };
     if let Err(error) = live {
+        if error == super::group_rejoin::CALL_OVER {
+            let mute = call.media.mute.for_the_next_call(); // the group is rung next, on it
+            super::group_glare::keep_mute(s, &call.group_id, Some(mute));
+        }
         return refuse(call, error);
     }
     // Never over a call that is there: one call at a time is what everything else leans on.
@@ -189,6 +193,8 @@ pub(crate) fn install_group_call(
     if !told_of_another {
         super::group_seen::forget(s, &call.group_id);
     }
+    // Answered, and here it is: the ring's service does not stand there any longer, saying so.
+    notifier::release_call_hold_of(&call.ring_handle);
     s.group_call = Some(call);
     Ok(held)
 }
@@ -239,7 +245,7 @@ pub(crate) fn join_held_offers(
 }
 
 /// The coordinator named this device: its claim is marked won — holding, from now, the
-/// call's microphone mute — and the registry moves to `Winner`. Returns the ring's handle;
+/// call's microphone mute (that of the call this one was entered from, if it was) — and the registry moves to `Winner`. Returns the ring's handle;
 /// `None` when no claim of ours is waiting for that winner (a repeat, or a claim already
 /// ended), which changes nothing.
 pub(crate) fn mark_won(
@@ -258,7 +264,8 @@ pub(crate) fn mark_won(
             && pending.claim_nonce == claim_nonce
             && pending.answering_device_id == device_id
     })?;
-    pending.won = Some(Mute::new(Arc::new(AtomicBool::new(false))));
+    let mute = pending.carried.mute.take();
+    pending.won = Some(mute.unwrap_or_else(|| Mute::new(Arc::new(AtomicBool::new(false)))));
     let ring_handle = pending.offer.ring_handle.clone();
     let _ = s.calls().registry.transition(
         call_instance,
@@ -330,7 +337,10 @@ pub(crate) fn tell_coordinator(
         &offer.ring_id,
         &offer.coordinator,
         reason,
-        Some(&offer.coordinator.username),
+        super::group_control::Told {
+            only: Some(&offer.coordinator.identity_key),
+            ..Default::default()
+        },
     );
 }
 

@@ -18,6 +18,8 @@ const listen = CALL_WINDOW
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+// Written only if it says something else: the same text put there again is laid out again.
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
 
 // Android build of the same app (Tauri webview UA carries "Android"). Gates the
 // mobile-only controls (loudspeaker route) and touch-first UX branches.
@@ -239,7 +241,7 @@ $('#modal').addEventListener('keydown', (e) => {
   // (Only the modal: the same key must not also close what is under it.)
   if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeModal(); return; }
   if (e.key !== 'Tab') return;
-  const items = $$('#modal-card').flatMap((c) => $$('a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])', c));
+  const items = $$('#modal-card').flatMap((c) => $$('a[href], summary, button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])', c));
   if (!items.length) return;
   const first = items[0], last = items[items.length - 1];
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
@@ -357,31 +359,44 @@ function avatarInner(av, label, isGroup) {
   if (isAvatar(av)) return `<img class="av-img" alt="" src="${av}">`;
   return isGroup ? icon('users') : escapeHtml(initial(label));
 }
-// Downscale + center-crop an image File to a small square JPEG `data:` URI. Kept tiny so a
-// picture rides a single ratchet message — fast to send, cheap to store. Steps quality down
-// until it fits the cap; rejects if it still won't.
-function fileToAvatar(file) {
+// What a picture may take to be sent: it goes to each device in one message, and a message has
+// a limit (client-core `textlimit::MAX_PICTURE`; keep the two the same).
+const MAX_AVATAR_SENT = 24000;
+// The middle square of a loaded image as a small JPEG `data:` URI that can be sent: with less
+// quality, then smaller, until it is. Anything is, at the end of that. (A JPEG has no
+// transparency: what is see-through turns white, not black.)
+function squareAvatar(img) {
+  const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+  if (!side) throw new Error('empty image');
+  const [w, h] = [img.naturalWidth || img.width, img.naturalHeight || img.height];
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  for (const S of [256, 192, 128, 96, 64]) {
+    canvas.width = S; canvas.height = S; // (sizing it clears it, and what was set)
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, S, S);
+    ctx.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, S, S);
+    for (const q of [0.85, 0.7, 0.55]) {
+      const out = canvas.toDataURL('image/jpeg', q);
+      if (out.length <= MAX_AVATAR_SENT) return out;
+    }
+  }
+  throw new Error('image too large');
+}
+function loadedImage(src) {
   return new Promise((resolve, reject) => {
-    if (!file || !/^image\//.test(file.type || '')) return reject(new Error('not an image'));
-    const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      const S = 256;
-      const canvas = document.createElement('canvas');
-      canvas.width = S; canvas.height = S;
-      const ctx = canvas.getContext('2d');
-      const side = Math.min(img.width, img.height);
-      if (!side) return reject(new Error('empty image'));
-      ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, S, S);
-      let q = 0.85, out = canvas.toDataURL('image/jpeg', q);
-      while (out.length > MAX_AVATAR_BYTES && q > 0.4) { q -= 0.15; out = canvas.toDataURL('image/jpeg', q); }
-      if (out.length > MAX_AVATAR_BYTES) return reject(new Error('image too large'));
-      resolve(out);
-    };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('could not read image')); };
-    img.src = url;
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('could not read image'));
+    img.src = src;
   });
+}
+// The same from an image File.
+async function fileToAvatar(file) {
+  if (!file || !/^image\//.test(file.type || '')) throw new Error('not an image');
+  const url = URL.createObjectURL(file);
+  try { return squareAvatar(await loadedImage(url)); } finally { URL.revokeObjectURL(url); }
 }
 // Paint an existing `.avatar` DOM node: the picture if valid, else the generated fallback,
 // with a stable per-identity hue for the fallback gradient.
@@ -567,16 +582,24 @@ function navBack(to) {
     show('chats', true); loadChats();
   } else if (to === 'thread') {
     show('thread', true);
-    if (cur.peer) (cur.kind === 'group' ? renderGroupThread(cur.peer) : renderThread(cur.peer));
+    if (cur.peer) paintOpenThread(); // what came while it was away is read now
   } else {
     show(to, true);
   }
 }
 
 // ── Time formatting ────────────────────────────────────────────────────────────
+// (The formatter is kept — making one takes longer than building the bubble it is for — but
+// not for long: the clock's zone or format may be changed while the app runs.)
+let hhmmFmt = null, hhmmAt = 0;
 function hhmm(ts) {
   if (!ts) return '';
-  return new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const now = performance.now();
+  if (!hhmmFmt || now - hhmmAt > 60000) {
+    hhmmFmt = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
+    hhmmAt = now;
+  }
+  return hhmmFmt.format(new Date(ts * 1000));
 }
 function relday(ts) {
   const d = new Date(ts * 1000), now = new Date();

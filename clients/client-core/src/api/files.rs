@@ -98,7 +98,7 @@ impl Client {
         const MAX_ATTACHMENT_DOWNLOAD_BYTES: usize = 12 * 1024 * 1024;
         let mut resp = self
             .http
-            .get(format!("{}/v1/blobs/{}", self.base_url, attachment.blob_id))
+            .get_once(format!("{}/v1/blobs/{}", self.base_url, attachment.blob_id))
             .send()
             .await?
             .error_for_status()?;

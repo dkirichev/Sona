@@ -10,6 +10,7 @@ use crypto_core::ratchet::RatchetEngine;
 use kt_log::KtEntry;
 use protocol_types::{Envelope, IdentityHash, PayloadKind};
 use serde_json::{json, Value};
+use server::room::{LARGE_BYTES_PER_MINUTE, LARGE_BYTES_UNDER_PRESSURE};
 use server::state::{KT_READS_PER_MINUTE, MESSAGES_PER_MINUTE, MESSAGE_BYTES_PER_MINUTE};
 use server::{app, AppState};
 use tower::ServiceExt;
@@ -31,6 +32,16 @@ async fn post_envelope(
     msg_id: &str,
     size: usize,
 ) -> (StatusCode, Option<u64>) {
+    post_from(state, "one", to, msg_id, size).await
+}
+
+async fn post_from(
+    state: &AppState,
+    ip: &str,
+    to: &str,
+    msg_id: &str,
+    size: usize,
+) -> (StatusCode, Option<u64>) {
     let env = Envelope {
         to: IdentityHash::from_hex(to).unwrap(),
         ciphertext: "x".repeat(size),
@@ -44,6 +55,7 @@ async fn post_envelope(
         .method("POST")
         .uri("/v1/messages")
         .header("content-type", "application/json")
+        .header("x-real-ip", ip)
         .body(Body::from(serde_json::to_string(&env).unwrap()))
         .unwrap();
     send(state, req).await
@@ -155,31 +167,104 @@ async fn an_envelope_flood_is_refused_with_retry_after() {
     );
 }
 
-/// Raising the count did not raise how fast one address fills mailboxes: large envelopes
-/// are bounded by bytes, at the old worst case (60 at the body cap a minute).
-#[tokio::test]
-async fn large_envelopes_are_bounded_by_bytes_as_before() {
-    let state = AppState::default();
-    let big = 60 * 1024;
-    let mut accepted = 0u64;
-    let mut refused = None;
-    for i in 0..200 {
-        let to = mailbox(&format!("budget-big-{i}"));
-        match post_envelope(&state, &to, &format!("b{i}"), big).await {
-            (StatusCode::ACCEPTED, _) => accepted += 1,
+/// Post envelopes of `size` from one address until one is refused: how many were taken, and
+/// when to come back.
+async fn until_refused(
+    state: &AppState,
+    ip: &str,
+    size: usize,
+    to: impl Fn(usize) -> String,
+) -> (u64, u64) {
+    for i in 0..10_000 {
+        match post_from(state, ip, &to(i), &format!("{ip}-{size}-{i}"), size).await {
+            (StatusCode::ACCEPTED, _) => {}
             (StatusCode::TOO_MANY_REQUESTS, retry_after) => {
-                refused = retry_after;
-                break;
+                return (
+                    i as u64,
+                    retry_after.expect("a refusal carries Retry-After"),
+                );
             }
             (other, _) => panic!("unexpected {other}"),
         }
     }
-    assert!(
-        refused.is_some_and(|w| (1..=60).contains(&w)),
-        "refused with Retry-After"
-    );
-    assert!(accepted * big as u64 <= MESSAGE_BYTES_PER_MINUTE);
-    assert!(accepted >= 55, "about the old 60 a minute, got {accepted}");
+    panic!("never refused");
+}
+
+/// What an address posts of large envelopes is bounded in bytes, over all mailboxes and — at
+/// what it could always put into one — for a single one; and none of it is refused to its
+/// texts, or to somebody else.
+#[tokio::test]
+async fn large_envelopes_have_a_bounded_measure_of_their_own() {
+    let state = AppState::default();
+    let big = 60 * 1024;
+    let cost = big as u64 + 300;
+    let (taken, wait) =
+        until_refused(&state, "a", big, |i| mailbox(&format!("budget-big-{i}"))).await;
+    assert!((1..=60).contains(&wait));
+    assert!(taken * big as u64 <= LARGE_BYTES_PER_MINUTE);
+    assert!((taken + 1) * cost > LARGE_BYTES_PER_MINUTE, "{taken}");
+    for i in 0..500 {
+        let to = mailbox(&format!("budget-text-{i}"));
+        let (status, _) = post_from(&state, "a", &to, &format!("t{i}"), 700).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "a text beside them");
+    }
+
+    let one = mailbox("budget-one");
+    let (taken, wait) = until_refused(&state, "b", big, |_| one.clone()).await;
+    assert!((1..=60).contains(&wait));
+    assert!(taken * big as u64 <= MESSAGE_BYTES_PER_MINUTE);
+    assert!(taken >= 55, "about the old 60 a minute, got {taken}");
+    let elsewhere = post_from(&state, "b", &mailbox("budget-two"), "two", big).await;
+    assert_eq!(elsewhere.0, StatusCode::ACCEPTED);
+    let another = post_from(&state, "c", &one, "three", big).await;
+    assert_eq!(another.0, StatusCode::ACCEPTED);
+}
+
+/// A row of stickers as people send them: ten to a group of ten with two devices each, and the
+/// chatting that goes on beside it, from one address. Nothing is refused.
+#[tokio::test]
+async fn ten_stickers_to_a_large_group_and_the_texts_beside_them_all_get_in() {
+    let state = AppState::default();
+    for sticker in 0..10 {
+        for device in 0..19 {
+            let to = mailbox(&format!("budget-member-{device}"));
+            let id = format!("s{sticker}-{device}");
+            let (status, _) = post_from(&state, "a", &to, &id, 40_300).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "sticker {sticker}");
+            let (status, _) = post_from(&state, "a", &to, &format!("t{id}"), 2048).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "text {sticker}");
+        }
+    }
+}
+
+/// The measure is said with the capabilities; when much is waiting at the relay it is back to
+/// what it was, and so is what is said.
+#[tokio::test]
+async fn the_measure_for_large_envelopes_is_told_and_shrinks_when_the_relay_fills_up() {
+    let state = AppState::new(server::Config {
+        max_queue_bytes: 0, // the least there is
+        ..Default::default()
+    });
+    let told = async || {
+        let req = Request::builder().uri("/v1/capabilities");
+        let req = req.body(Body::empty()).unwrap();
+        let resp = app(state.clone()).oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        let v: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        assert!(v["capabilities"].is_array(), "as every client reads it");
+        v[protocol_types::LIMITS][protocol_types::LIMIT_LARGE_BYTES].as_u64()
+    };
+    assert_eq!(told().await, Some(LARGE_BYTES_PER_MINUTE));
+    let big = 60 * 1024;
+    for ip in ["a", "b"] {
+        until_refused(&state, ip, big, |i| mailbox(&format!("fill-{ip}-{i}"))).await;
+    }
+    assert_eq!(told().await, Some(LARGE_BYTES_UNDER_PRESSURE));
+    let (taken, _) = until_refused(&state, "c", big, |i| mailbox(&format!("fill-c-{i}"))).await;
+    assert!(taken * big as u64 <= LARGE_BYTES_UNDER_PRESSURE);
+    assert!(taken >= 55, "{taken}");
+    let text = post_from(&state, "c", &mailbox("fill-text"), "text", 700).await;
+    assert_eq!(text.0, StatusCode::ACCEPTED);
 }
 
 /// The KT reads keep their own budget: a chat that spent its envelopes can still resolve

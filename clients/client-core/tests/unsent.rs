@@ -2,7 +2,7 @@
 //! device of its recipient gets it once — also one linked while it waited — and none that was
 //! revoked; the same envelope posted twice is delivered once, before and after it was taken.
 
-use client_core::history::{Settled, Unsent};
+use client_core::history::{Change, Settled, Unsent};
 use client_core::{Client, Envelope, History, InboundEvent, Posted};
 use crypto_core::{create_account_with_username, Account};
 
@@ -270,7 +270,9 @@ async fn a_device_still_being_linked_gets_afterwards_what_it_missed() {
     // Nothing to be done for it yet.
     assert!(!alice.pay("bob", &key).await);
     assert!(alice.history.outbox_is_empty() && alice.history.owes(&laptops));
-    assert!(alice.history.edit_local(&key, "m2", "two, edited"));
+    assert!(alice
+        .history
+        .edit_local(&key, &Change::edit("m2", "two, edited"), ""));
     alice.history.delete_message(&key, "m3");
     let mut laptop = finish(linking).await;
     assert!(alice.pay("bob", &key).await);

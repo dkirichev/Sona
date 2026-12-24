@@ -45,7 +45,8 @@ pub(crate) fn others_in(history: &History, gc: &GroupCallCtl) -> bool {
         return true;
     }
     let left = |key: &String| {
-        super::auth::member_username(history, key).is_some_and(|name| gc.departed.contains(&name))
+        let name = super::auth::member_username(history, &gc.group_id, key);
+        name.is_some_and(|name| gc.departed.contains(&name))
     };
     let heard = gc
         .connected

@@ -252,7 +252,8 @@ impl CallStore {
         let mut store = self.clone();
         // One that could not be read back must not cost the store: everything here is opened
         // together, or not at all.
-        store.kept.extend(up.filter(KeptRing::well_formed));
+        store.kept.extend(up);
+        store.kept.retain(KeptRing::well_formed);
         let excess = store.kept.len().saturating_sub(MAX_KEPT_RINGS);
         store.kept.drain(..excess);
         store.seal(store_key)
@@ -836,8 +837,14 @@ mod tests {
         // One that would not be read back is left out, and never more than are read back.
         let mut bad = up.clone();
         bad.name = "x".repeat(10_000);
+        let bad_kept = bad.clone();
         let blob = store.seal_with(Some(bad), &store_key());
         assert_eq!(CallStore::open(&store_key(), &blob).unwrap(), store);
+        // Nor one that was kept before.
+        let mut kept = stored();
+        kept.kept = vec![bad_kept, up.clone()];
+        let read = CallStore::open(&store_key(), &kept.seal_with(None, &store_key())).unwrap();
+        assert_eq!(read.kept, std::slice::from_ref(&up));
         let mut full = stored();
         full.kept = vec![up.clone(); MAX_KEPT_RINGS];
         full.kept[0].name = "the oldest".into();

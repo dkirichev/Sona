@@ -13,11 +13,11 @@
 #                       # artifacts against tauri.conf's version, and separate runs
 #                       # would bump past each other.
 #   ./build.sh --check release   # only say whether that build could start; writes nothing
-#   ./build.sh --old-base deb    # (also pkg, all, release) compile the .deb in an Ubuntu 22.04
-#                       # container: it then starts on glibc 2.35 and newer (Ubuntu 22.04,
-#                       # Mint 21, Debian 12) and not only from this machine's glibc on.
-#                       # Needs docker; off unless asked for. packaging/deb/check-package.sh
-#                       # installs and starts a .deb on each of those systems.
+#   ./build.sh --host-base deb   # (also pkg, all) compile the .deb on this machine, for a
+#                       # try-out: quicker, no docker, and it starts only where glibc is as new
+#                       # as here. Without it the .deb is compiled in an Ubuntu 22.04 container
+#                       # and starts from there on (Mint 21, Debian 12 and everything newer).
+#                       # packaging/deb/check-package.sh proves a .deb on each of them.
 #
 # Everything that can be known beforehand is checked before the version bump: the arguments,
 # a clean git tree (what is built is what the bump commit says), the tools. A run that is
@@ -28,10 +28,9 @@
 # Artifacts are copied to ~/Desktop/ at the end, and their in-tree paths printed.
 #
 # WHY the workarounds (each was a real build failure on this box, 2026-07-09):
-#   * cmake: system cmake 3.28 can't detect NDK 30 on a fresh configure (Android-Determine
-#     "Neither the NDK or a standalone toolchain was found"). The pip-installed cmake 3.27.7
-#     does. Its `~/.local/bin/cmake` entrypoint shim is broken (missing module), but the
-#     BUNDLED binary under site-packages works — point $CMAKE straight at it.
+#   * cmake: `~/.local/bin/cmake`, which comes first on the PATH here, is a pip script whose
+#     Python package is gone or broken; only a cmake that answers is used (pick_cmake). For
+#     the NDK that can be the system's 3.28, once $ANDROID_NDK_ROOT is set (next line).
 #   * NDK: cmake reads $ANDROID_NDK_ROOT / $ANDROID_NDK, NOT $NDK_HOME. Export them.
 #   * JDK: JDK 25 breaks Gradle 8.14 / AGP 8.11 (":buildSrc > 25.0.2"). Use JDK 17 or 21.
 #   * ABI: Opus's x86 asm emits non-PIC R_386_32 relocs -> i686/x86_64 shared-lib link
@@ -41,13 +40,14 @@
 #     --check reads as "MISSING"; pin it to literal "false" so cleartext stays off + check passes.
 set -euo pipefail
 
-usage() { echo "usage: build.sh [--check] [--old-base] [deb|pkg|apk|exe|all|release]   (default: all; --help says more)"; }
-CHECK_ONLY="" OLD_BASE="" MODE=""
+usage() { echo "usage: build.sh [--check] [--host-base] [deb|pkg|apk|exe|all|release]   (default: all; --help says more)"; }
+CHECK_ONLY="" HOST_BASE="" MODE=""
 for arg in "$@"; do
   case "$arg" in
     -h | --help) sed -n '2,/^# WHY/{/^# WHY/d; s/^# \{0,1\}//; p}' "${BASH_SOURCE[0]}"; exit 0 ;;
     --check) CHECK_ONLY=1 ;;
-    --old-base) OLD_BASE=1 ;;
+    --host-base) HOST_BASE=1 ;;
+    --old-base) ;; # what happens anyway
     deb | pkg | apk | exe | all | release)
       [ -z "$MODE" ] || { echo "error: one build at a time: '$MODE' or '$arg'" >&2; usage >&2; exit 64; }
       MODE="$arg" ;;
@@ -61,9 +61,11 @@ builds() { # builds <deb|pkg|apk|exe>: does this mode make one?
     *) [ "$MODE" = "$1" ] ;;
   esac
 }
-if [ -n "$OLD_BASE" ] && ! builds deb; then
-  echo "error: --old-base is about the .deb, which '$MODE' does not build" >&2; usage >&2; exit 64
+if [ -n "$HOST_BASE" ] && { ! builds deb || [ "$MODE" = release ]; }; then
+  # What is published has to start on every system the README names.
+  echo "error: --host-base is for trying out a .deb, not for '$MODE'" >&2; usage >&2; exit 64
 fi
+OLD_BASE=""; [ -n "$HOST_BASE" ] || ! builds deb || OLD_BASE=1
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 DESKTOP="$REPO/clients/desktop"
@@ -89,13 +91,14 @@ pick_jdk() {
   return 1
 }
 
-# ---- resolve a cmake that supports NDK 30 (bundled pip cmake preferred) ---------------
+# ---- resolve a cmake (a pip package's bundled one preferred) -----------------------------
+# One that answers: pip leaves its ~/.local/bin/cmake script behind when the Python it belongs
+# to goes, and that script then comes first on the PATH and only fails, halfway into a build.
 pick_cmake() {
-  for c in "$HOME"/.local/lib/python3*/site-packages/cmake/data/bin/cmake ; do
-    [ -x "$c" ] && { echo "$c"; return; }
-  done
-  # fall back to system cmake only if it configures NDK cleanly (>= 3.30 usually does)
-  command -v cmake >/dev/null && { command -v cmake; return; }
+  local c
+  while IFS= read -r c; do
+    [ -x "$c" ] && "$c" --version >/dev/null 2>&1 && { echo "$c"; return; }
+  done < <(ls -d "$HOME"/.local/lib/python3*/site-packages/cmake/data/bin/cmake 2>/dev/null || true; type -aP cmake)
   return 1
 }
 
@@ -144,7 +147,7 @@ ensure_linux_prereqs() {
 preflight() {
   local bad=() dirty ndk t
   need() { for t in "$@"; do command -v "$t" >/dev/null || bad+=("$t not found"); done; }
-  need git cargo cargo-tauri
+  need git cargo cargo-tauri python3
   dirty="$(git -C "$REPO" status --porcelain 2>&1)" || bad+=("not a git checkout: $REPO")
   if [ -n "$dirty" ] && [ -z "${SONA_DIRTY_OK:-}" ]; then
     bad+=("uncommitted changes: commit them, or SONA_DIRTY_OK=1 to build with them
@@ -153,22 +156,31 @@ $(head -10 <<< "$dirty" | sed 's/^/        /')")
   grep -qE '"version": *"[0-9]+\.[0-9]+\.[0-9]+"' "$TAURI_CONF" || bad+=("no version in $TAURI_CONF")
   if [ -e "$DEST" ]; then [ -d "$DEST" ] && [ -w "$DEST" ]; else [ -w "$(dirname "$DEST")" ]; fi \
     || bad+=("cannot write to $DEST")
-  pick_cmake >/dev/null || bad+=("no usable cmake found")
+  # A new dependency whose license nobody has looked at, or a list older than Cargo.lock.
+  if command -v python3 >/dev/null; then
+    t="$(python3 "$REPO/packaging/licenses/collect.py" --check 2>&1)" || bad+=("the licenses of what goes into the packages:
+$(sed 's/^/        /' <<< "$t")")
+  fi
+  # (The container has its own.)
+  if builds apk || builds exe || [ -n "$HOST_BASE" ]; then
+    pick_cmake >/dev/null || bad+=("no usable cmake found")
+  fi
   if builds deb && [ -n "$OLD_BASE" ]; then
     need docker
-    docker info >/dev/null 2>&1 || bad+=("docker does not answer")
+    docker info >/dev/null 2>&1 || bad+=("docker does not answer (the .deb is compiled in a container; --host-base does without, for a try-out)")
   elif builds deb; then
-    need pkg-config cc
+    need pkg-config cc nasm
     for t in gtk+-3.0 webkit2gtk-4.1; do
       pkg-config --exists "$t" 2>/dev/null || bad+=("$t: no development files (pkg-config)")
     done
     pkg-config --exists alsa 2>/dev/null || [ -f "$SYSDEV/pkgconfig/alsa.pc" ] || need apt-get dpkg-deb
   fi
   if builds deb; then
+    need dpkg-deb
     [ -z "${SONA_APT_KEYRING:-}" ] || [ -f "$SONA_APT_KEYRING" ] \
       || bad+=("SONA_APT_KEYRING names a file that is not there: $SONA_APT_KEYRING (the .deb would not enroll the apt repository)")
   fi
-  if builds pkg; then need dpkg-deb readelf python3 zstd; fi
+  if builds pkg; then need dpkg-deb readelf zstd; fi
   if builds apk || builds exe; then
     ndk="$(pick_ndk)" || true
     [ -d "${ndk:-/nonexistent}" ] || bad+=("no Android NDK found (for the exe too: its LLVM is the compiler)")
@@ -181,7 +193,7 @@ $(head -10 <<< "$dirty" | sed 's/^/        /')")
       || bad+=("no Android signing configuration (SONA_KEYSTORE_PROPS): the APK would be unsigned")
   fi
   if builds exe; then
-    need rustup bwrap
+    need rustup bwrap nasm
     [ -x "$HOME/.local/bin/ninja" ] || command -v ninja >/dev/null || command -v pip >/dev/null \
       || command -v uv >/dev/null || bad+=("ninja missing and neither pip nor uv is available to install it")
     [ -x "$NSIS_PREFIX/usr/bin/makensis" ] || need apt-get dpkg-deb
@@ -245,7 +257,7 @@ load_update_env() {
 #   * cmake wrapper (cmake-sona): clang-cl defines _MSC_VER, so opus's "#ifdef _MSC_VER"
 #     __builtin_ctz fallback redefines clang's builtin in silk/x86/NSQ_del_dec_avx2.c.
 #     The wrapper appends -DOPUS_X86_MAY_HAVE_AVX2=OFF to opusic-sys configures only
-#     (SSE4.1 paths remain). It also pins the working pip cmake (the shim is broken).
+#     (SSE4.1 paths remain). It also pins the cmake that works.
 #   * ninja: cargo-xwin forces the Ninja generator; pip-installed, ~/.local/bin.
 XWIN_TOOLS="$HOME/.local/opt/xwin-tools"
 NSIS_PREFIX="$HOME/.local/opt/nsis"
@@ -329,6 +341,11 @@ WRAP
 build_exe() {
   ensure_exe_prereqs
   log "building Windows NSIS installer (cross, cargo-xwin)"
+  # Beside the program, in its folder. Read by the tauri CLI for a Windows target alone.
+  local doc="$DESKTOP/src-tauri/target/doc-windows" wconf="$DESKTOP/src-tauri/tauri.windows.conf.json"
+  notices windows "$doc/$NOTICES"
+  printf '{ "bundle": { "resources": { "%s": "LICENSE.txt", "%s": "%s" } } }\n' \
+    "$REPO/LICENSE" "$doc/$NOTICES" "$NOTICES" > "$wconf"
   local stamp; stamp="$(mktemp)"
   ( cd "$DESKTOP" && \
     env PATH="$XWIN_TOOLS:$HOME/.local/bin:$PATH" \
@@ -336,11 +353,22 @@ build_exe() {
         TARGET_CFLAGS="-FIintrin.h" \
         CMAKE="$XWIN_TOOLS/cmake-sona" \
         cargo tauri build --runner cargo-xwin --target x86_64-pc-windows-msvc --bundles nsis ) 1>&2 \
-    || die "windows cross-build failed"
+    || { rm -f "$wconf"; die "windows cross-build failed"; }
+  # It names files in target/: left here it would stop every later build for Windows without them.
+  rm -f "$wconf"
   local exe
   exe="$(pick_fresh "$stamp" ".exe" "$DESKTOP"/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe)"
   cp "$exe" "$DEST/"
   echo "$exe"
+}
+
+# ---- whose work is in it ---------------------------------------------------------------
+# packaging/licenses/collect.py keeps the list the app shows (Settings); every package has it as
+# a text of its own as well, for whoever looks into the package and not into the app.
+NOTICES=THIRD-PARTY-LICENSES.txt
+notices() { # notices <linux|windows|android> <file>
+  mkdir -p "$(dirname "$2")"
+  python3 "$REPO/packaging/licenses/collect.py" --text "$1" > "$2" && [ -s "$2" ] || die "no license texts for $1"
 }
 
 # ---- artifact selection ---------------------------------------------------------------
@@ -357,16 +385,19 @@ pick_fresh() { # pick_fresh <stamp-file> <what> <glob...>
   printf '%s\n' "$f"
 }
 
-# ---- the .deb on an older system (--old-base) ------------------------------------------
+# ---- the .deb on an older system (unless --host-base) -----------------------------------
 # A binary needs at least the glibc it was linked against, and this machine's is newer than
 # what Ubuntu 22.04 and Debian 12 have. So compile where it is old. The tree is mounted at its
 # own path and the build runs as this user; its target directory is its own, because cargo
-# cannot tell that C code compiled against another glibc must not be linked in.
+# cannot tell that C code compiled against another glibc, or by another compiler, must not be
+# linked in.
 OLD_BASE_CACHE="${SONA_OLD_BASE_CACHE:-$HOME/.cache/sona-old-base}"
 old_base_versions() {
   RUST_PIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO/rust-toolchain.toml")"
   TAURI_PIN="$(cargo tauri --version | awk '{print $2}')"
-  OLD_BASE_IMAGE="sona-deb-base:rust$RUST_PIN-tauri$TAURI_PIN"
+  # A change to the Dockerfile is another image, and another target directory (below).
+  OLD_BASE_ID="rust$RUST_PIN-tauri$TAURI_PIN-$(sha256sum "$REPO/packaging/deb/Dockerfile" | head -c 8)"
+  OLD_BASE_IMAGE="sona-deb-base:$OLD_BASE_ID"
 }
 ensure_old_base() {
   old_base_versions
@@ -380,13 +411,13 @@ ensure_old_base() {
 }
 deb_in_old_base() {
   old_base_versions
-  local target="$DESKTOP/src-tauri/target/old-base" out="$DESKTOP/src-tauri/target/release/bundle/deb" pass=() v
+  local target="$DESKTOP/src-tauri/target/old-base/$OLD_BASE_ID" out="$DESKTOP/src-tauri/target/release/bundle/deb" pass=() v
   # The update channel's settings are compiled in.
   while IFS= read -r v; do pass+=(-e "$v"); done < <(compgen -e SONA_)
   rm -rf "$target/release/bundle/deb"
   docker run --rm --init --name "sona-deb-build-$$" --user "$(id -u):$(id -g)" \
     -v "$REPO:$REPO" -v "$OLD_BASE_CACHE:$OLD_BASE_CACHE" -w "$DESKTOP" \
-    --cpus "${SONA_OLD_BASE_CPUS:-$(nproc)}" "${pass[@]}" -e HOME="$OLD_BASE_CACHE" -e CARGO_HOME="$OLD_BASE_CACHE/cargo" \
+    --cpus "${SONA_OLD_BASE_CPUS:-$(nproc)}" --cpu-shares 256 ${SONA_OLD_BASE_MEMORY:+--memory "$SONA_OLD_BASE_MEMORY"} "${pass[@]}" -e HOME="$OLD_BASE_CACHE" -e CARGO_HOME="$OLD_BASE_CACHE/cargo" \
     -e RUSTUP_TOOLCHAIN="$RUST_PIN" -e CARGO_TARGET_DIR="$target" -e CARGO_BUILD_JOBS \
     "$OLD_BASE_IMAGE" cargo tauri build --bundles deb || return 1
   mkdir -p "$out"
@@ -395,54 +426,70 @@ deb_in_old_base() {
 
 build_deb() {
   log "building desktop .deb"
-  # Self-enrolling deb (Chrome/VS Code model): ship the apt source + archive keyring so
+  # Files of the package that tauri.conf.json cannot name, in tauri.linux.conf.json: the
+  # licenses, and what makes it a self-enrolling deb (Chrome/VS Code model): ship the apt source + archive keyring so
   # installed machines get every future version through plain `apt upgrade`. Generated
   # into tauri.linux.conf.json (gitignored, auto-merged by the tauri CLI on Linux
   # bundles only) so the public repo stays free of any operator-specific host.
-  local lconf="$DESKTOP/src-tauri/tauri.linux.conf.json"
-  rm -f "$lconf"
+  local lconf="$DESKTOP/src-tauri/tauri.linux.conf.json" doc="$DESKTOP/src-tauri/target/doc"
+  notices linux "$doc/$NOTICES"
+  cat > "$doc/copyright" <<EOF
+Sona, https://github.com/dkirichev/Sona
+
+Sona is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License, version 3 or (at your option) any later version. On Debian systems
+its text is in /usr/share/common-licenses/GPL-3.
+
+What is in it by others, and their licenses: $NOTICES in this directory.
+EOF
+  local files=(
+    "/usr/share/doc/sona/copyright" "$doc/copyright"
+    "/usr/share/doc/sona/$NOTICES" "$doc/$NOTICES"
+  )
   if [ -n "${SONA_UPDATE_BASE:-}" ] && [ -n "${SONA_APT_KEYRING:-}" ] && [ -f "${SONA_APT_KEYRING:-}" ]; then
     local enroll="$DESKTOP/src-tauri/target/apt-enroll"
     mkdir -p "$enroll"
     printf 'deb [arch=amd64 signed-by=/usr/share/keyrings/sona-archive.gpg] %s/apt stable main\n' \
       "${SONA_UPDATE_BASE%/}" > "$enroll/sona.list"
     cp "$SONA_APT_KEYRING" "$enroll/sona-archive.gpg"
-    cat > "$lconf" <<EOF
-{
-  "bundle": {
-    "linux": {
-      "deb": {
-        "files": {
-          "/etc/apt/sources.list.d/sona.list": "$enroll/sona.list",
-          "/usr/share/keyrings/sona-archive.gpg": "$enroll/sona-archive.gpg"
-        }
-      }
-    }
-  }
-}
-EOF
+    files+=(
+      "/etc/apt/sources.list.d/sona.list" "$enroll/sona.list"
+      "/usr/share/keyrings/sona-archive.gpg" "$enroll/sona-archive.gpg"
+    )
     log "deb self-enrolls apt repo: ${SONA_UPDATE_BASE%/}/apt"
   else
     log "no SONA_UPDATE_BASE/SONA_APT_KEYRING — plain deb (no apt enrollment)"
   fi
+  {
+    printf '{ "bundle": { "linux": { "deb": { "files": {\n'
+    printf '  "%s": "%s",\n' "${files[@]}" | sed '$ s/,$//'
+    printf '} } } } }\n'
+  } > "$lconf"
   local stamp; stamp="$(mktemp)"
   if [ -n "$OLD_BASE" ]; then
     deb_in_old_base 1>&2 || die ".deb build failed (in the container)"
     deliver_deb "$stamp"
     return
   fi
-  # opusic-sys builds Opus via cmake here too. Bare `cmake` on this box resolves to the
-  # broken ~/.local/bin pip shim (missing module) — point $CMAKE at the same working
-  # bundled binary the apk build uses, or the deb dies before it starts.
+  # opusic-sys builds Opus via cmake here too, and would take the first on the PATH.
   local CMAKE_BIN; CMAKE_BIN="$(pick_cmake)" || die "no usable cmake found"
   ensure_linux_prereqs 1>&2
   ( cd "$DESKTOP" && CMAKE="$CMAKE_BIN" cargo tauri build --bundles deb ) 1>&2 || die ".deb build failed"
   deliver_deb "$stamp"
 }
 
+# OpenH264's build goes on without a word when it cannot assemble: the program works, and
+# needs several times the processor for every picture of a call.
+has_assembly() { grep -qa WelsSampleSad16x16_sse2 "$1"; }
+
 deliver_deb() { # deliver_deb <stamp-file>
-  local deb
+  local deb tmp
   deb="$(pick_fresh "$1" ".deb" "$DESKTOP"/src-tauri/target/release/bundle/deb/*.deb)"
+  tmp="$(mktemp -d)"
+  dpkg-deb -x "$deb" "$tmp" || die "cannot unpack $deb"
+  has_assembly "$tmp/usr/bin/sona-desktop" \
+    || { rm -rf "$tmp"; die "the .deb's video code was built without its assembly (is nasm there?)"; }
+  rm -rf "$tmp"
   cp "$deb" "$DEST/"
   echo "$deb"
 }
@@ -547,6 +594,8 @@ build_apk() {
   [ -f "$manifest" ] && sed -i 's/android:usesCleartextTraffic="${usesCleartextTraffic}"/android:usesCleartextTraffic="false"/' "$manifest" || true
   ( cd "$DESKTOP" && bash scripts/harden-android.sh --check ) 1>&2 || die "hardening check failed"
 
+  notices android "$DESKTOP/src-tauri/gen/android/app/src/main/assets/$NOTICES"
+
   # Restore the release signing config from its DURABLE home (kept with the other release
   # keys outside the repo — the gen/ copy is regenerated on every init and was lost when
   # the working dir was deleted, which is why 0.1.7's key became unrecoverable). Harden
@@ -569,6 +618,9 @@ build_apk() {
   local apk
   apk="$(pick_fresh "$stamp" ".apk" "$DESKTOP"/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)"
   check_16k_pages "$apk" "$NDK"
+  # Gradle's libraries are in no lock file: they are known by the marks they leave.
+  python3 "$REPO/packaging/licenses/collect.py" --check-apk "$apk" 1>&2 \
+    || log "WARNING: the license list lacks a library of the APK (above)"
   cp "$apk" "$DEST/Sona-${VERSION}-arm64.apk"
   echo "$apk"
 }

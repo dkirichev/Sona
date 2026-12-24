@@ -91,7 +91,7 @@ pub async fn search_messages(
 
     // 1:1 chats (address book). Pending requests are excluded — content held behind a
     // request must not surface through search before the user accepts.
-    for (username, pin) in s.history.contacts() {
+    for (username, pin) in s.history.contact_pins() {
         if pin.request.is_some() {
             continue;
         }
@@ -140,12 +140,12 @@ pub async fn search_messages(
         .as_ref()
         .map(|a| a.ratchet_ref().identity_key())
         .unwrap_or_default();
-    let my_primary = s.history.self_primary_key().map(str::to_string);
-    for (group_id, g) in s.history.groups() {
+    for (group_id, g) in s.history.group_records() {
+        let ours = s.history.our_keys_in(group_id);
         for m in &g.messages {
             if let Some(snippet) = message_match(m, &needle) {
                 let sender = m.sender.as_deref().unwrap_or_default();
-                let mine = sender == my_key || my_primary.as_deref() == Some(sender);
+                let mine = sender == my_key || ours.contains(sender);
                 hits.push(SearchHit {
                     kind: "group",
                     peer: group_id.clone(),
@@ -156,12 +156,7 @@ pub async fn search_messages(
                     sent_at: m.shown_at(),
                     mine,
                     sender: (!mine)
-                        .then(|| {
-                            g.members
-                                .iter()
-                                .find(|mem| mem.identity_key == sender)
-                                .map(|mem| mem.username.clone())
-                        })
+                        .then(|| s.history.name_in_group(group_id, sender))
                         .flatten(),
                     attachment: m.attachment.is_some(),
                     voice: m.attachment.as_ref().is_some_and(|a| a.voice),

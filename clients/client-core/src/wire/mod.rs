@@ -50,6 +50,10 @@ pub(crate) enum ChatPayload {
         /// ([`ChatPayload::SelfChange`]).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         from: String,
+        /// When it was edited: of two edits of one message, made on two devices of the
+        /// sender's, the later one counts whichever comes last (`history::EditedAt`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// Delete a message this sender previously sent, on both sides ("delete for
     /// everyone"). Recipients only honor it for messages from this sender.
@@ -147,6 +151,9 @@ pub(crate) enum ChatPayload {
         group_id: String,
         msg_id: String,
         body: String,
+        /// See [`ChatPayload::Edit::at`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// Delete a group message this sender previously sent, for everyone. Recipients
     /// only honor it for messages stored under this sender.
@@ -324,6 +331,11 @@ pub(crate) enum ChatPayload {
         coordinator_identity_key: String,
         coordinator_device_id: String,
         expires_at: u64,
+        /// The starter gave the call up for this one of the same group (its instance), started
+        /// at the same moment or running already: whoever it rang was not missed. Empty, and
+        /// left off the wire, for every other terminal; older clients ignore it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        moved_to: String,
     },
     /// **Multi-device self-sync.** A copy, sent to the account's *own other devices*, of a
     /// text message this account sent to `peer_key`. The receiving own-device records it as
@@ -740,6 +752,7 @@ mod clock_tests {
                 coordinator_identity_key: "key".into(),
                 coordinator_device_id: "0".into(),
                 expires_at: t + 60,
+                moved_to: String::new(),
             },
             ChatPayload::SelfCallTerminalV2 {
                 call_instance_id: id(1),
@@ -847,6 +860,8 @@ mod change_compat_tests;
 mod compat_tests;
 mod decode;
 mod dropped;
+mod event;
+mod kept;
 #[cfg(test)]
 mod order_compat_tests;
 pub(crate) use decode::ack_frame;

@@ -27,7 +27,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::group_media::{launch, media, Platform, Setup};
 use super::group_pump_tests::past_drop_grace;
-use super::group_test_mesh::{device, group, ring_by, Device, Group, Ring, BOB, CAROL, DAVE};
+use super::group_test_mesh::{
+    device, group, ring_by, terminal_of, Device, Group, Ring, BOB, CAROL, DAVE,
+};
 use crate::call::switches::{CallMedia, Capturing};
 use crate::engine::observed;
 use crate::*;
@@ -312,18 +314,7 @@ pub(crate) async fn settle() {
 impl Rig {
     /// A member's group terminal for this rig's ring, as the delivery loop hands it over.
     pub(crate) fn terminal(&self, from_key: &str, reason: CallTerminalReason) -> InboundEvent {
-        InboundEvent::GroupCallTerminalV2 {
-            sender_identity_key: from_key.into(),
-            group_id: self.g.group_id.clone(),
-            call_instance_id: self.ring.call_instance.clone(),
-            ring_id: self.ring.ring_id.clone(),
-            reason,
-            actor_device_id: "0".into(),
-            coordinator_username: "alice".into(),
-            coordinator_identity_key: self.g.alice_key.clone(),
-            coordinator_device_id: "0".into(),
-            expires_at: self.ring.deadline.expires_at,
-        }
+        terminal_of(&self.g, &self.ring, from_key, reason)
     }
 
     pub(crate) async fn step(&self, step: Step) {

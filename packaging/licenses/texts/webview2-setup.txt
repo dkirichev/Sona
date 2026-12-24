@@ -1,0 +1,5 @@
+The installer brings Microsoft's own setup program for WebView2 (MicrosoftEdgeWebview2Setup.exe)
+and starts it on a computer that has no WebView2 yet. The program and WebView2 are Microsoft's,
+under Microsoft's terms:
+
+    https://developer.microsoft.com/microsoft-edge/webview2/

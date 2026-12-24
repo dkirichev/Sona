@@ -42,7 +42,7 @@ pub(crate) struct Person {
 
 /// The members of `gc` as this device knows them at `now`, by name.
 pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
-    let name_of = |key: &String| super::auth::member_username(&s.history, key);
+    let name_of = |key: &String| super::auth::member_username(&s.history, &gc.group_id, key);
     let here: HashSet<String> = gc.connected.lock().unwrap().values().cloned().collect();
     // Members heard in this call before. One of them not heard now either left, or is being
     // brought back — as the page was told it, so its two sources never disagree: a member
@@ -123,7 +123,8 @@ pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
 /// in the call, the rest are being rung as it was.
 pub(crate) fn people_joining(s: &Session, offer: &PendingGroupOffer, now: u64) -> Vec<Person> {
     let me = s.account.as_ref().map(|a| a.account_id().to_string());
-    let there: HashSet<&str> = offer.offers.values().map(|o| o.0.as_str()).collect();
+    let name_of = |key| super::auth::member_username(&s.history, &offer.group_id, key);
+    let there: HashSet<String> = offer.offers.keys().filter_map(|key| name_of(key)).collect();
     let mut people: Vec<Person> = s
         .history
         .group(&offer.group_id)

@@ -18,6 +18,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::news::News;
 use crate::saving::Change;
 use crate::*;
 
@@ -72,8 +73,12 @@ pub(crate) struct Taken {
     pub(crate) untold: bool,
     /// Names contacts go by now: looked up before they are filed under them.
     pub(crate) new_names: Vec<String>,
-    /// The page has something new to show.
+    /// Something was applied…
     pub(crate) news: bool,
+    /// …and this of it is new to the page.
+    pub(crate) shows: News,
+    /// What had waited at the relay is in (its `ready`).
+    pub(crate) caught_up: bool,
     /// A real message frame arrived that we could not decrypt (desynced ratchet).
     pub(crate) undecryptable: bool,
     pub(crate) after: Vec<After>,
@@ -92,6 +97,7 @@ pub(crate) fn take(
 ) -> Option<Taken> {
     let mut taken = Taken::default();
     let mut arrived = Arrived::new();
+    crate::group_list::follow_calls(s);
     while let Some(text) = frames.pop_front() {
         match client_core::decode_frame(&text, s.account.as_mut()?) {
             client_core::Decoded::Event {
@@ -125,7 +131,7 @@ pub(crate) fn take(
                 taken.at_once |= warn;
                 taken.acks.extend(ack_msg_id);
             }
-            client_core::Decoded::Ready => {}
+            client_core::Decoded::Ready => taken.caught_up = true,
             client_core::Decoded::AuthFailed => taken.end = Some(End::AuthFailed),
             client_core::Decoded::Revoked => taken.end = Some(End::Revoked),
         }
@@ -142,6 +148,9 @@ pub(crate) fn take(
         taken.change = Some(s.change());
     } else if !taken.acks.is_empty() {
         taken.change = Some(s.change_for_later());
+    }
+    if taken.after.iter().any(|a| a.call_signal.is_some()) {
+        s.no_pause(); // somebody waits for it with the phone in their hand
     }
     Some(taken)
 }
@@ -244,6 +253,7 @@ fn opened(
             after.promotion_offered = true;
         }
     }
+    taken.shows.add(News::from_event(&s.history, &event));
     // Poison-DoS insurance: no panic is reachable in `apply`
     // today, but a crafted event must never crash the delivery
     // loop for good. Catch and continue — the event is still
@@ -343,15 +353,10 @@ fn opened(
     if s.multi_device && s.history.is_primary_device() {
         let sess = &mut *s;
         if let Some(account) = sess.account.as_mut() {
-            let forward = client
-                .forward_inbound_sync(account, &sess.history, &event)
-                .unwrap_or_default();
             // Durable: a crash/kill between ack and post must
             // not lose the linked devices' copy for good.
-            if !forward.is_empty() {
-                sess.history.outbox_push(forward, 0);
-                taken.queued = true;
-            }
+            let forward = client.forward_inbound(account, &mut sess.history, &event);
+            taken.queued |= forward.unwrap_or(true);
         }
     }
     taken
@@ -391,14 +396,10 @@ fn acknowledge_to_senders(
         return;
     };
     for (username, key, ids) in arrived {
-        // Address the DEVICE that sent this, not the account
-        // mailbox — see `prepare_receipt_to_sender`.
-        let receipt =
-            client.prepare_receipt_to_sender(account, &sess.history, &username, &key, ids, false);
-        if let Ok(Some(receipt)) = receipt {
-            // Behind a message of ours still on its way
-            // to that device, and before the next.
-            let placed = client.place(&mut sess.history, vec![receipt]);
+        // To the DEVICE that sent this, not the account mailbox; behind a message of ours still
+        // on its way to that device, and before the next.
+        if let Ok(placed) = client.place_delivered(account, &mut sess.history, &username, &key, ids)
+        {
             taken.queued |= placed.queued;
             taken.receipts.push(placed);
         }

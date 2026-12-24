@@ -265,9 +265,9 @@ pub async fn send_chat_request(
             .prepare_knock_fanout(account, &mut sess.history, &contact)
             .await
             .map_err(|e| e.to_string())?;
-        let mut all = fan.immediate;
-        all.extend(fan.deferred);
-        sess.history.outbox_push(all, 0);
+        let peer = &contact.identity_key;
+        sess.history.outbox_push_to(peer, fan.immediate);
+        sess.history.outbox_push(fan.deferred, 0);
     } else {
         let account = s.account.as_mut().ok_or("locked")?;
         client

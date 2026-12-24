@@ -80,6 +80,32 @@ async fn register(state: &AppState, name: &str) -> (RatchetEngine, String) {
     (engine, hash)
 }
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connect `hash`'s delivery socket.
+async fn connect(
+    state: &AppState,
+    addr: std::net::SocketAddr,
+    engine: &RatchetEngine,
+    hash: &str,
+) -> Socket {
+    let req = Request::builder()
+        .uri(format!("/v1/challenge?hash={hash}"))
+        .header("x-real-ip", ip())
+        .body(Body::empty())
+        .unwrap();
+    let (_, challenge) = call(state, req).await;
+    let nonce = challenge["nonce"].as_str().unwrap().to_string();
+    let sig = engine.sign(&protocol_types::ws_auth_signing_message(hash, &nonce));
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws"))
+        .await
+        .unwrap();
+    let auth = json!({ "type": "auth", "hash": hash, "nonce": nonce, "signature": sig });
+    ws.send(Ws::Text(auth.to_string())).await.unwrap();
+    ws
+}
+
 /// Connect `hash`'s delivery socket and collect the message ids it is handed, acking each
 /// one if `ack`, until `want` distinct ones arrived (or the deadline). Duplicates are kept,
 /// so the caller can see them.
@@ -91,19 +117,7 @@ async fn receive(
     ack: bool,
     want: usize,
 ) -> Vec<String> {
-    let req = Request::builder()
-        .uri(format!("/v1/challenge?hash={hash}"))
-        .header("x-real-ip", ip())
-        .body(Body::empty())
-        .unwrap();
-    let (_, challenge) = call(&state, req).await;
-    let nonce = challenge["nonce"].as_str().unwrap().to_string();
-    let sig = engine.sign(&protocol_types::ws_auth_signing_message(&hash, &nonce));
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws"))
-        .await
-        .unwrap();
-    let auth = json!({ "type": "auth", "hash": hash, "nonce": nonce, "signature": sig });
-    ws.send(Ws::Text(auth.to_string())).await.unwrap();
+    let mut ws = connect(&state, addr, &engine, &hash).await;
     let mut got: Vec<String> = Vec::new();
     let mut distinct = std::collections::HashSet::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -378,4 +392,85 @@ async fn an_ack_for_a_message_the_relay_does_not_hold_deletes_nothing() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{path}{suffix}"));
     }
+}
+
+async fn relay() -> (AppState, std::net::SocketAddr) {
+    let state = AppState::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve = state.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app(serve).into_make_service())
+            .await
+            .unwrap();
+    });
+    (state, addr)
+}
+
+/// Whatever a mailbox is full of, the device it belongs to is handed all of it on one connection
+/// — also characters that JSON writes six times as long as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mailbox_full_of_anything_reaches_a_device_that_reads() {
+    let (state, addr) = relay().await;
+    let (bob, hash) = register(&state, "anything").await;
+    let to = IdentityHash::from_hex(&hash).unwrap();
+    for i in 0..900 {
+        let env = json!({
+            "to": hash, "ciphertext": "\u{1}".repeat(10_600), "kind": "message",
+            "msg_id": format!("odd{i}"),
+        });
+        let (status, _) = call(&state, post("/v1/messages", env.to_string())).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    let held = state.inner.lock().unwrap().store.depth(&to);
+    assert!(held < 900, "it was full");
+    // Its reader is slow to start: the whole mailbox waits for it.
+    let mut ws = connect(&state, addr, &bob, &hash).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut got = 0;
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(60), ws.next()).await;
+        let frame = frame.unwrap().expect("the socket stays open").unwrap();
+        let Ws::Text(t) = frame else { continue };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        match v["type"].as_str() {
+            Some("ready") => break,
+            Some("message") => got += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(got, held);
+}
+
+/// A socket whose other end does not read is dropped once it is two mailboxes behind, and the
+/// next connection is handed what the mailbox holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_that_is_not_read_is_dropped_and_the_next_one_gets_the_mailbox() {
+    let (state, addr) = relay().await;
+    let (bob, hash) = register(&state, "not-reading").await;
+    let deaf = connect(&state, addr, &bob, &hash).await;
+    let is_live = || state.inner.lock().unwrap().live.contains_key(&hash);
+    while !is_live() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut posted = 0;
+    // (Far more than two mailboxes: what the kernel holds for the connection comes on top.)
+    while is_live() {
+        assert!(posted < 2000, "still kept after {posted}");
+        let env = json!({
+            "to": hash, "ciphertext": "x".repeat(60_000), "kind": "message",
+            "msg_id": format!("flood{posted}"),
+        });
+        let (status, _) = call(&state, post("/v1/messages", env.to_string())).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        posted += 1;
+        tokio::task::yield_now().await;
+    }
+    assert!(posted * 60_000 > 2 * server::store::MAX_MAILBOX_BYTES);
+    let to = IdentityHash::from_hex(&hash).unwrap();
+    let held = state.inner.lock().unwrap().store.depth(&to);
+    let got = receive(state.clone(), addr, bob, hash, true, held).await;
+    assert_eq!(got.len(), held);
+    assert_eq!(got.last(), Some(&format!("flood{}", posted - 1)));
+    drop(deaf);
 }

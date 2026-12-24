@@ -122,13 +122,17 @@ pub(crate) async fn send_message(
             return super::rate_limited(wait);
         }
         // The bytes are what fill memory and disk; the count above is sized for chatting.
-        let bytes = crate::store::envelope_bytes(&env) as u64;
-        if let Err(wait) = inner.msg_bytes.admit(&key, bytes, t) {
+        let pressed = inner.store.pressed();
+        if let Err(wait) = inner.msg_bytes.admit(&key, &env, pressed, t) {
             return super::too_many(wait, "message byte budget exceeded");
         }
         let to = env.to.clone();
-        let (evicted, durable) = match inner.store.enqueue(env.clone(), t) {
-            Ok(s) if s.stored => (s.evicted, s.durable.expect("a stored message's durability")),
+        let (gone, durable) = match inner.store.enqueue(env.clone(), t) {
+            Ok(s) if s.stored => {
+                let here = s.evicted.into_iter().map(|id| (to.as_str().to_owned(), id));
+                let gone: Vec<_> = here.chain(s.shed).collect();
+                (gone, s.durable.expect("a stored message's durability"))
+            }
             // Idempotent: the relay already holds this exact message (an at-least-once
             // retry after a lost ACK) or it arrived already-expired. Success, but there
             // is nothing new to deliver live or wake for — the first arrival did that.
@@ -183,14 +187,14 @@ pub(crate) async fn send_message(
             }
         };
         // Persist the queued message (envelope encrypted at rest) for offline durability,
-        // and drop anything the mailbox shed to make room for it (SP-03) — otherwise a
+        // and drop anything that was shed to make room for it (SP-03) — otherwise a
         // restart reloads exactly the backlog the eviction was there to bound. One job,
         // so one transaction.
-        let mut ops = Vec::with_capacity(1 + evicted.len());
-        ops.extend(evicted.into_iter().map(|msg_id| Op::Delete {
-            target: to.as_str().to_owned(),
-            msg_id,
-        }));
+        let mut ops = Vec::with_capacity(1 + gone.len());
+        ops.extend(
+            gone.into_iter()
+                .map(|(target, msg_id)| Op::Delete { target, msg_id }),
+        );
         ops.push(Op::Insert {
             env: env.clone(),
             expires_at: env.expires_at,

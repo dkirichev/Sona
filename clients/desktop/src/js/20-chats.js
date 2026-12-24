@@ -54,12 +54,7 @@ function refreshTypingUi(id) {
   if (row) {
     const last = row.querySelector('.conv-last');
     const c = lastConvs.find((x) => x.peer === id);
-    if (last) {
-      if (isTyping(id)) {
-        const who = typingName(id);
-        last.innerHTML = `<span class="typing-preview">${who ? escapeHtml(who) + ' is ' : ''}typing…</span>`;
-      } else if (c) { const bt = c.last_voice ? 'Voice message' : c.last_attachment ? 'Attachment' : stripMarkers(c.last_body || ''); last.innerHTML = (c.last_outgoing ? '<span class="me">You: </span>' : '') + escapeHtml(bt); }
-    }
+    if (last && c) last.innerHTML = convPreview(c);
   }
 }
 // The "peer is typing" bubble: always the LAST element of the thread, so repaints must
@@ -79,7 +74,7 @@ function updateTypingBubble() {
       s.className = 'sender'; s.textContent = who;
       existing.prepend(s);
     } else if (!who && label) label.remove();
-    box.appendChild(existing);
+    if (box.lastElementChild !== existing) box.appendChild(existing);
     return;
   }
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
@@ -99,21 +94,23 @@ function updateTypingBubble() {
 setInterval(() => { for (const [id, e] of typingState) if (e.exp < Date.now()) { typingState.delete(id); refreshTypingUi(id); } }, 2000);
 
 let archivedOpen = false;
+// A row's second line: who is typing, else what was said last.
+function convPreview(c) {
+  if (isTyping(c.peer)) {
+    const typist = typingName(c.peer);
+    return `<span class="typing-preview">${typist ? escapeHtml(typist) + ' is ' : ''}typing…</span>`;
+  }
+  if (!c.has_messages) return '<span class="me">No messages yet</span>';
+  const attText = IMG_EXT.test(c.last_body || '') ? 'Sent an image' : 'Sent a file';
+  const bodyText = c.last_voice ? 'Voice message' : c.last_attachment ? attText : stripMarkers(c.last_body || '');
+  return (c.last_outgoing ? '<span class="me">You: </span>' : '') + escapeHtml(bodyText);
+}
 function convRow(c) {
   const display = c.nickname || c.username;
   const row = document.createElement('div');
   const unreadBadge = c.unread || (c.manual_unread ? 1 : 0);
   row.className = 'conv' + ((unreadBadge || c.manual_unread) ? ' unread' : '');
   row.dataset.peer = c.peer;
-  const attText = IMG_EXT.test(c.last_body || '') ? 'Sent an image' : 'Sent a file';
-  const bodyText = c.last_voice ? 'Voice message' : c.last_attachment ? attText : stripMarkers(c.last_body || '');
-  const typing = isTyping(c.peer);
-  const typist = typingName(c.peer);
-  const preview = typing
-    ? `<span class="typing-preview">${typist ? escapeHtml(typist) + ' is ' : ''}typing…</span>`
-    : c.has_messages
-      ? (c.last_outgoing ? '<span class="me">You: </span>' : '') + escapeHtml(bodyText)
-      : '<span class="me">No messages yet</span>';
   const badge = unreadBadge
     ? `<span class="unread-badge${isMuted(c) ? ' muted' : ''}">${c.unread > 99 ? '99+' : (c.unread || '')}</span>` : '';
   const notSentMark = c.not_sent
@@ -132,7 +129,7 @@ function convRow(c) {
          <span class="conv-time">${c.last_ts ? hhmm(c.last_ts) : ''}</span>
        </div>
        <div class="conv-bottom">
-         <span class="conv-last">${preview}</span>${notSentMark}${badge}
+         <span class="conv-last">${convPreview(c)}</span>${notSentMark}${badge}
        </div>
      </div>`;
   row.tabIndex = 0;
@@ -145,10 +142,32 @@ function convRow(c) {
   return row;
 }
 
+// The chat list as the app has it. Its pictures are asked for once each and kept: they are most
+// of the answer by far, and the list is loaded again for every few messages. A row has its
+// picture as `avatar` all the same, but not where the row is compared or written down.
+const convPictures = new Map(); // tag -> data URI
+async function conversationsNow() {
+  const convs = await invoke('conversations', { lean: true });
+  const tags = new Set(convs.map((c) => c.avatar_tag).filter(Boolean));
+  const missing = [...tags].filter((t) => !convPictures.has(t));
+  if (missing.length) {
+    try {
+      const got = await invoke('conversation_pictures', { tags: missing });
+      for (const t in got) convPictures.set(t, got[t]);
+    } catch (_) { /* rows without them until the next time */ }
+  }
+  for (const t of convPictures.keys()) if (!tags.has(t)) convPictures.delete(t);
+  for (const c of convs) {
+    Object.defineProperty(c, 'avatar', { value: convPictures.get(c.avatar_tag) || null, enumerable: false });
+  }
+  return convs;
+}
 async function loadChats() {
   let convs = [];
-  try { convs = await invoke('conversations'); } catch (e) { toast(say(e), 'err'); }
+  const asked = scrubs;
+  try { convs = await conversationsNow(); } catch (e) { toast(say(e), 'err'); }
   await refreshReqBadge();
+  if (asked !== scrubs) { convPictures.clear(); return; } // locked meanwhile: nothing of it comes back
   lastConvs = convs;
   const list = $('#ch-list');
   $('#ch-empty').hidden = convs.length > 0 || reqBadge.count > 0;
@@ -161,8 +180,9 @@ async function loadChats() {
   // The signature folds in state that lives OUTSIDE the conversation view but
   // changes a row's rendering: mute, and the typing preview read at build time.
   const rowItem = (c) => ({
-    key: 'c:' + c.kind + ':' + (c.peer || c.username),
-    sig: JSON.stringify(c) + '|' + isMuted(c) + '|' + isTyping(c.peer) + ':' + typingName(c.peer),
+    // (A contact can be here under two names, with one key.)
+    key: 'c:' + c.kind + ':' + (c.peer || '') + (c.kind === 'group' ? '' : ':' + c.username),
+    sig: JSON.stringify(c) + '|' + !!c.avatar + '|' + isMuted(c) + '|' + isTyping(c.peer) + ':' + typingName(c.peer),
     build: () => convRow(c),
   });
   const items = [];
@@ -189,27 +209,7 @@ async function loadChats() {
   scheduleGlobalHits(q); // content hits render below the name matches
 }
 let lastConvs = [];
-// On wide layouts the list stays on screen beside the thread, the requests and the
-// settings pages, and has to be as live as they are: without this its previews, times,
-// order and badges stood still for as long as a thread was open. One refresh at a time —
-// in a fast chat every message is a sync — and one more if something came meanwhile. Not
-// while the list is being searched: a repaint drops the message hits under it and searches
-// everything again, under the user's pointer. Clearing the search loads the list.
-let besideBusy = false;
-let besideAgain = false;
-async function refreshListBeside() {
-  if (!wideMq.matches || !MAIN_SCREENS.has(current) || $('#ch-search').value.trim()) return;
-  besideAgain = true;
-  if (besideBusy) return;
-  besideBusy = true;
-  try {
-    while (besideAgain) { besideAgain = false; await loadChats(); }
-  } finally { besideBusy = false; }
-}
-// The open thread was just marked read: its row must not keep a badge from before that.
-function clearBadgeBeside() {
-  if (besideBusy || lastConvs.some((c) => c.peer === cur.peer && c.unread)) refreshListBeside();
-}
+// (The list beside an open thread, on a wide window: 85-sync.js.)
 $('#ch-search').addEventListener('input', loadChats);
 
 // ── Global message search ─────────────────────────────────────────────────────────
