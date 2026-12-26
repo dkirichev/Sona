@@ -26,7 +26,13 @@ fn elsewhere(t: &Linked, me: &RosterDevice, seq: u64, devices: Vec<RosterDevice>
 }
 
 /// What reached `mailbox` from the `from`th on, taken in there.
-fn reads(t: &Linked, mailbox: &str, from: usize, account: &mut Account, history: &mut History) {
+pub(in crate::cmd) fn reads(
+    t: &Linked,
+    mailbox: &str,
+    from: usize,
+    account: &mut Account,
+    history: &mut History,
+) {
     let posted = t.asked.posted.lock().unwrap().clone();
     let its = posted.iter().filter(|e| e["to"].as_str() == Some(mailbox));
     for envelope in its.skip(from) {
@@ -58,7 +64,7 @@ async fn restart(t: &Linked) {
     s.history = s.read_history(s.account.as_ref().unwrap());
 }
 
-async fn nothing_to_tell(t: &Linked) -> bool {
+pub(in crate::cmd) async fn nothing_to_tell(t: &Linked) -> bool {
     t.inner.lock().await.history.note_news().is_empty()
 }
 
@@ -95,6 +101,8 @@ async fn notes_written_with_no_network_reach_our_other_device() {
         duration_secs: 0,
         caption: None,
         peaks: Vec::new(),
+        px: None,
+        reply: None,
     };
     write(
         &mut *t.inner.lock().await,
@@ -130,6 +138,11 @@ async fn notes_written_with_no_network_reach_our_other_device() {
     reads(&t, &t.linked_mailbox, 0, &mut account, &mut there);
     assert_eq!(shows(&there), want);
     let s = t.inner.lock().await;
+    // The file answers "three", there as here.
+    for history in [&there, &s.history] {
+        let file = history.messages(NOTES).iter().rfind(|m| !m.system).unwrap();
+        assert_eq!(file.answers().map(|r| &r.msg_id), Some(&here[2]));
+    }
     assert_eq!(ids_here(&there), ids_here(&s.history));
     for (a, b) in there
         .messages(NOTES)

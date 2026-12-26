@@ -31,6 +31,27 @@ pub struct AttachmentRef {
     /// waveform. Backward compatible: absent ⇒ the player falls back to a flat progress bar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peaks: Vec<u8>,
+    /// A picture's size as it is shown (sender-declared, display only), so that its place in
+    /// the thread is kept before it is there. `None`: not a picture, or from a client that
+    /// does not say. Read it with [`AttachmentRef::picture_size`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub px: Option<(u32, u32)>,
+    /// The message this one answers. (Here, and not beside the reference as a text's is: it
+    /// goes wherever the reference goes — the queue, our own devices, a group, the thread.) A
+    /// client that does not know it shows the file without the quote. Read it with
+    /// [`crate::StoredMessage::answers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyRef>,
+}
+
+impl AttachmentRef {
+    /// The size a picture is said to have, if a picture can have it. (Whoever sent it may say
+    /// anything; one that is wrong only keeps the wrong room.)
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        let side = 1..=30_000;
+        self.px
+            .filter(|(w, h)| side.contains(w) && side.contains(h))
+    }
 }
 
 /// A quoted-reply reference carried inside a text payload: the replied-to message's id
@@ -87,7 +108,7 @@ pub struct PreparedMessage {
 
 /// A batch of fresh one-time keys signed for one mailbox ([`Client::sign_one_time_keys`]):
 /// minted under the account, uploaded without it ([`Client::upload_one_time_keys`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OneTimeKeys {
     pub mailbox: String,
     pub keys: Vec<String>,

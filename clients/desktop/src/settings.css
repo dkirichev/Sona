@@ -1,0 +1,74 @@
+/* The first screens, message requests, chat settings, New chat and Settings (0.1.76). */
+
+/* ── Said under a field ─────────────────────────────────────────── */
+.field-err { margin: 8px 2px 12px; font-size: 13px; line-height: 1.4; color: var(--danger); text-align: left; }
+#cx-ask, #cx-found, #cx-own { width: 100%; }
+.pane-center > .field-err { margin: -4px 0 6px; align-self: stretch; }
+#cx-ask .field { margin-top: 18px; }
+#cx-join + .btn, [data-screen="newchat"] .btn + .btn { margin-top: 10px; }
+.invite-found { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 6px 0 12px; font-size: 15px; }
+.invite-found .rowico { display: inline-flex; color: var(--brand-2); }
+.invite-found .rowico svg { width: 18px; height: 18px; }
+.invite-found b { overflow-wrap: anywhere; }
+
+/* ── No chats yet ───────────────────────────────────────────────── */
+.empty .empty-name { font-size: 17px; color: var(--text); overflow-wrap: anywhere; user-select: text; }
+.empty-acts { display: flex; gap: 8px; margin-top: 8px; pointer-events: auto; }
+.empty-acts .btn { width: auto; margin: 0; }
+
+/* ── Rows: the label beside its icon, what goes with it at the end ── */
+.rowbtn { justify-content: flex-start; }
+.card .rowbtn:focus-visible { outline-offset: -3px; border-radius: var(--r); } /* a card cuts off what is outside it */
+.rowbtn .rowgo { display: inline-flex; margin-left: auto; color: var(--faint); transform: rotate(180deg); }
+.rowbtn em + .rowgo { margin-left: 0; }
+.rowbtn .rowgo svg { width: 16px; height: 16px; }
+.rowbtn em.warn { color: #f59e0b; }
+.rowbtn .cset-switch { margin-left: auto; }
+.rowbtn em + .cset-switch { margin-left: 0; }
+.rowbtn[aria-checked="true"] .cset-switch { background: var(--brand-dim); }
+.rowbtn[aria-checked="true"] .cset-switch::after { transform: translateX(18px); background: var(--brand-2); }
+.set-sec .card + .card { margin-top: 10px; }
+.set-sec .section-h + .hint { margin: 0 4px 10px; }
+.se-quick { display: flex; gap: 10px; margin-bottom: 14px; }
+.se-quick .btn { margin: 0; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+.se-quick .rowico { display: inline-flex; }
+.se-quick .rowico svg { width: 18px; height: 18px; }
+#se-lock { margin-top: 18px; }
+.section-h.with-info { display: flex; align-items: center; gap: 2px; }
+.infobtn {
+  display: inline-grid; place-items: center; width: 44px; height: 44px; margin: -14px 0;
+  border: none; background: none; color: var(--faint); cursor: pointer;
+}
+.infobtn svg { width: 16px; height: 16px; }
+.infobtn[aria-expanded="true"] { color: var(--brand-2); }
+
+/* ── Message requests: three words, on one line where they fit ──── */
+.req-actions::after { content: none; }
+.req-actions .btn { width: auto; margin: 0; flex: 1 1 auto; padding: 9px 14px; }
+.req-block { color: var(--danger); }
+
+/* ── Codes ──────────────────────────────────────────────────────── */
+.code-name { text-align: center; font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.code-done, .code-done + p { text-align: center; }
+.code-wait { margin: 18px auto; }
+.verify-tick { display: flex; justify-content: center; margin: 10px 0; color: var(--brand-2); }
+.verify-tick[hidden] { display: none; }
+.verify-tick svg { width: 84px; height: 84px; }
+.tick-line { stroke-dasharray: 1; animation: tick-draw .45s ease-out .1s both; }
+@keyframes tick-draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+
+/* ── New chat ───────────────────────────────────────────────────── */
+.nc-recent { display: flex; gap: 4px; overflow-x: auto; margin-bottom: 14px; padding-bottom: 4px; }
+.nc-person {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; width: 76px; padding: 8px 4px;
+  border: none; border-radius: 12px; background: none; color: var(--text); cursor: pointer;
+}
+.nc-name { width: 100%; font-size: 12px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Beside the list, on a wide window ──────────────────────────── */
+@media (min-width: 900px) {
+  .screen[data-screen="requests"],
+  .screen[data-screen="groupsettings"] { left: 380px; }
+  .screen[data-screen="requests"] .pane,
+  .screen[data-screen="groupsettings"] .pane { padding-inline: max(22px, calc(50% - 298px)); }
+}

@@ -1216,6 +1216,10 @@ async fn run_ends(sc: &Scenario) -> [Outcome; 2] {
         video_stats: VideoStats::own(),
         ..MediaToggles::default()
     });
+    // (Each end watches what the other shares, from before it does.)
+    for toggles in &toggles {
+        toggles.watch.set(Some(Track::Screen));
+    }
     toggles[1]
         .video_feedback
         .store(sc.watcher_feedback, Ordering::Relaxed);

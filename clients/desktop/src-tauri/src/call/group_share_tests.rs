@@ -277,6 +277,7 @@ async fn caps_from_offers_held_while_ringing_go_into_the_call() {
             won: None,
             offers_out: false,
             carried: Default::default(),
+            warming: Default::default(),
         });
     }
     m.offer("bob", BOB_DESKTOP, BOB_DESKTOP_ID, caps_for(true), false)
@@ -319,7 +320,11 @@ async fn caps_belong_to_the_device_that_sent_them() {
     // What the page is told about Bob depends on which of his devices is in the call.
     let page = |device: &str| {
         let connected = std::collections::HashMap::from([(device.to_string(), "bob".to_string())]);
-        crate::call::group_share::member_caps(&connected, &caps)
+        crate::call::group_share::member_caps(
+            &connected,
+            &caps,
+            client_core::groupshare::supports_group_share,
+        )
     };
     assert_eq!(page(BOB), serde_json::json!({ "bob": false }));
     assert_eq!(page(BOB_DESKTOP), serde_json::json!({ "bob": true }));
@@ -486,6 +491,7 @@ async fn an_offer_in_the_join_window_does_not_ring_again() {
             won: None,
             offers_out: false,
             carried: Default::default(),
+            warming: Default::default(),
         });
         assert!(
             mark_won(&mut s, &group_id, &call_instance, &ring_id, &nonce, "0").is_some(),

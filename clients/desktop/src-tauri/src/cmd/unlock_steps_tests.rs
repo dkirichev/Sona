@@ -11,7 +11,7 @@ use crate::*;
 
 /// A locked device of `name`'s account against a stand-in relay that answers an unlock's
 /// steps; returns the session, the account to unlock with, and the relay.
-pub(super) fn locked(name: &str) -> (Arc<Mutex<Session>>, Account, Asked) {
+pub(crate) fn locked(name: &str) -> (Arc<Mutex<Session>>, Account, Asked) {
     let (client, asked) = room_recorder();
     asked.answer_unlocks();
     let s = Session {

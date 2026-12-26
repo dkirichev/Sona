@@ -57,6 +57,8 @@ pub(crate) struct Crossing {
     /// The mute of a call just given up, for the way into the next one of that group.
     mute: Option<(String, Mute, Instant)>,
     watching: bool,
+    /// The call this device answered into because our user had pressed call.
+    pub(crate) pressed: Option<String>,
     /// Plays the version before the rule in tests.
     #[cfg(test)]
     pub(crate) unaware: bool,
@@ -123,6 +125,16 @@ impl Crossing {
         self.waiting
             .as_ref()
             .map(|w| (w.group_id.as_str(), w.group_name.as_str()))
+    }
+
+    /// Whoever `gone` says is no longer in `group_id` offers nothing for its calls; one that nobody
+    /// is left in is not shown.
+    pub(super) fn take_back(&mut self, group_id: &str, gone: impl Fn(&String) -> bool) {
+        self.rivals.retain_mut(|r| {
+            let theirs = |key: &String| r.ring.group_id == group_id && gone(key);
+            r.ring.offers.retain(|key, _| !theirs(key));
+            !r.ring.offers.is_empty()
+        });
     }
 
     #[cfg(test)]
@@ -476,8 +488,10 @@ fn ring_the_group(
     let (inner, group_id) = (inner.clone(), group_id.to_string());
     eng().spawn(async move {
         let started = super::group::start_fresh_group_call(&inner, &group_id).await;
-        slot.release().await;
-        ended_with(started);
+        // (Hung up on the way: whoever did has ended it.)
+        if slot.release().await {
+            ended_with(started);
+        }
     });
 }
 
@@ -596,6 +610,13 @@ pub(super) fn prepares(s: &mut Session, group_id: Option<&str>) {
 /// Somebody else's call of `group_id` rings, kept here.
 pub(super) fn another_rings(s: &Session, group_id: &str) -> bool {
     best(s, group_id).is_some()
+}
+
+/// Until [`another_rings`] in `group_id`.
+pub(super) async fn until_another_rings(inner: &Arc<Mutex<Session>>, group_id: &str) {
+    while !another_rings(&*inner.lock().await, group_id) {
+        tokio::time::sleep(LOOK).await;
+    }
 }
 
 /// A call of ours that nobody was offered yet: a call of the group that rings goes first,
@@ -752,8 +773,9 @@ fn wait_on(inner: &Arc<Mutex<Session>>, s: &mut Session) {
             let (inner, group_id) = (inner.clone(), waiting.group_id);
             eng().spawn(async move {
                 let joined = super::group::group_call_start_inner(&inner, &group_id).await;
-                slot.release().await;
-                ended_with(joined);
+                if slot.release().await {
+                    ended_with(joined);
+                }
             });
             return;
         }

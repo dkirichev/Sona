@@ -15,6 +15,7 @@ async function boot() {
     if (!st.configured) return show('connect');
     try { remindPin = await invoke('note_app_open'); } catch (_) {}
     if (st.unlocked) return st.revoked ? showRevoked() : afterUnlock();
+    if (st.linking && !st.has_vault) return goOnLinking(); // closed while its code was shown
     if (!st.has_vault) return show('create');
     await refreshSec();
     // Auto-unlock (opt-in): no prompt at all when the device key opens the wrapped blob.
@@ -42,152 +43,13 @@ async function afterUnlock() {
   probeGif(); // fire-and-forget capability probe (shows the composer GIF button)
   resyncCall();
   resumeDemotionWatch(); // primary transfer offered before a restart? (fire-and-forget)
+  refreshHandover(); // chats still on their way to this device
   refitMyAvatar(); // fire-and-forget
   if (remindPin && sec && sec.pin_set) {
     remindPin = false;
     pinReminderModal();
   }
 }
-
-// ── Connect ─────────────────────────────────────────────────────────────────────
-// The relay address is a scheme dropdown + a bare host[:port] input; combine them into a
-// full URL for the backend. Pasting a full URL auto-moves the scheme into the dropdown.
-function relayUrl() {
-  return $('#cx-scheme').value + $('#cx-server').value.trim().replace(/\/+$/, '');
-}
-// Shared access token for private relays (ACCESS_MODE=token/stealth). Empty = open relay.
-function relayToken() {
-  const t = $('#cx-token').value.trim();
-  return t || null;
-}
-
-// Copy text to the clipboard (Tauri webview async API, execCommand fallback).
-async function copyText(text) {
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      document.execCommand('copy'); ta.remove();
-    }
-    return true;
-  } catch (_) { return false; }
-}
-
-// ── Relay invites ──────────────────────────────────────────────────────────────
-// One QR/paste carries everything a new member needs: relay URL, pinned KT key, and
-// (private relays) the shared access token. Generated in Settings, consumed here.
-function parseInvite(text) {
-  try {
-    const o = JSON.parse(text);
-    if (o.sona !== 'invite' || o.v !== 1) return null;
-    if (typeof o.url !== 'string' || !/^https?:\/\//i.test(o.url)) return null;
-    if (typeof o.kt !== 'string' || !o.kt) return null;
-    if (o.token != null && typeof o.token !== 'string') return null;
-    return o;
-  } catch (_) { return null; }
-}
-function applyInvite(inv) {
-  const m = /^(https?:\/\/)(.*)$/i.exec(inv.url.trim().replace(/\/+$/, ''));
-  $('#cx-scheme').value = m[1].toLowerCase();
-  $('#cx-server').value = m[2];
-  $('#cx-pin').value = inv.kt;
-  $('#cx-token').value = inv.token || '';
-  // Show the user what the invite filled in (token + pinned key live under Advanced).
-  $('#cx-adv').open = true;
-  syncOnionUi();
-  toast('Invite applied — review and continue', 'ok');
-}
-$('#cx-scan').onclick = async () => {
-  try {
-    const text = await scanQr((t) => !!parseInvite(t));
-    if (text) applyInvite(parseInvite(text));
-  } catch (e) { toast(say(e), 'err'); }
-};
-$('#cx-server').addEventListener('input', () => {
-  const el = $('#cx-server');
-  // Pasting a whole invite (the QR's text form) into the address field applies it.
-  const inv = parseInvite(el.value);
-  if (inv) return applyInvite(inv);
-  const m = /^(https?:\/\/)/i.exec(el.value);
-  if (m) {
-    $('#cx-scheme').value = m[1].toLowerCase();
-    el.value = el.value.slice(m[1].length);
-  }
-});
-// ── Onion relays ────────────────────────────────────────────────────────────────
-// An onion service is its own encrypted, authenticated channel, so its address is
-// http:// — there is no certificate authority for .onion and nothing for TLS to add.
-// Typing one selects that scheme and says what it needs (Tor running); the backend
-// routes it through Tor regardless of what is chosen here.
-const isOnionHost = (host) => /^[^/]*\.onion(:\d+)?(\/|$)/i.test(String(host).trim());
-function syncOnionUi() {
-  const onion = isOnionHost($('#cx-server').value);
-  $('#cx-onion-hint').hidden = !onion;
-  if (onion) $('#cx-scheme').value = 'http://';
-}
-$('#cx-server').addEventListener('input', syncOnionUi);
-$('#cx-server').addEventListener('change', syncOnionUi);
-// A proxy typed on the connect screen has to be in force BEFORE the first request —
-// that request is what would otherwise reveal this device's address to the relay.
-// Left empty, whatever is already set (or the onion default) stands.
-async function applyConnectProxy() {
-  const proxy = $('#cx-proxy').value.trim();
-  if (proxy) await invoke('set_socks_proxy', { proxy });
-}
-// Turn "connection refused on a loopback port" into the thing the user can act on.
-function relayErr(e) {
-  const msg = say(e);
-  return isOnionHost($('#cx-server').value)
-    ? `${msg} — is Tor (or Orbot) running? Sona expects it on ${$('#cx-proxy').value.trim() || '127.0.0.1:9050'}.`
-    : msg;
-}
-
-// Dev default 127.0.0.1:5002 wants http:// (matches the old baked-in default).
-(() => {
-  const host = $('#cx-server').value.trim();
-  if (/^(127\.0\.0\.1|localhost)(:|$)/.test(host)) $('#cx-scheme').value = 'http://';
-})();
-$('#cx-fetch').onclick = async () => {
-  const url = relayUrl();
-  if (!$('#cx-server').value.trim()) return toast('Enter a relay address first', 'err');
-  try {
-    await applyConnectProxy();
-    $('#cx-pin').value = await invoke('fetch_kt_pubkey', { baseUrl: url, accessToken: relayToken() });
-    $('#cx-fetch-hint').hidden = false;
-  } catch (e) { toast('Fetch failed: ' + relayErr(e), 'err'); }
-};
-async function finishConfigure(url, pin) {
-  await invoke('configure', { baseUrl: url, pinnedKtKey: pin, accessToken: relayToken() });
-  const st = await invoke('app_status');
-  show(st.has_vault ? 'unlock' : 'create');
-}
-$('#cx-continue').onclick = async () => {
-  const url = relayUrl();
-  if (!$('#cx-server').value.trim()) return toast('Enter a relay address', 'err');
-  const pastedPin = $('#cx-pin').value.trim();
-  try { await applyConnectProxy(); } catch (e) { return toast(say(e), 'err'); }
-  // Power path: a pin was pasted under Advanced — trust the user's out-of-band value.
-  if (pastedPin) return finishConfigure(url, pastedPin).catch((e) => toast(say(e), 'err'));
-  // Default path: fetch the KT key and show a fingerprint confirm step first.
-  const btn = $('#cx-continue');
-  busy(btn, true, 'Fetching key…');
-  let key;
-  try { key = await invoke('fetch_kt_pubkey', { baseUrl: url, accessToken: relayToken() }); }
-  catch (e) { busy(btn, false); return toast('Could not reach relay: ' + relayErr(e), 'err'); }
-  busy(btn, false);
-  const fpr = await keyFingerprint(key).catch(() => key);
-  const card = openModal(
-    `<h3>Confirm the relay's key</h3>
-     <p>This is the relay's Key Transparency key. <strong>Confirm it out-of-band</strong>
-        (with whoever runs the relay) — trusting it blindly defeats the point of pinning it.</p>
-     <p class="hint mono fingerprint">${escapeHtml(fpr)}</p>
-     <button class="btn" id="mo-ok">This matches — continue</button>
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  card.querySelector('#mo-ok').onclick = async () => { closeModal(); try { await finishConfigure(url, key); } catch (e) { toast(say(e), 'err'); } };
-  card.querySelector('#mo-no').onclick = closeModal;
-};
 
 // ── Create account ───────────────────────────────────────────────────────────────
 const crPass = $('#cr-pass');
@@ -218,22 +80,23 @@ crPass2.addEventListener('input', () => crPass.dispatchEvent(new Event('input'))
 $('#cr-user').addEventListener('input', () => crPass.dispatchEvent(new Event('input')));
 $('#cr-create').onclick = async () => {
   const btn = $('#cr-create');
-  busy(btn, true, 'Creating identity…');
+  for (const id of ['#cr-user-err', '#cr-invite-err', '#cr-err']) fieldErr(id, '');
+  busy(btn, true, 'Creating your account…');
   try {
     await invoke('create_account', {
       username: $('#cr-user').value.trim(),
       password: crPass.value,
       inviteCode: $('#cr-invite').value.trim() || null,
     });
-    const password = crPass.value;
     crPass.value = '';
     crPass2.value = '';
     $('#cr-invite').value = '';
+    quickUnlockDue(); // a PIN is offered at the next unlock (11-welcome.js)
+    await afterUnlock(); // it is open: all that goes with that, our own name included
+  } catch (e) { createFailed(e); } finally {
     busy(btn, false);
-    toast('Identity created', 'ok');
-    await openChats();
-    suggestQuickUnlock(password); // PIN, and auto-unlock on a computer — see 70-applock.js
-  } catch (e) { toast(say(e), 'err'); busy(btn, false); }
+    crPass.dispatchEvent(new Event('input')); // may it be pressed? (with the fields empty: no)
+  }
 };
 
 // ── Unlock ────────────────────────────────────────────────────────────────────────
@@ -249,6 +112,14 @@ function renderUnlock() {
   $('#un-switch').textContent = 'Use password instead';
   $('#un-pin').value = '';
   $('#un-pass').value = '';
+  fieldErr('#un-pin-err', '');
+  fieldErr('#un-pass-err', '');
+}
+// The cursor where the typing goes. (Not under a fingerprint prompt: a phone would bring its
+// keyboard up behind it.)
+function focusUnlock() {
+  if (sec && sec.bio_enabled) return;
+  ($('#un-pin-area').hidden ? $('#un-pass') : $('#un-pin')).focus();
 }
 $('#un-switch').onclick = () => {
   const showingPin = !$('#un-pin-area').hidden;
@@ -260,34 +131,60 @@ $('#un-switch').onclick = () => {
 
 $('#un-unlock').onclick = unlockNow;
 $('#un-pass').addEventListener('keydown', (e) => { if (e.key === 'Enter') unlockNow(); });
+let wrongPasswords = 0; // in a row
 async function unlockNow() {
-  const btn = $('#un-unlock');
+  const btn = $('#un-unlock'), field = $('#un-pass');
+  const password = field.value;
+  if (!password) return field.focus();
+  if (btn.disabled) return; // one try at a time, also with Enter
+  fieldErr('#un-pass-err', '');
   busy(btn, true, 'Unlocking…'); // Argon2 takes a moment by design — show it
   try {
-    await invoke('unlock', { password: $('#un-pass').value });
-    $('#un-pass').value = '';
-    afterUnlock();
-  } catch (e) { toast(say(e), 'err'); } finally { busy(btn, false); }
+    await invoke('unlock', { password });
+  } catch (e) {
+    const wrong = /^wrong password/.test(say(e));
+    if (wrong) wrongPasswords++;
+    // The vault cannot tell a wrong password from damage, and it is nearly always the password.
+    fieldErr('#un-pass-err', !wrong ? say(e)
+      : wrongPasswords < 4 ? 'Wrong password'
+        : 'Wrong password. If you are sure that it is right, what is stored on this device may be damaged.');
+    shake(field);
+    field.focus(); field.select();
+    return;
+  } finally { busy(btn, false); }
+  wrongPasswords = 0;
+  field.value = '';
+  await afterUnlock();
+  offerQuickUnlock(password);
 }
 
 $('#un-pin-btn').onclick = pinUnlockNow;
 $('#un-pin').addEventListener('keydown', (e) => { if (e.key === 'Enter') pinUnlockNow(); });
 async function pinUnlockNow() {
   const pin = $('#un-pin').value;
-  if (!pin) return;
   const btn = $('#un-pin-btn');
+  if (!pin || btn.disabled) return;
+  fieldErr('#un-pin-err', '');
   busy(btn, true, 'Unlocking…');
   try {
     await invoke('unlock_pin', { pin });
     $('#un-pin').value = '';
     afterUnlock();
   } catch (e) {
-    toast(say(e), 'err');
-    $('#un-pin').value = '';
     // The counter may have wiped the PIN blob — re-render so password takes over.
     await refreshSec();
     renderUnlock();
+    fieldErr($('#un-pin-area').hidden ? '#un-pass-err' : '#un-pin-err', pinSays(e));
+    shake($('#un-pin-area').hidden ? $('#un-pass') : $('#un-pin'));
+    focusUnlock();
   } finally { busy(btn, false); }
+}
+
+// "wrong PIN — 3 attempts left", as a sentence.
+function pinSays(e) {
+  const m = /^wrong PIN — (\d+) attempts? left/.exec(say(e));
+  if (m) return `Wrong PIN. ${m[1]} ${m[1] === '1' ? 'try' : 'tries'} left`;
+  return /^too many wrong PINs/.test(say(e)) ? 'Too many wrong PINs. Use your password' : say(e);
 }
 
 $('#un-bio-btn').onclick = bioUnlock;
@@ -325,23 +222,6 @@ document.addEventListener('visibilitychange', () => {
   bioUnlock();
 });
 
-// ── Link this install to an existing account (new device) ────────────────────────
-// Flow: enter username+password → link_start returns the code → shown as a QR the
-// primary scans (Settings → Devices → Link a device; text code as fallback) → back
-// here, finish → complete_link_cmd.
-let linkPending = false; // a code has been generated and is awaiting primary approval
-$('#un-link').onclick = () => openLink();
-$('#cr-link').onclick = () => openLink();
-$('#lk-back').onclick = () => history.back();
-function openLink() {
-  $('#lk-codebox').hidden = true;
-  $('#lk-code').value = '';
-  $('#lk-qr').innerHTML = '';
-  linkPending = false;
-  linkShowText(false);
-  show('link');
-}
-
 // A short human-checkable fingerprint of a device identity key: the first 8 bytes of
 // SHA-256, hex-grouped. Shown under the QR on the new device AND on the primary after
 // scan/paste, so the user can confirm the code wasn't swapped in transit.
@@ -358,99 +238,18 @@ async function keyFingerprint(identityKeyB64) {
   }
 }
 
-// Render the link code as a QR (inline SVG from the vendored encoder — no remote
-// assets). ~500-byte payload → auto version, error-correction M.
-function renderLinkQr(code) {
-  const box = $('#lk-qr');
-  try {
-    const qr = qrcode(0, 'M');
-    qr.addData(code, 'Byte');
-    qr.make();
-    box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true, alt: { text: 'device link code' } });
-    return true;
-  } catch (_) {
-    box.innerHTML = ''; // payload too dense for a QR — text code remains
-    return false;
-  }
-}
-
-// Toggle between the QR (default) and the copyable text code.
-function linkShowText(showText) {
-  $('#lk-qr').hidden = showText;
-  $('#lk-code').hidden = !showText;
-  $('#lk-copy').hidden = !showText;
-  $('#lk-toggle').textContent = showText ? 'Show QR code' : 'Show text code';
-}
-$('#lk-toggle').onclick = () => linkShowText($('#lk-code').hidden);
-
-$('#lk-gen').onclick = async () => {
-  const username = $('#lk-user').value.trim();
-  const password = $('#lk-pass').value;
-  if (!username) return toast('Enter your account username', 'err');
-  if (!password) return toast('Enter your account password', 'err');
-  const btn = $('#lk-gen');
-  busy(btn, true, 'Preparing…');
-  try {
-    const code = await invoke('link_start', { username, password });
-    $('#lk-code').value = code;
-    linkShowText(!renderLinkQr(code));
-    const fpr = $('#lk-fpr');
-    fpr.hidden = true;
-    try {
-      const req = JSON.parse(code);
-      fpr.textContent = 'Device key: ' + await keyFingerprint(req.record.identity_key);
-      fpr.hidden = false;
-    } catch (_) {}
-    $('#lk-codebox').hidden = false;
-    linkPending = true;
-    $('#lk-codebox').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  } catch (e) { toast(say(e), 'err'); } finally { busy(btn, false); }
-};
-$('#lk-copy').onclick = async () => {
-  const ta = $('#lk-code');
-  try {
-    // Tauri webviews expose the async clipboard; fall back to execCommand.
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(ta.value);
-    } else {
-      ta.removeAttribute('readonly'); ta.select();
-      document.execCommand('copy'); ta.setAttribute('readonly', '');
-    }
-    toast('Code copied', 'ok');
-  } catch (_) { ta.select(); toast('Select the code and copy it', ''); }
-};
-$('#lk-finish').onclick = async () => {
-  if (!linkPending) return toast('Generate a code first', 'err');
-  const password = $('#lk-pass').value;
-  if (!password) return toast('Re-enter your account password', 'err');
-  const btn = $('#lk-finish');
-  busy(btn, true, 'Finishing…');
-  try {
-    const res = await invoke('complete_link_cmd', { accountPassword: password });
-    $('#lk-pass').value = '';
-    linkPending = false;
-    if (res.history_synced) {
-      toast('Device linked', 'ok');
-    } else {
-      // The device is linked and works; only pre-existing history didn't transfer.
-      linkedHistoryPending = true;
-      toast('Linked — history transfer expired, re-sync from Settings', '');
-    }
-    await afterUnlock();
-    suggestQuickUnlock(password); // a freshly linked device has no quick unlock either
-  } catch (e) {
-    // Most common: primary hasn't approved yet, or a mistyped password. Keep the code.
-    toast(say(e), 'err');
-  } finally { busy(btn, false); }
-};
-
 // ── Idle auto-lock: any input counts as activity; the timer is a security setting ──
 let lastActivity = Date.now();
 ['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach((ev) =>
-  document.addEventListener(ev, () => { lastActivity = Date.now(); }, { passive: true }));
-setInterval(async () => {
+  // (The first touch after a long time is not activity: the device may have slept meanwhile.)
+  document.addEventListener(ev, () => { if (idleTooLong()) lockIfIdle(); else lastActivity = Date.now(); }, { passive: true }));
+const notInside = () => ['loading', 'connect', 'create', 'unlock'].includes(current);
+const idleTooLong = () => !!sec && !!sec.lock_after_secs && !notInside() &&
+  Date.now() - lastActivity >= sec.lock_after_secs * 1000;
+setInterval(lockIfIdle, 5000);
+async function lockIfIdle() {
+  if (notInside()) { lastActivity = Date.now(); return; } // (it counts from the unlock)
   if (!sec || !sec.lock_after_secs) return;
-  if (['loading', 'connect', 'create', 'unlock'].includes(current)) return;
   // A call in progress is not an idle app — the shell's own auto-lock waits calls out for
   // the same reason. Somebody watching a share, or a call running in its own window while
   // this one sits untouched, must not be hung up by the lock; the delay counts from the
@@ -466,9 +265,11 @@ setInterval(async () => {
     if (await shellHasCall()) { lastActivity = Date.now(); return; }
     if (callUi.mode) hideCall();
   }
-  await doLock(true);
-}, 5000);
-let idleWasCall = false;
+  if (idleLocking) return;
+  idleLocking = true;
+  try { await doLock(true); } finally { idleLocking = false; }
+}
+let idleWasCall = false, idleLocking = false;
 // Any call the shell holds — ringing, joining, running or reconnecting, 1:1 or group.
 // Unknown (the command failed): treated as a call, the safe side for a call in progress.
 async function shellHasCall() {
@@ -484,6 +285,7 @@ async function doLock(auto) {
   // too, or the unlock finds a "connected" call with nobody in it.
   if (callUi.mode) hideCall();
   closeModal(); hideCtx(); closeLightbox();
+  if (!$('#scanui').hidden) $('#scan-cancel').click(); // the camera goes off
   // Locking drops the keys — drop the decrypted media this session cached too
   // (clear() runs each cache's onEvict: blob URLs revoked, audio released).
   clearMediaCaches();
@@ -509,20 +311,22 @@ async function doLock(auto) {
 let scrubs = 0;
 function scrubDecryptedUi() {
   scrubs++;
+  try { closeMsgSheet(); closeMsel(); closeLightbox(); closeVidbox(); } catch (_) {}
+  try { stopMotion(); } catch (_) {} // what is still being seen off is gone now
   try { stopTyping(); } catch (_) {}
   try { saveDraft(); } catch (_) {}
   try { clearReply(); } catch (_) {}
   try { closeStickerMaker(); closeStickerView(); } catch (_) {}
   // Lists and pictures: emptied. Each is filled again when its screen is next opened.
   for (const id of ['#th-thread', '#cps-grid', '#ch-list', '#rq-list', '#gs-members', '#ng-members',
-    '#cs-qr', '#th-avatar', '#cs-avatar', '#gs-avatar']) {
+    '#cs-qr', '#nc-recent', '#th-avatar', '#cs-avatar', '#gs-avatar']) {
     const box = $(id);
     if (box) box.replaceChildren();
   }
   // Names, safety numbers and the like: blanked (leaf text nodes only — never an
   // element that owns other elements).
-  for (const id of ['#th-pintext', '#th-replytext', '#th-name', '#th-sub', '#th-kc-num',
-    '#th-safetynum', '#cs-name', '#cs-username', '#cs-nick-state', '#gs-name', '#gs-count']) {
+  for (const id of ['#th-pintext', '#th-replytext', '#th-replyname', '#th-edithint', '#th-pickcount', '#th-name', '#th-sub', '#th-kc-num',
+    '#th-safetynum', '#cs-name', '#cs-username', '#cs-nick-state', '#gs-name', '#gs-count', '#ch-me', '#se-user']) {
     const el = $(id);
     if (el && !el.firstElementChild) el.textContent = '';
   }

@@ -541,6 +541,26 @@ fn over_the_main_window_as_before_when_there_is_no_room_beside_it() {
 }
 
 #[test]
+fn a_desktop_that_does_not_tell_positions_gets_the_default_size() {
+    // Wayland: a main window 1080 wide, wherever it is, is reported at 0,0. Room is left
+    // beside that on this screen, for a narrow window only.
+    let screen = Screen {
+        area: Rect {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 900,
+        },
+        scale: 1.0,
+    };
+    let main = frame(0, 0, 1080, 720);
+    let at = |known| place(None, &[screen], Some(0), main_frame(known, main)).unwrap();
+    assert_eq!((at(false).rect.w, at(false).rect.h), (960, 600));
+    assert_eq!(at(true).rect.w, 508, "where it is known, beside it");
+    assert_eq!(main_frame(true, frame(0, 0, 0, 0)), None, "no size yet");
+}
+
+#[test]
 fn a_remembered_place_wins_over_beside() {
     let s = saved(300, 200, 800, 450);
     let main = frame(40, 60, 900, 700);

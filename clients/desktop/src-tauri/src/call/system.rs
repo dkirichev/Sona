@@ -92,6 +92,12 @@ pub(crate) async fn handle_telecom_event(inner: &Arc<Mutex<Session>>, json: &str
 /// the media start are unchanged. Telecom stays in `CONNECTING` until
 /// [`Engine::system_call_active`] says otherwise.
 pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
+    answered_on(inner, ring, 0).await;
+}
+
+/// … on a window of ours in front of the lock screen, which says under the number `press` what
+/// became of that (`keyguard`); `0` anywhere else.
+pub(crate) async fn answered_on(inner: &Arc<Mutex<Session>>, ring: &str, press: i64) {
     // The platform's answer is accepted immediately — the ringtone stops and the call
     // shows as connecting — but *acting* on it may need the vault first (§3.3).
     let plan = {
@@ -99,7 +105,11 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
         if answered_already(&s, ring) {
             return;
         }
-        answer_plan(&mut s, ring)
+        let plan = answer_plan(&mut s, ring);
+        if let (AnswerPlan::Unlock { .. }, Some(pending)) = (&plan, s.pending_unlock.as_mut()) {
+            pending.press = press;
+        }
+        plan
     };
     match plan {
         AnswerPlan::Direct => {
@@ -117,36 +127,7 @@ pub(crate) async fn answered(inner: &Arc<Mutex<Session>>, ring: &str) {
             call_instance_id,
             needs_presence,
         } => {
-            // The user pressed Answer: the ringtone stops now, whatever happens next. On a
-            // locked phone that ring is one insistent notification, and leaving it sounding
-            // through the unlock would be the phone ignoring the button.
-            eng().accept_ring(ring, false);
-            // No claim, no microphone, no media room until the vault opens. Siblings keep
-            // ringing meanwhile — this device has not won anything yet.
-            //
-            // "Require app unlock to answer" is what decides whether a device that *can*
-            // open itself silently is allowed to: with the setting on (the default), an
-            // answer always costs a human unlock, even where auto-unlock is configured.
-            let may_auto = {
-                let s = inner.lock().await;
-                !s.prefs.require_unlock_to_answer
-            };
-            if may_auto && silent_unlock(inner).await {
-                resume_pending_unlock(inner).await;
-                return;
-            }
-            open_unlock_surface();
-            // The vault is open and cannot be the human check, so ask for one outright.
-            // Asynchronous by construction: the platform callback has already returned.
-            if needs_presence {
-                spawn_presence_prompt(
-                    inner.clone(),
-                    call_instance_id.clone(),
-                    ring.to_string(),
-                    deadline,
-                );
-            }
-            spawn_unlock_deadline(inner.clone(), call_instance_id, ring.to_string(), deadline);
+            hold_for_unlock(inner, ring, call_instance_id, deadline, needs_presence).await;
         }
         AnswerPlan::Nothing => {
             // Nothing answers to that handle any more (it expired, or another device won).

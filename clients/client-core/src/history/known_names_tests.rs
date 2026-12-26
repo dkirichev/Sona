@@ -47,6 +47,7 @@ pub(super) fn listed(h: &mut History, seq: u64, members: &[(&str, &str)]) {
         name: "walks".into(),
         disappearing_secs: None,
         avatar: None,
+        beside: None,
     });
     assert_eq!(h.group_admin("g").unwrap().epoch_seq, seq, "refused");
 }
@@ -298,7 +299,8 @@ fn what_a_member_sent_stays_theirs_when_the_list_has_their_new_key() {
     let list = [("ann", "ann"), ("bob", "bob"), ("dana", "laptop")];
     let mut told = h.clone();
     listed(&mut h, 1, &list);
-    let sender = |h: &History| h.group("g").unwrap().messages[0].sender.clone();
+    let sent = |h: &History| h.group_message("g", "m1").unwrap().clone();
+    let sender = |h: &History| sent(h).sender;
     assert_eq!(sender(&h).as_deref(), Some("dana"));
     assert_eq!(h.name_in_group("g", "dana").as_deref(), Some("dana"));
     let question = h.replaced_members("bob");
@@ -310,8 +312,7 @@ fn what_a_member_sent_stays_theirs_when_the_list_has_their_new_key() {
     let mut nobody_knows = h.clone();
     h.note_handed_on("dana", "laptop");
     assert_eq!(sender(&h).as_deref(), Some("laptop"));
-    let reaction = &h.group("g").unwrap().messages[0].reactions[0];
-    assert_eq!(reaction.reactor, "laptop");
+    assert_eq!(sent(&h).reactions[0].reactor, "laptop");
     assert!(h.replaced_members("bob").is_empty() && h.group("g").unwrap().replaced.is_empty());
 
     nobody_knows.note_replacement_unproven(&question[0]);
@@ -430,10 +431,10 @@ fn a_list_with_our_new_key_neither_removes_nor_adds_us() {
             &[("ann", "ann"), ("bob", "tablet"), ("dana", "dana")],
         );
         assert!(!h.group("g").unwrap().left);
-        assert_eq!(lines(&h), Vec::<String>::new(), "knows: {knows}");
+        assert_eq!(lines(&h), [known_names::ADDED], "knows: {knows}");
         listed(&mut h, 2, &[("ann", "ann"), ("dana", "dana")]);
         assert!(h.group("g").unwrap().left);
-        assert_eq!(lines(&h), ["You were removed from the group"]);
+        assert_eq!(lines(&h), [known_names::ADDED, known_names::REMOVED]);
         listed(
             &mut h,
             3,

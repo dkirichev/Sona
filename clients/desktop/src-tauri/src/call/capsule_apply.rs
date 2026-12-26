@@ -186,6 +186,9 @@ fn capsule_terminal_allowed(
             None => true,
         };
     }
+    if super::self_signal::is_a_groups(s, &capsule.call_instance_id) {
+        return false;
+    }
     let peer = [
         s.call
             .as_ref()
@@ -656,6 +659,27 @@ mod tests {
                  member would act on it"
             );
         }
+
+        // One that is said to be of a call of two is not about the group's call it has the number of.
+        let mut in_it = Session::default();
+        as_me(&mut in_it);
+        let two = CallCapsule {
+            group: false,
+            from: "mallory".into(),
+            ..group_capsule(CapsuleKind::Terminal, &call, &ring_id, None, true)
+        };
+        let reason = client_core::callstate::CallTerminalReason::CallerCancelled;
+        assert!(
+            capsule_terminal_allowed(&in_it, &two, reason),
+            "no call here"
+        );
+        let mut runs = crate::call::system::switches_tests::a_group_call(
+            &ring_id,
+            crate::call::switches::CallMedia::inert(),
+        );
+        runs.call_instance = call.clone();
+        in_it.group_call = Some(runs);
+        assert!(!capsule_terminal_allowed(&in_it, &two, reason));
 
         // And a member who is not the coordinator mints nothing at all, whatever the reason:
         // that is the N−1 wakes per decline this removes.

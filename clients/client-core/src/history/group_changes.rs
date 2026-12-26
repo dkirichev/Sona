@@ -17,14 +17,17 @@
 //!
 //! **Others did something meanwhile.** Something may be put down for a while before it is told, and
 //! what waited at the relay is read first ([`History::group_waits_to_read`]). Of a setting (its
-//! name, its timer, its picture, a pin) the last one told is what everybody has: ours, while it is
-//! still to be told ([`History::gives_way`]). Whoever left is told nothing more, and is not brought
-//! back by a list signed before that was read ([`History::list_has_who_left`]).
+//! name, its timer, its picture, a pin) the later one stands, by the time each says it was made
+//! (`settings`); from an older build, which does not say, the last one told is what everybody has:
+//! ours, while it is still to be told ([`History::gives_way`]). Whoever left is told nothing more,
+//! and is not brought back by a list signed before that was read ([`History::list_has_who_left`]).
 //!
 //! What is stored is an optional field an older build ignores: it has the change itself, in the
 //! group, and does not tell the others. The payload is kept as text, not as a variant of an enum:
 //! a history with a kind in it that the reading build does not know would open as an empty one.
 
+use super::had::Had;
+use super::held::AnySetting;
 use super::*;
 use crate::ChatPayload;
 
@@ -124,6 +127,11 @@ impl PendingGroupChange {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn payload_for_tests(&mut self) -> &mut String {
+        &mut self.payload
+    }
+
     /// Nobody has it, or may have it.
     fn untold(&self) -> bool {
         !self.looked && self.sealed_for.is_empty()
@@ -136,15 +144,39 @@ impl History {
     /// group's task take it up. False for a group that is not here.
     pub fn tell_group(&mut self, group_id: &str, news: GroupNews, now: u64) -> bool {
         let to = self.groups.get(group_id).map(|g| g.members.clone());
-        to.is_some_and(|to| self.tell(group_id, news, to, now))
+        to.is_some_and(|mut to| {
+            // Of a message of ours only who has it hears. (That one is deleted, also who may have
+            // it: that says nothing of what was in it.)
+            let of = |msg_id: Option<&str>, m: &GroupMember| {
+                msg_id.map_or(Had::Yes, |id| self.had(group_id, id, &m.identity_key))
+            };
+            match news {
+                GroupNews::Edited(edit) => {
+                    to.retain(|m| of(edit.msg_id.as_deref(), m) == Had::Yes);
+                }
+                GroupNews::Deleted { msg_id } => to.retain(|m| of(Some(msg_id), m) != Had::No),
+                _ => {}
+            }
+            self.tell(group_id, news, to, now)
+        })
     }
 
     fn tell(&mut self, group_id: &str, news: GroupNews, to: Vec<GroupMember>, now: u64) -> bool {
+        let id = group_id.to_string();
+        let owned = str::to_string;
+        // When: later than what it replaces, on every device.
+        let what = match news {
+            GroupNews::Renamed { .. } => Some(AnySetting::Name),
+            GroupNews::Timer { .. } => Some(AnySetting::Timer),
+            GroupNews::Picture => Some(AnySetting::Avatar),
+            GroupNews::Pinned { msg_id, .. } => Some(AnySetting::Pin(owned(msg_id))),
+            _ => None,
+        };
+        let at = what.and_then(|what| self.set_in_group_here(group_id, &what));
+        let left_with = matches!(news, GroupNews::Left).then(|| self.we_leave(group_id));
         let Some(g) = self.groups.get(group_id) else {
             return false;
         };
-        let id = group_id.to_string();
-        let owned = str::to_string;
         let (payload, sets, about) = match news {
             GroupNews::Edited(edit) => {
                 let msg_id = edit.msg_id.as_deref().unwrap_or_default();
@@ -183,6 +215,7 @@ impl History {
                     group_id: id,
                     msg_id: owned(msg_id),
                     pin,
+                    at,
                 },
                 Some(pin_of(msg_id)),
                 Some(msg_id),
@@ -191,12 +224,17 @@ impl History {
                 ChatPayload::GroupRename {
                     group_id: id,
                     name: owned(name),
+                    at,
                 },
                 Some(owned(NAME)),
                 None,
             ),
             GroupNews::Timer { secs } => (
-                ChatPayload::GroupTimer { group_id: id, secs },
+                ChatPayload::GroupTimer {
+                    group_id: id,
+                    secs,
+                    at,
+                },
                 Some(owned(TIMER)),
                 None,
             ),
@@ -204,6 +242,7 @@ impl History {
                 ChatPayload::GroupAvatar {
                     group_id: id,
                     avatar: g.avatar.clone(),
+                    at,
                 },
                 Some(owned(PICTURE)),
                 None,
@@ -215,12 +254,16 @@ impl History {
                     name: g.name.clone(),
                     disappearing_secs: Some(g.disappearing_secs.unwrap_or(0)),
                     avatar: g.avatar.clone(),
+                    beside: Some(g.beside(epoch)),
                 },
                 None,
                 None,
             ),
             GroupNews::Left => (
-                ChatPayload::GroupLeave { group_id: id },
+                ChatPayload::GroupLeave {
+                    group_id: id,
+                    epoch: left_with.flatten(),
+                },
                 Some(owned(LEFT)),
                 None,
             ),
@@ -278,24 +321,6 @@ impl History {
         }
     }
 
-    /// `epoch` lets somebody into its group here, whose members were `before`: what was written
-    /// there until now, and is not out, is not for them. (Whoever has another key or name in it is
-    /// nobody new.)
-    fn written_before(&mut self, epoch: &GroupEpoch, before: &[GroupMember]) {
-        let was_in = |m: &kt_log::GroupMemberEntry| {
-            before.iter().any(|b| {
-                b.username == m.username || self.same_account(&b.identity_key, &m.identity_key)
-            })
-        };
-        let new = epoch.members.iter().filter(|m| !was_in(m));
-        let new: Vec<String> = new.map(|m| m.identity_key.clone()).collect();
-        for m in self.unsent.iter_mut() {
-            if m.convo == epoch.group_id {
-                m.not_for.extend(new.iter().cloned());
-            }
-        }
-    }
-
     /// The group `convo` is about to go from here, and what was written to it is still to go out:
     /// what is sealed goes as it is, our own devices' copies with the members'. What was only
     /// typed is returned, in order. (What failed is not sent by leaving.)
@@ -337,13 +362,14 @@ impl History {
     ) -> Result<(), GroupEpochError> {
         let before = self.groups.get(&epoch.group_id);
         let before = before.map(|g| g.members.clone()).unwrap_or_default();
-        if let GroupEpochOutcome::Refused(why) = self.adopt_group_epoch(epoch) {
+        let beside = self.beside_of(epoch);
+        if let GroupEpochOutcome::Refused(why) = self.adopt_epoch(epoch, None, Some(&beside)) {
             return Err(why);
         }
         if let Some(name) = name {
             self.set_group_name(&epoch.group_id, name);
         }
-        self.written_before(epoch, &before);
+        self.say_who_came_and_went(epoch, &before, true, now);
         let mut to = members_from_epoch(epoch);
         let gone = |m: &GroupMember| !epoch.is_member(&m.identity_key);
         to.extend(before.into_iter().filter(gone));
@@ -366,18 +392,23 @@ impl History {
             }
             let mut payload = c.payload();
             match (&mut payload, group) {
-                (Some(ChatPayload::GroupAvatar { avatar, .. }), Some(g)) => {
+                (Some(ChatPayload::GroupAvatar { avatar, at, .. }), Some(g)) => {
                     *avatar = g.avatar.clone();
+                    *at = g.set.picture.as_ref().map(|set| set.at);
                 }
                 (
                     Some(ChatPayload::GroupRoster {
                         name,
                         disappearing_secs,
                         avatar,
+                        beside,
                         ..
                     }),
                     Some(g),
                 ) => {
+                    if let Some(beside) = beside {
+                        beside.set = g.set.for_list();
+                    }
                     *name = g.name.clone();
                     *disappearing_secs = Some(g.disappearing_secs.unwrap_or(0));
                     *avatar = g.avatar.clone();
@@ -386,21 +417,28 @@ impl History {
                 _ => continue,
             }
             c.payload = serde_json::to_string(&payload).expect("a payload serializes");
-            let Some(ChatPayload::GroupRoster { epoch, avatar, .. }) = &mut payload else {
+            let Some(ChatPayload::GroupRoster {
+                epoch,
+                avatar,
+                beside,
+                ..
+            }) = &mut payload
+            else {
                 continue;
             };
             if c.payload.len() > crate::textlimit::MAX_TEXT && avatar.is_some() {
                 let picture = avatar.take();
+                let set = beside.as_mut().and_then(|b| b.set.picture.take());
                 let mut to = c.to.clone();
                 to.retain(|m| epoch.is_member(&m.identity_key));
                 c.payload = serde_json::to_string(&payload).expect("a payload serializes");
                 // (Once: whoever has the list already has the picture, or it waits for them.)
                 if c.untold() {
-                    apart = Some((c.id.clone(), picture, to));
+                    apart = Some((c.id.clone(), picture, set.map(|set| set.at), to));
                 }
             }
         }
-        let Some((list, avatar, to)) = apart else {
+        let Some((list, avatar, at, to)) = apart else {
             return;
         };
         self.group_changes
@@ -408,6 +446,7 @@ impl History {
         let picture = ChatPayload::GroupAvatar {
             group_id: group_id.to_string(),
             avatar,
+            at,
         };
         let (id, sets) = (crate::random_msg_id(), Some(PICTURE_BESIDE.to_string()));
         self.put_down(group_id, id, &picture, sets, None, to, now);
@@ -426,7 +465,8 @@ impl History {
         its.any(|c| c.is_setting() || c.list().is_some())
     }
 
-    /// Somebody else, or another device of ours, changed what `sets` names in `group_id`. The last
+    /// Somebody else, or another device of ours, changed what `sets` names in `group_id`, and one of
+    /// the two changes does not say when it was made (else: `takes_setting`). The last
     /// one told is what everybody has. False if that will be ours: nobody has heard of it yet, and
     /// it goes to all of them behind this one. Else it is theirs, and whoever still waits for ours
     /// does not get it any more.
@@ -437,6 +477,152 @@ impl History {
             return false;
         }
         self.group_changes.retain(|c| !same(c));
+        true
+    }
+
+    /// A later change of what `sets` names in `group_id` is known: whoever still waits for ours does
+    /// not get it.
+    pub(super) fn withdraw_setting(&mut self, group_id: &str, sets: &str) {
+        self.group_changes
+            .retain(|c| c.group_id != group_id || c.sets.as_deref() != Some(sets));
+    }
+
+    /// `newcomers` are to hear of `what` in `group_id` too, as it is here and was set here.
+    pub(super) fn tell_too(
+        &mut self,
+        group_id: &str,
+        what: &AnySetting,
+        newcomers: &[GroupMember],
+        now: u64,
+    ) {
+        let Some(g) = self.groups.get(group_id) else {
+            return;
+        };
+        let sets = what.sets();
+        let its = |c: &&mut PendingGroupChange| {
+            c.group_id == group_id && c.sets.as_deref() == Some(sets.as_str()) && !c.looked
+        };
+        if let Some(c) = self.group_changes.iter_mut().find(its) {
+            let new = newcomers.iter().filter(|n| !c.to.contains(n));
+            let new: Vec<GroupMember> = new.cloned().collect();
+            c.to.extend(new);
+            return;
+        }
+        let id = group_id.to_string();
+        let at = |set: &Option<EditedAt>| set.as_ref().map(|set| set.at);
+        let payload = match what {
+            AnySetting::Name => ChatPayload::GroupRename {
+                group_id: id,
+                name: g.name.clone(),
+                at: at(&g.set.name),
+            },
+            AnySetting::Timer => ChatPayload::GroupTimer {
+                group_id: id,
+                secs: g.disappearing_secs,
+                at: at(&g.set.timer),
+            },
+            AnySetting::Avatar => ChatPayload::GroupAvatar {
+                group_id: id,
+                avatar: g.avatar.clone(),
+                at: at(&g.set.picture),
+            },
+            AnySetting::Pin(_) => return, // of a message they do not have
+        };
+        let id = crate::random_msg_id();
+        self.put_down(
+            group_id,
+            id,
+            &payload,
+            Some(sets),
+            None,
+            newcomers.to_vec(),
+            now,
+        );
+        self.news_for.push(group_id.to_string());
+    }
+
+    /// The groups for which something was put down as what came in was applied, since this was last
+    /// asked: their tasks are to look.
+    pub fn groups_with_news(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.news_for)
+    }
+
+    /// That we leave `group_id`, which nobody was told yet, is said to be with the list `epoch`.
+    pub(super) fn leave_with(&mut self, group_id: &str, epoch: u64) {
+        for c in &mut self.group_changes {
+            if c.group_id != group_id || c.sets.as_deref() != Some(LEFT) || !c.untold() {
+                continue;
+            }
+            let payload = ChatPayload::GroupLeave {
+                group_id: group_id.to_string(),
+                epoch: Some(epoch),
+            };
+            c.payload = serde_json::to_string(&payload).expect("a payload serializes");
+        }
+    }
+
+    /// We left `group_id`, a list signed here before that is still to be told, and somebody on it
+    /// has left since (they are told nothing more: [`tell_no_more`](Self::tell_no_more)). The group
+    /// is gone from here, and one more list can be signed all the same, from that one: the admin's
+    /// part it is signed with, and who is on it.
+    pub fn list_to_follow(&self, group_id: &str) -> Option<(GroupAdmin, Vec<GroupMember>)> {
+        if self.groups.contains_key(group_id) {
+            return None;
+        }
+        let (at, last) = self.last_list(group_id)?;
+        let to = &self.group_changes[at].to;
+        let stays = |m: &&GroupMember| {
+            to.iter().any(|t| t.identity_key == m.identity_key) || self.has_our_key(m)
+        };
+        let listed = members_from_epoch(&last);
+        let members: Vec<GroupMember> = listed.iter().filter(stays).cloned().collect();
+        let admin = GroupAdmin {
+            epoch_seq: last.seq,
+            admin_key: last.admin_key,
+            admin_identity_key: last.admin_identity_key,
+            creator_admin_key: None,
+        };
+        (members.len() < listed.len()).then_some((admin, members))
+    }
+
+    /// The last list still to be told to `group_id`, and where it is.
+    fn last_list(&self, group_id: &str) -> Option<(usize, GroupEpoch)> {
+        let its = self.group_changes.iter().enumerate().rev();
+        let mut its = its.filter(|(_, c)| c.group_id == group_id && !c.looked);
+        its.find_map(|(at, c)| Some((at, c.list()?)))
+    }
+
+    /// `epoch` was signed for that ([`list_to_follow`](Self::list_to_follow)): it goes right behind
+    /// the one it follows, and we leave with it.
+    pub fn follow_list(&mut self, epoch: &GroupEpoch, now: u64) -> bool {
+        let group_id = epoch.group_id.as_str();
+        let Some((at, last)) = self.last_list(group_id) else {
+            return false;
+        };
+        let before = &self.group_changes[at];
+        let mut payload = before.payload();
+        let Some(ChatPayload::GroupRoster {
+            epoch: listed,
+            beside,
+            ..
+        }) = &mut payload
+        else {
+            return false;
+        };
+        if let Some(beside) = beside {
+            let since = last.members.iter().zip(&beside.since);
+            let stays = since.filter(|(m, _)| epoch.is_member(&m.identity_key));
+            beside.since = stays.map(|(_, since)| *since).collect();
+        }
+        *listed = epoch.clone();
+        let mut to = before.to.clone();
+        to.retain(|m| epoch.is_member(&m.identity_key));
+        let payload = payload.expect("looked at above");
+        let id = crate::random_msg_id();
+        self.put_down(group_id, id, &payload, None, None, to, now);
+        let list = self.group_changes.pop().expect("it was put down");
+        self.group_changes.insert(at + 1, list);
+        self.leave_with(group_id, epoch.seq);
         true
     }
 

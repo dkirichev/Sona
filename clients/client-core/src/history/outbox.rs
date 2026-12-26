@@ -19,7 +19,8 @@
 //!   `receipts`).
 //!
 //! What is left are things done one by one by hand to a contact, with the relay there to ask: a
-//! reaction, a pin, a timer.
+//! reaction, a pin, a timer. (What a block takes back of those comes back with the unblock: see
+//! `taken_back`.)
 
 use super::*;
 use protocol_types::Envelope;
@@ -37,6 +38,21 @@ pub(crate) struct As<'a> {
     pub peer: Option<&'a str>,
     /// It is a receipt.
     pub receipt: bool,
+    /// It says how this stands.
+    pub setting: Option<&'a Setting>,
+}
+
+impl As<'_> {
+    fn item(&self, envelope: Envelope, due_at: u64) -> OutboxItem {
+        OutboxItem {
+            envelope,
+            due_at,
+            about: self.about.map(str::to_string),
+            setting: self.setting.cloned(),
+            peer: self.peer.map(str::to_string),
+            receipt: self.receipt,
+        }
+    }
 }
 
 impl History {
@@ -75,15 +91,25 @@ impl History {
         );
     }
 
+    /// [`outbox_push_to`](Self::outbox_push_to) for what says how `setting` stands in the
+    /// conversation with `peer`: after a block it is told again.
+    pub fn outbox_push_setting(&mut self, peer: &str, setting: &Setting, envelopes: Vec<Envelope>) {
+        let what = As {
+            peer: Some(peer),
+            setting: Some(setting),
+            ..As::default()
+        };
+        self.outbox_push_as(envelopes, 0, what);
+    }
+
     pub(crate) fn outbox_push_as(&mut self, envelopes: Vec<Envelope>, due_at: u64, what: As) {
-        let queued = envelopes.into_iter().map(|envelope| OutboxItem {
-            envelope,
-            due_at,
-            about: what.about.map(str::to_string),
-            peer: what.peer.map(str::to_string),
-            receipt: what.receipt,
-        });
-        self.outbox.extend(queued);
+        let queued = envelopes.into_iter();
+        self.outbox.extend(queued.map(|e| what.item(e, due_at)));
+    }
+
+    /// Queue `envelope` before everything else: it was sealed before what waits for its device.
+    pub(super) fn outbox_push_first(&mut self, envelope: Envelope, what: As) {
+        self.outbox.insert(0, what.item(envelope, 0));
     }
 
     /// Is there room for more than one message of each conversation?
@@ -100,8 +126,9 @@ impl History {
     /// The contact `peer` (`username`) is blocked: what waits for their devices (`theirs`: mailbox
     /// and key) goes no more. What waits for them as a member of a group is the group's, and
     /// stays. Nothing of it is forgotten: a message they were owed is owed again, an edit or a
-    /// deletion set aside for them, for when they are not blocked any more. Those changes are
-    /// returned: the user believes that they were made there.
+    /// deletion set aside for them, and a reaction, a pin or the timer told again, for when they
+    /// are not blocked any more. Those changes are returned: the user believes that they were made
+    /// there.
     pub(crate) fn withdraw_from(
         &mut self,
         peer: &str,
@@ -110,6 +137,7 @@ impl History {
     ) -> Vec<Change> {
         let mut owed = Vec::new();
         let mut untold: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut settings = Vec::new();
         let mut others = false;
         for i in std::mem::take(&mut self.outbox) {
             let to = i.envelope.to.as_str();
@@ -123,7 +151,8 @@ impl History {
                 self.outbox.push(i);
                 continue;
             }
-            others |= !(message || i.receipt || about.is_some());
+            others |= !(message || i.receipt || about.is_some() || i.setting.is_some());
+            settings.extend(i.setting.clone());
             let Some(device) = device else {
                 continue;
             };
@@ -146,6 +175,7 @@ impl History {
             }
         }
         self.owe(owed);
+        self.take_back(peer, settings);
         // It may have been our picture: that goes again when they are not blocked any more. (Its
         // mark stays one of something sent: a picture taken away is told as well.)
         let mark = self.contacts.get_mut(username).filter(|_| others);
@@ -204,10 +234,13 @@ impl History {
             }
         };
         self.outbox.iter_mut().for_each(|i| moved(&mut i.peer));
-        for r in &mut self.waiting_receipts {
+        let out = self.receipts_out.iter_mut().map(|r| &mut r.receipt);
+        for r in self.waiting_receipts.iter_mut().chain(out) {
             moved(&mut r.peer);
             moved(&mut r.read_from);
         }
+        self.taken_back_moves(from, to);
+        self.untold_moves(from, to);
     }
 
     /// Is `msg_id` a message of ours in the conversation with `peer`, or was it until it was

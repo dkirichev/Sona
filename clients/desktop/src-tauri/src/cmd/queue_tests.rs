@@ -30,7 +30,8 @@ fn accepted_ids(device: &Device) -> Vec<String> {
 }
 
 pub(crate) async fn until(what: &str, mut is: impl AsyncFnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    // (A dead socket is given up on after 20 s, and on a full machine it can take three.)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     while !is().await {
         assert!(tokio::time::Instant::now() < deadline, "never: {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -529,6 +530,12 @@ async fn an_envelope_the_relay_will_never_take_fails_the_message_and_says_why() 
     let outcome = outcome(&owner.inner, &m.msg_id, Duration::from_secs(40)).await;
     assert!(matches!(outcome, Outcome::Failed(why) if why.contains("400")));
     assert_eq!(shown(&owner.inner, &peer).await, rows(&[("no", "failed")]));
+    // (Known here before it is written; the page is told after.)
+    let failed = |h: &History| {
+        h.unsent_by_id(&m.msg_id)
+            .is_some_and(|m| m.failed.is_some())
+    };
+    until("written", async || failed(&on_disk(&owner.inner).await)).await;
     // It stands so after a restart; Retry sends that message, not a second one.
     let again = restarted(owner).await;
     ended(&owner.inner).await;

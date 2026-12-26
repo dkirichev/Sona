@@ -12,7 +12,7 @@
 //! * **Fan-out** — [`Client::prepare_text_fanout`] / [`prepare_receipt_fanout`]: one
 //!   sealed envelope per recipient device *and* per own other device (self-sync), sharing
 //!   one message id so every copy dedups. Own-device copies are latency-tolerant, so the
-//!   caller posts them after a random jitter ([`self_sync_jitter_secs`]) to blunt the
+//!   caller posts them after a random delay ([`self_sync_delay`]) to blunt the
 //!   burst-correlation the relay could otherwise do.
 //! * **Attribution** — done in [`crate::History`] (`attribute_device` / `is_own_device`): a key
 //!   belongs to the device whose signing key it vouches for (`history::claims`).
@@ -43,19 +43,27 @@ use crate::{
 /// need not depend on `protocol-types` directly).
 pub use protocol_types::{CAP_GIF_SEARCH, CAP_HISTORY_SYNC, CAP_MULTI_DEVICE};
 
-/// Upper bound (seconds) of the random delay applied to own-device self-sync copies, so a
-/// send doesn't produce a tight, correlatable burst of envelopes to the sender's mailboxes.
-/// Tuning: a few seconds of spread (plus ordinary network timing noise) already breaks
-/// tight-burst correlation; 25 s made cross-device history feel broken (a sent message
-/// took up to half a minute to appear on the sender's other devices).
-pub const SELF_SYNC_MAX_JITTER_SECS: u64 = 8;
+/// The most, in milliseconds, that a sent message's copies for our own other devices wait after
+/// the recipient's: somebody who sees only when envelopes reach mailboxes does not find the two
+/// in the same instant. What that hides, and what it does not, is in docs/THREAT_MODEL.md: a
+/// longer wait hides next to nothing more, and shows on our other devices.
+pub const SELF_SYNC_MAX_DELAY_MS: u64 = 1_000;
 
-/// A random own-device self-sync delay in `0..=SELF_SYNC_MAX_JITTER_SECS` seconds.
-pub fn self_sync_jitter_secs() -> u64 {
+/// How long this one waits: any time up to [`SELF_SYNC_MAX_DELAY_MS`], picked anew.
+pub fn self_sync_delay() -> std::time::Duration {
     let mut b = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut b);
-    u64::from_le_bytes(b) % (SELF_SYNC_MAX_JITTER_SECS + 1)
+    std::time::Duration::from_millis(u64::from_le_bytes(b) % (SELF_SYNC_MAX_DELAY_MS + 1))
 }
+
+/// The outbox counts in whole seconds: such a copy is due there this long after it was sealed, and
+/// goes earlier when the shell says so ([`History::outbox_hurry`]) — or then, if that shell is
+/// gone.
+pub const SELF_SYNC_DUE_SECS: u64 = 2;
+
+/// The most that copies from v0.1.75 and before wait, in seconds: they are looked for that long
+/// (`history::order`).
+pub const SELF_SYNC_MAX_JITTER_SECS: u64 = 8;
 
 /// The devices resolved for an account from its (verified, pinned) roster.
 #[derive(Debug, Clone)]
@@ -74,13 +82,16 @@ pub struct ResolvedDevices {
 
 /// A prepared multi-device fan-out: sealed envelopes ready to relay. `immediate` targets
 /// the recipient's devices; `deferred` are self-sync copies to the sender's own other
-/// devices (post after [`self_sync_jitter_secs`]).
+/// devices (post after [`self_sync_delay`]).
 #[derive(Debug, Clone)]
 pub struct Fanout {
     pub msg_id: String,
     pub sent_at: u64,
     pub immediate: Vec<Envelope>,
     pub deferred: Vec<Envelope>,
+    /// The devices (mailbox and key, and whether one is ours) it goes out without: the relay has
+    /// no keys for them.
+    without: Vec<((String, String), bool)>,
 }
 
 /// Outcome of [`Client::complete_link`]: the imported history plus whether the encrypted
@@ -92,6 +103,10 @@ pub struct Fanout {
 pub struct LinkResult {
     pub history: History,
     pub history_synced: bool,
+    /// Pictures of stickers that came with it, and the user's own stickers (see
+    /// [`Part`](crate::history::handover::Part)), for a caller that keeps them.
+    pub stickers: Vec<crate::sticker::Sticker>,
+    pub own_stickers: Vec<crate::sticker::StickerRef>,
 }
 
 /// The QR / short-code payload a **new** device shows to the primary to be linked. Carries
@@ -116,6 +131,14 @@ pub struct LinkRequest {
     /// verdict before the user confirms — it never gates the link by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attest_id: Option<String>,
+    /// The new device takes the chats in parts (`multidevice::handover`): 1. Absent: in one
+    /// piece, as before 0.1.76.
+    #[serde(default, skip_serializing_if = "is_none_of_it")]
+    pub parts: u8,
+}
+
+fn is_none_of_it(parts: &u8) -> bool {
+    *parts == 0
 }
 
 /// What the primary seals (under the link secret) into the provisioning blob for the new
@@ -182,9 +205,11 @@ fn random_hex_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 mod changes;
+mod enroll;
 mod fanroutes;
 mod forward;
 mod group_changes;
+mod handover;
 mod link;
 mod lists;
 pub(crate) mod members;
@@ -192,15 +217,21 @@ mod notes;
 #[cfg(test)]
 mod own_devices_tests;
 mod receipts;
+pub mod renaming;
 mod revoke;
 mod roster;
 mod routes;
 mod selfsync;
+mod taken_back;
 mod unsent;
+mod untold;
 
+pub use enroll::{Listed, NextList};
 use fanroutes::routed;
 pub use fanroutes::FanRoutes;
 pub use group_changes::{ToldGroup, KEYLESS_NOTED_SECS};
+pub use handover::{FoundLink, Next};
+pub use link::WholePiece;
 pub use lists::Confirmed;
 pub use routes::{DeviceRoute, RosterUpdate};
 pub use unsent::{SealedUnsent, OWED_AT_ONCE};

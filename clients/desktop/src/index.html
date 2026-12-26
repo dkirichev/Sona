@@ -13,8 +13,17 @@
     <link rel="stylesheet" href="callwin.css" />
     <!-- The people in a group call (92-people.js). -->
     <link rel="stylesheet" href="people.css" />
+    <!-- Watching a member's camera or screen, and the face of a 1:1 call (94-*.js). -->
+    <link rel="stylesheet" href="calls.css" />
+    <!-- (A camera or a screen nobody watches yet: a box with a blurry preview.) -->
+    <link rel="stylesheet" href="boxes.css" />
     <!-- Stickers: in a thread, in the panel, and the maker (95-97). -->
     <link rel="stylesheet" href="stickers.css" />
+    <link rel="stylesheet" href="link.css" />
+    <!-- How things move, and what is marked as chosen. -->
+    <link rel="stylesheet" href="motion.css" />
+    <link rel="stylesheet" href="states.css" />
+    <link rel="stylesheet" href="settings.css" />
     <!-- Before the first paint: is this a call's own window? (00-mode.js) -->
     <script src="js/00-mode.js"></script>
   </head>
@@ -64,7 +73,7 @@
     <div class="scanui" id="scanui" hidden>
       <video id="scan-video" playsinline autoplay muted></video>
       <div class="scan-frame" aria-hidden="true"></div>
-      <p class="scan-hint">Point the camera at the QR code on your new device</p>
+      <p class="scan-hint" id="scan-hint"></p>
       <button class="btn btn-ghost btn-sm scan-cancel" id="scan-cancel">Cancel</button>
     </div>
 
@@ -150,6 +159,11 @@
           <p class="cset-hint" id="cset-hw" hidden></p>
         </div>
       </div>
+      <!-- Another call of this group runs, with people in it (94-othercall.js). -->
+      <div class="call-other" id="call-other" role="status" hidden>
+        <span id="call-other-who"></span>
+        <button class="btn btn-sm" id="call-other-join" type="button">Join it</button>
+      </div>
       <div class="call-stage" id="call-stage">
         <!-- Every live stream is a tile — the other person's screen and camera, and what
              you send — built and placed by 86-callstage.js: one has the stage, the rest
@@ -157,12 +171,7 @@
              the other person sends no video. MOVED (not duplicated) into the minimised
              bubble when the call is collapsed — the WebGL contexts painting it survive
              the reparent. -->
-        <div class="call-video" id="call-video" hidden>
-          <!-- A group call's overflow: the streams the strip has no room for, one tap away
-               (89-groupstage.js). -->
-          <button class="vt-more" id="call-more" type="button" aria-haspopup="menu"
-                  aria-expanded="false" hidden></button>
-        </div>
+        <div class="call-video" id="call-video" hidden></div>
         <div class="call-idle" id="call-idle">
           <div class="call-avwrap">
             <div class="avatar call-avatar" id="call-avatar">?</div>
@@ -173,6 +182,8 @@
                     aria-label="Voice options" aria-haspopup="menu"
                     aria-expanded="false" hidden></button>
           </div>
+          <!-- Who it is, under their picture: a wide window's (calls.css). -->
+          <p class="call-idlename" id="call-idlename" aria-hidden="true"></p>
           <p class="muted-note" id="call-mutednote" role="status" hidden><span data-icon="micoff"></span><span class="mn-name"></span> <span>is muted</span></p>
           <p class="call-hint">End-to-end encrypted · routed through your relay · no IP shared</p>
         </div>
@@ -323,57 +334,73 @@
         </div>
       </section>
 
-      <!-- ── Connect (relay + KT pin) ────────────────────────────── -->
+      <!-- ── Join: an invite first, an address for those who have one ── -->
       <section class="screen" data-screen="connect">
         <div class="pane pane-center">
           <div class="mark" data-icon="lock"></div>
-          <h1>Connect to a relay</h1>
-          <p class="lede">The relay only moves sealed traffic. Pin its Key Transparency
-            key so a swapped identity is provable, not silent.</p>
+          <h1 id="cx-title">Welcome to Sona</h1>
+          <p class="lede" id="cx-lede"></p>
 
-          <label class="field">
-            <span>Relay address</span>
-            <div class="schemerow">
-              <select id="cx-scheme" aria-label="Scheme">
-                <option value="https://" selected>https://</option>
-                <option value="http://">http://</option>
-              </select>
-              <input id="cx-server" type="text" placeholder="relay.example" value="127.0.0.1:5002" autocomplete="off" spellcheck="false" autocapitalize="none" />
-            </div>
-          </label>
+          <div id="cx-ask">
+            <button id="cx-scan" class="btn">Scan an invite</button>
+            <label class="field">
+              <span id="cx-invite-label">Or paste it</span>
+              <textarea id="cx-invite" rows="2" placeholder="The invite you were sent" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="cx-invite-err"></textarea>
+            </label>
+            <p class="field-err" id="cx-invite-err" role="alert" hidden></p>
+          </div>
+          <div id="cx-found" hidden>
+            <p class="invite-found"><span class="rowico" data-icon="check"></span><span>Invite to <b id="cx-host"></b></span></p>
+            <button id="cx-join" class="btn">Join</button>
+            <button id="cx-other" class="btn btn-ghost btn-sm">Use another invite</button>
+            <p class="field-err" id="cx-join-err" role="alert" hidden></p>
+          </div>
 
-          <p class="hint" id="cx-onion-hint" hidden>Onion address: Sona reaches this relay
-            through Tor and nowhere else. Tor (or Orbot on Android) has to be running — by
-            default on 127.0.0.1:9050; a different port goes under Advanced.</p>
+          <details class="disclosure" id="cx-own">
+            <summary>I have an address</summary>
+            <label class="field">
+              <span>Address</span>
+              <div class="schemerow">
+                <select id="cx-scheme" aria-label="Scheme">
+                  <option value="https://" selected>https://</option>
+                  <option value="http://">http://</option>
+                </select>
+                <input id="cx-server" type="text" placeholder="sona.example" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="cx-err" />
+              </div>
+            </label>
+            <p class="field-err" id="cx-err" role="alert" hidden></p>
 
-          <details class="disclosure" id="cx-adv">
-            <summary>Advanced</summary>
-            <label class="field">
-              <span>Access token</span>
-              <input id="cx-token" type="password" placeholder="paste it, or scan the invite QR" autocomplete="off" spellcheck="false" autocapitalize="none" />
-            </label>
-            <p class="hint">Only needed when the relay isn't public. Whoever runs a private
-              relay gives you this token — usually inside an invite QR, which fills
-              everything here automatically.</p>
-            <label class="field">
-              <span>Tor / SOCKS proxy</span>
-              <input id="cx-proxy" type="text" placeholder="socks5://127.0.0.1:9050" autocomplete="off" spellcheck="false" autocapitalize="none" />
-            </label>
-            <p class="hint">Optional. Routes everything — this first connection included —
-              through a SOCKS5 proxy, so the relay never sees your address. Needed for a
-              .onion relay only when Tor is not on its default port (Tor Browser uses
-              9150).</p>
-            <label class="field">
-              <span>Pinned KT public key</span>
-              <textarea id="cx-pin" rows="2" placeholder="base64 public key (optional — fetched on Continue)" autocomplete="off" spellcheck="false"></textarea>
-            </label>
-            <button id="cx-fetch" class="btn btn-ghost btn-sm">Fetch from relay…</button>
-            <p class="hint" id="cx-fetch-hint" hidden>Fetched from the relay. <strong>Confirm this
-              value out-of-band</strong> — trusting it blindly defeats the point.</p>
+            <p class="hint" id="cx-onion-hint" hidden>Onion address: Sona reaches this relay
+              through Tor and nowhere else. Tor (or Orbot on Android) has to be running, by
+              default on 127.0.0.1:9050. A different port goes under Advanced.</p>
+
+            <details class="disclosure" id="cx-adv">
+              <summary>Advanced</summary>
+              <label class="field">
+                <span>Access token</span>
+                <input id="cx-token" type="password" placeholder="only for a private relay" autocomplete="off" spellcheck="false" autocapitalize="none" />
+              </label>
+              <p class="hint">Whoever runs a private relay gives you this token. An invite
+                has it inside.</p>
+              <label class="field">
+                <span>Tor / SOCKS proxy</span>
+                <input id="cx-proxy" type="text" placeholder="socks5://127.0.0.1:9050" autocomplete="off" spellcheck="false" autocapitalize="none" />
+              </label>
+              <p class="hint">Optional. Routes everything, this first connection included,
+                through a SOCKS5 proxy, so the relay never sees your address. Needed for a
+                .onion relay only when Tor is not on its default port (Tor Browser uses
+                9150).</p>
+              <label class="field">
+                <span>Relay key</span>
+                <textarea id="cx-pin" rows="2" placeholder="optional, asked for when you continue" autocomplete="off" spellcheck="false"></textarea>
+              </label>
+              <button id="cx-fetch" class="btn btn-ghost btn-sm">Get it from the relay</button>
+              <p class="hint" id="cx-fetch-hint" hidden>This came from the relay itself.
+                <strong>Compare it with whoever runs the relay</strong> before you go on.</p>
+            </details>
+            <button id="cx-continue" class="btn">Continue</button>
           </details>
-
-          <button id="cx-continue" class="btn">Continue</button>
-          <button id="cx-scan" class="btn btn-ghost btn-sm">Scan an invite QR</button>
+          <button id="cx-back" class="btn btn-ghost btn-sm" hidden>Back</button>
         </div>
       </section>
 
@@ -381,24 +408,26 @@
       <section class="screen" data-screen="create">
         <div class="pane pane-center">
           <div class="mark" data-icon="lock"></div>
-          <h1>Create your identity</h1>
-          <p class="lede">No phone. No email. A username and a strong password — the
-            password is the only thing between a stolen device and your keys.</p>
+          <h1>Create your account</h1>
+          <p class="lede">No phone number, no email. Nobody can reset the password for you,
+            so pick one you will remember.</p>
 
           <label class="field">
             <span>Username</span>
-            <input id="cr-user" type="text" placeholder="e.g. lincoln" autocomplete="off" spellcheck="false" autocapitalize="none" />
+            <input id="cr-user" type="text" placeholder="e.g. lincoln" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="cr-user-err" />
           </label>
+          <p class="field-err" id="cr-user-err" role="alert" hidden></p>
 
           <!-- Shown only when the relay advertises invite-gated registration. -->
           <label class="field" id="cr-invite-wrap" hidden>
             <span>Invite code</span>
-            <input id="cr-invite" type="text" placeholder="this relay requires one — ask whoever invited you" autocomplete="off" spellcheck="false" autocapitalize="none" />
+            <input id="cr-invite" type="text" placeholder="ask whoever invited you" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="cr-invite-err" />
           </label>
+          <p class="field-err" id="cr-invite-err" role="alert" hidden></p>
 
           <label class="field">
             <span>Password</span>
-            <input id="cr-pass" type="password" placeholder="12+ chars, mixed" autocomplete="new-password" />
+            <input id="cr-pass" type="password" placeholder="at least 12 characters" autocomplete="new-password" />
           </label>
           <div class="strength">
             <div class="strength-bar"><i id="cr-bar"></i></div>
@@ -411,8 +440,9 @@
           </label>
           <div class="strength-reqs" id="cr-match"></div>
 
-          <button id="cr-create" class="btn" disabled>Create &amp; register</button>
-          <button class="btn btn-ghost btn-sm" id="cr-link">Link an existing account instead</button>
+          <p class="field-err" id="cr-err" role="alert" hidden></p>
+          <button id="cr-create" class="btn" disabled>Create account</button>
+          <button class="btn btn-ghost btn-sm" id="cr-link">I already have an account</button>
           <button class="btn btn-ghost btn-sm" data-goto="connect">Change relay</button>
         </div>
       </section>
@@ -425,33 +455,47 @@
           <span class="bar-spacer"></span>
         </header>
         <div class="pane pane-center">
-          <div class="mark" data-icon="shield"></div>
-          <h1>Join an existing account</h1>
-          <p class="lede">Enter your account's username and password. This device gets its
-            own keys; your primary device approves it, then your history syncs over.</p>
-
-          <label class="field">
-            <span>Username</span>
-            <input id="lk-user" type="text" placeholder="your account username" autocomplete="off" spellcheck="false" autocapitalize="none" />
-          </label>
-          <label class="field">
-            <span>Account password</span>
-            <input id="lk-pass" type="password" placeholder="account password" autocomplete="current-password" />
-          </label>
-          <button id="lk-gen" class="btn">Generate link code</button>
+          <div id="lk-form">
+            <div class="mark" data-icon="shield"></div>
+            <h1>Use your account here too</h1>
+            <p class="lede" id="lk-lede">Your chats and groups come over from your other device.
+              Have it at hand: it has to approve this one.</p>
+            <label class="field" id="lk-userfield">
+              <span>Username</span>
+              <input id="lk-user" type="text" placeholder="your account username" autocomplete="off" spellcheck="false" autocapitalize="none" />
+            </label>
+            <label class="field">
+              <span>Account password</span>
+              <input id="lk-pass" type="password" placeholder="account password" autocomplete="current-password" />
+            </label>
+            <button id="lk-gen" class="btn">Show my code</button>
+            <button id="lk-fresh" class="btn btn-ghost btn-sm" hidden>Start over</button>
+          </div>
 
           <div id="lk-codebox" hidden>
-            <h2 class="section-h">Your one-time link code</h2>
-            <p class="hint">On your <strong>primary</strong> device open
-              <em>Settings → Devices → Link a device</em> and scan this QR code (or use
-              the text code). It carries a one-time secret — only ever share it with your
-              own device.</p>
+            <h1>Scan this code</h1>
+            <p class="lede">On your other device, open <strong>Settings → Devices → Link a device</strong>.</p>
             <div class="qrbox" id="lk-qr" hidden></div>
-            <p class="hint mono fingerprint" id="lk-fpr" hidden></p>
             <textarea id="lk-code" class="mono linkcode" rows="4" readonly spellcheck="false" hidden></textarea>
+            <p class="hint mono fingerprint" id="lk-fpr" hidden></p>
+            <p class="lk-wait" id="lk-wait" role="status"><span class="spin" aria-hidden="true"></span><span id="lk-waittext"></span></p>
             <button id="lk-copy" class="btn btn-ghost btn-sm" hidden>Copy code</button>
-            <button id="lk-toggle" class="btn btn-ghost btn-sm">Show text code</button>
-            <button id="lk-finish" class="btn">I approved it on my primary — finish</button>
+            <button id="lk-toggle" class="btn btn-ghost btn-sm">Show it as text</button>
+            <button id="lk-over" class="btn btn-ghost btn-sm">Start over</button>
+            <p class="hint">Show this code only to your own device. The device you are on goes on by itself once
+              it is approved.</p>
+          </div>
+
+          <div id="lk-again" hidden>
+            <div class="mark" data-icon="lock"></div>
+            <h1>Type your password again</h1>
+            <p class="lede">Your other device approved this one, but the password you typed here
+              does not open your chats. It is the same one as on your other device.</p>
+            <label class="field">
+              <span>Account password</span>
+              <input id="lk-pass2" type="password" placeholder="account password" autocomplete="current-password" />
+            </label>
+            <button id="lk-open" class="btn">Continue</button>
           </div>
         </div>
       </section>
@@ -490,14 +534,14 @@
         <div class="pane pane-center">
           <div class="mark" data-icon="lock"></div>
           <h1>Welcome back</h1>
-          <p class="lede">This device holds a sealed vault. Unlock it — the keys never
-            leave this process.</p>
+          <p class="lede">Your messages are locked on this device.</p>
 
           <div id="un-pin-area" hidden>
             <label class="field">
               <span>PIN</span>
-              <input id="un-pin" type="password" placeholder="PIN" autocomplete="off" inputmode="numeric" maxlength="8" />
+              <input id="un-pin" type="password" placeholder="PIN" autocomplete="off" inputmode="numeric" maxlength="8" aria-describedby="un-pin-err" />
             </label>
+            <p class="field-err" id="un-pin-err" role="alert" hidden></p>
             <button id="un-pin-btn" class="btn">Unlock with PIN</button>
           </div>
 
@@ -506,8 +550,9 @@
           <div id="un-pass-area">
             <label class="field">
               <span>Password</span>
-              <input id="un-pass" type="password" placeholder="password" autocomplete="current-password" />
+              <input id="un-pass" type="password" placeholder="password" autocomplete="current-password" aria-describedby="un-pass-err" />
             </label>
+            <p class="field-err" id="un-pass-err" role="alert" hidden></p>
             <button id="un-unlock" class="btn">Unlock</button>
           </div>
 
@@ -528,11 +573,20 @@
           <span class="search-ico" data-icon="search"></span>
           <input id="ch-search" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false" />
         </div>
+        <button class="handover" id="ch-handover" hidden>
+          <span class="handover-text" id="ch-handover-text" role="status"></span>
+          <span class="handover-bar" aria-hidden="true"><i id="ch-handover-bar"></i></span>
+        </button>
         <div class="list" id="ch-list"></div>
         <div class="empty" id="ch-empty" hidden>
           <div class="mark" data-icon="chat"></div>
           <p>No conversations yet.</p>
-          <span>Start one — you'll need your contact's username.</span>
+          <span>People find you by your username.</span>
+          <b class="empty-name" id="ch-me"></b>
+          <div class="empty-acts">
+            <button class="btn btn-sm" id="ch-mycode">My code</button>
+            <button class="btn btn-ghost btn-sm" id="ch-copyme">Copy username</button>
+          </div>
         </div>
         <button class="fab" id="ch-new" aria-label="New chat or group" data-icon="plus"></button>
       </section>
@@ -545,9 +599,8 @@
           <span class="bar-spacer"></span>
         </header>
         <div class="pane">
-          <p class="hint rq-hint">People who aren't in your chats yet. They don't know
-            you've seen their request until you accept — accepting opens the chat,
-            deleting quietly makes it go away.</p>
+          <p class="hint rq-hint">People you have not talked to yet. They only learn that you
+            saw this if you accept.</p>
           <div class="list" id="rq-list"></div>
           <div class="empty" id="rq-empty" hidden>
             <div class="mark" data-icon="users"></div>
@@ -561,16 +614,24 @@
       <section class="screen" data-screen="thread">
         <header class="bar">
           <button class="icon-btn" id="th-back" aria-label="Back" data-icon="back"></button>
-          <button class="bar-peer" id="th-peer">
+          <button class="bar-peer" id="th-peer" title="Chat settings">
             <span class="avatar bar-peer-av" id="th-avatar"></span>
             <span class="bar-peer-text">
               <span class="bar-peer-name" id="th-name">—</span>
-              <span class="bar-peer-sub" id="th-sub">tap for chat settings</span>
+              <span class="bar-peer-sub" id="th-sub"></span>
             </span>
           </button>
           <span class="timer-chip" id="th-timerchip" hidden><i data-icon="clock"></i><b id="th-timerchip-label"></b></span>
           <button class="icon-btn" id="th-call" aria-label="Voice call" data-icon="phone"></button>
           <button class="icon-btn" id="th-search" aria-label="Search in chat" data-icon="search"></button>
+        </header>
+        <!-- In its place while messages are being picked -->
+        <header class="bar pickbar" id="th-pickbar" hidden>
+          <button class="icon-btn" id="th-pickx" aria-label="Stop selecting" data-icon="x"></button>
+          <span class="pick-count" id="th-pickcount" role="status"></span>
+          <button class="icon-btn" id="th-pickcopy" aria-label="Copy" title="Copy" data-icon="copy"></button>
+          <button class="icon-btn" id="th-pickfwd" aria-label="Forward" title="Forward" data-icon="send"></button>
+          <button class="icon-btn danger" id="th-pickdel" aria-label="Delete" title="Delete" data-icon="trash"></button>
         </header>
 
         <div class="chatsearch" id="th-searchbar" hidden>
@@ -588,8 +649,8 @@
 
         <!-- Brand-new chat: offer an explicit request instead of forcing a first text -->
         <div class="knock-note" id="th-knock" hidden>
-          <span>New chat — say hi, or just knock.</span>
-          <button class="btn btn-sm" id="th-knockbtn">👋 Request to chat</button>
+          <span>New chat. Say hi, or only ask first.</span>
+          <button class="btn btn-sm" id="th-knockbtn">Send a message request</button>
         </div>
 
         <!-- Pinned messages: shows the current pin; tap = jump + cycle, list = all pins -->
@@ -622,24 +683,40 @@
         <div class="drop-overlay" id="th-drop" hidden><div class="drop-inner"><i data-icon="clip"></i><span>Drop to attach</span></div></div>
         <button class="jump-fab" id="th-jump" hidden aria-label="Jump to latest"><i data-icon="downchev"></i><span class="jump-count" id="th-jumpcount" hidden></span></button>
 
+        <div class="offline-note" id="th-offline" role="status" hidden>You’re offline. Messages will send later.</div>
+
         <div class="attach-queue" id="th-queue" hidden></div>
 
         <!-- @mention autocomplete (groups): floats above the composer -->
         <div class="mentionbox" id="mentionbox" hidden></div>
 
         <div class="replybar" id="th-replybar" hidden>
-          <div class="rb-body">
-            <span class="rb-label">Replying to</span>
+          <button type="button" class="rb-body" id="th-replyjump" title="Show the message">
+            <span class="rb-label">Replying to <b id="th-replyname"></b></span>
             <span class="rb-text" id="th-replytext"></span>
-          </div>
+          </button>
           <button class="icon-btn" id="th-replycancel" aria-label="Cancel reply" data-icon="x"></button>
+        </div>
+
+        <!-- A message of ours being changed: its text is in the field, the draft waits -->
+        <div class="replybar editbar" id="th-editbar" hidden>
+          <span class="eb-ico" data-icon="edit"></span>
+          <button type="button" class="rb-body" id="th-editjump" title="Show the message">
+            <span class="rb-label">Editing</span>
+            <span class="rb-text" id="th-edithint"></span>
+          </button>
+          <button class="icon-btn" type="button" id="th-editcancel" aria-label="Cancel the edit" data-icon="x"></button>
         </div>
 
         <div class="voicebar" id="th-voicebar" hidden>
           <span class="spinner-sm" id="vb-init" hidden></span>
           <span class="rec-dot" id="vb-dot"></span>
           <span class="vb-time" id="vb-time">0:00</span>
-          <span class="vb-note" id="vb-note">Recording…</span>
+          <span class="vb-note" id="vb-note"></span>
+          <span class="vb-level" id="vb-level" role="img" aria-label="Recording" hidden></span>
+          <!-- While the button is held: where to slide (41-voicehold.js) -->
+          <span class="vb-slide">‹ Slide to cancel</span>
+          <span class="vb-lock" aria-hidden="true"><i data-icon="up"></i><i data-icon="lock"></i></span>
           <span class="bar-flex"></span>
           <button class="icon-btn" type="button" id="vb-cancel" aria-label="Discard recording" data-icon="trash"></button>
           <button class="icon-btn" type="button" id="vb-play" aria-label="Preview" data-icon="play" hidden></button>
@@ -710,17 +787,20 @@
             </div>
           </div>
 
-          <h2 class="section-h">Safety number</h2>
+          <h2 class="section-h">Verify</h2>
           <div class="card cs-card">
-            <p class="safety-desc">Compare these numbers with your contact over a channel you
-              already trust — or scan each other's QR code when you're together. If they
-              match, the connection has no one in the middle.</p>
+            <p class="safety-desc">When you are together, scan the code on their screen, or let
+              them scan this one. A match means that nobody is in between.</p>
+            <div class="verify-tick" id="cs-tick" hidden></div>
             <div class="verify-qr" id="cs-qr" aria-label="Safety number QR code"></div>
-            <div class="safety-num" id="th-safetynum"></div>
-            <div class="verify-actions">
-              <button class="btn btn-sm" id="cs-scanverify">Scan their code</button>
-              <button class="btn btn-sm" id="th-verify">Mark verified</button>
-            </div>
+            <button class="btn" id="cs-scanverify">Scan their code</button>
+            <details class="disclosure" id="cs-byhand">
+              <summary>Compare by hand</summary>
+              <p class="safety-desc">Read these numbers to each other over something you already
+                trust, like a phone call where you know the voice.</p>
+              <div class="safety-num" id="th-safetynum"></div>
+              <button class="btn btn-ghost btn-sm" id="th-verify">They match, mark as verified</button>
+            </details>
           </div>
 
           <h2 class="section-h">Disappearing messages</h2>
@@ -837,13 +917,17 @@
           <span class="bar-spacer"></span>
         </header>
         <div class="pane">
-          <p class="lede">Enter a username. Sona verifies their key against the
-            transparency log before it starts a session.</p>
+          <div id="nc-recent-sec" hidden>
+            <h2 class="section-h" id="nc-recent-h">Recent</h2>
+            <div class="nc-recent" id="nc-recent" role="list" aria-labelledby="nc-recent-h"></div>
+          </div>
           <label class="field">
             <span>Username</span>
             <input id="nc-user" type="text" placeholder="username" autocomplete="off" spellcheck="false" autocapitalize="none" />
           </label>
-          <button id="nc-start" class="btn">Verify &amp; open</button>
+          <button id="nc-start" class="btn">Open chat</button>
+          <button id="nc-scan" class="btn btn-ghost btn-sm">Scan their code</button>
+          <button id="nc-mycode" class="btn btn-ghost btn-sm">Show my code</button>
         </div>
       </section>
 
@@ -851,146 +935,188 @@
       <section class="screen" data-screen="settings">
         <header class="bar">
           <button class="icon-btn" id="se-back" aria-label="Back" data-icon="back"></button>
-          <div class="bar-title">Settings</div>
+          <div class="bar-title" id="se-title">Settings</div>
           <span class="bar-spacer"></span>
         </header>
         <div class="pane">
-          <div class="card profile-card">
-            <div class="avatar-edit">
-              <button class="avatar editable" id="se-avatar" aria-label="Change your photo"><span class="av-cam" data-icon="cam"></span></button>
-              <button class="btn btn-ghost btn-sm" id="se-avatar-rm" hidden>Remove photo</button>
-            </div>
-          </div>
-          <div class="card">
-            <div class="row"><span>Username</span><b id="se-user">—</b></div>
-            <div class="row"><span>Relay</span>
-              <span class="relay-actions">
-                <b id="se-relay" class="mono">—</b>
-                <button class="icon-btn" id="se-relay-copy" aria-label="Copy relay address" data-icon="copy"></button>
-                <button class="icon-btn" id="se-relay-qr" aria-label="Show invite QR" data-icon="qr" hidden></button>
-                <button class="icon-btn" id="se-relay-info" aria-label="About sharing this relay" data-icon="info"></button>
-              </span>
-            </div>
-          </div>
-
-          <h2 class="section-h">Security</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-audit">
-              <span>Audit my key in the log</span>
-              <em id="se-audit-res"></em>
-            </button>
-          </div>
-          <p class="hint">Confirms the transparency log still binds your username to your
-            real keys — catches a rogue entry filed under your name.</p>
-
-          <h2 class="section-h">Devices</h2>
           <p class="devwarn" id="se-devices-warn" hidden></p>
-          <div class="card" id="se-devices"><div class="hint devrow-hint">Loading…</div></div>
-          <div class="card">
-            <button class="rowbtn" id="se-link"><span class="rowico" data-icon="plus"></span>Link a device</button>
-            <button class="rowbtn" id="se-resync" hidden><span class="rowico" data-icon="clock"></span>Re-sync history to this device</button>
-          </div>
-          <p class="hint">Add another device to this account. Each device keeps its own keys;
-            a cross-signed device roster is published to the transparency log, so no one can
-            add a device without your key. Revoking a device cuts it off immediately.</p>
 
-          <h2 class="section-h">App lock</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-pin"><span class="rowico" data-icon="lock"></span>Unlock PIN<em id="se-pin-state"></em></button>
-            <button class="rowbtn" id="se-bio" hidden><span class="rowico" data-icon="shield"></span>Fingerprint unlock<em id="se-bio-state"></em></button>
-            <button class="rowbtn" id="se-auto"><span class="rowico" data-icon="check"></span>Auto-unlock at start<em id="se-auto-state"></em></button>
-            <button class="rowbtn" id="se-locktimer"><span class="rowico" data-icon="clock"></span>Lock when idle<em id="se-locktimer-state"></em></button>
-            <button class="rowbtn" id="se-reminder"><span class="rowico" data-icon="bell"></span>PIN reminders<em id="se-reminder-state"></em></button>
-          </div>
-          <p class="hint">Quick unlock wraps your vault key with a key held in this device's
-            OS key store — it never weakens the password itself. 5 wrong PINs disable PIN
-            unlock until you sign in with the password. Fingerprint unlock and auto-unlock
-            are mutually exclusive; the PIN can stay on alongside either.</p>
-
-          <!-- Desktop only (see the call-settings copy of these three). -->
-          <div id="se-audio-sec" hidden>
-            <h2 class="section-h">Microphone, output &amp; camera</h2>
-            <div class="card">
-              <label class="devfield">
-                <span>Microphone</span>
-                <select data-dev="input" aria-label="Microphone"></select>
-              </label>
-              <label class="devfield">
-                <span>Output</span>
-                <select data-dev="output" aria-label="Audio output"></select>
-              </label>
-              <label class="devfield">
-                <span>Camera</span>
-                <select data-dev="camera" aria-label="Camera"></select>
-              </label>
+          <div id="se-menu">
+            <div class="se-quick">
+              <button class="btn btn-ghost" id="se-mycode"><span class="rowico" data-icon="qr"></span>My code</button>
+              <button class="btn btn-ghost" id="se-relay-qr"><span class="rowico" data-icon="users"></span>Invite someone</button>
             </div>
-            <p class="hint">Used for calls and voice messages. "System default" follows
-              whatever your operating system is set to, including when you change it.
-              The same three settings live behind the gear during a call.</p>
+            <div class="card">
+              <button class="rowbtn" data-open="profile"><span class="rowico" data-icon="edit"></span>Profile<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="chats"><span class="rowico" data-icon="chat"></span>Chats<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="privacy"><span class="rowico" data-icon="shield"></span>Privacy<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="notifications"><span class="rowico" data-icon="bell"></span>Notifications<em class="warn" id="se-menu-health"></em><span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="applock"><span class="rowico" data-icon="lock"></span>App lock<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="devices"><span class="rowico" data-icon="screen"></span>Devices<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="calls"><span class="rowico" data-icon="phone"></span>Calls<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="connection"><span class="rowico" data-icon="down"></span>Connection<span class="rowgo" data-icon="back"></span></button>
+              <button class="rowbtn" data-open="about"><span class="rowico" data-icon="info"></span>About<span class="rowgo" data-icon="back"></span></button>
+            </div>
+            <button class="btn btn-danger" id="se-lock">Lock now</button>
           </div>
 
-          <h2 class="section-h">Privacy</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-reqs"><span class="rowico" data-icon="users"></span>Message requests<em id="se-reqs-state"></em></button>
-            <button class="rowbtn" id="se-reqtext"><span class="rowico" data-icon="chat"></span>Message with request<em id="se-reqtext-state"></em></button>
-            <button class="rowbtn" id="se-typing"><span class="rowico" data-icon="edit"></span>Send typing indicators<em id="se-typing-state"></em></button>
-            <button class="rowbtn" id="se-receipts"><span class="rowico" data-icon="check"></span>Send read receipts<em id="se-receipts-state"></em></button>
-            <button class="rowbtn" id="se-notif"><span class="rowico" data-icon="bell"></span>Notification content<em id="se-notif-state"></em></button>
-            <button class="rowbtn" id="se-callunlock" hidden><span class="rowico" data-icon="lock"></span>Unlock to answer calls<em id="se-callunlock-state"></em></button>
-            <button class="rowbtn" id="se-callret" hidden><span class="rowico" data-icon="phone"></span>Keep call records<em id="se-callret-state"></em></button>
-            <button class="rowbtn" id="se-proxy"><span class="rowico" data-icon="shield"></span>Tor / SOCKS proxy<em id="se-proxy-state"></em></button>
+          <div class="set-sec" data-sec="profile" hidden>
+            <div class="card profile-card">
+              <div class="avatar-edit">
+                <button class="avatar editable" id="se-avatar" aria-label="Change your photo"><span class="av-cam" data-icon="camera"></span></button>
+                <button class="btn btn-ghost btn-sm" id="se-avatar-rm" hidden>Remove photo</button>
+              </div>
+            </div>
+            <div class="card">
+              <div class="row"><span>Username</span><b id="se-user">—</b></div>
+            </div>
+            <h2 class="section-h with-info">Account
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-account" aria-label="About: Account" data-icon="info"></button></h2>
+            <p class="hint" id="hint-account" hidden>A change takes your password, a check that it is you (on Android) and your PIN, in that order. Deleting the account works the same way, and only from the primary device: the relay forgets you, your username is free again after 7 days, your other devices are unlinked and this one is wiped.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-chuser"><span class="rowico" data-icon="edit"></span>Change username</button>
+              <button class="rowbtn" id="se-chpass"><span class="rowico" data-icon="lock"></span>Change password</button>
+              <button class="rowbtn danger" id="se-delacct"><span class="rowico" data-icon="trash"></span>Delete account</button>
+            </div>
           </div>
-          <p class="hint">With message requests on, someone new has to knock first — you decide
-            who reaches you, and "message with request" controls whether their first message
-            travels along or stays back until you accept. Typing and read receipts are courtesy
-            signals — turn either off and this device sends nothing (it never sends-then-hides).
-            Notification content controls how much a lock screen reveals when a message arrives.</p>
 
-          <h2 class="section-h">Notifications &amp; delivery</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-delivery-mode"><span class="rowico" data-icon="bell"></span>Delivery mode<em id="se-delivery-mode-state"></em></button>
-            <button class="rowbtn" id="se-up"><span class="rowico" data-icon="bell"></span>Push wake-ups<em id="se-up-state"></em></button>
-            <button class="rowbtn" id="se-delivery-health"><span class="rowico" data-icon="shield"></span>Delivery health<em id="se-delivery-health-state"></em></button>
-            <button class="rowbtn" id="se-test-notif"><span class="rowico" data-icon="check"></span>Send a test notification</button>
-            <button class="rowbtn" id="se-test-ring"><span class="rowico" data-icon="bell"></span>Test the call ring</button>
+          <div class="set-sec" data-sec="chats" hidden>
+            <h2 class="section-h">Writing</h2>
+            <div class="card">
+              <button class="rowbtn" id="se-enter" role="switch" aria-checked="true"><span class="rowico" data-icon="keyboard"></span>Enter key sends<i class="cset-switch"></i></button>
+            </div>
+            <h2 class="section-h with-info">Storage
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-storage" aria-label="About: Storage" data-icon="info"></button></h2>
+            <p class="hint" id="hint-storage" hidden>Photos, videos and voice messages are kept in memory only, never on the disk, and go when Sona locks or closes. Clearing frees that memory now. They are loaded again when you look at them.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-clearmedia"><span class="rowico" data-icon="trash"></span>Clear media cache<em id="se-clearmedia-state"></em></button>
+            </div>
           </div>
-          <p class="hint" id="se-delivery-hint">Connection mode keeps an encrypted socket open (no
-            third party, more battery). Push mode lets the relay send a content-free wake-up —
-            through the system push, or on de-Googled phones through a UnifiedPush app of your
-            choice — when a message waits. Nothing readable ever leaves this device.</p>
 
-          <h2 class="section-h">Storage</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-clearmedia"><span class="rowico" data-icon="trash"></span>Clear media cache<em id="se-clearmedia-state"></em></button>
+          <div class="set-sec" data-sec="privacy" hidden>
+            <h2 class="section-h with-info">Message requests
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-reqs" aria-label="About: Message requests" data-icon="info"></button></h2>
+            <p class="hint" id="hint-reqs" hidden>Somebody new shows up as a request first: nothing rings and nothing lands in your chats until you accept. You can let their first message come along with the request, to read it before you decide.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-reqs" role="switch" aria-checked="false"><span class="rowico" data-icon="users"></span>New people ask first<em id="se-reqs-state"></em><i class="cset-switch"></i></button>
+              <button class="rowbtn" id="se-reqtext" role="switch" aria-checked="false"><span class="rowico" data-icon="chat"></span>Show their first message<em id="se-reqtext-state"></em><i class="cset-switch"></i></button>
+            </div>
+            <h2 class="section-h with-info">What others see
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-seen" aria-label="About: What others see" data-icon="info"></button></h2>
+            <p class="hint" id="hint-seen" hidden>Turned off, this device sends nothing of the kind. Others see neither that you type nor that you read.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-typing" role="switch" aria-checked="false"><span class="rowico" data-icon="edit"></span>Typing<em id="se-typing-state"></em><i class="cset-switch"></i></button>
+              <button class="rowbtn" id="se-receipts" role="switch" aria-checked="false"><span class="rowico" data-icon="check"></span>Read receipts<em id="se-receipts-state"></em><i class="cset-switch"></i></button>
+            </div>
+            <h2 class="section-h with-info">Key check
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-audit" aria-label="About: Key check" data-icon="info"></button></h2>
+            <p class="hint" id="hint-audit" hidden>Asks the public log if your username still belongs to your own key. It would show a false entry under your name.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-audit"><span class="rowico" data-icon="shield"></span>Check my key<em id="se-audit-res"></em></button>
+            </div>
           </div>
-          <p class="hint">Photos, videos and voice messages are decrypted into memory only —
-            nothing is ever written to disk — and the cache is capped and dropped on lock or
-            exit. Clearing frees that memory now; media re-downloads when viewed again.</p>
 
-          <h2 class="section-h">Updates &amp; about</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-update"><span class="rowico" data-icon="clock"></span>Check for updates<em id="se-update-state"></em></button>
-            <button class="rowbtn" id="se-crash" hidden><span class="rowico" data-icon="file"></span>Crash reports<em id="se-crash-state"></em></button>
-            <button class="rowbtn" id="se-licenses"><span class="rowico" data-icon="file"></span>Open-source licenses<em></em></button>
+          <div class="set-sec" data-sec="notifications" hidden>
+            <h2 class="section-h">On the lock screen</h2>
+            <div class="card">
+              <button class="rowbtn" id="se-notif"><span class="rowico" data-icon="bell"></span>Notifications show<em id="se-notif-state"></em></button>
+            </div>
+            <h2 class="section-h with-info">Delivery
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="se-delivery-hint" aria-label="About: Delivery" data-icon="info"></button></h2>
+            <p class="hint" id="se-delivery-hint" hidden>Connection mode keeps an encrypted connection open: no third party, more battery. Push mode lets the relay send a wake-up without content when a message waits, through the system push, or through a UnifiedPush app of your choice.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-delivery-mode"><span class="rowico" data-icon="bell"></span>Delivery mode<em id="se-delivery-mode-state"></em></button>
+              <button class="rowbtn" id="se-up"><span class="rowico" data-icon="bell"></span>Push wake-ups<em id="se-up-state"></em></button>
+              <button class="rowbtn" id="se-delivery-health"><span class="rowico" data-icon="shield"></span>Delivery health<em id="se-delivery-health-state"></em></button>
+              <button class="rowbtn" id="se-test-notif"><span class="rowico" data-icon="check"></span>Send a test notification</button>
+            </div>
           </div>
-          <p class="hint" id="se-update-hint">Updates come from your relay operator's channel and
-            are signature-verified on this device before anything installs.</p>
 
-          <h2 class="section-h">Account</h2>
-          <div class="card">
-            <button class="rowbtn" id="se-chuser"><span class="rowico" data-icon="edit"></span>Change username</button>
-            <button class="rowbtn" id="se-chpass"><span class="rowico" data-icon="lock"></span>Change password</button>
-            <button class="rowbtn danger" id="se-delacct"><span class="rowico" data-icon="trash"></span>Delete account</button>
+          <div class="set-sec" data-sec="applock" hidden>
+            <h2 class="section-h with-info">Quick unlock
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-lock" aria-label="About: Quick unlock" data-icon="info"></button></h2>
+            <p class="hint" id="hint-lock" hidden>Opens Sona with a key kept in the key store of this device. Your password stays as strong as it is. After 5 wrong PINs you need the password. Fingerprint and automatic unlock cannot both be on.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-pin" role="switch" aria-checked="false"><span class="rowico" data-icon="lock"></span>PIN<em id="se-pin-state"></em><i class="cset-switch"></i></button>
+              <button class="rowbtn" id="se-pinchange" hidden><span class="rowico" data-icon="edit"></span>Change PIN</button>
+              <button class="rowbtn" id="se-bio" role="switch" aria-checked="false" hidden><span class="rowico" data-icon="shield"></span>Fingerprint<em id="se-bio-state"></em><i class="cset-switch"></i></button>
+              <button class="rowbtn" id="se-auto" role="switch" aria-checked="false"><span class="rowico" data-icon="check"></span>Automatic unlock<em id="se-auto-state"></em><i class="cset-switch"></i></button>
+            </div>
+            <h2 class="section-h">Locking</h2>
+            <div class="card">
+              <button class="rowbtn" id="se-locktimer"><span class="rowico" data-icon="clock"></span>Lock when idle<em id="se-locktimer-state"></em></button>
+              <button class="rowbtn" id="se-reminder"><span class="rowico" data-icon="bell"></span>PIN reminders<em id="se-reminder-state"></em></button>
+            </div>
           </div>
-          <p class="hint">Account changes take your password, an OS identity check (on
-            Android), and your PIN — all three, in that order. Deleting the account is the
-            same ceremony and can only be done from the primary device: the relay forgets
-            you, your username frees up after 7 days, other devices are unlinked, and this
-            device is wiped.</p>
 
-          <button class="btn btn-danger" id="se-lock">Lock</button>
-          <p class="about">Sona — the messenger where the guards are locked outside.
-            E2EE · sealed sender · key transparency · self-hosted.</p>
+          <div class="set-sec" data-sec="devices" hidden>
+            <h2 class="section-h">Devices</h2>
+            <div class="card" id="se-devices"><div class="hint devrow-hint">Loading…</div></div>
+            <div class="card">
+              <button class="rowbtn" id="se-link"><span class="rowico" data-icon="plus"></span>Link a device</button>
+              <button class="rowbtn" id="se-resync" hidden><span class="rowico" data-icon="clock"></span><span id="se-resync-text">Get my chats again</span></button>
+            </div>
+            <p class="hint">Use this account on another device too. Each device has keys of its own,
+              and nobody can add one without yours. A device you revoke is cut off at once.</p>
+          </div>
+
+          <div class="set-sec" data-sec="calls" hidden>
+            <!-- Desktop only (see the call-settings copy of these three). -->
+            <div id="se-audio-sec" hidden>
+              <h2 class="section-h">Microphone, output &amp; camera</h2>
+              <div class="card">
+                <label class="devfield">
+                  <span>Microphone</span>
+                  <select data-dev="input" aria-label="Microphone"></select>
+                </label>
+                <label class="devfield">
+                  <span>Output</span>
+                  <select data-dev="output" aria-label="Audio output"></select>
+                </label>
+                <label class="devfield">
+                  <span>Camera</span>
+                  <select data-dev="camera" aria-label="Camera"></select>
+                </label>
+              </div>
+              <p class="hint">Used for calls and voice messages. "System default" follows
+                whatever your operating system is set to, including when you change it.
+                The same three settings live behind the gear during a call.</p>
+            </div>
+            <h2 class="section-h">Ringing</h2>
+            <div class="card">
+              <button class="rowbtn" id="se-callunlock" role="switch" aria-checked="false" hidden><span class="rowico" data-icon="lock"></span>Unlock to answer calls<em id="se-callunlock-state"></em><i class="cset-switch"></i></button>
+              <button class="rowbtn" id="se-callret" hidden><span class="rowico" data-icon="phone"></span>Keep call records<em id="se-callret-state"></em></button>
+              <button class="rowbtn" id="se-test-ring"><span class="rowico" data-icon="bell"></span>Test the call ring</button>
+            </div>
+          </div>
+
+          <div class="set-sec" data-sec="connection" hidden>
+            <h2 class="section-h with-info">Relay
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="hint-relay" aria-label="About: Relay" data-icon="info"></button></h2>
+            <p class="hint" id="hint-relay" hidden>The relay passes your messages on. They are encrypted before they leave this device, and it cannot read them. To bring somebody here, use "Invite someone": the address alone works too, but the invite also tells their app which relay key to expect.</p>
+            <div class="card">
+              <div class="row"><span>Address</span>
+                <span class="relay-actions">
+                  <b id="se-relay" class="mono">—</b>
+                  <button class="icon-btn" id="se-relay-copy" aria-label="Copy relay address" data-icon="copy"></button>
+                </span>
+              </div>
+              <button class="rowbtn" id="se-proxy"><span class="rowico" data-icon="shield"></span>Tor / SOCKS proxy<em id="se-proxy-state"></em></button>
+            </div>
+          </div>
+
+          <div class="set-sec" data-sec="about" hidden>
+            <h2 class="section-h with-info">Updates
+              <button class="infobtn" type="button" aria-expanded="false" aria-controls="se-update-hint" aria-label="About: Updates" data-icon="info"></button></h2>
+            <p class="hint" id="se-update-hint" hidden>Updates come from whoever runs your relay. This device checks their signature before anything is installed.</p>
+            <div class="card">
+              <button class="rowbtn" id="se-update"><span class="rowico" data-icon="clock"></span>Check for updates<em id="se-update-state"></em></button>
+              <button class="rowbtn" id="se-crash" hidden><span class="rowico" data-icon="file"></span>Crash reports<em id="se-crash-state"></em></button>
+              <button class="rowbtn" id="se-licenses"><span class="rowico" data-icon="file"></span>Open-source licenses<em></em></button>
+            </div>
+            <p class="about">Sona — the messenger where the guards are locked outside.
+              E2EE · sealed sender · key transparency · self-hosted.</p>
+          </div>
         </div>
       </section>
     </div>
@@ -1001,20 +1127,35 @@
     <!-- App scripts: classic (non-module) scripts sharing one global scope, loaded in a
          fixed order. 00-core defines the shared helpers; 99-boot runs boot() last. -->
     <script src="js/00-core.js"></script>
+    <script src="js/02-motion.js"></script>
     <script src="js/10-onboard.js"></script>
+    <script src="js/11-welcome.js"></script>
+    <script src="js/12-link.js"></script>
+    <script src="js/13-handover.js"></script>
     <script src="js/20-chats.js"></script>
+    <script src="js/21-requests.js"></script>
+    <script src="js/22-rowswipe.js"></script>
+    <script src="js/28-text.js"></script>
     <script src="js/29-media-cache.js"></script>
+    <script src="js/30-attview.js"></script>
+    <script src="js/30-rows.js"></script>
+    <script src="js/30-head.js"></script>
     <script src="js/30-thread.js"></script>
     <script src="js/31-scroll.js"></script>
+    <script src="js/31-marks.js"></script>
     <script src="js/32-sending.js"></script>
     <script src="js/33-msg-actions.js"></script>
+    <script src="js/33-answer.js"></script>
     <script src="js/34-composer.js"></script>
     <script src="js/35-attach.js"></script>
     <script src="js/36-mentions.js"></script>
     <script src="js/37-gallery.js"></script>
+    <script src="js/37-pick.js"></script>
     <script src="js/38-emoji.js"></script>
     <script src="js/39-audiodev.js"></script>
     <script src="js/40-voice.js"></script>
+    <script src="js/41-voicehold.js"></script>
+    <script src="js/42-queue.js"></script>
     <script src="js/50-media.js"></script>
     <script src="js/60-settings.js"></script>
     <script src="js/61-updates.js"></script>
@@ -1022,6 +1163,9 @@
     <script src="js/63-delivery.js"></script>
     <script src="js/64-crash.js"></script>
     <script src="js/65-licenses.js"></script>
+    <script src="js/66-mycode.js"></script>
+    <script src="js/67-setmenu.js"></script>
+    <script src="js/68-newchat.js"></script>
     <script src="js/70-applock.js"></script>
     <script src="js/78-calltones.js"></script>
     <script src="js/79-callvideo.js"></script>
@@ -1041,7 +1185,12 @@
     <script src="js/91-callwin.js"></script>
     <script src="js/92-callmute.js"></script>
     <script src="js/92-people.js"></script>
+    <script src="js/93-boxes.js"></script>
     <script src="js/93-peoplemenu.js"></script>
+    <script src="js/94-callface.js"></script>
+    <script src="js/94-camflip.js"></script>
+    <script src="js/94-othercall.js"></script>
+    <script src="js/94-watch.js"></script>
     <script src="js/95-stickers.js"></script>
     <script src="js/96-stickercut.js"></script>
     <script src="js/97-stickeredit.js"></script>

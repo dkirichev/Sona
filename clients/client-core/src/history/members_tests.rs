@@ -173,6 +173,7 @@ fn a_member_who_moved_their_account_is_the_member_the_group_lists() {
             reply: None,
             forwarded: false,
             after: None,
+            epoch: None,
             sticker: None,
         });
         let look = h.next_look().unwrap();
@@ -202,6 +203,7 @@ fn a_look_leaves_a_contacts_changed_key_to_the_user() {
     h.apply(&InboundEvent::GroupMemberLeft {
         sender_identity_key: "zoe-laptop".into(),
         group_id: "g".into(),
+        epoch: None,
     });
     let look = h.next_look().unwrap();
     let zoes = roster(2, 0, &[own("0", "zoe"), own("z1", "zoe-laptop")]);
@@ -219,6 +221,7 @@ fn a_renamed_member_who_moved_their_account_is_still_that_member() {
     h.apply(&InboundEvent::GroupMemberLeft {
         sender_identity_key: "davys-tablet".into(),
         group_id: "g".into(),
+        epoch: None,
     });
     let look = h.next_look().unwrap();
     let moved = roster(1, 1, &[own("0", "dave-laptop"), own("d2", "davys-tablet")]);

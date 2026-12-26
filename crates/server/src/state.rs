@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::access::{AccessMode, Cidr};
 use crate::auth::{ByteBudget, ChallengeStore, RateLimiter};
 use crate::db::Db;
+use crate::droplog::DropLog;
+use crate::http::flight::Flights;
+use crate::mailbox::Derived;
 use crate::room::Room;
 use crate::store::MessageStore;
 
@@ -107,6 +110,8 @@ pub struct Inner {
     pub directory: HashMap<String, DirectoryEntry>,
     pub store: MessageStore,
     pub challenges: ChallengeStore,
+    /// What was dropped lately, for the log.
+    pub dropped: DropLog,
     /// Live WebSocket delivery channels, keyed by recipient hash. A user may have
     /// several (multiple devices / tabs), so each hash maps to a list of senders.
     pub live: HashMap<String, Vec<UnboundedSender<String>>>,
@@ -152,6 +157,8 @@ pub struct Inner {
     /// Durable backing store. `None` = in-memory only (tests / ephemeral runs); `Some`
     /// = write-through to encrypted SQLite so state survives a restart.
     pub db: Option<Db>,
+    /// The mailboxes derived from what is in `kt`: noted with every record appended.
+    pub derived: Derived,
     /// In-memory attachment blobs (opaque client ciphertext), used only when there is no
     /// `db`. With a `db`, blobs live there instead. Value = (bytes, expires_at).
     pub blobs: HashMap<String, (Vec<u8>, Option<u64>)>,
@@ -169,6 +176,9 @@ pub struct Inner {
     /// call socket per mesh room, so sharing one budget would make a group call evict the
     /// delivery socket that rings it. Capped at [`Config::max_call_ws_per_client`].
     pub call_ws_count: HashMap<String, usize>,
+    /// Live QUIC connections per pseudonymized client, in a room or not. The same cap again,
+    /// counted by itself.
+    pub quic_count: HashMap<String, usize>,
     /// Byte budget for blob/sync **uploads** per client (the request-count limiter alone
     /// would still allow a multi-GiB/min disk fill).
     pub upload_bytes: ByteBudget,
@@ -362,6 +372,8 @@ pub struct AppState {
     /// The QUIC media endpoint's discovery info (`GET /v1/call/quic`), set once at
     /// startup when the endpoint binds. `None` = QUIC disabled, clients use WebSocket.
     pub quic: Arc<Mutex<Option<crate::quic::QuicInfo>>>,
+    /// The requests with a body that are being served, per client.
+    pub(crate) flights: Arc<Flights>,
 }
 
 impl AppState {
@@ -439,22 +451,22 @@ impl AppState {
         }
 
         // Every row the queue holds on disk is held in memory too (an ack deletes a row only
-        // if memory held its message): loaded rows are on disk already, and a row the
-        // mailbox's bounds shed while reloading goes from the disk as well.
+        // if memory held its message): loaded rows are on disk already, and a row the bounds
+        // shed while reloading goes from the disk as well. One row after the other, so that
+        // what is held while loading stays in those bounds too.
         let mut store = MessageStore::holding_at_most(config.max_queue_bytes);
         let mut gone = Vec::new();
-        if let Ok(messages) = db.load_messages(t) {
-            for env in messages {
-                let to = env.to.as_str().to_owned();
-                let Ok(loaded) = store.enqueue(env, t) else {
-                    continue;
-                };
-                if let Some(durable) = loaded.durable {
-                    durable.settle(true);
-                }
-                let here = loaded.evicted.into_iter().map(|id| (to.clone(), id));
-                gone.extend(here.chain(loaded.shed));
-            }
+        let claimed = |hash: &str| directory.contains_key(hash);
+        let loaded = db.each_message(t, |env, copy| {
+            gone.extend(store.reload(env, copy, t, &claimed));
+        });
+        if let Err(e) = loaded {
+            eprintln!("[db] not every waiting message could be read: {e}");
+        }
+        let (messages, mailboxes) = store.waiting();
+        println!("[queue] {messages} messages wait in {mailboxes} mailboxes");
+        if !gone.is_empty() {
+            println!("[drop] {} messages while loading them", gone.len());
         }
 
         let mut push = HashMap::new();
@@ -475,7 +487,7 @@ impl AppState {
         db.start_queue_writer();
         // (In one job, so in one transaction, and before any request's.)
         let gone = gone.into_iter();
-        let gone = gone.map(|(target, msg_id)| crate::db::queue::Op::Delete { target, msg_id });
+        let gone = gone.map(|(target, row)| crate::db::queue::Op::Delete { target, row });
         let _ = db.submit(gone.collect(), None, false);
         let state = Self::assemble(config, kt, store, directory, Some(db));
         {
@@ -491,6 +503,10 @@ impl AppState {
                         .collect();
                 }
             }
+            let settled = crate::mailbox::settle(&mut inner);
+            if settled > 0 {
+                println!("[mailbox] {settled} given to the devices they are derived for");
+            }
         }
         state
     }
@@ -505,8 +521,10 @@ impl AppState {
         kt.set_release_grace_secs(config.release_grace_secs);
         Self {
             inner: Arc::new(Mutex::new(Inner {
+                derived: Derived::of(&kt),
                 directory,
                 store,
+                dropped: DropLog::default(),
                 challenges: ChallengeStore::default(),
                 live: HashMap::new(),
                 // 60 per minute per client and bucket for everything without a budget of
@@ -541,6 +559,7 @@ impl AppState {
                 sync_blobs: HashMap::new(),
                 ws_count: HashMap::new(),
                 call_ws_count: HashMap::new(),
+                quic_count: HashMap::new(),
                 call_keys: HashMap::new(),
                 // Byte budgets (10-minute windows). Uploads: 256 MiB — dozens of max-size
                 // attachments or several full history syncs, but no multi-GiB disk fill.
@@ -558,6 +577,7 @@ impl AppState {
             fcm: None,
             calls: Arc::new(Mutex::new(crate::call::CallRooms::default())),
             quic: Arc::new(Mutex::new(None)),
+            flights: Arc::default(),
         }
     }
 

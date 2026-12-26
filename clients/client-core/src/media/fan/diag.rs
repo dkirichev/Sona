@@ -96,7 +96,7 @@ impl Fan {
                     reopen: v.reopen,
                     steered: v.path.steered(),
                     verified_kbps: (v.path.verified() / 1000.0) as u32,
-                    rung: v.path.rung_index(SCREEN),
+                    rung: v.path.rung_index(self.stream.slot),
                     pace_kbps: v.path.pace(now) / 1000,
                     late: v.path.late(now),
                     quiet: v.path.quiet(),

@@ -16,8 +16,8 @@ yanked = "deny"
 # for direct dependencies only.
 unsound = "all"
 # Unmaintained advisories fire only for crates this workspace depends on DIRECTLY.
-# The shell's transitive surface is Tauri's: gtk-rs GTK3 bindings, the `unic-*` family,
-# `paste`, `proc-macro-error`. All are unmaintained, none is fixable from here, and none
+# The shell's transitive surface is Tauri's and zbus's: `paste`, `zvariant` and its
+# relatives. All are unmaintained, none is fixable from here, and none
 # is a vulnerability — they are "nobody is shipping updates" notices. Erroring on them
 # would make this gate permanently red, and a gate nobody can turn green gets deleted
 # (the same reasoning the CI file already records for this crate's clippy). Vulnerability,
@@ -34,15 +34,6 @@ ignore = [
   # blanket allowance. Re-check on every Tauri bump; drop the moment either chain moves.
   { id = "RUSTSEC-2026-0194", reason = "quick-xml via plist/xcb; build-time only, no runtime XML" },
   { id = "RUSTSEC-2026-0195", reason = "quick-xml via plist/xcb; build-time only, no runtime XML" },
-  # glib's iterator over a string-array GVariant writes through a shared reference. Fixed in
-  # glib 0.20; GTK 3's bindings end at 0.18. Nothing in this tree uses that iterator outside
-  # glib itself. Drop it when Tauri leaves GTK 3.
-  { id = "RUSTSEC-2024-0429", reason = "glib 0.18's VariantStrIter; not used, GTK 3 bindings end at 0.18" },
-  # tao hands out the X11 display handle without checking that a display could be opened. Fixed
-  # in tao 0.37.2; the Tauri in the lock file needs 0.35. Nothing here asks for that handle: only
-  # a dialog with a parent window would, and the one we open (cmd/files.rs) has none. Drop it
-  # with the next Tauri.
-  { id = "RUSTSEC-2026-0717", reason = "tao 0.35's raw display handle on X11; not asked for by anything here" },
 ]
 
 [licenses]

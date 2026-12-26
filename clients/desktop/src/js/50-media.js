@@ -257,15 +257,49 @@ function stopTyping() {
 
 // Composer.
 const input = $('#th-input');
+// As high as what is written, up to six lines.
+function fitInput() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+}
 input.addEventListener('input', () => {
-  input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+  fitInput();
+  if (editing) return; // a message being changed is not one being written
   if (input.value.trim()) onComposerActivity(); else stopTyping();
 });
+// Enter sends, on a keyboard. On a phone it is a new line, and the button beside it sends —
+// unless the setting says otherwise.
+const ENTER_KEY = 'sona-enter';
+function enterSends() {
+  const set = localStorage.getItem(ENTER_KEY);
+  return set === null ? !TOUCH_UI : set === 'send';
+}
+function paintEnter() {
+  input.setAttribute('enterkeyhint', enterSends() ? 'send' : 'enter');
+  $('#se-enter').setAttribute('aria-checked', String(enterSends()));
+}
+// (Its row in the settings: `#se-enter` of index.html; put beside "typing" if there is none.)
+(() => {
+  let row = $('#se-enter');
+  if (!row) {
+    row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'rowbtn';
+    row.id = 'se-enter';
+    row.setAttribute('role', 'switch');
+    row.innerHTML = `<span class="rowico">${icon('keyboard')}</span>Enter key sends<i class="cset-switch"></i>`;
+    $('#se-typing').after(row);
+  }
+  row.onclick = () => { localStorage.setItem(ENTER_KEY, enterSends() ? 'line' : 'send'); paintEnter(); };
+  paintEnter();
+})();
 input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#th-form').requestSubmit(); }
+  if (e.key !== 'Enter' || e.isComposing) return; // (it ends a word being composed, in some scripts)
+  if (e.ctrlKey || e.metaKey || (enterSends() && !e.shiftKey)) { e.preventDefault(); $('#th-form').requestSubmit(); }
 });
 $('#th-form').onsubmit = async (e) => {
   e.preventDefault();
+  if (editing) return saveEdit();
   const text = input.value.trim();
   if (!text && !attachQueue.length) return;
   if (await tooLong(text) || input.value.trim() !== text) return; // it stays where it was written

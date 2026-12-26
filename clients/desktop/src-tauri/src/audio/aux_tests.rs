@@ -10,6 +10,12 @@ const FRAME: usize = SCREEN_AUDIO_SAMPLES;
 /// One 20 ms step of device time, in 48 kHz samples.
 const TICK: u64 = (FRAME / 2) as u64;
 
+/// No short sounds in these mixes.
+fn silent() -> &'static Player {
+    static NONE: Player = Player::new();
+    &NONE
+}
+
 fn ring() -> Arc<FrameRing<AuxFrame>> {
     FrameRing::new(AUX_RING_FRAMES, &probe::AUX_PUSH, &probe::AUX_DROP)
 }
@@ -369,7 +375,7 @@ fn voice_ring() -> Arc<FrameRing<VoiceFrame>> {
 fn voice_trace(with_share: bool) -> Vec<(bool, usize, usize, usize, bool)> {
     let (play, aux) = (voice_ring(), ring());
     let starving = AtomicBool::new(true);
-    let mut mix = Mixdown::new();
+    let mut mix = Mixdown::new(silent());
     let mut trace = Vec::new();
     if with_share {
         // A deep backlog of shared audio, sitting there from the start.

@@ -144,6 +144,12 @@ pub(crate) fn lenient<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Stick
         .and_then(Sticker::from_wire))
 }
 
+/// Reads a list of them, without what is none.
+pub(crate) fn lenient_all<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Sticker>, D::Error> {
+    let all = Vec::<Wire>::deserialize(from)?;
+    Ok(all.into_iter().filter_map(Sticker::from_wire).collect())
+}
+
 #[cfg(test)]
 #[path = "sticker_tests.rs"]
 mod tests;

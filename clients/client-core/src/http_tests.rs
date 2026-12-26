@@ -377,6 +377,34 @@ async fn at_word_that_the_network_changed_nothing_waits_for_an_old_connection() 
     assert_eq!(relay.got(), [2, 1, 1]);
 }
 
+/// The delivery socket, of the same age, says nothing: the same. But the link is as slow as it was,
+/// and an answer is late when the slowest one lately would have been.
+#[tokio::test]
+async fn at_word_that_a_connection_went_silent_what_waits_goes_again() {
+    let relay = Relay::new(|connection, nth| match (connection, nth) {
+        (0, 1) => How::Swallows,
+        _ => How::Answers,
+    })
+    .await;
+    let http = ordinary();
+    ok(http.get(&relay.url)).await;
+    assert_eq!(http.late_after(), AGAIN / 2);
+    http.learn(AGAIN * 2, 0);
+    assert_eq!(http.late_after(), AGAIN * 2);
+    let post = http.post(&relay.url).body("x".repeat(100_000));
+    let word = async {
+        while relay.got() != [2] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(WAITED * 2).await;
+        http.gone_silent();
+        assert_eq!(http.late_after(), AGAIN * 2);
+        assert!(http.doubts().borrow().is_some());
+    };
+    tokio::join!(ok(post.again_is_the_same()), word);
+    assert_eq!(relay.got(), [2, 1]);
+}
+
 /// What the ordinary requests find out holds for the uploads' connections, which have nobody who
 /// would notice for a long time.
 #[tokio::test]

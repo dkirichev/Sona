@@ -56,6 +56,7 @@ pub async fn forward_message(
     // NEW message: fresh timestamp so it sorts at the destination's now.
     let attachment = src.attachment.map(|mut a| {
         a.ts = now_secs();
+        a.reply = None; // (what it answered is not there)
         a
     });
 

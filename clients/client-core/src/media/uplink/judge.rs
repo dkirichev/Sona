@@ -280,6 +280,7 @@ impl Path {
             let ours = late
                 .is_none_or(|late| late as f64 <= 2.0 * self.depth().as_secs_f64() * 1000.0 + 60.0);
             let trial = self.offer.is_some();
+            let beside = self.beside_trial(now);
             let mut cut = false;
             let mut measured_at_cut = false;
             if self.decode_over >= 2 && self.settled(now) {
@@ -296,7 +297,7 @@ impl Path {
                 let again = self
                     .passed_at
                     .is_some_and(|at| now.saturating_duration_since(at) < TRIAL + self.trip());
-                if ours && over && self.flowing_late >= 2 && !trial && again {
+                if ours && over && self.flowing_late >= 2 && !trial && !beside && again {
                     let measured = self.measured(now);
                     measured_at_cut = measured.is_some();
                     self.cut(measured, now);
@@ -339,7 +340,7 @@ impl Path {
                 measured: cut && measured_at_cut,
                 ours,
                 trial,
-                proven: trial && self.offer_proven,
+                proven: (trial && self.offer_proven) || (beside && !trial),
                 late_since: self.arrived_late.filter(|at| *at > high).map(|_| now),
                 late_last: self.arrived_late.unwrap_or(0),
                 on_time_since: None,

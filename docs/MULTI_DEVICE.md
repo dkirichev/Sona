@@ -109,7 +109,9 @@ contiguous; 1..=8 devices; unique, well-formed ids; **exactly one primary whose 
 equal the KT entry's keys**; every proof-of-possession verifies.
 
 **Add / remove / revoke = append a new epoch.** Removal is not deletion — epoch N+1
-without the device is appended, permanently recording when the device existed. After
+without the device is appended, permanently recording when the device existed. The primary
+makes the next epoch only from a list that passes the validation above for its own keys and is
+not older than the one it pinned; otherwise nothing is signed. After
 an account-key **rotation**, the previous roster no longer validates (its primary keys
 mismatch the new binding); the account must publish a fresh epoch, and until it does,
 peers **fall back to single-device delivery to the KT-bound key** — never to a stale
@@ -134,27 +136,53 @@ Implemented in: `crates/kt-log/src/roster.rs`, `crates/kt-log/src/log.rs`
 
 ## 3. Linking a new device (authorization flow — implemented)
 
-Implemented as three `client-core` calls + three Tauri commands
-(`link_start` → `authorize_device` → `complete_link_cmd`). The user types their **username**
-on the new device (resolving the "device doesn't know the account yet" bootstrap while
-keeping the username-bound proof-of-possession), and enters the **account password** on
-both devices. Concretely:
+The user types their **username** and the **account password** on the new device, scans its
+code on the primary, and types the password there. Nothing else is pressed or typed: from
+the approval on, both devices go on by themselves (`cmd::linking` on the new one,
+`cmd::handover` on both), also after a lost network, a lock, or the app being closed at any
+point. Concretely:
 
 1. **New device** (`create_link_request`): mints a fresh Olm identity + random `device_id`,
    a signed `DeviceRecord` (PoP over the account username hash), a 256-bit **link secret**,
-   and a random **provisioning id**. These form the QR/short-code `LinkRequest`.
-2. **Primary** (`authorize_link`, after the account password re-opens the vault): validates
+   and a random **provisioning id**. These form the QR/short-code `LinkRequest`. It also signs
+   its first one-time keys (`first_keys`) and leaves them on the relay, sealed under the link
+   secret, at an id made from it. All of this waits in one sealed file (`linking.bin`), so an
+   app that was closed shows the same code again; a new code is one for the **same** device
+   (`renew_link_request`), which is then in the list once.
+2. **Primary** (`authorize_device`, after the account password re-opens the vault): validates
    the record, fetches its current full roster, appends the new device, publishes roster
-   epoch N+1, seals the current history under `sync::seal_history(password, link_secret)`
-   and uploads it (`POST /v1/sync`), then PUTs a link-secret-sealed provisioning pointer
+   epoch N+1, and puts the new device's first keys on the relay right behind it. So a device
+   that is listed can be written to at once, by everybody, and the primary has a session with
+   it before it puts its chats together: what reaches only the primary after that is passed on
+   (§8) and waits in the new device's mailbox. Approving the same code again is harmless: a
+   device that is listed by the same keys is left as it is.
+3. **Primary**: hands the chats over in parts (§6) beside everything else, then puts down what
+   opens them and, last, a link-secret-sealed provisioning pointer
    (`{username, history_sync_id, primary_key}`) at the new device's chosen id
-   (`PUT /v1/sync/{provisioning_id}`).
-3. **New device** (`complete_link`): downloads the provisioning pointer, downloads + decrypts
-   the history with `sync::open_history(password, link_secret)`, imports it, adopts its
-   device identity, uploads its one-time keys on its device mailbox, pins its own roster,
-   and sends a no-op **hello** to the primary so the primary gains a session for legacy
-   forwarding (§8). "Primary offline / not done yet" surfaces as a plain 404 the UI retries;
-   "history blob expired past TTL" is a 404 the caller can turn into a re-export request.
+   (`PUT /v1/sync/{provisioning_id}`). What is still to be handed over is in its history, so it
+   goes on after a restart.
+4. **New device** (`find_link`, `open_link`): looks for the pointer every few seconds while its
+   code shows, opens what it leads to with the password that was typed, takes the first part
+   of the chats, adopts its device identity, pins its own roster, and writes all of it to its
+   disk. Only then is it at home. It says a no-op **hello** to the primary (through the
+   outbox) and fetches the remaining parts while it is being used.
+
+If the password that was typed on the new device does not open the chats, it was mistyped
+there (nothing on a new device can check it): it is asked for again, and the right one then
+seals this device's vault in place of the wrong one. The account has one password on all its
+devices.
+
+A device that was approved and never finished does not stay in the list: the primary takes it
+out again after seven days without a word from it, which is as long as what it needs lies on
+the relay (one older than 0.1.76, which could not leave its keys, after a day). It looks only
+when it has read everything that waited for it, and leaves alone a device that was opened, as
+the relay can tell it: that one's word may have come while the primary was off for longer than
+the relay keeps one.
+
+Between 0.1.76 and an older version, whichever side that is on, the chats go in one piece as
+they used to: the code says whether the new device takes parts, and what opens says whether
+it holds the chats or the key to the parts. Only as many of the last messages as fit into one
+piece (32 MiB) are sent then.
 
 The rest of this section is the original design rationale, unchanged:
 
@@ -242,10 +270,10 @@ for **each of your own other devices** (deferred). All copies share **one messag
 every device dedups. Sessions to a device are established on demand from that device's
 bundle (`GET /v1/bundle/{device_mailbox}`), with the bundle's identity key checked against
 the roster record (`ensure_device_session`). The own-device copies are latency-tolerant, so
-the caller posts them after a random **0–25 s jitter** (`self_sync_jitter_secs`) — this
-blunts the burst-correlation the relay could otherwise use to link sender↔recipient (see
-§9.3). Own-device self-sync uses dedicated payloads (`SelfText` / `SelfFile` / `SelfSeen`)
-so the receiving device files them correctly (outgoing message / read marker). Groups and
+the caller posts them after a random delay of up to **one second** (`self_sync_delay`) — this
+blunts the burst-correlation the relay could otherwise use to link sender↔recipient, as far as
+a delay can (see §9.3 and THREAT_MODEL.md). Own-device self-sync uses dedicated payloads (`SelfText` / `SelfFile` / `SelfSeen`)
+so the receiving device files them correctly (outgoing message / read marker: a group's too). Groups and
 read receipts flow through the same fan-out.
 
 **Recorded when it is sent:** a message (a text, a forward, the reference to an uploaded
@@ -269,6 +297,9 @@ when it is heard from, or when its keys are found at the relay (looked for after
 ever more rarely, down to twice an hour, for a month). Only a contact with no keys for *any*
 device is waited for, and the message fails after four minutes of the relay saying so. A group's
 message goes to everybody who has keys, and fails only if nobody has.
+A reaction, a message pin and the timer of the chat go without it in the same way; what it was not
+told of is noted (`history::untold`) and told as it stands by the time it can be, behind the messages
+it is owed.
 
 **What is done to a group** (edits, deletions, reactions, pins, its name, picture and timer, its
 member list, leaving) is put down in the sealed history in the same write as the change itself
@@ -283,18 +314,68 @@ one, the timer — is noted beside it (`History::note_news`) and sealed for each
 relay has said which they are, in the order it happened. An account without other devices has
 nobody to tell, and keeps nothing.
 
+**What the user sets** on one device stands on all of them (`history::own_settings`): a chat or group
+muted, pinned, archived or marked unread, a nickname, somebody blocked, a safety number compared, a
+contact added, a request accepted, turned down or looked at, a chat or group deleted, whether read
+receipts and typing are shown, who may write, the timer of the notes. Each is kept with the time it was set and the device
+it was set on, and goes to the other devices by the list the notes go by, so it survives being
+offline, a restart, and a month's absence. Of two that say something else **the later one stands**,
+on every device and in whatever order they arrive; a change made with another in view is always
+later, whatever the clocks say. What is about somebody who is not there yet waits for them.
+
+* A deletion says how far it goes (`Upto`): what was written meanwhile stays, on both devices.
+  "Delete for me" is for the user, so for all their devices.
+* A compared safety number travels with the very key it was compared for, and counts for no other.
+  It is taken only from a device in the account's own verified roster — one that was let in by the
+  primary, holds the whole history and gets every message; it could write "verified" on its own
+  screen, and it can do nothing here with that word that it could not do without it.
+* A device that begins with this (the first connection of such a version, or a device just linked)
+  says what is set on it and asks the others (`OwnNews::ask`). What it had from before counts for
+  less than anything set since. What one device alone kept quiet (muted, archived, blocked) is not
+  told then: the user may not have meant it for the others.
+* A device that was off for so long, or got so much at once, that the relay may have let go of
+  something for it notices that by itself (`History::back_again`), and asks again. The messages it
+  missed it asks its primary for, which gives them to a device that shows the key it got when it was
+  linked. A device that an older version linked has no such key: it asks as soon as the primary answers
+  (`answer`), and gets only messages from after the time it was approved (or first seen by this
+  version), with the contacts and groups they are from; it was sent those already, and they show
+  nothing about the password, nor does the key it gets with them. One that has a key and cannot show
+  it gets no more than that. If it was the primary that was away, it asks the first linked device that
+  answers and was given a key with the password (`History::whom_to_ask`): that one gives it what is
+  new, a year back at most, sealed with something made from that key, so that only it can; it gives
+  nobody else anything. All of the chats still take the password.
+* The disappearing timer of a 1:1 chat is among the settings, though the contact sets it too: theirs is
+  written down with its time like ours (`history/timer.rs`), so the last one stands everywhere.
+* Kept per device on purpose: how loud somebody is played, what notifications show, how messages
+  are delivered, the app lock, how long call records stay, and the stickers.
+
+It travels in one payload, `self_news`, together with the line a call leaves in its thread and with
+which of our messages have arrived (the recipient tells only the device that sent one). v0.1.75 and
+before drop it.
+
+**Unlinked devices.** The same payload tells the linked devices when the primary has unlinked one
+(`unlinked`), before anything else that waits for them: from then on what that device says is not
+ours there either, without a look at the list. It counts from the primary alone and can only take devices away; one that is new is learnt from the signed
+list and its proofs. `History::unlinked_by_primary` keeps the number of the list with it, so an
+older list does not bring the device back. Contacts and the members of our groups are told that there
+is another list (`devices_changed`, sealed like a rename) and look it up with its proofs; the word itself
+changes nothing.
+
 **Durable outbox:** everything sealed that must reach a device in order — messages, their
-self-sync copies (after their jitter), edits, reactions, what groups are told, a primary's forwards of
+self-sync copies (after their delay), edits, reactions, what groups are told, a primary's forwards of
 legacy-sender traffic, and any receipt sealed while something for the same device waits — is
 persisted in the sealed history (`History::outbox`) *before* it hits the network. Nothing in it
 is ever dropped to make room. While it holds much, no more is sealed: messages, edits, owed
 copies, notes and forwards wait where they are recorded, unsealed, and what is to be said in
-receipts is gathered into the next one. Blocking a contact takes back what waits for their
-devices (what they are sent as a member of a group stays). Each mailbox's queue is posted in the
+receipts is gathered into the next one. A receipt with nothing in front of it is posted at once,
+without a place there; it is noted beside it until the relay has it (`History::receipts_out`),
+and goes by the outbox if its post fails. Blocking a contact takes back what waits for their
+devices (what they are sent as a member of a group stays); once they are not blocked any more they
+are told how those reactions, pins and the timer stand then. Each mailbox's queue is posted in the
 order it was sealed, one envelope at a time. A call's signals do not wait behind it: they go
 round what is queued for their device, but never round so much that the device's ratchet would
-no longer open it (`sealorder::strands`) — then the oldest of the queue goes first. An in-memory jitter timer alone silently lost
-the copy whenever the app closed or Android killed the process inside the jitter window —
+no longer open it (`sealorder::strands`) — then the oldest of the queue goes first. An in-memory timer alone silently lost
+the copy whenever the app closed or Android killed the process inside the delay —
 which is exactly how linked devices' histories drifted apart.
 
 **Ephemeral typing** never rides the full fan-out: `prepare_typing_fanout` /
@@ -360,6 +441,32 @@ blob     = "SHS1" || 1 || salt(16) || nonce(24)
   decrypt → import. If the blob expired before the new device fetched it, the new
   device requests a re-export over the E2E device-sync channel next time the primary
   is online (Phase 3); history sync is eventually-consistent, never a gate on linking.
+* **In parts** (`client-core` `history::handover`, `multidevice::handover`): what the
+  password and the link secret open is no longer the history itself but a random 256-bit
+  key, made for this one hand-over. The chats lie beside it in parts of up to 4 MiB, each
+  sealed under that key (`seal_provisioning`'s construction) at an id derived from it. The
+  first part holds the people, the groups, the settings and the last messages of every chat,
+  the others the older messages, the newest first, the pictures of the people, and those of
+  the stickers the chats show and of the user's own. So the new
+  device can be used after the first part, neither end has to stay open or connected for all
+  of it, and the size of a history no longer matters.
+  *Why this gives nothing up:* whoever wants a part needs the key, and the key lies on the
+  relay only in the piece that takes the password **and** the link secret, exactly as the
+  whole history did. The parts' own key is random, so there is nothing to guess offline.
+* **What the export misses.** A message that reaches the primary after its chats were put
+  together is passed on to the new device (§3, step 2). A minute after the new device's first
+  word the primary adds one more, short run: the last messages of every chat again, as they
+  are by then. That brings what is not passed on one by one: group messages sealed before
+  their sender knew of the device, read marks, ticks, nicknames.
+* **Asking again.** Both devices keep the key, as they keep the chats it opened. A linked
+  device that misses something asks for its chats again over its ratchet session with the
+  primary (`sync_request`), names a fresh key for them, and shows that it has the old one
+  (an HKDF of it over the new). The primary then sends without asking its user.
+  *Why no password there:* the request is honoured only from a device in our own roster, over
+  its session, that shows the key it could only get with the password; such a device had all
+  the chats already. A revoked device is not in the roster and gets nothing. Without the key
+  (a device linked by an older version) the user of the primary is asked for the password, as
+  before.
 * The plaintext is bucket-padded (64 KiB) before sealing so the relay learns only a
   coarse size class.
 * The vault's **device binding is untouched**: history arrives via this explicit
@@ -419,16 +526,22 @@ New metadata / attack surface, with mitigations:
 3. **Self-fan-out weakens sealed-sender timing.** A send produces near-simultaneous
    envelopes to the recipient's devices *and the sender's own other devices*; the
    relay can correlate the burst and guess sender-account ↔ recipient-account with
-   good probability. *Mitigation (Phase 2, required):* randomized per-envelope jitter
-   (0–30 s) on own-device sync copies, which are latency-tolerant; recipient-device
-   copies stay immediate. *Residual:* an account with one device is unaffected;
-   correlation remains probabilistic, and the envelopes themselves still name no
-   sender. Stated plainly: multi-device trades some sealed-sender timing resistance
+   good probability. *Mitigation:* a random delay of up to one second on the
+   own-device copies of 1:1 messages; recipient-device copies stay immediate. It keeps
+   the two out of the same instant, and no more: who also sees addresses and
+   connections ties them together whatever the delay (THREAT_MODEL.md has the whole
+   trade, and why it is not longer). *Residual:* an account with one device is
+   unaffected; the envelopes themselves still name no sender. Stated plainly: multi-device trades some sealed-sender timing resistance
    for device sync — users who refuse the trade simply don't link a second device.
 4. **History blob on the relay.** The relay sees upload/download timing, coarse
    (64 KiB-bucketed) size, and holds ciphertext for ≤7 days. *Mitigation:* capability
    addressing (relay can't tie blob→account by content), mandatory link-secret mix-in
-   (relay cannot brute-force password *or* PIN, §6), TTL deletion.
+   (relay cannot brute-force password *or* PIN, §6), TTL deletion. Sent in parts, a history
+   shows as several blobs one after another instead of a single one: the relay sees how many
+   there are and when, which says about as much as the size of the one did, and that a short
+   one follows a minute or so after the new device is there. A new device also leaves a small
+   blob (its first keys) before its code is shown, as an Android one always did (its
+   attestation).
 5. **Roster publish = link event.** The relay (and the public log, via timestamps)
    learns *when* an account linked/removed a device. *Accepted:* inherent to any
    transparency-logged roster; the alternative (server-trusted device lists) is the
@@ -488,21 +601,22 @@ tests; wired into the Tauri desktop shell, which compiles):**
   `forward_inbound` (legacy-sender forwarding), linked-device mailbox subscribe +
   one-time-key replenish.
 * `client-core::multidevice` also has `send_group_multi` (group fan-out to every member's
-  devices + own devices), and the history re-export triad `request_history_resync` /
-  `fulfill_resync` / `poll_resync` over an E2E `SyncRequest` (the relay never sees the
-  re-sync link secret).
+  devices + own devices), and the history again over an E2E `SyncRequest`: `asking` /
+  `grant_handover` / `answer_handover` / `open_asked`, and for older versions `fulfill_resync`
+  (the relay never sees the re-sync link secret).
 * Tauri desktop shell: capability probe; fan-out `send` + `mark_seen` + `send_group_msg`;
   linked-device delivery loop (device mailbox); primary legacy-forwarding in the loop;
-  `SyncRequested` surfaced to the UI; commands `link_start`, `authorize_device`,
-  `complete_link_cmd`, `request_resync`, `poll_resync_cmd`, `fulfill_resync_cmd`,
-  `list_devices`, `revoke_device`, `audit_devices`.
+  `SyncRequested` surfaced to the UI; commands `link_start`, `link_resume`, `link_look`,
+  `link_cancel`, `authorize_device`, `handover_status`, `handover_again`, `handover_open`,
+  `fulfill_resync_cmd`, `list_devices`, `revoke_device`, `audit_devices`.
 * **Desktop GUI** (`clients/desktop/src`): Settings → **Devices** (list, per-device
   Revoke, a visible rogue-device warning from `audit_devices`, "Link a device"); a **Link
   this device** screen reachable from the unlock and create screens (username + account
-  password → copyable link code → finish); the primary's **authorize** modal (paste code +
-  password); group messages sent via fan-out with cross-device "mine" attribution; a
-  **re-sync** row on a linked device whose history didn't transfer, and a password prompt
-  on the primary when a device requests re-export. Loaded + driven headlessly (stubbed
+  password → QR or copyable code → goes on by itself); the primary's **authorize** modal
+  (scan or paste + password); group messages sent via fan-out with cross-device "mine"
+  attribution; above the chat list of a linked device a line that says how many of its
+  messages have come, a row to ask for them again, and a password prompt on the primary only
+  if a device linked by an older version asks. Loaded + driven headlessly (stubbed
   Tauri bridge) with zero console errors; screenshots of the Devices and Link screens
   captured.
 

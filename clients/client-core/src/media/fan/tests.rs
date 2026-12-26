@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::media::uplink::Report;
+use crate::media::uplink::{Report, SCREEN};
 
 fn path(now: Instant) -> Path {
     let mut p = Path::new();

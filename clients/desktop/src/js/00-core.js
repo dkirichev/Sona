@@ -136,6 +136,8 @@ const ICONS = {
   // Fullscreen, and its inverse — arrows out of the corners, arrows back into them.
   full:  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
   unfull:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h3a2 2 0 0 0 2-2V3M21 8h-3a2 2 0 0 1-2-2V3M3 16h3a2 2 0 0 1 2 2v3M21 16h-3a2 2 0 0 0-2 2v3"/></svg>',
+  // Watching somebody's camera or screen in a group call.
+  eye:   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>',
   // Speaker with no waves — "this is muted", distinct from the `vol` route button.
   voloff:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M17 9l4 6M21 9l-4 6"/></svg>',
 };
@@ -194,8 +196,30 @@ function noUrl(msg) {
   const out = String(msg).replace(/network error: error sending request for url \(\S*\)(?:: [^\n]*)?/, 'no connection');
   return out.startsWith('no connection') ? 'N' + out.slice(1) : out;
 }
+const rawError = (e) => (typeof e === 'string' ? e : (e && e.message) || String(e));
+// The number the relay turned a request down with, or 0: in the two forms it is written in.
+const STATUS_IN = /(?:network error: )?(?:server returned status (\d{3})|HTTP status (?:client|server) error \((\d{3})[^)]*\) for url \(\S*\))/;
+function statusOf(e) { const m = STATUS_IN.exec(rawError(e)); return m ? Number(m[1] || m[2]) : 0; }
+// What such a number comes to for a reader, where no screen knows better (409 is "taken" only
+// to the one who picks a username).
+function statusSays(n) {
+  if (n === 401 || n === 403) return 'The relay did not allow this';
+  if (n === 404) return 'The relay does not have this any more';
+  if (n === 409) return 'Something changed in the meantime. Try again';
+  if (n === 413) return 'This is too large for the relay';
+  if (n === 429) return 'The relay is busy. Try again in a minute';
+  if (n === 507) return 'The relay is full';
+  if (n >= 500) return 'The relay has a problem. Try again later';
+  return 'The relay did not accept this';
+}
 // Turn a backend error into something a human can read.
-function say(e) { return typeof e === 'string' ? e : (e && e.message) || String(e); }
+function say(e) {
+  const text = rawError(e);
+  const m = STATUS_IN.exec(text);
+  if (!m) return text;
+  const says = statusSays(Number(m[1] || m[2]));
+  return text.replace(m[0], m.index ? says[0].toLowerCase() + says.slice(1) : says);
+}
 // …where the only news in a request that did not get through is that there is no network.
 function sayNet(e) { return /^network error|error sending request/.test(say(e)) ? 'No connection' : say(e); }
 
@@ -219,18 +243,25 @@ let modalOpener = null;
 function openModal(html, { onCall = false } = {}) {
   modalOpener = document.activeElement;
   const card = $('#modal-card');
+  comeBack($('#modal')); // one that is still going is gone first, with what was in it
   card.innerHTML = html;
   $('#modal').classList.toggle('oncall', onCall);
-  $('#modal').hidden = false;
   // Move focus inside so the trap and Esc work and screen readers land in the dialog.
-  const first = card.querySelector('input, textarea, select, button');
-  if (first) setTimeout(() => first.focus(), 0);
+  // (tabindex -1: a search field on a phone, where the focus would put the keyboard over the list.)
+  setTimeout(() => {
+    const first = card.querySelector('input:not([tabindex="-1"]), textarea, select, button:not([disabled])');
+    if (first) first.focus();
+  }, 0);
   return card;
 }
 function closeModal() {
-  $('#modal').hidden = true;
-  $('#modal').classList.remove('oncall');
-  $('#modal-card').innerHTML = '';
+  const card = $('#modal-card');
+  // A password or a PIN goes now; the rest once it is no longer seen (02-motion.js).
+  $$('input[type="password"]', card).forEach((i) => { i.value = ''; });
+  leave($('#modal'), 'dialog', () => {
+    $('#modal').classList.remove('oncall');
+    card.innerHTML = '';
+  });
   // Return focus to whatever opened the modal (accessibility).
   if (modalOpener && modalOpener.isConnected) { try { modalOpener.focus(); } catch (_) {} }
   modalOpener = null;
@@ -263,13 +294,15 @@ function confirmModal(title, desc, confirmLabel) {
 // ── Context menu (right-click / long-press) ─────────────────────────────────────
 function showCtx(x, y, items) {
   const m = $('#ctxmenu');
+  stopMotion(m); // (still going from before)
   m.className = 'ctxmenu';
   m.innerHTML = '';
   for (const it of items) {
     const b = document.createElement('button');
     if (it.danger) b.className = 'danger';
     b.innerHTML = `${icon(it.icon || '')}${escapeHtml(it.label)}`;
-    b.onclick = () => { hideCtx(); it.fn(); };
+    // (Not on to the page, whose click would shut what this opens in the menu's place.)
+    b.onclick = (e) => { e.stopPropagation(); hideCtx(); it.fn(); };
     m.appendChild(b);
   }
   m.hidden = false;
@@ -289,7 +322,8 @@ function showCtx(x, y, items) {
     else if (e.key === 'Escape') { e.preventDefault(); hideCtx(); }
   };
 }
-function hideCtx() { const m = $('#ctxmenu'); m.hidden = true; m.className = 'ctxmenu'; }
+let menuFor = null; // the message it was opened on, which is marked while it is (31-marks.js)
+function hideCtx() { const m = $('#ctxmenu'); if (menuFor) menuOn(null); leave(m, 'sink', () => { m.className = 'ctxmenu'; }); }
 document.addEventListener('click', hideCtx);
 document.addEventListener('contextmenu', (e) => { if (!e.target.closest('.conv')) hideCtx(); });
 
@@ -406,6 +440,13 @@ function setAvatarEl(el, av, label, isGroup, hueSeed) {
   el.style.setProperty('--av-h', hue(hueSeed != null ? hueSeed : label));
 }
 
+// The same for avatars written as markup: `data-hue="<whose>"` there, then this. (The colour as
+// a `style` in the markup is dropped by the page's policy, without a word.)
+function paintHues(root) {
+  for (const el of root.querySelectorAll('.avatar[data-hue]')) el.style.setProperty('--av-h', hue(el.dataset.hue));
+  return root;
+}
+
 // Open the OS image picker and resolve to a processed avatar data URI (or null if the user
 // cancelled / the file was unusable — a toast already explained why).
 function pickAvatar() {
@@ -444,6 +485,7 @@ const ORDER = ['loading', 'connect', 'create', 'unlock', 'link', 'revoked', 'acc
 const MAIN_SCREENS = new Set(['requests', 'thread', 'chatsettings', 'groupsettings', 'newchat', 'newgroup', 'settings']);
 // Where the system back button/gesture goes from each screen. Screens not listed
 // are roots: back leaves the app (Android) / does nothing (desktop).
+// (`connect` and `link` get theirs when they are opened from another first screen: see `show`.)
 const BACK_TO = { requests: 'chats', thread: 'chats', chatsettings: 'thread', groupsettings: 'thread', newchat: 'chats', newgroup: 'chats', settings: 'chats' };
 
 const wideMq = window.matchMedia('(min-width: 900px)');
@@ -457,8 +499,14 @@ function show(name, fromPop) {
     const active = n === name || (wide && n === 'chats' && MAIN_SCREENS.has(name));
     s.classList.toggle('is-active', active);
     s.classList.toggle('is-back', !active && back);
+    s.inert = !active; // faded out, not gone: no Tab, no screen reader goes there
   });
+  dropCaret();
   $('#main-empty').hidden = !(wide && name === 'chats');
+  if ((name === 'connect' || name === 'link') && !fromPop) {
+    if (['create', 'unlock', 'revoked', 'accessdenied'].includes(current)) BACK_TO[name] = current;
+    else if (name !== current) delete BACK_TO[name];
+  }
   // Every forward navigation into a non-root screen leaves a history entry, so the
   // Android back button/gesture walks the app instead of closing it. The chat list
   // (root) gets one guard entry too — that is what routes its back press into the
@@ -467,14 +515,18 @@ function show(name, fromPop) {
     history.pushState({ s: name }, '');
   }
   current = name;
+  markOpenConv();
   // Invite-gated relays: reveal the create screen's code field (async fill-in; the
   // server enforces regardless, this only saves a doomed submit).
-  if (name === 'create') probeInviteField();
+  if (name === 'create') { probeInviteField(); forgetEmojiHabits(); } // (no account here, or none any more)
   // Re-entering the connect screen on an already-configured app (Change relay, or the
   // access-denied recovery path): prefill the address + pinned key so the user only
   // types what actually changed. The token is deliberately NOT prefilled — on the
   // rotation path the old one is dead, and pasting a fresh invite fills it anyway.
   if (name === 'connect') prefillConnect();
+  if (name === 'unlock') focusUnlock();
+  if (name === 'create' && !IS_ANDROID) $('#cr-user').focus(); // (a phone would bring its keyboard up over the page)
+  if (name === 'newchat') renderRecent();
 }
 
 async function probeInviteField() {
@@ -483,24 +535,6 @@ async function probeInviteField() {
   } catch (_) { /* leave hidden — enforcement is server-side */ }
 }
 
-async function prefillConnect() {
-  // The proxy in force, so the field shows what the first request will actually use.
-  if (!$('#cx-proxy').value.trim()) {
-    try { $('#cx-proxy').value = (await invoke('socks_proxy')) || ''; } catch (_) {}
-  }
-  const el = $('#cx-server');
-  // Never clobber something the user already typed this session.
-  if (el.value.trim() && el.value.trim() !== '127.0.0.1:5002') return;
-  try {
-    const inv = parseInvite(await invoke('relay_invite'));
-    if (!inv) return;
-    const m = /^(https?:\/\/)(.*)$/i.exec(inv.url);
-    $('#cx-scheme').value = m[1].toLowerCase();
-    el.value = m[2];
-    if (!$('#cx-pin').value.trim()) $('#cx-pin').value = inv.kt;
-    syncOnionUi();
-  } catch (_) { /* not configured yet — leave the defaults */ }
-}
 $$('[data-goto]').forEach((el) => (el.onclick = () => show(el.dataset.goto)));
 
 // Back-press router: close whatever is on top, else step to the parent screen.
@@ -527,6 +561,7 @@ function routeBack() {
   // An open stream or voice menu goes first — left open, it would still offer "Exit
   // fullscreen" after Back had left it, or float over the chats once Back folds the call.
   if (typeof volState !== 'undefined' && volState.open) { closeVolMenu(); return true; }
+  if (!$('#callui').hidden && !$('#call-settings').hidden) { $('#call-settings').hidden = true; return true; }
   // A stream expanded to fullscreen steps back to the call before the call steps back to
   // the app — the same thing Escape does on a desktop.
   if (typeof volState !== 'undefined' && volState.fullscreen) { setFullscreen(null); return true; }
@@ -534,12 +569,19 @@ function routeBack() {
   // rather than navigating the app underneath it. An incoming ring has no bubble to
   // fall back to, so it keeps the screen until it is answered or declined.
   if (!$('#callui').hidden && callUi.mode && callUi.mode !== 'incoming') {
-    setCollapsed(true);
+    foldCall(true);
     return true;
   }
+  if (current === 'thread' && picked) { endPicking(); return true; }
+  if (current === 'thread' && editing) { endEdit(); return true; }
+  // A voice message that is being recorded stops and waits to be sent; it is not lost with the chat.
+  if (current === 'thread' && vrec && !vrec.blob) { if (vrec.starting) cancelVoice(); else stopVoice(); return true; }
   if (current === 'thread' && !$('#th-searchbar').hidden) { $('#th-searchclose').click(); return true; }
+  if (current === 'thread' && replyTo) { clearReply(); return true; } // what is written stays
+  if (current === 'settings' && leaveSection()) return true; // a section, back to the menu
   const to = BACK_TO[current];
   if (to) { navBack(to); return true; }
+  if (current === 'chats' && endListSearch()) return true;
   return false;
 }
 // At the chat-list root, leaving is a deliberate double-back — and it backgrounds the
@@ -579,6 +621,7 @@ function navBack(to) {
   if (to === 'chats') {
     cancelVoice(); stopNowPlaying();
     saveDraft(); // leaving the thread parks its composer state (text/reply/queue)
+    cur.parked = true; // the field is empty from here on, and is not that chat's draft
     show('chats', true); loadChats();
   } else if (to === 'thread') {
     show('thread', true);
@@ -591,22 +634,39 @@ function navBack(to) {
 // ── Time formatting ────────────────────────────────────────────────────────────
 // (The formatter is kept — making one takes longer than building the bubble it is for — but
 // not for long: the clock's zone or format may be changed while the app runs.)
-let hhmmFmt = null, hhmmAt = 0;
+let dateFmts = {}, dateFmtsAt = 0;
+function dateFmt(what, how) {
+  const now = performance.now();
+  if (now - dateFmtsAt > 60000) { dateFmts = {}; dateFmtsAt = now; }
+  return dateFmts[what] || (dateFmts[what] = new Intl.DateTimeFormat([], how));
+}
 function hhmm(ts) {
   if (!ts) return '';
-  const now = performance.now();
-  if (!hhmmFmt || now - hhmmAt > 60000) {
-    hhmmFmt = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
-    hhmmAt = now;
-  }
-  return hhmmFmt.format(new Date(ts * 1000));
+  return dateFmt('time', { hour: '2-digit', minute: '2-digit' }).format(new Date(ts * 1000));
 }
-function relday(ts) {
-  const d = new Date(ts * 1000), now = new Date();
+// How many midnights ago (a day in which the clocks change has 23 or 25 hours).
+function daysAgo(d, now = new Date()) {
   const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const diff = (day(now) - day(d)) / 86400000;
-  if (diff === 0) return 'Today';
-  if (diff === 1) return 'Yesterday';
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return Math.round((day(now) - day(d)) / 86400000);
+}
+// A date, with its year unless it is this one.
+function shortDate(d) {
+  return d.getFullYear() === new Date().getFullYear()
+    ? dateFmt('date', { month: 'short', day: 'numeric' }).format(d)
+    : dateFmt('datey', { month: 'short', day: 'numeric', year: 'numeric' }).format(d);
+}
+// The day something was said, as a thread and a search result name it.
+function relday(ts) {
+  const d = new Date(ts * 1000), ago = daysAgo(d);
+  return ago === 0 ? 'Today' : ago === 1 ? 'Yesterday' : shortDate(d);
+}
+// When something was last said, as short as the chat list needs it: the time today, then the
+// day, then the date.
+function listTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000), ago = daysAgo(d);
+  if (ago <= 0) return hhmm(ts); // (a clock that runs ahead is not "tomorrow")
+  if (ago === 1) return 'Yesterday';
+  return ago < 7 ? dateFmt('weekday', { weekday: 'short' }).format(d) : shortDate(d);
 }
 

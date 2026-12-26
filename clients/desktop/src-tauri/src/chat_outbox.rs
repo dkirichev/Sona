@@ -546,3 +546,13 @@ pub(crate) fn spawn_outbox_drain(inner: Arc<Mutex<Session>>, client: Arc<Client>
         drain_outbox(&inner, &client).await;
     });
 }
+
+/// What was sealed for our own other devices just now goes after its delay
+/// (`client_core::multidevice::self_sync_delay`).
+pub(crate) fn spawn_own_copies(inner: Arc<Mutex<Session>>, client: Arc<Client>) {
+    eng().spawn(async move {
+        tokio::time::sleep(client_core::multidevice::self_sync_delay()).await;
+        inner.lock().await.history.outbox_hurry(None, now_secs());
+        drain_outbox(&inner, &client).await;
+    });
+}

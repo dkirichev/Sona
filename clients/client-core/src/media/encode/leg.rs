@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use super::super::{
-    offload, qp, uplink, video, CaptureAsk, EncoderFactory, VideoSource, VideoStats, ENCODE_BUDGET,
-    SCREEN_WIDTHS,
+    offload, preview, qp, uplink, video, CaptureAsk, EncoderFactory, Track, VideoSource,
+    VideoStats, ENCODE_BUDGET, SCREEN_WIDTHS,
 };
 use super::Steer;
 
@@ -18,6 +18,9 @@ pub(crate) struct Leg<V: VideoSource> {
     /// Index into the controller's tracks ([`peer_slot`]).
     pub(super) slot: usize,
     pub(super) on: Arc<AtomicBool>,
+    /// Is it to be sent while it is on? A 1:1 call's peer may not watch it
+    /// (`media::watch`); always, in a group call, whose Fan knows who does.
+    pub(crate) wanted: Arc<AtomicBool>,
     pub(crate) kf: Arc<AtomicBool>,
     /// Destroyed on the codec thread, wherever it is let go (see [`offload::Owned`]).
     pub(crate) enc: Option<offload::Owned<Box<dyn video::H264Encode>>>,
@@ -42,6 +45,8 @@ pub(crate) struct Leg<V: VideoSource> {
     pub(super) latest: Option<video::Frame>,
     /// Whether the track was on at the last look, and since when.
     pub(crate) was_on: bool,
+    /// Whether it was on and wanted at the last look.
+    pub(crate) going: bool,
     pub(super) on_since: Option<std::time::Instant>,
     /// Smoothed encode cost, seconds per frame.
     pub(super) cost: f32,
@@ -81,6 +86,9 @@ pub(crate) struct Leg<V: VideoSource> {
     /// over a new one; how many times since then it has been sent again; and
     /// whether the frame waiting to be encoded is one of those.
     pub(super) last_sent: Option<video::Frame>,
+    /// Keep the last frame sent although nothing is refined with it: a group call's camera,
+    /// whose thumbnails are made from it ([`Leg::newest`]).
+    pub(crate) keep_sent: bool,
     pub(super) fresh_at: Option<std::time::Instant>,
     pub(super) refined: u32,
     pub(super) refining: bool,
@@ -117,6 +125,9 @@ const REFINE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 /// a second old before it was even encoded — on the link that is already the
 /// slowest. Four grabs a second more is next to nothing.
 const CAPTURE_LEAST: f32 = 10.0;
+/// ... and while nobody is sent anything of it ([`Steer::idle`]), this many, at the least
+/// size: our own preview of it.
+const CAPTURE_IDLE: u32 = 5;
 
 impl<V: VideoSource> Leg<V> {
     /// A track that is off, with nothing learned yet: `slot` is its index into the
@@ -141,6 +152,7 @@ impl<V: VideoSource> Leg<V> {
             content,
             slot,
             on,
+            wanted: Arc::new(AtomicBool::new(true)),
             kf,
             enc: None,
             make,
@@ -149,6 +161,7 @@ impl<V: VideoSource> Leg<V> {
             band_since: None,
             latest: None,
             was_on: false,
+            going: false,
             on_since: None,
             cost: 0.0,
             keeps_up: true,
@@ -167,6 +180,7 @@ impl<V: VideoSource> Leg<V> {
             quantiser: None,
             last_qp: None,
             last_sent: None,
+            keep_sent: false,
             fresh_at: None,
             refined: 0,
             refining: false,
@@ -409,12 +423,13 @@ impl<V: VideoSource> Leg<V> {
             // encoder is what restarts it, and until one does there is
             // nothing to restart *for* — dropping the encoder now would
             // spend a keyframe on the old size and another on the new.
-            let wanted = self.capture_width(steer);
-            let word = CaptureAsk {
-                width: wanted,
-                fps: steer.cadence(self.slot).max(CAPTURE_LEAST).round() as u32,
-            }
-            .pack();
+            let (wanted, fps) = if !self.going || steer.idle() {
+                (SCREEN_WIDTHS[SCREEN_WIDTHS.len() - 1], CAPTURE_IDLE)
+            } else {
+                let fps = steer.cadence(self.slot).max(CAPTURE_LEAST).round() as u32;
+                (self.capture_width(steer), fps)
+            };
+            let word = CaptureAsk { width: wanted, fps }.pack();
             let was = CaptureAsk::unpack(ask.swap(word, Ordering::Relaxed));
             if was.width != wanted {
                 self.resized = Some(std::time::Instant::now());
@@ -431,6 +446,7 @@ impl<V: VideoSource> Leg<V> {
     /// The next look with the track on is an off→on: the source is told a share begins.
     pub(crate) fn off(&mut self) {
         self.was_on = false;
+        self.going = false;
         self.on_since = None;
         self.enc = None;
         self.dims = None;
@@ -449,9 +465,40 @@ impl<V: VideoSource> Leg<V> {
         self.announced = None;
     }
 
+    /// On, and nobody wants it: as if it were off, but for the newest picture — what the
+    /// next preview is made of, and on a screen that stands still the first frame sent when
+    /// it is wanted again.
+    pub(super) fn rest(&mut self) {
+        let (picture, came) = (self.latest.take().or(self.last_sent.take()), self.fresh_at);
+        self.off();
+        (self.was_on, self.latest, self.fresh_at) = (true, picture, came);
+    }
+
+    /// A 1:1 call's previews: one to `out` when it is time, while the track is on and not
+    /// wanted.
+    pub(crate) fn blur(
+        &self,
+        track: Track,
+        maker: &mut preview::Maker,
+        out: &tokio::sync::mpsc::UnboundedSender<(Track, preview::Preview)>,
+        now: std::time::Instant,
+    ) {
+        if self.going || !self.was_on {
+            maker.restart();
+        } else if maker.look(self.picture(), now) {
+            let made = maker.latest().map(|(_, preview)| (track, preview.clone()));
+            let _ = made.map(|made| out.send(made));
+        }
+    }
+
+    /// [`Leg::newest`], and when the source handed it over.
+    pub(crate) fn picture(&self) -> Option<(&video::Frame, std::time::Instant)> {
+        self.newest().zip(self.fresh_at)
+    }
+
     /// The newest picture the source has handed over: the one waiting to be encoded, or
     /// else the last one sent. (A group share's thumbnails are made from it, encoded or
-    /// not; nothing in a 1:1 call asks.)
+    /// not, and so are the previews of what is not watched.)
     pub(crate) fn newest(&self) -> Option<&video::Frame> {
         self.latest.as_ref().or(self.last_sent.as_ref())
     }

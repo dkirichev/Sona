@@ -65,6 +65,7 @@ use sha2::Sha256;
 use std::sync::Mutex;
 
 use crate::state::DirectoryEntry;
+use crate::store::CopyTag;
 
 mod key_proofs;
 /// Upgrade-only: rewrites a pre-blind-index database in place on first open. Everything
@@ -96,6 +97,7 @@ const INDEX_KEY_INFO: &[u8] = b"sona-db-blind-index-v1";
 const IDX_DIRECTORY: &str = "directory";
 const IDX_MESSAGE_TARGET: &str = "messages.target";
 const IDX_MESSAGE_ROW: &str = "messages.row";
+const IDX_MESSAGE_COPY: &str = "messages.copy";
 const IDX_PUSH: &str = "push";
 const IDX_CALL_KEY: &str = "call_keys";
 
@@ -339,7 +341,7 @@ impl Db {
     // ── Messages (envelope encrypted at rest) ─────────────────────────────────
 
     pub fn insert_message(&self, env: &Envelope, expires_at: Option<u64>) -> rusqlite::Result<()> {
-        self.queue_write(|conn| queue::insert(conn, &self.keys, env, expires_at))
+        self.queue_write(|conn| queue::insert(conn, &self.keys, env, None, expires_at))
     }
 
     /// Drop one delivered message from **one** mailbox, on that mailbox's own ack.
@@ -353,7 +355,7 @@ impl Db {
     /// knows every id it sent — a way for any account to delete a message out of
     /// someone else's mailbox by acking that id on its own socket.
     pub fn delete_message(&self, target_hash: &str, msg_id: &str) -> rusqlite::Result<()> {
-        self.queue_write(|conn| queue::delete(conn, &self.keys, target_hash, msg_id))
+        self.queue_write(|conn| queue::delete(conn, &self.keys, target_hash, msg_id, None))
     }
 
     /// Drop every queued message for one mailbox (account deletion).
@@ -446,25 +448,41 @@ impl Db {
         })
     }
 
-    /// Load all non-expired messages (decrypting each). Corrupt/undecryptable rows are
-    /// skipped rather than aborting startup.
+    /// Load all non-expired messages at once (see [`Db::each_message`]).
     pub fn load_messages(&self, now: u64) -> rusqlite::Result<Vec<Envelope>> {
+        let mut out = Vec::new();
+        self.each_message(now, |env, _| out.push(env))?;
+        Ok(out)
+    }
+
+    /// Every non-expired message, decrypted, one after the other: whoever takes them holds no
+    /// more of them than it keeps. With each, the tag in its row's name, if it has one
+    /// (`store::RowId`). Corrupt/undecryptable rows are skipped rather than aborting startup.
+    /// `take` must not come back to this database.
+    pub fn each_message(
+        &self,
+        now: u64,
+        mut take: impl FnMut(Envelope, Option<CopyTag>),
+    ) -> rusqlite::Result<()> {
         let conn = self.conn();
         let mut stmt =
             // In insertion order: a mailbox reloads in its queue's order (and sheds its oldest
             // first if it is over its bounds).
-            conn.prepare("SELECT blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY rowid")?;
-        let rows = stmt.query_map(params![now as i64], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
+            conn.prepare("SELECT msg_key, blob FROM messages WHERE expires_at IS NULL OR expires_at > ?1 ORDER BY rowid")?;
+        let rows = stmt.query_map(params![now as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
         for row in rows {
-            let blob = row?;
+            let (key, blob) = row?;
             if let Some(plain) = self.decrypt(&blob) {
                 if let Ok(env) = serde_json::from_slice::<Envelope>(&plain) {
-                    out.push(env);
+                    let plain = self.keys.row_key(env.to.as_str(), &env.msg_id, None);
+                    let copy = (key != plain).then(|| crate::store::copy_tag(&env.ciphertext));
+                    take(env, copy);
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     // ── KT entries (public log — plaintext JSON, global append order) ─────────
@@ -778,6 +796,17 @@ impl Keys {
         mac.update(b"|");
         mac.update(msg_id.as_bytes());
         hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Row key for one queued message by all of its name (`store::RowId`): without a tag,
+    /// [`blind_row`](Self::blind_row).
+    fn row_key(&self, target_hash: &str, msg_id: &str, copy: Option<CopyTag>) -> String {
+        let Some(copy) = copy else {
+            return self.blind_row(target_hash, msg_id);
+        };
+        // (The tag is of fixed width too.)
+        let id = format!("{}|{msg_id}", hex::encode(copy));
+        self.blind(IDX_MESSAGE_COPY, &format!("{target_hash}|{id}"))
     }
 
     fn encrypt(&self, plain: &[u8]) -> Vec<u8> {

@@ -13,6 +13,8 @@ use super::super::reactions::react_group_inner;
 use super::*;
 use crate::call::test_relay::Net;
 
+/// What somebody who is let in finds first.
+const IN: &str = "You were added to the group";
 const PICTURE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 /// Written to the group; its id.
@@ -144,7 +146,11 @@ async fn what_is_done_without_a_network_goes_out_in_order_when_it_is_back() {
     );
     let said = &carol.history.group(group).unwrap().messages;
     let said: Vec<&str> = said.iter().map(|m| m.body.as_str()).collect();
-    assert_eq!(said, ["welcome", "bob is gone"], "and nothing from before");
+    assert_eq!(
+        said,
+        [IN, "bob was removed", "welcome", "bob is gone"],
+        "and nothing from before"
+    );
     for which in [("bob", 0), ("bob", 1)] {
         let bob = c.has(which).history;
         let g = bob.group(group).unwrap();
@@ -224,7 +230,8 @@ async fn a_kill_at_any_moment_uses_no_key_twice_and_loses_nothing() {
         for which in [("alice", 0), ("bob", 0), ("bob", 1), ("carol", 0)] {
             let reads = c.reads(which, &there).history;
             let Some(g) = reads.group(group) else {
-                assert_eq!(which.0, "carol", "at {at}");
+                // (Left on one device of ours, it is gone from the other.)
+                assert!(which.0 == "carol" || which.0 == "alice" && gone, "at {at}");
                 continue;
             };
             let out = !here.contains(&format!("{:?}", which.0));
@@ -280,7 +287,7 @@ async fn a_message_changed_or_deleted_while_it_is_partly_out() {
     let hers = c.has(("carol", 0));
     let said = &hers.history.group(group).unwrap().messages;
     let said: Vec<&str> = said.iter().map(|m| m.body.as_str()).collect();
-    assert_eq!(said, ["the"]);
+    assert_eq!(said, [IN, "the"]);
     let never = |e: &InboundEvent| !matches!(e, InboundEvent::GroupMessage { msg_id, .. } if *msg_id == two);
     assert!(hers.events.iter().all(never));
 }
@@ -378,6 +385,7 @@ async fn what_was_written_before_leaving_goes_out_first() {
             name: "the group".into(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         };
         s.history.apply(&event);
         assert!(s.history.group(group).is_none());
@@ -387,9 +395,14 @@ async fn what_was_written_before_leaving_goes_out_first() {
     c.told().await;
     for which in [("alice", 0), ("bob", 0), ("bob", 1)] {
         let r = c.has(which);
+        // (To our own device, whenever: that it is gone from the list of chats as well.)
+        let of_list = |e: &&InboundEvent| matches!(e, InboundEvent::SelfNews { .. });
+        let news = r.events.iter().filter(of_list).count();
+        assert_eq!(news, usize::from(which.0 == "alice"));
         let kinds: Vec<bool> = r
             .events
             .iter()
+            .filter(|e| !of_list(e))
             .map(|e| match e {
                 InboundEvent::GroupMessage { msg_id, body, .. } => {
                     assert_eq!((msg_id, body.as_str()), (&bye, "bye"));
@@ -437,9 +450,11 @@ async fn what_was_written_before_somebody_was_let_in_is_not_for_them() {
         let messages = &there.group(group).unwrap().messages;
         messages.iter().map(|m| m.body.clone()).collect::<Vec<_>>()
     };
-    assert_eq!(said(("bob", 0)), ["sealed", "typed", "welcome"]);
-    assert_eq!(said(("bob", 1)), ["sealed", "typed", "welcome"]);
-    assert_eq!(said(("carol", 0)), ["welcome"]);
+    // (With the line that she was let in, where that got to them.)
+    let bobs = ["sealed", "carol was added", "typed", "welcome"];
+    assert_eq!(said(("bob", 0)), bobs);
+    assert_eq!(said(("bob", 1)), bobs);
+    assert_eq!(said(("carol", 0)), [IN, "welcome"]);
     assert!(inner.lock().await.history.unsent_by_id(&sealed).is_none());
 }
 
@@ -611,4 +626,91 @@ async fn a_device_without_keys_hears_of_everything_in_order_when_it_has_some() {
     assert_eq!(seqs, [Some(1), Some(2), None]);
     let s = inner.lock().await;
     assert_eq!(s.history.group_changes_need(group).count(), 0);
+}
+
+/// Carol is let in after two messages: what is done to them then goes to Bob, who has them, and she
+/// hears nothing of it. Of a message she has she hears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_an_older_message_does_not_go_to_somebody_new() {
+    let c = circle().await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let one = says_and_out(&c, "a secret").await;
+    let two = says_and_out(&c, "oops").await;
+    add_to_group_inner(inner, group, "carol").await.unwrap();
+    let three = says_and_out(&c, "welcoem").await;
+    edit_group_inner(inner, group, &one, "another secret")
+        .await
+        .unwrap();
+    delete_group_everyone_inner(inner, group, &two)
+        .await
+        .unwrap();
+    edit_group_inner(inner, group, &three, "welcome")
+        .await
+        .unwrap();
+    c.told().await;
+    let shows = |which| {
+        let there = c.has(which).history;
+        let messages = &there.group(group).unwrap().messages;
+        messages.iter().map(|m| m.body.clone()).collect::<Vec<_>>()
+    };
+    for which in [("alice", 0), ("bob", 0), ("bob", 1)] {
+        let mut shown = shows(which);
+        // The line that says so, once, wherever it stands among them.
+        let line = match which.0 {
+            "alice" => "You added carol",
+            _ => "carol was added",
+        };
+        let lines = shown.iter().filter(|m| *m == line).count();
+        assert_eq!(lines, 1, "{which:?}: {shown:?}");
+        shown.retain(|m| m != line);
+        assert_eq!(shown, ["another secret", "welcome"], "{which:?}");
+    }
+    assert_eq!(shows(("carol", 0)), [IN, "welcome"]);
+    let of_old = |e: &&InboundEvent| {
+        matches!(e, InboundEvent::GroupMessageEdited { msg_id, .. }
+            | InboundEvent::GroupMessageDeleted { msg_id, .. } if [&one, &two].contains(&msg_id))
+    };
+    assert_eq!(c.has(("carol", 0)).events.iter().filter(of_old).count(), 0);
+}
+
+/// What the page is told when a group cannot hear of something: that nobody ever will, of what no
+/// message can carry, while everything after it goes; and else, once until something gets
+/// through again, that they have not yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_hears_of_what_a_group_cannot_be_told() {
+    use super::super::changes::changes_tests::notices;
+    let c = circle().await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let one = says_and_out(&c, "one").await;
+    c.told().await;
+    let long = "a".repeat(40_000);
+    {
+        let mut s = inner.lock().await;
+        tell(&mut s, group, GroupNews::Renamed { name: &long });
+        let (msg_id, emoji, add) = (one.as_str(), "👍", true);
+        tell(&mut s, group, GroupNews::Reaction { msg_id, emoji, add });
+    }
+    notices();
+    assert!(matches!(c.with(round(inner, group)).await, Step::Told));
+    let notice = |why: &str, never: bool| serde_json::json!({ "convo": group, "group": "the group", "why": why, "never": never });
+    let too_long = client_core::ClientError::TooLong.to_string();
+    assert_eq!(notices(), [notice(&too_long, true)]);
+    c.told().await;
+    for n in [0, 1] {
+        let there = c.has(("bob", n)).history;
+        assert_eq!(there.group(group).unwrap().name, "the group");
+        assert_eq!(there.group_message(group, &one).unwrap().reactions.len(), 1);
+    }
+
+    let snap = Snapshot::take(&*inner.lock().await).unwrap();
+    stuck(inner, &snap, group, "no way").await;
+    stuck(inner, &snap, group, "no way").await;
+    assert_eq!(notices(), [notice("no way", false)], "once");
+    // Something gets through: if it is stuck again after that, that is news.
+    react_group_inner(inner, group, &one, "👍", false)
+        .await
+        .unwrap();
+    c.told().await;
+    stuck(inner, &snap, group, "no way").await;
+    assert_eq!(notices(), [notice("no way", false)]);
 }

@@ -9,7 +9,7 @@ $('#ch-new').onclick = () => {
      <div class="modal-list">
        <button id="mo-chat">${icon('chat')}New chat<em>message a username</em></button>
        <button id="mo-group">${icon('users')}New group<em>you + your contacts</em></button>
-       <button id="mo-note">${icon('bookmark')}Note to self<em>your private scratchpad, synced to your devices</em></button>
+       <button id="mo-note">${icon('bookmark')}Note to self<em>only you see it</em></button>
      </div>`);
   card.querySelector('#mo-x').onclick = closeModal;
   card.querySelector('#mo-chat').onclick = () => { closeModal(); $('#nc-user').value = ''; show('newchat'); setTimeout(() => $('#nc-user').focus(), 250); };
@@ -49,7 +49,7 @@ function applyTyping(peer, group, on, who) {
 // state. The bubble sits at the bottom-left of the message list (modern-messenger
 // style) and vanishes when the peer stops.
 function refreshTypingUi(id) {
-  if (cur.peer === id) updateTypingBubble();
+  if (cur.peer === id) { updateTypingBubble(); paintHeadLine(); }
   const row = $(`#ch-list .conv[data-peer="${CSS.escape(id)}"]`);
   if (row) {
     const last = row.querySelector('.conv-last');
@@ -68,23 +68,23 @@ function updateTypingBubble() {
   const who = typingName(cur.peer);
   if (existing) {
     const label = existing.querySelector('.sender');
-    if (who && label) label.textContent = who;
+    if (who && label) { label.textContent = who; paintWho(label, who); }
     else if (who && !label) {
       const s = document.createElement('span');
-      s.className = 'sender'; s.textContent = who;
+      s.className = 'sender'; s.textContent = who; paintWho(s, who);
       existing.prepend(s);
     } else if (!who && label) label.remove();
     if (box.lastElementChild !== existing) box.appendChild(existing);
     return;
   }
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const nearBottom = atEnd(box);
   const el = document.createElement('div');
   el.id = 'th-typing';
   el.className = 'bubble in typing-bubble';
   el.innerHTML = '<span class="typing-dots"><i></i><i></i><i></i></span>';
   if (who) {
     const s = document.createElement('span');
-    s.className = 'sender'; s.textContent = who;
+    s.className = 'sender'; s.textContent = who; paintWho(s, who);
     el.prepend(s);
   }
   box.appendChild(el);
@@ -95,11 +95,20 @@ setInterval(() => { for (const [id, e] of typingState) if (e.exp < Date.now()) {
 
 let archivedOpen = false;
 // A row's second line: who is typing, else what was said last.
+// What was begun there and not sent. (Not in the chat that is open: it stands in its field.)
+const convKey = (c) => (c.kind === 'group' ? 'group:' + c.peer : 'chat:' + c.username);
+function draftIn(c) {
+  if (current === 'thread' && cur.peer === c.peer) return '';
+  const d = drafts.get(convKey(c));
+  return d ? d.text.trim() || (d.queue && d.queue.length ? 'Attachment' : '') : '';
+}
 function convPreview(c) {
   if (isTyping(c.peer)) {
     const typist = typingName(c.peer);
     return `<span class="typing-preview">${typist ? escapeHtml(typist) + ' is ' : ''}typing…</span>`;
   }
+  const draft = draftIn(c);
+  if (draft) return `<span class="draft">Draft: </span>${escapeHtml(stripMarkers(draft.slice(0, 200)))}`;
   if (!c.has_messages) return '<span class="me">No messages yet</span>';
   const attText = IMG_EXT.test(c.last_body || '') ? 'Sent an image' : 'Sent a file';
   const bodyText = c.last_voice ? 'Voice message' : c.last_attachment ? attText : stripMarkers(c.last_body || '');
@@ -122,16 +131,17 @@ function convRow(c) {
     (c.blocked ? `<span class="conv-flags">${icon('block')}</span>` : '');
   const avInner = c.note ? icon('bookmark') : avatarInner(c.avatar, display, c.kind === 'group');
   row.innerHTML =
-    `<div class="avatar" style="--av-h:${hue(c.kind === 'group' ? c.peer : c.username)}">${avInner}${tchip}</div>
+    `<div class="avatar" data-hue="${escapeHtml(c.kind === 'group' ? c.peer : c.username)}">${avInner}${tchip}</div>
      <div class="conv-body">
        <div class="conv-top">
-         <span class="conv-name">${escapeHtml(display)}${c.verified ? `<span class="verify-mini">${icon('shield')}</span>` : ''}${flags}</span>
-         <span class="conv-time">${c.last_ts ? hhmm(c.last_ts) : ''}</span>
+         <span class="conv-name"><span class="conv-who">${escapeHtml(display)}</span>${c.verified ? `<span class="verify-mini">${icon('shield')}</span>` : ''}${flags}</span>
+         <span class="conv-time">${listTime(c.last_ts)}</span>
        </div>
        <div class="conv-bottom">
          <span class="conv-last">${convPreview(c)}</span>${notSentMark}${badge}
        </div>
      </div>`;
+  paintHues(row);
   row.tabIndex = 0;
   row.setAttribute('role', 'button');
   row.onclick = () => (c.note ? openNote() : c.kind === 'group' ? openGroup(c.peer, c.username) : openThread(c.username, c.peer, display));
@@ -139,6 +149,7 @@ function convRow(c) {
   const menu = (x, y) => showCtx(x, y, rowMenu(c));
   row.oncontextmenu = (e) => { e.preventDefault(); menu(e.clientX, e.clientY); };
   onHold(row, menu);
+  if (TOUCH_UI) wireRowSwipe(row, c);
   return row;
 }
 
@@ -163,14 +174,16 @@ async function conversationsNow() {
   return convs;
 }
 async function loadChats() {
-  let convs = [];
+  let convs = [], known = false;
   const asked = scrubs;
-  try { convs = await conversationsNow(); } catch (e) { toast(say(e), 'err'); }
+  try { convs = await conversationsNow(); known = true; } catch (e) { toast(say(e), 'err'); }
   await refreshReqBadge();
   if (asked !== scrubs) { convPictures.clear(); return; } // locked meanwhile: nothing of it comes back
   lastConvs = convs;
+  paintHeadPhoto();
   const list = $('#ch-list');
   $('#ch-empty').hidden = convs.length > 0 || reqBadge.count > 0;
+  if ($('#ch-me').textContent !== myName) $('#ch-me').textContent = myName;
   const q = ($('#ch-search').value || '').trim().toLowerCase();
   const match = (c) => !q || (c.nickname || c.username).toLowerCase().includes(q) || c.username.toLowerCase().includes(q);
   const active = convs.filter((c) => !c.archived && match(c));
@@ -182,7 +195,8 @@ async function loadChats() {
   const rowItem = (c) => ({
     // (A contact can be here under two names, with one key.)
     key: 'c:' + c.kind + ':' + (c.peer || '') + (c.kind === 'group' ? '' : ':' + c.username),
-    sig: JSON.stringify(c) + '|' + !!c.avatar + '|' + isMuted(c) + '|' + isTyping(c.peer) + ':' + typingName(c.peer),
+    sig: JSON.stringify(c) + '|' + !!c.avatar + '|' + isMuted(c) + '|' + isTyping(c.peer) + ':' + typingName(c.peer)
+      + '|' + (c.last_ts ? daysAgo(new Date(c.last_ts * 1000)) : '') + '|' + draftIn(c),
     build: () => convRow(c),
   });
   const items = [];
@@ -205,12 +219,39 @@ async function loadChats() {
     });
     if (archivedOpen) for (const c of archived) items.push(rowItem(c));
   }
-  reconcileThread(list, items);
+  // Those that go up or down glide there — unless they are only being typed for in the search,
+  // or a busy chat has them change places over and over.
+  const calm = performance.now() - listedAt > POP_APART;
+  listedAt = performance.now();
+  if (q || q !== listed || !calm || rowsStream()) reconcileThread(list, items);
+  else glideRows(list, () => reconcileThread(list, items), (el) => el.dataset.rkey);
+  listed = q;
+  markOpenConv();
   scheduleGlobalHits(q); // content hits render below the name matches
+  if (known) followOpenThread(convs);
 }
 let lastConvs = [];
+let listed = null; // what the list was filtered by when it was painted last
+let listedAt = -1e9; // and when
+// The chat that is open beside the list (it shows on a wide window: states.css).
+function markOpenConv() {
+  const open = ['thread', 'chatsettings', 'groupsettings'].includes(current) ? cur.peer : null;
+  for (const row of $$('#ch-list .conv')) {
+    const on = !!open && row.dataset.peer === open;
+    row.classList.toggle('open', on);
+    if (on) row.setAttribute('aria-current', 'true'); else row.removeAttribute('aria-current');
+  }
+}
 // (The list beside an open thread, on a wide window: 85-sync.js.)
 $('#ch-search').addEventListener('input', loadChats);
+// Escape, and Back on a phone, end a search before anything else. False: there was none.
+function endListSearch() {
+  if (!$('#ch-search').value) return false;
+  $('#ch-search').value = '';
+  loadChats();
+  return true;
+}
+$('#ch-search').addEventListener('keydown', (e) => { if (e.key === 'Escape' && endListSearch()) e.preventDefault(); });
 
 // ── Global message search ─────────────────────────────────────────────────────────
 // The chat-list search field filters conversation NAMES instantly; from 2 characters
@@ -331,104 +372,6 @@ function requestsEntryRow() {
   return row;
 }
 
-async function openRequests() {
-  show('requests');
-  await loadRequests();
-  // Mark viewed AFTER the render, so this visit still shows what was new.
-  invoke('mark_requests_seen').catch(() => {});
-}
-
-async function loadRequests() {
-  let reqs = [];
-  try { reqs = await invoke('message_requests'); } catch (e) { toast(say(e), 'err'); }
-  const list = $('#rq-list');
-  list.innerHTML = '';
-  $('#rq-empty').hidden = reqs.length > 0;
-  for (const r of reqs) list.appendChild(rqRow(r));
-}
-
-// Meta line: what the requester tried, without ever showing withheld content.
-function rqMeta(r) {
-  const bits = [];
-  if (r.withheld) bits.push(`${r.withheld} message${r.withheld > 1 ? 's' : ''} waiting`);
-  if (r.calls) bits.push(`tried to call${r.calls > 1 ? ' ×' + r.calls : ''}`);
-  if (r.invites.length) bits.push(r.invites.length === 1 ? `invited you to “${r.invites[0]}”` : `${r.invites.length} group invites`);
-  return bits.join(' · ') || 'wants to chat with you';
-}
-
-function rqRow(r) {
-  const row = document.createElement('div');
-  row.className = 'req-row' + (r.unseen ? ' fresh' : '');
-  const av = document.createElement('div');
-  av.className = 'avatar';
-  av.style.setProperty('--av-h', hue(r.username));
-  av.innerHTML = avatarInner(r.avatar, r.username, false);
-  const body = document.createElement('div');
-  body.className = 'req-rowbody';
-  const top = document.createElement('div');
-  top.className = 'conv-top';
-  const name = document.createElement('span');
-  name.className = 'conv-name';
-  name.textContent = r.username;
-  if (r.unseen) { const d = document.createElement('i'); d.className = 'reqdot inline'; name.appendChild(d); }
-  const time = document.createElement('span');
-  time.className = 'conv-time';
-  time.textContent = r.last ? `${relday(r.last)} · ${hhmm(r.last)}` : '';
-  top.append(name, time);
-  const line = document.createElement('div');
-  line.className = 'req-line';
-  // The preview only exists in "message travels along" mode; withheld content shows
-  // as a count, never as text. Built as DOM — never innerHTML of message text.
-  if (r.preview) line.textContent = r.preview;
-  else { line.textContent = rqMeta(r); line.classList.add('muted'); }
-  // Compact actions that always fit inside the card: an Approve pill on its own
-  // line, then small red icon buttons (delete / block) — labels live in tooltips
-  // and aria, so nothing can overflow the bubble on narrow screens.
-  const acts = document.createElement('div');
-  acts.className = 'req-actions';
-  const mkBtn = (html, cls, label, fn) => {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = cls;
-    b.innerHTML = html;
-    b.title = label;
-    b.setAttribute('aria-label', label);
-    b.onclick = (e) => { e.stopPropagation(); fn(b); };
-    return b;
-  };
-  acts.append(
-    mkBtn(`${icon('check')}<span>Approve</span>`, 'btn btn-sm req-accept', 'Approve request', async (b) => {
-      busy(b, true, 'Accepting…');
-      try {
-        const peer = await invoke('accept_msg_request', { key: r.key });
-        toast(`${r.username} can now message you`, 'ok');
-        openThread(r.username, peer, r.username);
-      } catch (e) { busy(b, false); toast(say(e), 'err'); loadRequests(); }
-    }),
-    mkBtn(icon('trash'), 'req-iconbtn', 'Delete request', async () => {
-      try {
-        await invoke('decline_msg_request', { key: r.key, block: false });
-        toast('Request deleted — they aren’t told', 'ok');
-        loadRequests();
-      } catch (e) { toast(say(e), 'err'); }
-    }),
-    mkBtn(icon('block'), 'req-iconbtn', 'Block', async () => {
-      if (!(await confirmModal(`Block ${r.username}?`,
-        'The request disappears and everything they send is dropped silently. They aren’t told.',
-        'Block'))) return;
-      try {
-        await invoke('decline_msg_request', { key: r.key, block: true });
-        toast(`${r.username} blocked`, 'ok');
-        loadRequests();
-      } catch (e) { toast(say(e), 'err'); }
-    }),
-  );
-  body.append(top, line, acts);
-  row.append(av, body);
-  return row;
-}
-$('#rq-back').onclick = () => navBack('chats');
-
 // Right-click / long-press menu for a chat-list row.
 function rowMenu(c) {
   if (c.note) {
@@ -436,7 +379,7 @@ function rowMenu(c) {
     return [{
       label: 'Delete notes…', icon: 'trash', danger: true,
       fn: async () => {
-        if (!(await confirmModal('Delete your notes?', 'Every note on this device is wiped. Other devices keep their copies.', 'Delete'))) return;
+        if (!(await confirmModal('Delete your notes?', 'Every note is deleted, on all your devices.', 'Delete'))) return;
         try { await invoke('delete_chat', { username: NOTE_PEER, peer: NOTE_PEER, forBoth: false }); clearMediaCaches(); loadChats(); }
         catch (e) { toast(say(e), 'err'); }
       },
@@ -448,7 +391,7 @@ function rowMenu(c) {
       label: c.pinned ? 'Unpin' : 'Pin', icon: 'pin',
       fn: () => gflip('set_group_pinned', { groupId: c.peer, pinned: !c.pinned }),
     }, {
-      label: (c.unread || c.manual_unread) ? 'Mark read' : 'Mark unread', icon: 'check',
+      id: 'read', label: (c.unread || c.manual_unread) ? 'Mark read' : 'Mark unread', icon: 'check',
       fn: async () => {
         try {
           if (c.unread || c.manual_unread) {
@@ -461,7 +404,7 @@ function rowMenu(c) {
         } catch (e) { toast(say(e), 'err'); }
       },
     }, {
-      label: c.archived ? 'Unarchive' : 'Archive', icon: 'down',
+      id: 'archive', label: c.archived ? 'Unarchive' : 'Archive', icon: 'down',
       fn: () => gflip('set_group_archived', { groupId: c.peer, archived: !c.archived }),
     }, {
       label: isMuted(c) ? 'Unmute' : 'Mute…', icon: isMuted(c) ? 'bell' : 'belloff',
@@ -469,13 +412,13 @@ function rowMenu(c) {
     }, {
       label: 'Leave group…', icon: 'block', danger: true,
       fn: async () => {
-        if (!(await confirmModal('Leave group?', `The other members of "${c.username}" are told you left, and the group is removed from this device.`, 'Leave group'))) return;
+        if (!(await confirmModal('Leave group?', `The other members of "${c.username}" are told you left, and the group is removed from your devices.`, 'Leave group'))) return;
         try { await invoke('leave_group', { groupId: c.peer }); loadChats(); } catch (e) { toast(say(e), 'err'); }
       },
     }, {
       label: 'Delete for me', icon: 'trash', danger: true,
       fn: async () => {
-        if (!(await confirmModal('Delete group?', `"${c.username}" and its messages are removed from this device only — nobody is told, and other members keep their copies.`, 'Delete group'))) return;
+        if (!(await confirmModal('Delete group?', `"${c.username}" and its messages are removed from your devices. Nobody is told, and the other members keep their copies.`, 'Delete group'))) return;
         try { await invoke('delete_group', { groupId: c.peer }); loadChats(); } catch (e) { toast(say(e), 'err'); }
       },
     }];
@@ -487,7 +430,7 @@ function rowMenu(c) {
       fn: () => flip('set_pinned', { username: c.username, pinned: !c.pinned }),
     },
     {
-      label: (c.unread || c.manual_unread) ? 'Mark read' : 'Mark unread', icon: 'check',
+      id: 'read', label: (c.unread || c.manual_unread) ? 'Mark read' : 'Mark unread', icon: 'check',
       fn: async () => {
         try {
           if (c.unread || c.manual_unread) {
@@ -505,7 +448,7 @@ function rowMenu(c) {
       },
     },
     {
-      label: c.archived ? 'Unarchive' : 'Archive', icon: 'down',
+      id: 'archive', label: c.archived ? 'Unarchive' : 'Archive', icon: 'down',
       fn: () => flip('set_archived', { username: c.username, archived: !c.archived }),
     },
     {
@@ -554,9 +497,8 @@ function muteModal(target, after) {
 function deleteChatModal(username, peer, after) {
   const card = openModal(
     `<h3>Delete chat with ${escapeHtml(username)}?</h3>
-     <p>This wipes the conversation from this device. "Delete for both" also wipes it from your
-        other devices, and asks theirs to — they already hold the messages, so this is
-        cooperation, not a guarantee.</p>
+     <p>It is deleted on all your devices. “Delete for both” also asks theirs to delete it.
+        They may have read or saved it already.</p>
      <button class="btn btn-danger" id="mo-me">Delete for me</button>
      <button class="btn btn-danger" id="mo-both">Delete for both</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);

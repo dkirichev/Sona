@@ -102,7 +102,7 @@ impl Fan {
             self.want(id, Layer::Full, now);
             // (Tried: the new leg's `Path` told at once what the old one had carried.)
             if let (true, Some(carried)) = (self.rules.rejoin_seeded, carried) {
-                let needs = SCREEN_LADDER[self.rung].bitrate as f64 / USE * 1.02;
+                let needs = self.stream.ladder[self.rung].bitrate as f64 / USE * 1.02;
                 if let Some(v) = self.viewers.iter_mut().find(|v| v.id == id) {
                     if v.layer == Layer::Full {
                         v.path.seed_known(carried.min(needs), now);
@@ -266,9 +266,9 @@ impl Fan {
         };
         if v.taught {
             if rules.switch_cold {
-                v.path = cold_known(&v.path, now);
+                v.path = cold_known(&v.path, self.stream.slot, now);
             } else {
-                let needs = SCREEN_LADDER[rung].bitrate as f64 / USE * 1.02;
+                let needs = self.stream.ladder[rung].bitrate as f64 / USE * 1.02;
                 if v.path.verified() > needs {
                     v.path.seed(needs, now);
                 }
@@ -281,7 +281,7 @@ impl Fan {
         } else if settled && rules.opening == Opening::Seeded && least < f64::MAX {
             // What each counted viewer's link has been shown to carry, the least of them
             // — and at least what the share is being sent at.
-            let needs = SCREEN_LADDER[rung].bitrate as f64 / USE * 1.02;
+            let needs = self.stream.ladder[rung].bitrate as f64 / USE * 1.02;
             v.path.seed_known(least.max(needs), now);
         }
         v.layer = Layer::Full;

@@ -453,6 +453,7 @@ async fn main() {
                 {
                     let mut inner = state.lock_inner();
                     inner.store.prune(t);
+                    inner.dropped.tick(t);
                     inner.challenges.sweep(t);
                     inner.rate.sweep(t);
                     inner.msg_rate.sweep(t);
@@ -498,7 +499,10 @@ async fn main() {
             Duration::from_secs(300),
         ))
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(1024));
-    axum::serve(listener, service.into_make_service())
-        .await
-        .expect("server error");
+    axum::serve(
+        server::promptly::promptly(listener),
+        service.into_make_service(),
+    )
+    .await
+    .expect("server error");
 }

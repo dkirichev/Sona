@@ -83,7 +83,10 @@ async fn a_large_picture_goes_to_a_few_contacts_at_a_time() {
             s.history.pin_contact(&name, &theirs.identity_key(), false);
         }
     }
-    let picture = format!("data:image/png;base64,{}", "A".repeat(20_000));
+    let picture = format!(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB{}",
+        "A".repeat(20_000)
+    );
     let most = std::sync::atomic::AtomicUsize::new(0);
     let watch = async {
         loop {
@@ -94,9 +97,11 @@ async fn a_large_picture_goes_to_a_few_contacts_at_a_time() {
     };
     let all = async {
         set_my_avatar_inner(inner, Some(picture)).await.unwrap();
-        until("everybody has it", async || {
-            c.t.asked.arrived.load(Ordering::SeqCst) == n + 3
-        })
+        // (Those, the three there were, and that it is set, for our own other device: which ones we
+        // have is asked of the relay.)
+        c.with(until("everybody has it", async || {
+            c.t.asked.arrived.load(Ordering::SeqCst) == n + 4
+        }))
         .await;
     };
     tokio::select! {

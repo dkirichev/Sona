@@ -51,6 +51,8 @@ pub struct Path {
     dice: Mutex<u32>,
     /// Bumped by [`Path::rebind`]: the client's address as the relay sees it changed.
     generation: AtomicU32,
+    /// How many addresses the relay has seen the client's datagrams come from.
+    addresses: AtomicU32,
 }
 
 impl Path {
@@ -62,6 +64,7 @@ impl Path {
             epoch: Instant::now(),
             dice: Mutex::new(0x2545_f491),
             generation: AtomicU32::new(0),
+            addresses: AtomicU32::new(0),
         })
     }
 
@@ -79,6 +82,10 @@ impl Path {
 
     fn generation(&self) -> u32 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn addresses(&self) -> u32 {
+        self.addresses.load(Ordering::Relaxed)
     }
 
     pub fn loss(&self, share: f64) {
@@ -200,20 +207,25 @@ async fn tcp_pump(
 pub async fn udp_path(upstream: SocketAddr, path: Arc<Path>) -> u16 {
     let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let port = front.local_addr().unwrap().port();
-    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
-    let mut back = udp_back(upstream, &front, &client, &path, 0).await;
     {
-        let (front, client, path) = (front.clone(), client.clone(), path.clone());
+        let (front, path) = (front.clone(), path.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
-            let mut generation = 0;
+            // The client's address, what the relay sees it as, and the path's generation then.
+            let mut mapped: Option<(SocketAddr, Arc<tokio::net::UdpSocket>, u32)> = None;
             while let Ok((n, from)) = front.recv_from(&mut buf).await {
-                *client.lock().unwrap() = Some(from);
-                // Moved: the relay sees this client from a new address from now on.
-                if path.generation() != generation {
-                    generation = path.generation();
-                    back = udp_back(upstream, &front, &client, &path, generation).await;
-                }
+                // Moved, or on a new socket: from now on the relay sees this client from
+                // a new address, as behind a NAT.
+                let generation = path.generation();
+                let back = match &mapped {
+                    Some((of, back, at)) if *of == from && *at == generation => back.clone(),
+                    _ => {
+                        let back = udp_back(upstream, &front, from, &path, generation).await;
+                        mapped = Some((from, back.clone(), generation));
+                        path.addresses.fetch_add(1, Ordering::Relaxed);
+                        back
+                    }
+                };
                 if path.cut(true) || path.lose() {
                     continue;
                 }
@@ -241,20 +253,17 @@ pub async fn udp_path(upstream: SocketAddr, path: Arc<Path>) -> u16 {
 async fn udp_back(
     upstream: SocketAddr,
     front: &Arc<tokio::net::UdpSocket>,
-    client: &Arc<Mutex<Option<SocketAddr>>>,
+    to: SocketAddr,
     path: &Arc<Path>,
     generation: u32,
 ) -> Arc<tokio::net::UdpSocket> {
     let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     back.connect(upstream).await.unwrap();
-    let (front, client, path) = (front.clone(), client.clone(), path.clone());
+    let (front, path) = (front.clone(), path.clone());
     let socket = back.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];
         while let Ok(n) = back.recv(&mut buf).await {
-            let Some(to) = *client.lock().unwrap() else {
-                continue;
-            };
             if path.generation() != generation {
                 return; // sent to an address the client has left
             }

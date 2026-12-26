@@ -50,7 +50,9 @@ pub(crate) fn chat_list(s: &mut Session, lean: bool) -> Result<Vec<ConvView>, St
                 last_voice: last.is_some_and(|m| m.attachment.as_ref().is_some_and(|a| a.voice)),
                 pinned: pin.pinned,
                 muted_until: pin.muted_until,
-                nickname: pin.nickname.clone(),
+                // (Somebody blocked from their request has a key and no username.)
+                nickname: (pin.nickname.clone())
+                    .or((*username == peer).then(|| "Somebody you blocked".into())),
                 blocked: pin.blocked,
                 avatar,
                 avatar_tag,
@@ -130,11 +132,12 @@ pub(crate) fn chat_list(s: &mut Session, lean: bool) -> Result<Vec<ConvView>, St
             });
         }
     }
-    // Pinned chats float; everything else by recency.
+    // Pinned chats float; everything else by recency. What waited while this device was off all
+    // comes within a second or two: of those, as they were sent. (And the same on every device.)
     out.sort_by(|a, b| {
-        b.pinned
-            .cmp(&a.pinned)
-            .then(b.last_arrived.cmp(&a.last_arrived))
+        let recent = |c: &ConvView| (c.pinned, c.last_arrived, c.last_ts);
+        let later_first = recent(b).cmp(&recent(a));
+        later_first.then_with(|| a.peer.cmp(&b.peer))
     });
     Ok(out)
 }
@@ -293,6 +296,7 @@ pub(crate) async fn open_chat_inner(
     let view = match outcome {
         ContactOutcome::New(c) => {
             s.history.pin_contact(&c.username, &c.identity_key, false);
+            s.history.contact_added_here(&c.username, &c.identity_key);
             OpenChatView {
                 status: "new",
                 peer: c.identity_key,
@@ -327,7 +331,7 @@ pub(crate) async fn open_chat_inner(
             previous_key: Some(previous_identity_key),
         },
     };
-    s.persist()?;
+    cmd::own::save_and_tell(inner, &mut s)?;
     Ok(view)
 }
 
@@ -395,13 +399,8 @@ pub async fn mark_verified(
     peer: String,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    s.history.pin_contact(username.trim(), peer.trim(), true);
-    s.history.record_system(
-        peer.trim(),
-        &format!("You verified {}", username.trim()),
-        now_secs(),
-    );
-    s.persist()
+    cmd::own::verified(&mut s, username.trim(), peer.trim());
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 /// Send a text message to a contact: recorded at once, and on its way from then on
@@ -709,7 +708,7 @@ pub(crate) async fn edit_inner(
     Ok(())
 }
 
-/// Delete one message locally ("delete for me"). One still on its way does not go out.
+/// Delete one message for ourselves, on all our devices. One still on its way does not go out.
 #[tauri::command]
 pub async fn delete_message(
     state: tauri::State<'_, AppState>,
@@ -717,8 +716,8 @@ pub async fn delete_message(
     msg_id: String,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    s.history.delete_message(peer.trim(), msg_id.trim());
-    s.persist()
+    cmd::own::delete_message(&mut s, peer.trim(), msg_id.trim());
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 /// Delete one of our own messages for everyone: E2E delete request + local removal.
@@ -781,7 +780,7 @@ pub(crate) async fn delete_everyone_inner(
     Ok(())
 }
 
-/// Mute (or unmute with `None`) a group — local preference, encrypted at rest.
+/// Mute (or unmute with `None`) a group, for us alone.
 #[tauri::command]
 pub async fn set_group_muted(
     state: tauri::State<'_, AppState>,
@@ -792,7 +791,7 @@ pub async fn set_group_muted(
     if !s.history.set_group_muted(&group_id, until) {
         return Err("no such group".into());
     }
-    s.persist()
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 /// Set (or clear, with `None`) the disappearing-messages timer for a conversation. Syncs
@@ -812,27 +811,35 @@ pub async fn set_disappearing(
     cmd::checks::ensure_not_blocked(&s, username.trim(), peer.trim())?;
     let contact = contact_for(username.trim(), peer.trim());
     let multi = s.multi_device;
+    let sess = &mut *s;
+    let account = sess.account.as_mut().ok_or("locked")?;
+    let before = sess.history.set_timer_here(peer.trim(), secs);
     if multi {
-        let sess = &mut *s;
-        let account = sess.account.as_mut().ok_or("locked")?;
         let fan = client
             .prepare_timer_fanout(account, &mut sess.history, &contact, secs)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+        let fan = match fan {
+            Ok(fan) => fan,
+            Err(e) => {
+                sess.history.timer_back(before);
+                return Err(e.to_string());
+            }
+        };
         // All copies due immediately: a timer flip is a rare, single control message,
         // so the self-sync burst-correlation jitter buys nothing here.
-        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        let what = client_core::history::Setting::timer();
+        let history = &mut sess.history;
+        history.outbox_push_setting(peer.trim(), &what, fan.immediate);
         sess.history.outbox_push(fan.deferred, 0);
     } else {
         // Single-device: one control message over the existing session — no discovery
         // round-trip (and no one-time-key burn) just to flip a timer.
-        let account = s.account.as_mut().ok_or("locked")?;
-        client
-            .set_disappearing(account, &contact, secs)
-            .await
-            .map_err(|e| e.to_string())?;
+        let told = client.set_disappearing(account, &sess.history, &contact);
+        if let Err(e) = told.await {
+            sess.history.timer_back(before);
+            return Err(e.to_string());
+        }
     }
-    s.history.set_timer(peer.trim(), secs);
     let label = timer_label(secs);
     s.history.record_system(peer.trim(), &label, now_secs());
     s.persist()?;

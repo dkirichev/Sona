@@ -121,6 +121,40 @@ pub(crate) fn begin_start(
         mute,
         claims: Vec::new(),
     });
+    s.word.awaited(); // theirs, that somebody answers
+}
+
+/// Hung up before anybody was offered the call the group's button is preparing, or before this
+/// device is back in the one that runs: its reservation is taken away, and the start still
+/// running stands down when it sees so ([`given_up`]). Whether there was one.
+pub(super) fn withdraw(s: &mut Session) -> bool {
+    // (A 1:1 call's is `glare::withdraw`'s to take.)
+    let ours = s.call_setup && s.dialing.is_none();
+    if ours {
+        s.call_setup = false;
+        s.call_setup_seq += 1;
+        super::group_glare::prepares(s, None);
+    }
+    ours
+}
+
+/// The reservation a start or a way back runs under, for [`given_up`]. `Err`: it was taken away
+/// before it got here (between two rings of a relay that is busy, or as the call it went back to
+/// was found over).
+pub(super) fn reserved(s: &Session) -> Result<u64, String> {
+    match s.call_setup {
+        true => Ok(s.call_setup_seq),
+        false => Err(super::group_join::START_ENDED.into()),
+    }
+}
+
+/// Whether the reservation `seq` ([`Session::call_setup_seq`]) a start or a way back runs under
+/// was taken away: whoever took it has ended it.
+pub(super) fn given_up(s: &Session, seq: u64) -> Result<(), String> {
+    match s.call_setup_seq == seq {
+        true => Ok(()),
+        false => Err(super::group_join::START_ENDED.into()),
+    }
 }
 
 /// A member's answer claim for the call being started, which has no arbiter yet: held for

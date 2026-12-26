@@ -3,8 +3,8 @@ use crate::*;
 // ── Call history chips ─────────────────────────────────────────────────────────────
 // Every call outcome leaves a local, centered chip in the conversation's timeline
 // ("📞 Missed call", "📞 Call · 4:12") — a missed call must still be discoverable an
-// hour later, not just as a toast that already faded. Purely local annotations
-// (record_call_event never touches the wire); `sync` repaints an open thread and the
+// hour later, not just as a toast that already faded. Nobody is told of them but our own
+// other devices, which leave the same line; `sync` repaints an open thread and the
 // chat-list preview. The 📞 prefix is the UI's render marker (phone icon + time).
 
 /// Persist a call-outcome chip into a 1:1 thread: the person's, whichever of their devices
@@ -16,16 +16,14 @@ pub(crate) fn log_call_event(s: &mut Session, peer_key: &str, label: &str) {
     }
     let person = s.history.attribute_device(peer_key);
     s.history.record_call_event(&person, label, now_secs());
-    let _ = s.persist();
-    eng().emit("sync", ());
+    cmd::own::call_ended(s, &person, label);
 }
 
 /// Persist a call-outcome chip into a group thread.
 pub(crate) fn log_group_call_event(s: &mut Session, group_id: &str, label: &str) {
     s.history
         .record_group_call_event(group_id, label, now_secs());
-    let _ = s.persist();
-    eng().emit("sync", ());
+    cmd::own::call_ended(s, group_id, label);
 }
 
 /// How long call setup waits for the room join, and for the platform's audio devices,
@@ -78,7 +76,7 @@ pub(crate) async fn spawn_call(
     // failing forever silently. The user retries after granting.
     #[cfg(target_os = "android")]
     android_media::ensure_mic_permission();
-    let (voice_gain, clock, mics) = {
+    let (voice_gain, clock, mics, watch) = {
         let s = inner.lock().await;
         // A room this device has already run a session in is never joined again (a call key
         // is used once): see `claim_room`, which takes it as the session starts.
@@ -90,6 +88,7 @@ pub(crate) async fn spawn_call(
             s.history.voice_gain(&peer_username),
             clock_for(&s, &setup, &call_id),
             super::peer_mic::PeerMics::of_resume(&s, &call_id),
+            super::watch::CallWatch::of_resume(&s, &call_id),
         )
     };
     // Audio device init and the network join are independent — overlap them so call
@@ -178,6 +177,7 @@ pub(crate) async fn spawn_call(
         }
     };
     let mics = fresh.as_ref().map_or(mics, |call| call.mics.clone());
+    let watch = fresh.as_ref().map_or(watch, |call| call.watch.clone());
     if fresh.is_some() {
         // This peer's remembered volume, applied from the first decoded frame rather than
         // when the UI gets round to asking. Mute and the shared-audio level are per-call
@@ -266,22 +266,25 @@ pub(crate) async fn spawn_call(
 
     // Event pump: engine → UI, and session-state cleanup on end.
     {
-        use client_core::media::{MediaEvent, Track};
+        use client_core::media::MediaEvent;
         let inner = inner.clone();
         let client = client.clone();
         let connected = connected.clone();
         let voice = voice.clone();
         let clock = clock.clone();
         let video_ready = video_ready.clone();
-        let peer_camera = peer_camera.clone();
-        let peer_screen = peer_screen.clone();
+        let peer = super::watch::Peer {
+            watch,
+            camera: peer_camera.clone(),
+            screen: peer_screen.clone(),
+        };
         let call_id = call_id.clone();
         let call_instance_id_for_events = call_instance_id.clone();
         let offer_id_for_events = offer_id.clone();
         let ring_for_events = ring_handle.clone();
         let stop_for_events = stop_tx.clone();
         eng().spawn(async move {
-            let mut ended = false;
+            let (mut ended, mut met) = (false, None);
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     MediaEvent::Connected => {
@@ -367,11 +370,13 @@ pub(crate) async fn spawn_call(
                         // system call out of CONNECTING while it did.
                         eng().system_call_active(&ring_for_events);
                         voice.store(true, Relaxed);
+                        met.get_or_insert_with(tokio::time::Instant::now);
                         // A resumed call is back: the delivery socket can rest again.
                         crate::delivery_link::call_resumed();
                         // The call is up (again): a resumed session runs on the dropped
                         // call's clock, so the chip spans the whole call.
                         clock.heard();
+                        peer.heard();
                         eng().emit("call", serde_json::json!({ "kind": "connected" }));
                     }
                     MediaEvent::VideoReady(ready) => {
@@ -381,27 +386,13 @@ pub(crate) async fn spawn_call(
                             serde_json::json!({ "kind": "video_ready", "ready": ready }),
                         );
                     }
-                    MediaEvent::PeerTrack { track, on } => {
-                        let name = match track {
-                            Track::Camera => {
-                                peer_camera.store(on, Relaxed);
-                                "camera"
-                            }
-                            Track::Screen => {
-                                peer_screen.store(on, Relaxed);
-                                "screen"
-                            }
-                            Track::ScreenAudio => "screen_audio",
-                            Track::Control => continue,
-                        };
-                        eng().emit(
-                            "call",
-                            serde_json::json!({ "kind": "peer_track", "track": name, "on": on }),
-                        );
-                    }
+                    MediaEvent::PeerTrack { track, on } => peer.track(met, track, on),
+                    MediaEvent::Preview { track, preview } => peer.preview(track, preview),
+                    MediaEvent::PeerWatching { track, on } => peer.watches(track, on),
                     MediaEvent::PeerMic { muted } => {
                         eng().emit("call", mics.heard_one(muted));
                     }
+                    MediaEvent::PeerSpeaking { on } => super::face::speaking(on),
                     MediaEvent::PeerLeft | MediaEvent::Ended => {
                         // Whatever comes of it, the call's media stopped here: if it is not
                         // resumed, its connected time ends now, not when its end is decided.
@@ -433,26 +424,7 @@ pub(crate) async fn spawn_call(
                                 let deadline = rc.deadline;
                                 s.reconnect = Some(rc);
                                 drop(s);
-                                // The peer's streams went with the media leg, and a session
-                                // that ends says nothing about them. Their tiles come down
-                                // now — the resumed session starts with none, which is what
-                                // `call_status` reports — and come back with the peer's
-                                // tracks, instead of freezing on a last frame until the
-                                // page's stale-tile reaper notices.
-                                for (on, track, name) in [
-                                    (&call.peer_camera, Track::Camera, "camera"),
-                                    (&call.peer_screen, Track::Screen, "screen"),
-                                ] {
-                                    if on.swap(false, Relaxed) {
-                                        media_shell::peer_track_off(&eng().media_ui, track);
-                                        eng().emit(
-                                            "call",
-                                            serde_json::json!({
-                                                "kind": "peer_track", "track": name, "on": false,
-                                            }),
-                                        );
-                                    }
-                                }
+                                peer.dropped();
                                 start_call_reconnect(
                                     inner.clone(),
                                     client.clone(),

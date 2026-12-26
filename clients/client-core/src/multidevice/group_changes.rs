@@ -17,7 +17,7 @@ use crate::GroupMember;
 pub const KEYLESS_NOTED_SECS: u64 = 240;
 
 /// What telling a group came to ([`Client::tell_group`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToldGroup {
     /// The account or the history changed: they are to be written, and the outbox drained.
     pub changed: bool,
@@ -25,6 +25,12 @@ pub struct ToldGroup {
     pub no_room: bool,
     /// Something is for somebody who is not in the routes: ask again.
     pub ask_again: bool,
+    /// Something is longer than any message can be. Nobody ever gets it, so it is off the list,
+    /// and holds up nothing that was done after it.
+    pub too_long: bool,
+    /// Something could not be sealed for a device there is a session with: why. That device waits,
+    /// as one without keys does, but this is not cured by keys: somebody has to hear of it.
+    pub failed: Option<String>,
 }
 
 /// One change, as far as this round got with it.
@@ -47,7 +53,8 @@ impl Client {
     /// ([`History::group_waits_to_read`]).
     ///
     /// A device waits for its copy while there is no session with it, and behind what it is owed
-    /// of the group from before.
+    /// of the group from before. If there is one and the copy cannot be sealed all the same, it
+    /// waits too, and the caller is told ([`ToldGroup::failed`]).
     pub fn tell_group(
         &self,
         routes: &FanRoutes,
@@ -70,6 +77,11 @@ impl Client {
                 told.changed = true;
                 continue;
             };
+            if let Err(ClientError::TooLong) = crate::textlimit::padded(&payload) {
+                history.group_change_done(&c.id);
+                (told.changed, told.too_long) = (true, true);
+                continue;
+            }
             let (all_asked, targets) = self.whom(routes, history, c, &ours)?;
             let mut now = Told::default();
             for (to, member) in targets {
@@ -86,9 +98,9 @@ impl Client {
                     told.no_room = true;
                     break;
                 }
-                let sealed = (!waits)
-                    .then(|| seal_payload_to(account, &to.0, &to.1, &payload, &c.id))
-                    .and_then(Result::ok);
+                let sealed = (!waits).then(|| seal_copy(account, &to, &payload, &c.id));
+                let sealed = sealed
+                    .and_then(|sealed| sealed.map_err(|e| told.failed = Some(e.to_string())).ok());
                 match sealed {
                     Some(envelope) => {
                         history.outbox_push_about(vec![envelope], 0, c.about.as_deref());
@@ -214,7 +226,7 @@ impl Client {
         let members = history.group(&m.convo).map(|g| g.members.clone());
         let members = members.unwrap_or_default();
         let timer = history.group_timer(&m.convo).unwrap_or(0);
-        let payload = group_payload(m, sent_at, timer, None);
+        let payload = group_payload(m, sent_at, timer, None, None);
         let to: Vec<_> = members.iter().collect();
         let sealed = self.seal_single(account, history, &to, &payload, &m.msg_id);
         let (sealed, met) = sealed.await;
@@ -238,10 +250,24 @@ impl Client {
             if m.picture.is_none() {
                 m.sticker = None; // the words that stand for it
             }
-            let said = group_payload(&m, now(), timer, None);
+            let said = group_payload(&m, now(), timer, None, None);
             history.tell_message(group_id, &m, &said, now());
         }
     }
+}
+
+/// `payload` for the device `to`.
+fn seal_copy(
+    account: &mut Account,
+    to: &Target,
+    payload: &ChatPayload,
+    id: &str,
+) -> Result<Envelope> {
+    #[cfg(test)]
+    if tests::BROKEN.with_borrow(|broken| broken.contains(&to.1)) {
+        return Err(ClientError::Crypto("a session that does not work".into()));
+    }
+    seal_payload_to(account, &to.0, &to.1, payload, id)
 }
 
 impl FanRoutes {
@@ -275,3 +301,7 @@ impl FanRoutes {
         history.note_without_keys(group_id, &without, &with, now)
     }
 }
+
+#[cfg(test)]
+#[path = "group_changes_tests.rs"]
+mod tests;

@@ -401,3 +401,81 @@ async fn nothing_more_goes_to_a_contact_who_is_blocked() {
         "{laptop:?}"
     );
 }
+
+/// A device keeps the keys of 40 messages it has not seen; what comes later than that it cannot
+/// open. Fifteen messages wait for Bob with an edit in the group he is in behind them, and one of a
+/// message to him. He is blocked and let back in three times: the messages are sealed again each
+/// time, past those 40. Everything that gets to him opens: what was sealed first goes first.
+#[tokio::test]
+async fn what_is_sealed_again_goes_behind_what_was_sealed_before() {
+    let t = linked();
+    let bob = identity_hash_for("bob");
+    let keep = || t.keep_routes();
+    keep();
+    let one = send(&t.inner, "bob", "one").await;
+    out(&t.inner, &one.msg_id).await;
+    let of_group = cmd::groups::send_group_inner(&t.inner, t.group_id.clone(), "g".into(), None)
+        .await
+        .unwrap();
+    until("both in", async || to(&t.asked, &bob).len() == 2).await;
+    t.asked.refuse_posts(usize::MAX);
+    let mut waiting = Vec::new();
+    for n in 0..15 {
+        waiting.push(send(&t.inner, "bob", &format!("w{n}")).await.msg_id);
+    }
+    until("sealed", async || {
+        t.inner.lock().await.history.outbox_for(&bob).len() == 15
+    })
+    .await;
+    let (group, id) = (t.group_id.clone(), of_group.msg_id.clone());
+    cmd::group_changes::edit_group_inner(&t.inner, &group, &id, "g, edited")
+        .await
+        .unwrap();
+    cmd::chat::edit_inner(&t.inner, "bob", &t.bob_key, &one.msg_id, "one, edited")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        for blocked in [true, false] {
+            cmd::contacts::set_blocked_inner(&t.inner, "bob", blocked)
+                .await
+                .unwrap();
+        }
+        for id in &waiting {
+            super::queue::retry_send_inner(&t.inner, id).await.unwrap();
+        }
+        keep();
+        until("sealed again", async || {
+            let s = t.inner.lock().await;
+            let mut all = s.history.unsent().iter();
+            all.all(|m| m.sealed.is_some() && m.failed.is_none())
+        })
+        .await;
+    }
+    t.asked.refuse_posts(0);
+    keep();
+    came_back(&t.inner).await;
+    until("everything out", async || {
+        keep();
+        let s = t.inner.lock().await;
+        s.history.outbox_is_empty()
+            && s.history.unsent().is_empty()
+            && s.history.pending_changes().is_empty()
+            && s.history.group_changes_in(&group).is_empty()
+    })
+    .await;
+    let mut account = t.bob.lock().await;
+    let got = events(&t.asked, &bob, &mut account);
+    let edits = got.iter().filter(|e| {
+        matches!(
+            e,
+            InboundEvent::MessageEdited { .. } | InboundEvent::GroupMessageEdited { .. }
+        )
+    });
+    assert_eq!(edits.count(), 2);
+    let texts = got.into_iter().map(said);
+    let texts: Vec<_> = texts
+        .filter(|s| matches!(s, Said::Text(t) if t.starts_with('w')))
+        .collect();
+    let all: Vec<_> = (0..15).map(|n| Said::Text(format!("w{n}"))).collect();
+    assert_eq!(texts, all);
+}

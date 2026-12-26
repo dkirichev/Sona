@@ -18,15 +18,20 @@ use crate::call::group_test_mesh::{
 
 /// The offer of a member coming back: later than their leave, and one that does not ring.
 fn return_of(g: &Group, name: &str, key: &str) -> InboundEvent {
-    offer_at(
-        &g.group_id,
-        &g.ring,
-        name,
-        key,
-        &ticket(),
-        now_secs() + 1,
-        true,
-    )
+    return_at(g, name, key, now_secs() + 1)
+}
+
+fn return_at(g: &Group, name: &str, key: &str, at: u64) -> InboundEvent {
+    offer_at(&g.group_id, &g.ring, name, key, &ticket(), at, true)
+}
+
+/// A leave as every client sends it: good for a control's lifetime from the moment it is said.
+fn leave_at(g: &Group, key: &str, at: u64) -> InboundEvent {
+    let mut leave = terminal(g, key, CallTerminalReason::DeclinedHere);
+    if let InboundEvent::GroupCallTerminalV2 { expires_at, .. } = &mut leave {
+        *expires_at = at + client_core::callstate::CALL_SIGNAL_TTL_SECS;
+    }
+    leave
 }
 
 /// Everybody's standing, in the page's words.
@@ -138,8 +143,8 @@ async fn a_member_coming_back_is_shown_before_they_are_heard() {
     };
     hears(DAVE).await;
     hears(CAROL).await;
-    let leaves = || terminal(&g, DAVE, CallTerminalReason::DeclinedHere);
-    signal(&bob, leaves()).await;
+    let now = now_secs();
+    signal(&bob, leave_at(&g, DAVE, now)).await;
     {
         let s = bob.inner.lock().await;
         let gc = s.group_call.as_ref().unwrap();
@@ -147,8 +152,7 @@ async fn a_member_coming_back_is_shown_before_they_are_heard() {
     }
     assert_eq!(standings(&bob, over).await, are(&[("carol", "in")]));
     crate::engine::observed::take();
-    let back = || return_of(&g, "dave", DAVE);
-    bob.deliver(back()).await;
+    bob.deliver(return_at(&g, "dave", DAVE, now + 1)).await;
     assert_eq!(
         standings(&bob, over).await,
         are(&[("carol", "in"), ("dave", "connecting")])
@@ -158,9 +162,9 @@ async fn a_member_coming_back_is_shown_before_they_are_heard() {
         said.iter().any(|e| e.contains(r#""kind":"coming""#)),
         "the page is not told: {said:?}"
     );
-    signal(&bob, leaves()).await;
+    signal(&bob, leave_at(&g, DAVE, now + 1)).await;
     assert_eq!(standings(&bob, over).await, are(&[("carol", "in")]));
-    bob.deliver(back()).await;
+    bob.deliver(return_at(&g, "dave", DAVE, now + 2)).await;
     hears(DAVE).await;
     assert_eq!(
         standings(&bob, over).await,

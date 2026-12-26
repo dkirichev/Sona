@@ -18,7 +18,7 @@ pub fn chain(challenge: &[u8]) -> Option<Vec<String>> {
 
     const CLASS: &str = "app.sona.messenger.HwAttest";
     let run = || -> Result<String, String> {
-        let ctx = ndk_context::android_context();
+        let ctx = client_core::android_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
             .map_err(|e| format!("JavaVM: {e}"))?;
         let mut env = vm

@@ -322,12 +322,21 @@ async fn multi_device_revocation_removes_the_device() {
         .unwrap();
     assert_eq!(devs.devices.len(), 2);
 
-    // Revoke.
+    // Revoke. (Our other devices are to hear of it: `own_devices_tests`.)
     let seq = client
         .revoke_device(&alice, &mut alice_hist, &req.device_id)
         .await
         .unwrap();
     assert_eq!(seq, 1);
+    let written = serde_json::to_value(&alice_hist).unwrap();
+    let gone = &written["note_news"][0]["unlinked"];
+    let key = alice2.ratchet_ref().identity_key();
+    assert_eq!(*gone, serde_json::json!({ "seq": 1, "devices": [key] }));
+
+    // Bob is told that there is another list, has an older one, and looks it up.
+    let alice_key = alice.ratchet_ref().identity_key();
+    assert_eq!(bob_hist.older_list_of(&alice_key, seq), Some("alice"));
+    assert_eq!(bob_hist.older_list_of("somebody", seq), None);
 
     // The roster now has one device; the revoked device's directory record is gone.
     let devs = client
@@ -335,6 +344,7 @@ async fn multi_device_revocation_removes_the_device() {
         .await
         .unwrap();
     assert_eq!(devs.devices.len(), 1);
+    assert_eq!(bob_hist.older_list_of(&alice_key, seq), None);
     // Fetching the revoked device's bundle now 404s (mailbox record removed).
     let status = reqwest::Client::new()
         .get(format!("{base}/v1/bundle/{mailbox}"))

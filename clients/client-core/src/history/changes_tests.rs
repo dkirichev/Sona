@@ -211,6 +211,7 @@ fn a_message_deleted_on_another_device_goes_no_further() {
         typed_at: 1,
         sealed: None,
         not_for: Vec::new(),
+        epoch: None,
         failed: None,
         posts: Posts::default(),
         sticker: None,

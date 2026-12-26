@@ -38,8 +38,12 @@ pub(crate) struct After {
     /// Who is typing, or no longer is, for the page.
     pub(crate) typing: Option<crate::typing::Typing>,
     /// A linked device's history re-export request (primary only): surface it to
-    /// the UI so the user can approve it with their password.
-    pub(crate) resync: Option<(String, String, String)>,
+    /// the UI so the user can approve it with their password. The last: it takes parts.
+    pub(crate) resync: Option<(String, String, String, bool)>,
+    /// A device linked here is to be given (more of) its chats (`cmd::handover`).
+    pub(crate) handover: bool,
+    /// Whose list of devices is an older one here than they have now (`cmd::lists`).
+    pub(crate) older_list: Option<String>,
     /// A primary-ownership transfer offered to this device: surface to the UI
     /// for the password-gated accept.
     pub(crate) promotion_offered: bool,
@@ -65,6 +69,8 @@ pub(crate) struct Taken {
     pub(crate) at_once: bool,
     /// "Delivered" receipts, each in its place, to be posted once `change` is on the disk…
     pub(crate) receipts: Vec<client_core::Placed>,
+    /// Messages of ours that have reached somebody: our other devices do not know yet.
+    arrived_there: Vec<client_core::history::Delivered>,
     /// …and something was queued that a drain is to post then.
     pub(crate) queued: bool,
     /// The conversations something is owed in to a device that was heard from (`cmd::owed`).
@@ -81,6 +87,8 @@ pub(crate) struct Taken {
     pub(crate) caught_up: bool,
     /// A real message frame arrived that we could not decrypt (desynced ratchet).
     pub(crate) undecryptable: bool,
+    /// Those frames' ids.
+    pub(crate) unopened: Vec<String>,
     pub(crate) after: Vec<After>,
     pub(crate) end: Option<End>,
 }
@@ -129,6 +137,7 @@ pub(crate) fn take(
                 );
                 taken.undecryptable |= warn;
                 taken.at_once |= warn;
+                taken.unopened.extend(ack_msg_id.clone().filter(|_| warn));
                 taken.acks.extend(ack_msg_id);
             }
             client_core::Decoded::Ready => taken.caught_up = true,
@@ -140,8 +149,20 @@ pub(crate) fn take(
         }
     }
     acknowledge_to_senders(s, client, arrived, &mut taken);
+    for placed in cmd::own::tell_of_arrivals(s, client, std::mem::take(&mut taken.arrived_there)) {
+        taken.queued |= placed.queued;
+        taken.receipts.push(placed);
+    }
+    // (Read on another device by the time this one has it: there is nothing to say.)
+    for after in &mut taken.after {
+        let read = |n: &mut NotifPlan| s.history.read_before_it_came(&n.chat_key, &n.msg_id);
+        after.notif.take_if(read);
+    }
     if taken.news {
         taken.new_names = s.history.names_to_remember();
+        // Somebody was let into a group who is to hear from us of what was changed here.
+        let groups = s.history.groups_with_news();
+        taken.owed.extend(groups.into_iter().map(|g| (g, true)));
     }
     // (Also of what did not open: what was known to have been opened may not be saved yet.)
     if !taken.receipts.is_empty() || taken.queued {
@@ -228,6 +249,38 @@ fn opened(
                 sender_identity_key.clone(),
                 provisioning_id.clone(),
                 link_secret_b64.clone(),
+                false,
+            ));
+        }
+    }
+    after.handover = s
+        .history
+        .heard_from_linked(event.sender_identity_key(), now_secs());
+    if let InboundEvent::HandoverAsked {
+        sender_identity_key,
+        provisioning_id,
+        link_secret_b64,
+        shown,
+        since,
+    } = &event
+    {
+        // It shows that it has the key it got when it was linked, with the password then: it is
+        // given what it had. Any other device of ours takes the password.
+        let device = sender_identity_key;
+        if s.history
+            .grant_handover(device, link_secret_b64, shown, *since)
+        {
+            after.handover = true;
+        } else if since.is_none()
+            && s.history.is_primary_device()
+            && s.history.is_own_device(device)
+        {
+            // (One that asks by itself for what is new is no reason to ask a person.)
+            after.resync = Some((
+                device.clone(),
+                provisioning_id.clone(),
+                link_secret_b64.clone(),
+                true,
             ));
         }
     }
@@ -254,12 +307,23 @@ fn opened(
         }
     }
     taken.shows.add(News::from_event(&s.history, &event));
+    let there = s.history.first_heard_arrived(&event);
+    taken.arrived_there.extend(there);
     // Poison-DoS insurance: no panic is reachable in `apply`
     // today, but a crafted event must never crash the delivery
     // loop for good. Catch and continue — the event is still
     // acked below, so it isn't redelivered and re-panicked.
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.history.apply(&event))).is_err() {
         crate::diag!("client: history.apply panicked on an inbound event; dropping it");
+    }
+    cmd::own::read_elsewhere(s, &event);
+    if let InboundEvent::DevicesChanged {
+        sender_identity_key,
+        seq,
+    } = &event
+    {
+        let theirs = s.history.older_list_of(sender_identity_key, *seq);
+        after.older_list = theirs.map(str::to_string);
     }
     let me = s
         .account
@@ -300,10 +364,15 @@ fn opened(
         InboundEvent::TimerUpdate {
             sender_identity_key,
             disappearing_secs,
+            ..
         } => {
             let peer = s.history.attribute_device(sender_identity_key);
-            let label = timer_label(*disappearing_secs);
-            s.history.record_system(&peer, &label, now_secs());
+            // (Not of somebody who only asks to write, who sets none, nor of one that came after
+            // a later one.)
+            if !s.history.control_gated(&peer) && s.history.timer(&peer) == *disappearing_secs {
+                let label = timer_label(*disappearing_secs);
+                s.history.record_system(&peer, &label, now_secs());
+            }
         }
         InboundEvent::SelfTimerUpdate { .. } => own_timer_chip(&mut s.history, &event),
         // A member changed a group's timer — chip in the group
@@ -374,11 +443,14 @@ pub(crate) fn own_timer_chip(history: &mut History, event: &InboundEvent) {
         sender_identity_key,
         peer_key,
         disappearing_secs,
+        ..
     } = event
     else {
         return;
     };
-    if history.is_own_device(sender_identity_key) {
+    // (Not of one that came after a later one.)
+    let stands = history.timer(peer_key) == *disappearing_secs;
+    if stands && history.is_own_device(sender_identity_key) {
         let label = timer_label(*disappearing_secs);
         history.record_system(peer_key, &label, now_secs());
     }
@@ -460,20 +532,26 @@ impl Unacked {
                 return Ok(());
             }
         }
-        self.told(client, sub).await
+        self.told(inner, client, sub).await
     }
 
     /// The socket is closing: acknowledge and answer what is on the disk already (a lock saves
     /// first). What is not acknowledged comes again, and is known then.
-    pub(crate) async fn last(&mut self, client: &Arc<Client>, sub: &mut client_core::Subscription) {
+    pub(crate) async fn last(
+        &mut self,
+        inner: &Arc<Mutex<Session>>,
+        client: &Arc<Client>,
+        sub: &mut client_core::Subscription,
+    ) {
         if self.change.as_ref().is_none_or(Change::is_on_disk) {
-            let _ = self.told(client, sub).await;
+            let _ = self.told(inner, client, sub).await;
         }
     }
 
     /// It is on the disk: say so to the relay, and to who sent it.
     async fn told(
         &mut self,
+        inner: &Arc<Mutex<Session>>,
         client: &Arc<Client>,
         sub: &mut client_core::Subscription,
     ) -> client_core::Result<()> {
@@ -481,10 +559,8 @@ impl Unacked {
         for placed in self.receipts.drain(..) {
             // Refused for rate, it goes again once the relay admits us — without holding up the
             // next frame.
-            let client = client.clone();
-            eng().spawn(async move {
-                let _ = client.post_placed(placed).await;
-            });
+            let (inner, client) = (inner.clone(), client.clone());
+            eng().spawn(async move { cmd::receipts::post(&inner, &client, placed).await });
         }
         sub.ack_all(&std::mem::take(&mut self.ids)).await
     }

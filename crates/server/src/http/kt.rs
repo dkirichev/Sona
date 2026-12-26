@@ -136,7 +136,7 @@ pub(crate) async fn publish_roster(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let hash = roster.username_hash.clone();
-    if IdentityHash::from_hex(&hash).is_none() {
+    if !well_spelled(&hash) {
         return (StatusCode::BAD_REQUEST, "malformed username_hash").into_response();
     }
 
@@ -187,6 +187,20 @@ pub(crate) async fn publish_roster(
         }
         Err(kt_log::AppendError::BrokenChain(why)) => {
             return (StatusCode::CONFLICT, format!("roster continuity: {why}")).into_response();
+        }
+    }
+
+    inner.derived.devices(&accepted);
+    for d in &accepted.devices {
+        if d.device_id != kt_log::PRIMARY_DEVICE_ID {
+            if let Some(mailbox) = protocol_types::device_mailbox_hash(&hash, &d.device_id) {
+                crate::mailbox::give(
+                    &mut inner,
+                    mailbox.as_str(),
+                    &d.signing_key,
+                    Some(&accepted),
+                );
+            }
         }
     }
 
@@ -388,7 +402,7 @@ pub(crate) async fn kt_leaves(
     State(state): State<AppState>,
     Json(req): Json<KtLeavesRequest>,
 ) -> Response {
-    if IdentityHash::from_hex(&req.hash).is_none() {
+    if !well_spelled(&req.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let msg = protocol_types::kt_leaves_signing_message(&req.hash, &req.nonce);

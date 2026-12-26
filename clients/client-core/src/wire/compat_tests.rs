@@ -98,7 +98,7 @@ fn frozen() -> ChatPayloadV0168 {
     }
 }
 
-/// (a) A v0.1.68 member reads an offer from a member advertising `gshare1` — the same
+/// (a) A v0.1.68 member reads an offer from a member advertising its caps — the same
 /// parse its delivery loop does (`serde_json::from_slice::<ChatPayload>`) — gets every
 /// field it knows, and ignores `caps`. Failing to parse would have been worse than
 /// ignoring: the offer would be acked away and that pair would never get a leg.
@@ -106,7 +106,7 @@ fn frozen() -> ChatPayloadV0168 {
 fn a_v0_1_68_member_reads_an_offer_with_caps_and_ignores_them() {
     let sent = serde_json::to_vec(&offer(caps_for(true))).unwrap();
     assert!(
-        String::from_utf8_lossy(&sent).contains(r#""caps":["gshare1"]"#),
+        String::from_utf8_lossy(&sent).contains(r#""caps":["gshare1","gcam1"]"#),
         "the caps really are on the wire"
     );
     let read: ChatPayloadV0168 = serde_json::from_slice(&sent).expect("an old client parses it");
@@ -144,7 +144,7 @@ fn with_the_switch_off_the_offer_is_v0_1_68s_bytes() {
     assert_eq!(
         on,
         format!(
-            "{},\"caps\":[\"gshare1\"]}}",
+            "{},\"caps\":[\"gshare1\",\"gcam1\"]}}",
             V0168_BYTES.strip_suffix('}').unwrap()
         )
     );

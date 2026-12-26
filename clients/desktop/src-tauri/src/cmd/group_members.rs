@@ -44,7 +44,11 @@ pub(crate) async fn create_group_inner(
     };
     change(inner, &group.id, |s| {
         let new = s.history.start_group(&epoch, name, now_secs());
-        new.map_err(|e| e.to_string())
+        new.map_err(|e| e.to_string())?;
+        // (The line gives it its place in the list of chats, among what is new.)
+        s.history
+            .record_group_system(&group.id, "You created the group", now_secs());
+        Ok(())
     })
     .await?;
     Ok(group.id)
@@ -83,19 +87,14 @@ pub(crate) async fn add_to_group_inner(
             username: contact.username.clone(),
             identity_key: contact.identity_key.clone(),
         });
-        let line = format!("You added {}", contact.username);
-        new_members(s, group_id, &members, Some(&line))
+        new_members(s, group_id, &members)
     })
     .await
 }
 
-/// `members` is who is in the group from now on (admin only).
-fn new_members(
-    s: &mut Session,
-    group_id: &str,
-    members: &[GroupMember],
-    line: Option<&str>,
-) -> Result<(), String> {
+/// `members` is who is in the group from now on (admin only). (The history says in the thread whom
+/// that adds and removes, as at every member: `came_went`.)
+fn new_members(s: &mut Session, group_id: &str, members: &[GroupMember]) -> Result<(), String> {
     let client = s.client.clone().ok_or("not configured")?;
     let admin = s.history.group_admin(group_id);
     let admin = admin.ok_or("group has no admin")?;
@@ -107,7 +106,7 @@ fn new_members(
     let epoch = client
         .group_membership_epoch(account, admin, group_id, &members)
         .map_err(|e| e.to_string())?;
-    hand_on(s, &epoch, line)
+    hand_on(s, &epoch, None)
 }
 
 /// The list of `group_id` that is about to be told was signed before it was read here that somebody
@@ -116,12 +115,33 @@ fn new_members(
 /// signs is not here any more, because the group was handed on meanwhile, whoever has it now can
 /// take them off.)
 pub(super) fn without_who_left(s: &mut Session, group_id: &str) {
+    follow_our_leave(s, group_id);
     if !s.history.list_has_who_left(group_id) || require_admin(s, group_id).is_err() {
         return;
     }
     let members = s.history.group(group_id).map(|g| g.members.clone());
-    if let Err(e) = new_members(s, group_id, &members.unwrap_or_default(), None) {
+    if let Err(e) = new_members(s, group_id, &members.unwrap_or_default()) {
         crate::diag!("[groups] a list without who left could not be signed: {e}");
+    }
+}
+
+/// The same after we left the group ourselves, before anybody had that list: nobody else can sign
+/// one more, and the key that does is still here.
+fn follow_our_leave(s: &mut Session, group_id: &str) {
+    let Some((admin, members)) = s.history.list_to_follow(group_id) else {
+        return;
+    };
+    let (Some(client), Some(account)) = (s.client.clone(), s.account.as_ref()) else {
+        return;
+    };
+    if account.ratchet_ref().signing_key() != admin.admin_key {
+        return;
+    }
+    match client.group_membership_epoch(account, &admin, group_id, &members) {
+        Ok(epoch) => {
+            s.history.follow_list(&epoch, now_secs());
+        }
+        Err(e) => crate::diag!("[groups] a list behind our last could not be signed: {e}"),
     }
 }
 
@@ -164,8 +184,7 @@ async fn remove(
         // (By their key: whatever else is listed under it goes too.)
         let mut left = g.members.clone();
         left.retain(|m| m.identity_key != member.identity_key);
-        let line = format!("You removed {}", member.username);
-        new_members(s, group_id, &left, Some(&line))
+        new_members(s, group_id, &left)
     })
     .await
 }

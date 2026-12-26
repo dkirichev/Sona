@@ -162,7 +162,7 @@ pub(crate) async fn upload_one_time_keys(
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
-    if IdentityHash::from_hex(&req.identity_hash).is_none() {
+    if !well_spelled(&req.identity_hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let mut inner = state.lock_inner();

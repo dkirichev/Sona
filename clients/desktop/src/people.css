@@ -23,6 +23,18 @@
 }
 .call-people:not([data-as="grid"]) .people-hint { display: none; }
 
+/* Another call of the group that has people in it (94-othercall.js): between the top bar and the
+   people, in every size of the window. */
+.call-other[hidden] { display: none; }
+.call-other {
+  flex: none; align-self: center; display: flex; align-items: center; gap: 12px;
+  max-width: min(560px, calc(100vw - 32px)); margin: 8px 16px 0; padding: 8px 8px 8px 16px;
+  background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 14px;
+  color: var(--text); font-size: 14px; line-height: 1.35;
+}
+.call-other > span { min-width: 0; overflow-wrap: anywhere; }
+.call-other > .btn { flex: none; width: auto; margin: 0; }
+
 .pt {
   --edge: hsl(var(--av-h, 160) 26% 34% / .5);
   position: absolute; left: 0; top: 0; transform-origin: 0 0;
@@ -74,6 +86,9 @@
 .pt-away .pt-mark { color: #fbbf24; }
 .pt-away .pt-mark .spinner-sm { border-top-color: #fbbf24; }
 .pt-old .pt-mark { color: #fcd34d; }
+/* In a row or a column there is room for a word; the tile's menu has the sentence. */
+.pt-row.pt-old .pt-mark > [data-brief], .pt-col .pt-mark > [data-brief] { font-size: 0; }
+.pt-row.pt-old .pt-mark > [data-brief]::after, .pt-col .pt-mark > [data-brief]::after { content: attr(data-brief); font-size: 12px; }
 .pt-live .pt-mark { color: #fca5a5; } /* the streams' "Live", not the ring's green */
 
 /* How they are played on this device, when it is not as they send: a level, or silenced. */
@@ -111,7 +126,7 @@
 .pt-card:has(.pt-vol.off:not([hidden])) .pt-name { max-width: calc(100% - 156px); }
 .pt-card .pt-menu { right: 10px; top: 10px; }
 /* The state sits under the face without moving it: a row of faces stays one line. */
-.pt-card:not(.pt-live) .pt-mark { position: absolute; top: calc(50% + var(--pa, 72px) / 2 + 12px); max-width: calc(100% - 20px); }
+.pt-card:not(.pt-live) .pt-mark { position: absolute; top: calc(50% + var(--pa, 72px) / 2 + 12px - var(--lift, 0px)); max-width: calc(100% - 20px); }
 
 .pt-snug { flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 0 8px; }
 .pt-snug .pt-words { flex-direction: column; align-items: center; max-width: 100%; min-height: 33px; } /* a line kept for the state */

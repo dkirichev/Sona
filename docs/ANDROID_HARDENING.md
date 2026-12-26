@@ -105,7 +105,7 @@ cargo tauri android init          # needs the Android SDK/NDK toolchain
      boots Rust, auto-unlocks, and reconnects instead of posting a "Connected" lie
      over a dead runtime), the boot receiver (which also hears of an update of the
      app), or a push wake. `SonaApp` loads the
-     native library and hands ndk-context the APPLICATION context; the activity lives
+     native library and hands Rust the APPLICATION context; the activity lives
      in a separate slot used only by prompt-needing flows (BiometricPrompt,
      projection consent).
    * **Native notifications** — everything posts through `NotificationBridge`
@@ -150,6 +150,10 @@ cargo tauri android init          # needs the Android SDK/NDK toolchain
    chosen into its own cache first and gives the page the copy. The copy is as private as
    the rest of the app's storage, is not backed up, and is deleted ten minutes later, or
    when Sona next starts. Documents chosen in the file dialog are not copied.
+12. **A dark window** (`themes.xml`, `MainActivity.kt`). Sona is dark whatever the phone is
+   set to: the window before the first page, and light signs in the status bar.
+13. **Bars and keyboard on an older WebView** (`MainActivity.kt`). A WebView before 139 does
+   not make room for the keyboard; there the window itself keeps clear of it and of the bars.
 
 Re-run the script whenever the project is regenerated; it detects an already-hardened
 tree and does nothing. If `MainActivity.kt` has drifted from the pristine template the

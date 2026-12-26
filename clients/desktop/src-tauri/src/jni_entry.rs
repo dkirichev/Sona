@@ -9,12 +9,12 @@
 //! any of these can run — Kotlin loads the native library in `SonaApp.onCreate`.
 
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jint};
+use jni::sys::{jboolean, jint, jlong};
 use jni::JNIEnv;
 
 use crate::eng;
 
-/// `SonaApp.onCreate` → hand the JavaVM + APPLICATION context to ndk-context. This is
+/// `SonaApp.onCreate` → keep the JavaVM + APPLICATION context. This is
 /// the context every headless consumer (Keystore device key, service control, the
 /// notification bridge) resolves classes through; it lives as long as the process.
 #[no_mangle]
@@ -23,7 +23,7 @@ pub extern "system" fn Java_app_sona_messenger_SonaApp_nativeInitAppContext(
     _class: JClass,
     ctx: JObject,
 ) {
-    crate::android_media::install_ndk_context(&env, &ctx, true);
+    crate::android_media::install_context(&env, &ctx);
 }
 
 /// Read a Java string parameter, best-effort.
@@ -108,6 +108,20 @@ pub extern "system" fn Java_app_sona_messenger_NotificationBridge_nativeNotifAct
     eng().spawn(async move {
         crate::notif_action(&inner, &json).await;
     });
+}
+
+/// What the lock screen does, asked to go by the window an answer was given on: see
+/// `call::keyguard`. Kept at once, not on a task: the answer and this may cross.
+#[no_mangle]
+pub extern "system" fn Java_app_sona_messenger_NotificationBridge_nativeKeyguard(
+    _env: JNIEnv,
+    _class: JClass,
+    press: jlong,
+    outcome: jint,
+) {
+    if let Some(outcome) = crate::call::keyguard::Outcome::from_code(outcome) {
+        crate::call::keyguard::said(press, outcome);
+    }
 }
 
 /// A Core-Telecom lifecycle event: the system answered, disconnected, held, or changed

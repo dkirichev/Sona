@@ -24,11 +24,26 @@ mod device_mailbox_tests;
 pub(crate) mod glare;
 #[cfg(test)]
 mod glare_tests;
+// A call we placed whose process ended, and a device that calls again.
+pub(crate) mod placed;
+#[cfg(test)]
+mod placed_tests;
 // The frame channel and what the page says about the frames it paints.
 pub mod engine;
+pub mod face;
 pub mod frame_cmd;
 pub mod group;
 mod group_control;
+// An answer to a group's ring, until the relay has it.
+mod group_answer;
+#[cfg(test)]
+mod group_answer_tests;
+// …and what a group call takes along from one to the next, and what it owes who was busy.
+#[cfg(test)]
+mod group_carried_tests;
+// A group's ring whose process ended, and the group's button pressed in the next one.
+#[cfg(test)]
+mod group_kept_tests;
 // A network cut early in a group call, and its no-answer timeout.
 #[cfg(test)]
 mod group_call_age_tests;
@@ -62,6 +77,8 @@ mod group_left;
 #[cfg(test)]
 mod group_left_tests;
 // A pair leg dropping and coming back.
+#[cfg(test)]
+mod group_elsewhere_tests;
 mod group_legs;
 #[cfg(test)]
 mod group_legs_tests;
@@ -75,6 +92,12 @@ pub(crate) mod group_media;
 #[cfg(test)]
 mod group_media_tests;
 mod group_offer;
+pub mod group_other;
+#[cfg(test)]
+mod group_other_tests;
+pub mod outcall;
+#[cfg(test)]
+mod outcall_tests;
 // Who is in a group call and how each stands, for the page's tiles.
 pub mod group_people;
 // A member who rings the group while a call of it runs is shown into that call.
@@ -87,6 +110,8 @@ pub(crate) mod group_takeover;
 mod group_takeover_seen_tests;
 #[cfg(test)]
 mod group_takeover_tests;
+// The one camera or screen this device watches in a group call.
+pub mod group_watch;
 // A member who changed their username, in calls of a group that lists the old one.
 #[cfg(test)]
 mod group_rename_tests;
@@ -127,6 +152,10 @@ pub mod group_streams;
 #[cfg(test)]
 pub(crate) mod group_test_mesh;
 pub mod identity;
+// The phone's own lock, opened for an answer: the human check of that answer.
+pub(crate) mod keyguard;
+#[cfg(test)]
+mod keyguard_tests;
 pub mod reconnect;
 // A ring whose process ended while it rang: written down as missed by the next one.
 pub(crate) mod ring_kept;
@@ -147,6 +176,7 @@ pub(crate) mod relay_busy;
 mod relay_busy_tests;
 #[cfg(test)]
 mod ring_out_tests;
+mod sounds;
 // The vault locking during a group call: the others hear a leave.
 #[cfg(test)]
 mod group_lock_tests;
@@ -155,11 +185,15 @@ mod group_lock_tests;
 mod resume_hangup_tests;
 mod resume_offer;
 pub mod route;
+// …for several accounts at once, and begun before it is needed.
 pub mod self_signal;
 pub mod share_audio;
 pub mod signal;
 pub mod store;
 pub mod store_locked;
+pub(crate) mod warm;
+#[cfg(test)]
+mod warm_tests;
 // Who else in the call is muted, as their voice frames say it.
 pub(crate) mod peer_mic;
 // What the user has switched on in a call, kept for the whole call (across a silent
@@ -174,3 +208,5 @@ pub(crate) mod test_relay;
 pub(crate) mod test_mail;
 pub mod unlock;
 pub mod volume;
+// What is watched in a 1:1 call, and the previews of what is not.
+pub mod watch;

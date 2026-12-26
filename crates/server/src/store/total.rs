@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use protocol_types::Envelope;
 
-use super::{MessageStore, LARGE_ENVELOPE, MAX_MAILBOX_BYTES};
+use super::{MessageStore, RowId, LARGE_ENVELOPE, MAX_MAILBOX_BYTES};
 
 /// The ceiling unless the operator, or the size of the machine, says another.
 pub const DEFAULT_MAX_QUEUE_BYTES: usize = 512 * 1024 * 1024;
@@ -63,6 +63,17 @@ impl Total {
         self.next
     }
 
+    /// What is held.
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// What may be held.
+    pub(super) fn most(&self) -> usize {
+        self.max
+    }
+
     /// `bytes` are held no longer.
     pub(super) fn less(&mut self, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
@@ -90,8 +101,8 @@ impl MessageStore {
 
     /// Over the ceiling: shed the oldest, large ones first, but not `newest`, which has just
     /// come. An eighth of the ceiling more than it takes, so that a flood pays for the look
-    /// over everything once in a while and not with each message. Mailbox and id of each.
-    pub(super) fn shed(&mut self, newest: u64) -> Vec<(String, String)> {
+    /// over everything once in a while and not with each message. Mailbox and row of each.
+    pub(super) fn shed(&mut self, newest: u64) -> Vec<(String, RowId)> {
         if self.total.bytes <= self.total.max {
             return Vec::new();
         }
@@ -123,7 +134,7 @@ impl MessageStore {
             messages.retain(|m| {
                 let goes = seqs.contains(&m.seq);
                 if goes {
-                    shed.push((mailbox.clone(), m.env.msg_id.clone()));
+                    shed.push((mailbox.clone(), m.row()));
                 }
                 !goes
             });
@@ -153,9 +164,14 @@ mod tests {
         }
     }
 
+    /// What the messages held cost together. The cost of each is noted when it comes and never
+    /// changes: that of the last one is checked here, so asked after each one, that of them all.
     fn sum(store: &MessageStore) -> usize {
-        let held = store.mailboxes.values().flatten();
-        held.map(|m| envelope_bytes(&m.env)).sum()
+        let held = || store.mailboxes.values().flatten();
+        if let Some(last) = held().max_by_key(|m| m.seq) {
+            assert_eq!(last.bytes, envelope_bytes(&last.env));
+        }
+        held().map(|m| m.bytes).sum()
     }
 
     /// Large envelopes to ever new mailboxes: the store stays under its ceiling, takes every one,
@@ -250,6 +266,31 @@ mod tests {
         store.prune(u64::MAX);
         assert_eq!((store.total.bytes, sum(&store)), (0, 0));
         assert!(!store.pressed());
+    }
+
+    /// Read back from the disk by a relay that may hold less than before: never more than that is
+    /// held on the way, and what goes is what would have gone had it all just come.
+    #[test]
+    fn loading_keeps_the_same_bounds_as_arriving() {
+        let mut arriving = MessageStore::holding_at_most(LEAST_QUEUE_BYTES);
+        let mut loading = MessageStore::holding_at_most(LEAST_QUEUE_BYTES);
+        let (mut shed, mut gone) = (Vec::new(), Vec::new());
+        for i in 0..1500 {
+            let len = if i % 3 == 0 { 700 } else { 50_000 };
+            let env = sized(&format!("box{}", i % 40), &format!("{i}"), len);
+            let mut stored = arriving.enqueue(env.clone(), 1000).unwrap();
+            shed.extend(stored.gone(env.to.as_str()));
+            gone.extend(loading.reload(env, None, 1000, &|_| true));
+            assert!(loading.total.bytes <= LEAST_QUEUE_BYTES);
+            assert_eq!(loading.total.bytes, sum(&loading));
+        }
+        assert!(gone.len() > 500);
+        let sorted = |mut rows: Vec<(String, RowId)>| {
+            rows.sort_by(|a, b| (&a.0, &a.1.msg_id).cmp(&(&b.0, &b.1.msg_id)));
+            rows
+        };
+        assert_eq!(sorted(gone), sorted(shed));
+        assert_eq!(loading.waiting(), arriving.waiting());
     }
 
     /// What an envelope costs is never less than its frame, whatever its sender put into it.

@@ -10,6 +10,8 @@
 //!   still the earlier device's, so it is that one that hands the group over: it signs the account
 //!   in with the key pair it has now, and signs nothing after that. (A group made on a linked
 //!   device has that device's key, which never was the account's: it stays there.)
+//! * somebody left, and the list was signed before that was read here: whoever is of an older build
+//!   may have them back by it (`leaves`).
 //!
 //! Nothing here is certain enough to sign: key transparency is asked once more first
 //! (`Client::confirm_list`). A key that moved alone is no reason for a new list: whoever sends to
@@ -49,6 +51,8 @@ pub struct NewList {
     /// This device's key is known to have been the account's: only then is there something to hand
     /// over.
     pub was_account: bool,
+    /// The keys of those who left, and are on the list before.
+    pub without: Vec<String>,
 }
 
 impl History {
@@ -161,9 +165,10 @@ impl History {
         username: &str,
     ) -> Option<NewList> {
         let group = self.groups.get(group_id)?;
-        if group.listed_as.is_empty() && self.is_primary_device() {
+        if group.listed_as.is_empty() && self.is_primary_device() && group.leaves.is_empty() {
             return None; // as nearly always
         }
+        let without = self.left_since_signed(group);
         if group.left
             || self.names_held.contains(group_id)
             || self.admin_key(group_id, identity_key, signing_key, username) != AdminKey::Here
@@ -174,7 +179,7 @@ impl History {
         let account = account
             .filter(|now| !self.is_primary_device() && *now != identity_key)
             .filter(|_| !self.never_primary);
-        if account.is_none() && group.listed_as.is_empty() {
+        if account.is_none() && group.listed_as.is_empty() && without.is_empty() {
             return None;
         }
         let mut members = group.members.clone();
@@ -214,12 +219,13 @@ impl History {
             members[at].identity_key = now;
             changed.push(self.listed(&members[at]));
         }
-        (hands_over.is_some() || !changed.is_empty()).then(|| NewList {
+        (hands_over.is_some() || !changed.is_empty() || !without.is_empty()).then(|| NewList {
             group_id: group_id.to_string(),
             members,
             changed,
             hands_over,
             was_account: self.was_bound(username, identity_key),
+            without,
         })
     }
 

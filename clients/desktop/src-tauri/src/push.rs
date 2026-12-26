@@ -690,7 +690,8 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
         Some("answer_call") => {
             let ring = v["call_id"].as_str().unwrap_or_default().to_string();
             if !ring.is_empty() {
-                answered(inner, &ring).await;
+                let press = v["press"].as_i64().unwrap_or(0);
+                call::system::answered_on(inner, &ring, press).await;
             }
         }
         Some("decline_call") => {
@@ -766,13 +767,13 @@ pub(crate) async fn notif_action(inner: &Arc<Mutex<Session>>, json: &str) {
             if chat.is_empty() {
                 return;
             }
-            let mut s = inner.lock().await;
+            let s = inner.lock().await;
             if s.account.is_none() {
                 return; // locked: can't mark anything; the notification stays honest
             }
             if s.history.group(&chat).is_some() {
-                s.history.mark_group_seen(&chat);
-                let _ = s.persist();
+                drop(s);
+                cmd::receipts::mark_group_seen_inner(inner, &chat).await;
             } else {
                 // 1:1: chat key is the peer identity key; the receipt path needs the
                 // username too. An unknown key (contact since deleted) is a no-op.

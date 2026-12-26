@@ -44,8 +44,40 @@ async function paintSync() {
   syncAll = false; syncAbout.clear();
   if (current === 'chats') loadChats();
   else if (current === 'requests') loadRequests();
-  else if (current === 'thread' && cur.peer && !cur.keyChanged && here) paintOpenThread();
+  else if (current === 'thread' && cur.peer && !cur.keyChanged && here) {
+    paintOpenThread();
+    // (With the list beside it, that brings the rows: `loadChats`.)
+    if (all && !listBeside()) {
+      try { followOpenThread(await invoke('conversations', { lean: true })); } catch (_) {}
+    }
+  }
   refreshListBeside();
+}
+// The open chat may have been given another name, verified, blocked or deleted on another of our
+// devices.
+function followOpenThread(rows) {
+  const mine = cur;
+  if (current !== 'thread' || !mine.peer || mine.note) return;
+  // (Somebody can be here under two names, with one key.)
+  const its = rows.filter((x) => x.peer === mine.peer);
+  const c = its.find((x) => x.username === mine.username) || its[0];
+  if (!c) {
+    // Not in the list yet; or there with another key than the one they have now.
+    if (mine.listed !== mine.peer) return;
+    clearMediaCaches();
+    show('chats'); loadChats();
+    return;
+  }
+  mine.listed = mine.peer;
+  if (c.kind === 'group') return; // (its name and members come with its thread)
+  const called = c.nickname || mine.username; // (another username: `goesBy`)
+  if (mine.display !== called) {
+    mine.display = called;
+    $('#th-name').textContent = ell25(mine.display);
+  }
+  mine.blocked = !!c.blocked;
+  $('#th-blocked').hidden = !mine.blocked;
+  if (mine.verified !== c.verified && mine.safety) { mine.verified = c.verified; updateBadge(); }
 }
 async function paintOpenThread() {
   const mine = cur, seeable = threadOnScreen();

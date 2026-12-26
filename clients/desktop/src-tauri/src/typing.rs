@@ -98,6 +98,7 @@ mod tests {
             reply: None,
             forwarded: false,
             after: None,
+            epoch: None,
             sticker: None,
         };
         assert_eq!(

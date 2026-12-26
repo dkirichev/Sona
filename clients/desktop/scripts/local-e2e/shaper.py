@@ -369,7 +369,18 @@ def tcp_handler(link, relay, rewrite, split, real_ip=None):
         # handshake locally, so it is the bytes that go nowhere.) Without this every
         # attempt made during an outage was replayed to the relay when the link came back
         # — a burst no real network produces, and one that trips the relay's rate limits.
+        # As a kernel does it, which repeats an unanswered SYN after 1, 3, 7, 15 … s: the first
+        # repeat after the network is back opens the connection. Whoever gave up meanwhile is
+        # not replayed.
         if link.dead("up") or link.dead("down"):
+            began = time.monotonic()
+            for at in (1, 3, 7, 15, 31, 63):
+                while time.monotonic() < began + at and not client_reader._eof:
+                    await asyncio.sleep(0.02)
+                if client_reader._eof or not (link.dead("up") or link.dead("down")):
+                    break
+            print(f"syn after {time.monotonic() - began:.1f} s, given up: {client_reader._eof}", flush=True)
+        if link.dead("up") or link.dead("down") or client_reader._eof:
             try:
                 while await client_reader.read(4096):
                     pass

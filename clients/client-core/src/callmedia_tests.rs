@@ -17,7 +17,7 @@ async fn a_socks_proxy_disables_the_quic_media_path() {
     .with_proxy(Some("socks5://127.0.0.1:9050".into()));
     assert!(client.proxy_active());
     let started = std::time::Instant::now();
-    assert!(client.try_join_call_quic("callid").await.is_none());
+    assert!(client.try_join_call_quic("callid").await.is_err());
     assert!(
         started.elapsed() < crate::quicmedia::CONNECT_TIMEOUT,
         "the proxy check must short-circuit before the discovery timeout"
@@ -90,6 +90,55 @@ async fn a_websocket_legs_unsent_bound_reaches_its_socket() {
     assert_eq!(lowat(), u32::MAX);
 }
 
+/// A leg its shell ends is closed for the engine that reads it, with a frame already there; one
+/// whose shell only let go of the word goes on.
+#[tokio::test]
+async fn a_leg_ends_when_it_is_told_to() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    });
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (ws, _) = tokio_tungstenite::client_async_tls(format!("ws://{addr}/"), tcp)
+        .await
+        .unwrap();
+    let mut relay = server.await.unwrap();
+    let sock = WsSock::of(&ws);
+    let (sink, source) = ws.split();
+    let mut media = CallMedia {
+        inner: MediaTransport::Ws {
+            sink: Arc::new(tokio::sync::Mutex::new(sink)),
+            source,
+            alive: WsAlive::new(),
+            sock,
+            watch: Arc::new(WsWatch::new()),
+        },
+        pending: None,
+        join_giveup: crate::media::PEER_JOIN_GIVEUP,
+        ended: None,
+    };
+    let (dropped, unsaid) = tokio::sync::watch::channel(false);
+    media.end_when(unsaid);
+    drop(dropped);
+    relay.send(WsMessage::Binary(vec![7; 4])).await.unwrap();
+    assert!(matches!(
+        media.next_event().await,
+        Ok(CallWireEvent::Frame(_))
+    ));
+    let (end, ended) = tokio::sync::watch::channel(false);
+    media.end_when(ended);
+    relay.send(WsMessage::Binary(vec![7; 4])).await.unwrap();
+    end.send(true).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            media.next_event().await,
+            Ok(CallWireEvent::Closed)
+        ));
+    }
+}
+
 /// The reader never waits on the sink. A group pair's video cell holds it for as long as
 /// the kernel takes to make room under the pair's bound on what it holds unsent —
 /// seconds on a collapsed uplink: a relay ping read meanwhile is answered all the same
@@ -121,6 +170,7 @@ async fn a_ping_read_while_the_sink_is_busy_holds_up_nothing() {
         },
         pending: None,
         join_giveup: crate::media::PEER_JOIN_GIVEUP,
+        ended: None,
     };
     // A video cell waiting for the kernel to take it.
     let busy = sink.lock().await;

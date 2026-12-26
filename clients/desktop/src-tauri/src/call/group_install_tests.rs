@@ -108,6 +108,40 @@ async fn a_second_join_is_not_given_up_on_by_the_first_s_watch() {
     second_press_survives_the_first(false).await;
 }
 
+/// Hung up on the way back into a call, the group's button pressed again, and the call found over
+/// meanwhile: the first press ends there. That the call is over is for the second to find, which
+/// then rings the group; the two of them would have rung it twice.
+#[tokio::test]
+async fn a_way_back_that_was_hung_up_does_not_ring_for_the_next_press() {
+    let g = group(client_core::callstate::CALL_RING_TIMEOUT_SECS);
+    let bob = device(&g, "bob", BOB);
+    let come = |reserved: u64| {
+        let (g, bob) = (&g, &bob);
+        async move {
+            let mut call = a_group_call("rejoin", crate::call::switches::CallMedia::inert());
+            call.call_instance = g.ring.call_instance.clone();
+            call.group_id = g.group_id.clone();
+            let setup = super::group_join::GroupSetup::Rejoin { reserved };
+            let mut s = bob.inner.lock().await;
+            super::group_join::install_group_call(&mut s, &bob.client, call, &setup).err()
+        }
+    };
+    let (first, second) = {
+        let mut s = bob.inner.lock().await;
+        let first = CallSlot::reserve_locked(&bob.inner, &mut s).expect("free");
+        let seq = s.call_setup_seq;
+        assert!(super::group_start::withdraw(&mut s), "nothing to hang up");
+        let _second = CallSlot::reserve_locked(&bob.inner, &mut s).expect("free again");
+        super::group_seen::over(&mut s, &g.ring.call_instance);
+        assert!(!first.held(&s));
+        (seq, s.call_setup_seq)
+    };
+    let ended = Some(super::group_join::START_ENDED.to_string());
+    assert_eq!(come(first).await, ended, "it goes on for the second press");
+    let over = Some(super::group_rejoin::CALL_OVER.to_string());
+    assert_eq!(come(second).await, over);
+}
+
 /// The no-answer timeout armed when we joined the call belongs to that install: we were
 /// in, left, and are getting back in (a rejoin, no timeout of its own) when the ring's
 /// deadlines pass — the old timer must not end the return as "Unanswered".

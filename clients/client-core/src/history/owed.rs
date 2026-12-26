@@ -71,7 +71,9 @@ impl History {
 
     /// Is the device `key` owed anything?
     pub fn owes(&self, key: &str) -> bool {
-        self.owed.iter().any(|o| o.key == key) || self.note_news_for(key)
+        self.owed.iter().any(|o| o.key == key)
+            || self.note_news_for(key)
+            || self.untold_at(key).next().is_some()
     }
 
     /// The conversations in which the device at `mailbox` is owed something, `(conversation, is
@@ -81,6 +83,11 @@ impl History {
         for o in self.owed.iter().filter(|o| o.mailbox == mailbox) {
             if !out.iter().any(|(convo, _)| *convo == o.convo) {
                 out.push((o.convo.clone(), o.group));
+            }
+        }
+        for convo in self.untold_at(mailbox) {
+            if !out.iter().any(|(c, _)| c == convo) {
+                out.push((convo.to_string(), false));
             }
         }
         if self.note_news_for(mailbox) {
@@ -124,6 +131,7 @@ impl History {
                 after,
             }),
             not_for: Vec::new(),
+            epoch: m.epoch,
             failed: None,
             posts: Posts::default(),
         })
@@ -134,11 +142,14 @@ impl History {
     pub(super) fn owed_moves(&mut self, from: &str, to: &str) {
         let its = self.owed.iter_mut().filter(|o| !o.group && o.convo == from);
         its.for_each(|o| o.convo = to.to_string());
+        let its = self.untold.iter_mut().filter(|u| u.convo == from);
+        its.for_each(|u| u.convo = to.to_string());
     }
 
     /// Whatever is owed in `convo` is not any more: nothing can go there.
     pub fn forget_owed(&mut self, convo: &str) {
         self.owed.retain(|o| o.convo != convo);
+        self.untold.retain(|u| u.convo != convo);
     }
 
     /// What is owed in `convo`, oldest first — but not a message that is on its way still: its
@@ -162,6 +173,13 @@ impl History {
                 Some((.., keys)) if keys.contains(&o.key) => {}
                 Some((.., keys)) => keys.push(o.key.clone()),
                 None => out.push((o.convo.clone(), o.group, vec![o.key.clone()])),
+            }
+        }
+        for (convo, key) in self.all_untold(now) {
+            match out.iter_mut().find(|(c, ..)| c == convo) {
+                Some((.., keys)) if keys.iter().any(|k| k == key) => {}
+                Some((.., keys)) => keys.push(key.to_string()),
+                None => out.push((convo.to_string(), false, vec![key.to_string()])),
             }
         }
         let without = self.note_news_without();

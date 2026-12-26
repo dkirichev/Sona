@@ -31,7 +31,7 @@ use crate::*;
 /// joins or leaves says nothing to a device outside it, so age alone cannot tell a quiet
 /// call from one that ended unheard. Pressing the call button would find out either way.
 const MAX_AGE_SECS: u64 = 12 * 3600;
-/// Calls known to be over (their coordinator's terminal, or a join that found nobody).
+/// Calls known to be over (their coordinator's terminal), and as many a return found nobody in.
 const ENDED_KEPT: usize = 32;
 /// Refusals of rings kept: a few rings' worth (a call has eight members at most).
 const REFUSALS_KEPT: usize = 32;
@@ -109,11 +109,23 @@ impl SeenCall {
     }
 }
 
+/// A call nobody answered our return to. On a slow line the answer can still be on its way: a
+/// member who offers us a leg after we came back is in it, so it runs after all.
+struct ThoughtOver {
+    call_instance: String,
+    /// When we came back.
+    since: u64,
+    /// A member has spoken from it since.
+    runs: bool,
+}
+
 /// Every group's running call as far as this device knows (`Session::group_seen`).
 #[derive(Default)]
 pub(crate) struct SeenCalls {
     calls: HashMap<String, SeenCall>,
     ended: VecDeque<String>,
+    /// Calls this device took to be over because nobody answered its return (`group_rejoin`).
+    thought_over: VecDeque<ThoughtOver>,
     /// Rings of calls we started and left while others were in them, still answering
     /// members' claims (`group_leave`). Kept here to go with the rest on a lock.
     pub(crate) left_rings: Vec<super::group_leave::LeftRing>,
@@ -136,9 +148,35 @@ impl SeenCalls {
             .filter(|c| now_secs().saturating_sub(c.seen_at) < MAX_AGE_SECS)
     }
 
+    /// The starter the call `call_instance` goes by, if this device knows of it.
+    pub(super) fn starter_of(&self, call_instance: &str) -> Option<&GroupCoordinator> {
+        let mut calls = self.calls.values();
+        let call = calls.find(|c| c.call_instance == call_instance)?;
+        Some(&call.coordinator)
+    }
+
     /// Whether `call_instance` is known to be over.
     pub(crate) fn is_over(&self, call_instance: &str) -> bool {
-        self.ended.iter().any(|c| c == call_instance)
+        let thought = |t: &ThoughtOver| t.call_instance == call_instance && !t.runs;
+        self.ended.iter().any(|c| c == call_instance) || self.thought_over.iter().any(thought)
+    }
+
+    /// A member in `call_instance` offered us a leg at `created_at`.
+    fn spoken_from(&mut self, call_instance: &str, created_at: u64) {
+        for t in &mut self.thought_over {
+            t.runs |= t.call_instance == call_instance && created_at >= t.since;
+        }
+    }
+
+    /// What was thought of `call_instance` counts no longer. `true`: we had been wrong.
+    pub(super) fn think_again(&mut self, call_instance: &str) -> bool {
+        let at = self.thought_over.iter();
+        let mut at = at
+            .enumerate()
+            .filter(|(_, t)| t.call_instance == call_instance);
+        let at = at.next().map(|(i, _)| i);
+        let was = at.and_then(|i| self.thought_over.remove(i));
+        was.is_some_and(|t| t.runs)
     }
 
     /// `username`'s terminal for a call this device is not in yet.
@@ -203,6 +241,7 @@ fn changed(s: &Session, group_id: &str, before: bool) {
             serde_json::json!({ "kind": "running", "group_id": group_id, "running": now }),
         );
     }
+    super::group_other::tell(s, group_id); // (in a call of it: another one)
 }
 
 fn put(s: &mut Session, call: SeenCall) {
@@ -220,15 +259,34 @@ pub(crate) fn forget(s: &mut Session, group_id: &str) {
     }
 }
 
-/// `call_instance` is over for everyone (its coordinator ended it, or a join found nobody).
+/// `call_instance` is over for everyone (its coordinator ended it).
 pub(crate) fn over(s: &mut Session, call_instance: &str) {
-    super::group_leave::forget(&mut s.group_seen.left_rings, call_instance);
+    s.group_seen.think_again(call_instance);
     if !s.group_seen.is_over(call_instance) {
         if s.group_seen.ended.len() >= ENDED_KEPT {
             s.group_seen.ended.pop_front();
         }
         s.group_seen.ended.push_back(call_instance.to_string());
     }
+    let_go(s, call_instance);
+}
+
+/// Nobody answered our return to `call_instance`, begun at `since`: over, as far as we can tell.
+pub(super) fn seems_over(s: &mut Session, call_instance: &str, since: u64) {
+    s.group_seen.think_again(call_instance);
+    if s.group_seen.thought_over.len() >= ENDED_KEPT {
+        s.group_seen.thought_over.pop_front();
+    }
+    s.group_seen.thought_over.push_back(ThoughtOver {
+        call_instance: call_instance.to_string(),
+        since,
+        runs: false,
+    });
+    let_go(s, call_instance);
+}
+
+fn let_go(s: &mut Session, call_instance: &str) {
+    super::group_leave::forget(&mut s.group_seen.left_rings, call_instance);
     let groups: Vec<String> = s
         .group_seen
         .calls
@@ -490,6 +548,34 @@ pub(crate) fn ring_over(s: &mut Session, offer: &PendingGroupOffer, elsewhere: b
     put(s, call);
 }
 
+/// A ring of a group's call that the last process ended under, and the call rings on
+/// (`ring_kept`): it is there to be joined, by the one of its devices we know of.
+pub(super) fn rang_before(s: &mut Session, ring: &client_core::keptring::KeptRing) {
+    let (group_id, call) = (&ring.convo, &ring.call_instance_id);
+    let Some(by) = ring.starter.as_ref() else {
+        return;
+    };
+    if s.group_seen.is_over(call) || s.group_seen.calls.contains_key(group_id) {
+        return;
+    }
+    let coordinator = GroupCoordinator {
+        username: by.username.clone(),
+        identity_key: by.identity_key.clone(),
+        device_id: by.device_id.clone(),
+        reply_to_mailbox: by.reply_to_mailbox.clone(),
+    };
+    let mut seen = SeenCall::new(group_id, call, &ring.offer_id, &coordinator);
+    seen.deadline = Some(GroupRingDeadline {
+        created_at: ring.rang_at,
+        ring_expires_at: ring.ring_expires_at,
+        expires_at: ring.rang_at + client_core::callstate::CALL_SIGNAL_TTL_SECS,
+    });
+    seen.present
+        .insert(by.identity_key.clone(), by.username.clone());
+    seen.heard_at = ring.rang_at;
+    put(s, seen);
+}
+
 /// An authenticated offer for a call of a group this device is a member of and is not in
 /// (the offer handler has verified its sender, the group and its coordinator).
 pub(crate) struct OfferSeen<'a> {
@@ -513,7 +599,11 @@ pub(crate) fn offer_seen(s: &mut Session, o: OfferSeen<'_>) {
     // (Called off by its starter: the record of that outlives a lock and a restart.)
     let called_off = s.call_store.registry.terminal_reason(o.call_instance)
         == Some(client_core::callstate::CallTerminalReason::CallerCancelled);
-    if s.group_seen.is_over(o.call_instance) || called_off || o.username.is_empty() {
+    if called_off || o.username.is_empty() {
+        return;
+    }
+    s.group_seen.spoken_from(o.call_instance, o.created_at);
+    if s.group_seen.is_over(o.call_instance) {
         return;
     }
     let my_key = my_key(s);
@@ -603,6 +693,8 @@ pub(crate) fn terminal_seen(
     // Everybody we knew of has left: as far as this device can tell, it is over.
     if empty {
         forget(s, group_id);
+    } else {
+        super::group_other::tell(s, group_id);
     }
 }
 

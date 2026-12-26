@@ -44,8 +44,9 @@ pub(crate) enum GroupSetup {
     /// `group_claiming`.
     Join { claim_nonce: String },
     /// We are getting back into a call that runs without us (`group_rejoin`): `CallSlot`
-    /// holds the account meanwhile. Installed unless the call is known to be over by then.
-    Rejoin,
+    /// holds the account meanwhile, under `reserved`. Installed unless the call is known to be
+    /// over by then, or a hang-up took the reservation away.
+    Rejoin { reserved: u64 },
 }
 
 /// The won claim a join is for, while it is still there.
@@ -80,7 +81,7 @@ pub(crate) fn starting_mute(
         GroupSetup::Join { claim_nonce } => won_claim(s, call_instance, claim_nonce)
             .and_then(|claim| claim.won.clone())
             .ok_or_else(|| JOIN_ENDED.to_string()),
-        GroupSetup::Rejoin => Ok(Mute::new(Arc::new(AtomicBool::new(false)))),
+        GroupSetup::Rejoin { .. } => Ok(Mute::new(Arc::new(AtomicBool::new(false)))),
     }
 }
 
@@ -94,7 +95,7 @@ pub(crate) fn starting_caps(
     setup: &GroupSetup,
 ) -> client_core::groupshare::PeerCaps {
     match setup {
-        GroupSetup::Start | GroupSetup::Rejoin => Default::default(),
+        GroupSetup::Start | GroupSetup::Rejoin { .. } => Default::default(),
         GroupSetup::Join { claim_nonce } => won_claim(s, call_instance, claim_nonce)
             .map(|claim| claim.offer.peer_caps.clone())
             .unwrap_or_default(),
@@ -120,14 +121,19 @@ pub(crate) fn install_group_call(
         Err(error)
     };
     let live = match setup {
+        // Hung up on the way: this one ends here, whatever became of the call. (Over, it would
+        // ring the group next, and somebody who pressed again does so already.)
+        GroupSetup::Rejoin { reserved } if super::group_start::given_up(s, *reserved).is_err() => {
+            Err(START_ENDED.to_string())
+        }
         // Our ring of a call we come back to is over here (we declined it, missed it, left
         // it) and stays so — that tombstone is not this call's word. Its coordinator's is.
-        GroupSetup::Rejoin if s.group_seen.is_over(&call.call_instance) => {
+        GroupSetup::Rejoin { .. } if s.group_seen.is_over(&call.call_instance) => {
             Err(super::group_rejoin::CALL_OVER.to_string())
         }
-        GroupSetup::Rejoin if !is_current(s, client) => Err("not configured".to_string()),
-        GroupSetup::Rejoin if s.account.is_none() => Err("locked".to_string()),
-        GroupSetup::Rejoin => Ok(()),
+        GroupSetup::Rejoin { .. } if !is_current(s, client) => Err("not configured".to_string()),
+        GroupSetup::Rejoin { .. } if s.account.is_none() => Err("locked".to_string()),
+        GroupSetup::Rejoin { .. } => Ok(()),
         _ => call_still_live(s, client, &call.call_instance),
     };
     if let Err(error) = live {
@@ -166,7 +172,7 @@ pub(crate) fn install_group_call(
             },
             None => return refuse(call, JOIN_ENDED.into()),
         },
-        GroupSetup::Rejoin => {
+        GroupSetup::Rejoin { .. } => {
             // (What we believe of it now, for the way in: `group_rejoin::begin`.)
             call.rejoin = Some(super::group_rejoin::Rejoin::installed(
                 s,
@@ -193,6 +199,8 @@ pub(crate) fn install_group_call(
     if !told_of_another {
         super::group_seen::forget(s, &call.group_id);
     }
+    // (Nor is a ring of it that the last process ended under missed: `ring_kept`.)
+    super::ring_kept::known_here(s, &call.call_instance);
     // Answered, and here it is: the ring's service does not stand there any longer, saying so.
     notifier::release_call_hold_of(&call.ring_handle);
     s.group_call = Some(call);

@@ -28,10 +28,6 @@ const MAX_NOTIF_LINES: usize = 8;
 /// redelivery in steady state, this is cheap insurance against a duplicate
 /// *notification* when a push drain and a reviving socket race.
 const SEEN_IDS_CAP: usize = 256;
-/// How often a deferred background auto-lock re-checks whether the call it is waiting on
-/// has ended. Short enough that the vault closes promptly after a call, long enough that
-/// a long call costs a handful of lock acquisitions rather than a poll loop.
-const IN_CALL_LOCK_RECHECK_SECS: u64 = 30;
 
 pub struct Engine {
     /// Engine-owned runtime — never Tauri's, so delivery survives without a UI.
@@ -76,7 +72,7 @@ pub struct Engine {
     pending_intent: StdMutex<Option<serde_json::Value>>,
     /// Monotonic unfocus generation — cancels a scheduled background auto-lock when
     /// focus returns before the deadline.
-    unfocus_epoch: StdMutex<u64>,
+    away: StdMutex<idle::Away>,
     /// Active push-triggered drain loops; when the last finishes, the shortService is
     /// released.
     drains: StdMutex<usize>,
@@ -128,7 +124,7 @@ pub fn global() -> &'static Engine {
         push_token: StdMutex::new(None),
         up_endpoint: StdMutex::new(None),
         pending_intent: StdMutex::new(None),
-        unfocus_epoch: StdMutex::new(0),
+        away: StdMutex::default(),
         drains: StdMutex::new(0),
     })
 }
@@ -247,63 +243,6 @@ impl Engine {
     }
 
     // ── Focus / connection state ──────────────────────────────────────────────────
-
-    pub fn set_focused(&self, focused: bool) {
-        self.focused.store(focused, Relaxed);
-        // Auto-lock is a SECURITY setting, and the webview's own idle timer freezes
-        // when the app is backgrounded (docs/NOTIFICATIONS.md §7.3) — so the engine enforces the
-        // backgrounded half: unfocused for `lock_after_secs` ⇒ lock. The UI timer
-        // still covers idle-while-on-screen.
-        let epoch = {
-            let mut e = self.unfocus_epoch.lock().unwrap();
-            *e += 1;
-            *e
-        };
-        if focused {
-            return; // bumping the epoch above cancelled any scheduled lock
-        }
-        let engine: &'static Engine = global();
-        self.spawn(async move {
-            let after = {
-                let s = engine.session.lock().await;
-                match (s.account.is_some(), s.prefs.lock_after_secs) {
-                    (true, Some(secs)) if secs > 0 => secs,
-                    _ => return,
-                }
-            };
-            tokio::time::sleep(std::time::Duration::from_secs(after)).await;
-            if *engine.unfocus_epoch.lock().unwrap() != epoch || engine.is_focused() {
-                return; // focus came back (or flapped) — not idle-in-background
-            }
-            // A call in progress is not an idle app (`internal/CALL_PLAN.md` §8). Locking takes the
-            // session keys out of memory and the call's with them, and a phone in a call is
-            // *supposed* to have its screen off — which is exactly the state this timer
-            // reads as idle. Wait it out and lock when the call ends; an explicit lock from
-            // the user still hangs up, because that one was asked for.
-            //
-            // "In a call" is `call_slot_free`, not just a connected one: `do_lock` also
-            // cancels a ring, an answer waiting on the caller's winner acknowledgement, and
-            // a reconnect. A ring that lands inside the auto-lock window is exactly the
-            // case this timer must not destroy, and it is the likeliest one — the phone is
-            // unfocused because it is asleep, which is when calls arrive.
-            while {
-                let s = engine.session.lock().await;
-                s.account.is_some() && !crate::call_slot_free(&s)
-            } {
-                tokio::time::sleep(std::time::Duration::from_secs(IN_CALL_LOCK_RECHECK_SECS)).await;
-                if *engine.unfocus_epoch.lock().unwrap() != epoch || engine.is_focused() {
-                    return;
-                }
-            }
-            // `do_lock` owns the connection state now: only it knows whether the process
-            // hold was kept for a wake transport (E-2). Overriding it here would put the
-            // auto-lock back on the "locked means unreachable" path the manual lock just
-            // came off.
-            crate::do_lock(&engine.session).await;
-            // Tell a (possibly frozen) UI; it re-checks app_status on resume anyway.
-            engine.emit("locked", ());
-        });
-    }
 
     pub fn is_focused(&self) -> bool {
         self.focused.load(Relaxed)
@@ -833,6 +772,7 @@ impl Default for Backoff {
     }
 }
 
+mod idle;
 #[cfg(test)]
 pub(crate) mod observed;
 

@@ -17,22 +17,23 @@ use super::api::{GroupMediaEvent, GroupMediaIo, GroupMediaShared, GroupMediaSink
 /// (With group sharing off — `super::enabled` — the voice-only engine runs either way.)
 pub const ENGINE_BUILT: bool = true;
 
-/// Run one group call's media: every member's voice, and screen shares both ways, over the
+/// Run one group call's media: every member's voice, and cameras and screens both ways, over the
 /// pair legs that arrive on `legs` (members join mid-call; the channel closing does not end
 /// the call — only `stop` does). Returns when the call ends.
 ///
 /// A leg whose peer never advertised `gshare1` (see `shared.caps`) and never proved it on
 /// the leg carries v1 voice frames only, exactly as [`crate::groupcall::run_group_call`]
 /// sends them. The engine is `crate::media::group` (its module docs say how it is built).
-pub async fn run_group_media<A, S, SA, K>(
+pub async fn run_group_media<A, C, S, SA, K>(
     legs: UnboundedReceiver<GroupLeg>,
-    io: GroupMediaIo<A, S, SA, K>,
+    io: GroupMediaIo<A, C, S, SA, K>,
     shared: GroupMediaShared,
     stop: watch::Receiver<bool>,
     events: UnboundedSender<GroupMediaEvent>,
 ) -> Result<()>
 where
     A: AudioIo,
+    C: VideoSource,
     S: VideoSource,
     SA: ScreenAudioSource,
     K: GroupMediaSink,

@@ -40,6 +40,8 @@ fn attachment() -> AttachmentRef {
         duration_secs: 3,
         caption: Some("look".into()),
         peaks: vec![1, 2],
+        px: Some((640, 480)),
+        reply: None,
     }
 }
 
@@ -132,6 +134,7 @@ fn one_of_each() -> (Vec<InboundEvent>, Vec<InboundEvent>) {
             sender_identity_key: key(),
             peer_key: peer(),
             disappearing_secs: Some(3600),
+            set: None,
         },
         InboundEvent::SelfMessagePinned {
             sender_identity_key: key(),
@@ -142,6 +145,7 @@ fn one_of_each() -> (Vec<InboundEvent>, Vec<InboundEvent>) {
         InboundEvent::SelfProfileUpdate {
             sender_identity_key: key(),
             avatar: Some("data:image/png;base64,AA==".into()),
+            set: None,
         },
         InboundEvent::ForwardedIncoming {
             sender_identity_key: key(),

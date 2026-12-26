@@ -53,25 +53,33 @@ function lbZoomTo(scale, fx, fy) {
   lbClamp(); lbApply();
 }
 
-function openLightbox(src, peer, msgId) {
+// `from`: the picture in the thread it is opened from. It grows out of there, and goes back.
+function openLightbox(src, peer, msgId, from) {
   lb.peer = peer; lb.msgId = msgId; lb.base = null;
   const img = $('#lb-img');
   lbReset();
-  img.onload = () => { lbMeasure(); lbClamp(); lbApply(); };
+  comeBack($('#lightbox'));
+  const at = from && from.isConnected ? from.getBoundingClientRect() : null;
+  img.onload = () => {
+    lbMeasure(); lbClamp(); lbApply();
+    if (at) growFrom(img, at);
+  };
   img.src = src;
-  $('#lightbox').hidden = false;
 }
 function closeLightbox() {
-  $('#lightbox').hidden = true;
-  $('#lb-img').src = '';
+  const box = $('#lightbox'), img = $('#lb-img');
+  if (box.hidden) return;
+  const there = lb.msgId && bubbleOf(lb.msgId), pic = there && there.querySelector('.att-img');
+  const to = pic && pic.getBoundingClientRect(), pane = $('#th-thread').getBoundingClientRect();
   lbPtrs.clear(); lbPinch = null;
   lbReset();
+  if (to && to.bottom > pane.top && to.top < pane.bottom) growFrom(img, to, { ms: MOVE_OUT, back: true });
+  leave(box, 'fade', () => { img.onload = null; img.removeAttribute('src'); });
 }
 $('#lb-close').onclick = closeLightbox;
 // Tap the backdrop to close — but not when the tap is the tail of a pan/pinch.
 $('#lightbox').onclick = (e) => { if (e.target === $('#lightbox') && lbMoved <= 10) closeLightbox(); };
 $('#lb-save').onclick = () => { if (lb.peer) saveAtt(lb.peer, lb.msgId); };
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#lightbox').hidden) closeLightbox(); });
 // A layout change invalidates `base` (the image is re-laid-out against the new viewport).
 window.addEventListener('resize', () => { if (!$('#lightbox').hidden) { lbReset(); lbMeasure(); } });
 
@@ -182,7 +190,7 @@ function renderGroupSettings(gid, t) {
   // Group photo: any member may set it (egalitarian, like the name).
   const avEl = $('#gs-avatar');
   const paintAvatar = () => {
-    avEl.innerHTML = avatarInner(cur.avatar, t.name, true) + (readOnly ? '' : `<span class="av-cam">${icon('cam')}</span>`);
+    avEl.innerHTML = avatarInner(cur.avatar, t.name, true) + (readOnly ? '' : `<span class="av-cam">${icon('camera')}</span>`);
     avEl.style.setProperty('--av-h', hue(gid));
     avEl.classList.toggle('editable', !readOnly);
     $('#gs-avatar-rm').hidden = readOnly || !isAvatar(cur.avatar);
@@ -217,9 +225,10 @@ function renderGroupSettings(gid, t) {
     const row = document.createElement('div');
     row.className = 'member-row';
     row.innerHTML =
-      `<div class="avatar" style="--av-h:${hue(u)}">${escapeHtml(initial(u))}</div>
+      `<div class="avatar" data-hue="${escapeHtml(u)}">${escapeHtml(initial(u))}</div>
        <span class="gs-mname">${escapeHtml(u)}${u.toLowerCase() === me ? ' (you)' : ''}</span>` +
       (t.admin_key && key === t.admin_key ? '<span class="gs-admin-tag">Admin</span>' : '');
+    paintHues(row);
     if (t.is_admin && !readOnly && u.toLowerCase() !== me) {
       const act = document.createElement('span');
       act.className = 'gs-act';
@@ -292,8 +301,9 @@ $('#gs-add').onclick = async () => {
     b.type = 'button';
     b.className = 'member-row';
     b.innerHTML =
-      `<div class="avatar" style="--av-h:${hue(c.username)}">${escapeHtml(initial(display))}</div>
+      `<div class="avatar" data-hue="${escapeHtml(c.username)}">${escapeHtml(initial(display))}</div>
        <span>${escapeHtml(display)}</span><span class="check">${icon('check')}</span>`;
+    paintHues(b);
     b.onclick = () => {
       if (sel.has(c.username)) { sel.delete(c.username); b.classList.remove('sel'); }
       else { sel.add(c.username); b.classList.add('sel'); }
@@ -326,6 +336,7 @@ $('#gs-rename').onclick = () => {
   const inp = c2.querySelector('#mo-gname');
   inp.value = cur.username;
   inp.focus(); inp.select();
+  enterPresses(['#mo-gname'], '#mo-save');
   c2.querySelector('#mo-no').onclick = closeModal;
   c2.querySelector('#mo-save').onclick = async () => {
     const name = inp.value.trim();
@@ -367,15 +378,25 @@ $$('#gs-timeropts .topt').forEach((b) => {
 $('#gs-back').onclick = () => history.back();
 $('#gs-search').onclick = () => { show('thread'); openChatSearch(); };
 $('#gs-media').onclick = () => mediaGalleryModal();
+// It can take a while on a slow device: the button says that it runs, and somebody who went on to
+// another chat meanwhile stays there.
+async function endGroup(cmd, gid, btn, doing) {
+  busy(btn, true, doing);
+  try {
+    await invoke(cmd, { groupId: gid });
+    if (cur.peer === gid && (current === 'groupsettings' || current === 'thread')) show('chats');
+    loadChats();
+  } catch (e) { toast(say(e), 'err'); } finally { busy(btn, false); }
+}
 $('#gs-leave').onclick = async () => {
   const gid = cur.peer;
-  if (!(await confirmModal('Leave group?', 'The other members are told you left, and the group is removed from this device.', 'Leave group'))) return;
-  try { await invoke('leave_group', { groupId: gid }); show('chats'); loadChats(); } catch (e) { toast(say(e), 'err'); }
+  if (!(await confirmModal('Leave group?', 'The other members are told you left, and the group is removed from your devices.', 'Leave group'))) return;
+  await endGroup('leave_group', gid, $('#gs-leave'), 'Leaving…');
 };
 $('#gs-delete').onclick = async () => {
   const gid = cur.peer;
-  if (!(await confirmModal('Delete group?', 'Removed from this device only — nobody is told, and other members keep their copies.', 'Delete group'))) return;
-  try { await invoke('delete_group', { groupId: gid }); show('chats'); loadChats(); } catch (e) { toast(say(e), 'err'); }
+  if (!(await confirmModal('Delete group?', 'Removed from your devices. Nobody is told, and the other members keep their copies.', 'Delete group'))) return;
+  await endGroup('delete_group', gid, $('#gs-delete'), 'Deleting…');
 };
 
 // ── Safety-number QR verify ───────────────────────────────────────────────────────
@@ -404,33 +425,6 @@ function looksLikeVerifyCode(text) {
       && typeof o.sn === 'string' && /^[0-9]{10,120}$/.test(o.sn));
   } catch (_) { return false; }
 }
-$('#cs-scanverify').onclick = async () => {
-  const btn = $('#cs-scanverify');
-  busy(btn, true, 'Opening camera…');
-  try {
-    const text = await scanQr(looksLikeVerifyCode);
-    busy(btn, false);
-    if (!text) return;
-    const theirs = JSON.parse(text).sn;
-    const mine = (cur.safety || '').replace(/\s+/g, '');
-    if (mine && theirs === mine) {
-      await invoke('mark_verified', { username: cur.username, peer: cur.peer });
-      cur.verified = true;
-      updateBadge();
-      loadChats();
-      toast('Codes match — contact verified ✓', 'ok');
-    } else {
-      openModal(
-        `<h3>⚠ Codes do NOT match</h3>
-         <p>The scanned safety number is different from this conversation's. Someone may be
-            sitting between you — <strong>do not verify</strong>, and stop sharing anything
-            sensitive until you've compared numbers over another channel you trust.</p>
-         <button class="btn" id="mo-ok">Understood</button>`)
-        .querySelector('#mo-ok').onclick = closeModal;
-    }
-  } catch (e) { busy(btn, false); toast(say(e), 'err'); }
-};
-
 // Note-to-self header tap: disappearing timer + media. No safety surface — the peer
 // is you; the timer self-syncs so every one of your devices reaps on the same clock.
 function noteInfoModal() {
@@ -475,13 +469,15 @@ function noteInfoModal() {
 $('#th-peer').onclick = () => {
   if (cur.note) return noteInfoModal();
   if (cur.kind === 'group') return openGroupSettings();
-  if (cur.keyChanged || !cur.peer) return;
+  if (cur.keyChanged || cur.stranger || !cur.peer) return;
   $('#cs-name').textContent = cur.display || cur.username;
   $('#cs-username').textContent = '@' + cur.username;
   setAvatarEl($('#cs-avatar'), cur.avatar, cur.display || cur.username, false, cur.username);
   $('#th-safetynum').textContent = spaced(cur.safety);
   renderVerifyQr();
-  $('#cs-scanverify').hidden = !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  $('#cs-scanverify').hidden = !canScan(); // (what it does: 66-mycode.js)
+  $('#cs-byhand').open = !canScan();
+  $('#cs-tick').hidden = true;
   updateBadge();
   syncTimerUi();
   refreshSettingsMeta();
@@ -515,7 +511,9 @@ $('#cs-nick').onclick = () => {
      <button class="btn" id="mo-save">Save</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   const inputEl = card.querySelector('#mo-nick');
-  inputEl.focus();
+  if (cur.display !== cur.username) inputEl.value = cur.display || '';
+  inputEl.focus(); inputEl.select();
+  enterPresses(['#mo-nick'], '#mo-save');
   card.querySelector('#mo-save').onclick = async () => {
     const nickname = inputEl.value.trim() || null;
     closeModal();
@@ -574,6 +572,10 @@ $('#cs-resetsession').onclick = async () => {
 $('#th-unblock').onclick = async () => {
   try {
     await invoke('set_blocked', { username: cur.username, blocked: false });
+    if (cur.stranger) {
+      toast('Unblocked. They can ask again', 'ok');
+      show('chats'); return loadChats();
+    }
     $('#th-blocked').hidden = true; cur.blocked = false;
     toast('Unblocked', 'ok'); loadChats();
   } catch (e) { toast(say(e), 'err'); }
@@ -601,34 +603,56 @@ $('#th-searchclose').onclick = () => {
   $('#th-searchbar').hidden = true;
   hits.forEach((h) => h.classList.remove('hl'));
   hits = []; hitIdx = -1;
+  paintWords();
   // Restore the window only when the user is back at the bottom — if they're up
   // reading a match, a shrunken repaint would rip it out from under them (the window
   // resets anyway on the next thread open).
   if (searchPrevWin !== null && cur.peer && !threadScrolledUp()) threadWin.set(cur.peer, searchPrevWin);
   searchPrevWin = null;
 };
+const searching = () => !$('#th-searchbar').hidden;
+const searchedFor = () => $('#th-searchinput').value.trim().toLowerCase();
 function runChatSearch() {
   hits.forEach((h) => h.classList.remove('hl'));
   hits = []; hitIdx = -1;
-  const q = $('#th-searchinput').value.trim().toLowerCase();
+  const q = searchedFor();
   $('#th-searchcount').textContent = '';
+  paintWords();
   if (!q) return;
-  // Match message CONTENT only (text, caption, attachment name) — never the timestamp
-  // or "edited" tag, or searching "10" would hit every 10:xx message.
-  const contentOf = (b) =>
-    $$('.msg-text, .caption, .att-name, .quote', b).map((n) => n.textContent).join(' ');
-  hits = $$('#th-thread .bubble').filter((b) => contentOf(b).toLowerCase().includes(q));
+  hits = findHits(q);
   if (!hits.length) { $('#th-searchcount').textContent = '0'; return; }
   hitIdx = hits.length - 1; // start at the newest match
   focusHit();
 }
+function findHits(q) {
+  // Match message CONTENT only (text, caption, attachment name) — never the timestamp
+  // or "edited" tag, or searching "10" would hit every 10:xx message.
+  const contentOf = (b) =>
+    $$(findable, b).map((n) => n.textContent).join(' ');
+  return $$('#th-thread .bubble').filter((b) => contentOf(b).toLowerCase().includes(q));
+}
+// The thread was painted again: the matches are other bubbles now, perhaps more of them. The
+// reader stays on the one they were at, and where they were.
+function findAgain() {
+  const q = searchedFor(), at = hits[hitIdx] && hits[hitIdx].dataset.msgId;
+  if (!q) return;
+  hits = findHits(q);
+  const i = hits.findIndex((h) => h.dataset.msgId === at);
+  hitIdx = i >= 0 ? i : hits.length - 1;
+  markHit(q);
+}
+function markHit(q) {
+  $$('#th-thread .bubble.hl').forEach((h) => h.classList.remove('hl'));
+  const h = hits[hitIdx];
+  if (h) h.classList.add('hl');
+  paintWords(q, hits, h);
+  $('#th-searchcount').textContent = h ? `${hitIdx + 1}/${hits.length}` : '0';
+}
 function focusHit() {
-  hits.forEach((h) => h.classList.remove('hl'));
   const h = hits[hitIdx];
   if (!h) return;
-  h.classList.add('hl');
+  markHit(searchedFor());
   h.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  $('#th-searchcount').textContent = `${hitIdx + 1}/${hits.length}`;
 }
 $('#th-searchinput').addEventListener('input', runChatSearch);
 $('#th-searchinput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#th-searchprev').click(); } });
@@ -690,8 +714,9 @@ async function openNewGroup() {
     b.type = 'button';
     b.className = 'member-row';
     b.innerHTML =
-      `<div class="avatar" style="--av-h:${hue(c.username)}">${escapeHtml(initial(display))}</div>
+      `<div class="avatar" data-hue="${escapeHtml(c.username)}">${escapeHtml(initial(display))}</div>
        <span>${escapeHtml(display)}</span><span class="check">${icon('check')}</span>`;
+    paintHues(b);
     b.onclick = () => {
       if (ngSel.has(c.username)) { ngSel.delete(c.username); b.classList.remove('sel'); }
       else { ngSel.add(c.username); b.classList.add('sel'); }

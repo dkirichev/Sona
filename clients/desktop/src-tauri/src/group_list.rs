@@ -16,16 +16,19 @@ use client_core::history::{AdminKey, NewList};
 use client_core::multidevice::Confirmed;
 use client_core::GroupMember;
 
+use crate::delivery_link::{all_is_read, read_since};
 use crate::*;
 
 /// Changes that come together go into one list.
 const GATHER: Duration = Duration::from_secs(2);
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// An answer of the relay's takes less than this, or the socket has to prove itself.
+const READ_WITHIN: Duration = Duration::from_secs(10);
 
 /// The groups of the calls this device is in, rings for or could join: a call knows its members
 /// by the names they have as it begins.
-fn in_a_call(s: &Session) -> Vec<String> {
+pub(crate) fn in_a_call(s: &Session) -> Vec<String> {
     let mut groups: Vec<String> = [
         s.group_call.as_ref().map(|c| &c.group_id),
         s.group_starting.as_ref().map(|c| &c.group_id),
@@ -135,6 +138,33 @@ fn lists(s: &Session) -> Vec<NewList> {
     ours(s).map_or(Vec::new(), |(key, signer, me)| {
         s.history.lists_to_sign(&key, &signer, &me)
     })
+}
+
+/// The session, once everything is read that was at the relay at `until`, over a socket nothing
+/// speaks against: a leave that is still on its way there would be undone by the list. `None`: not
+/// within [`READ_WITHIN`], or the session is over.
+async fn read_up<'a>(
+    inner: &'a Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    unlock: u64,
+    until: tokio::time::Instant,
+) -> Option<tokio::sync::MutexGuard<'a, Session>> {
+    let began = tokio::time::Instant::now();
+    loop {
+        let s = inner.lock().await;
+        if !holds(&s, client, unlock) {
+            return None;
+        }
+        if read_since(&s, until) && all_is_read(&s) {
+            return Some(s);
+        }
+        drop(s);
+        if began.elapsed() > READ_WITHIN {
+            client.doubt();
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Start, if there is something to sign or to ask and nobody is at it.
@@ -259,11 +289,11 @@ async fn renew(
             _ => return true,
         }
     };
+    let asked = tokio::time::Instant::now();
     let answer = client.confirm_list(list, &my_key).await;
-    let mut s = inner.lock().await;
-    if !holds(&s, client, unlock) {
-        return true;
-    }
+    let Some(mut s) = read_up(inner, client, unlock, asked).await else {
+        return false; // (or the session is over, and the next look sees that)
+    };
     let new_admin = match taken_in(&mut s, list, answer) {
         Ok(new_admin) => new_admin,
         Err(another) => return another,
@@ -284,10 +314,11 @@ async fn renew(
         let epoch = client.sign_list(account, admin, list, new_admin.as_deref());
         let epoch = epoch.map_err(|e| e.to_string())?;
         crate::diag!(
-            "[group] {}: signed list {} ({} name(s) changed{})",
+            "[group] {}: signed list {} ({} name(s) changed, {} left{})",
             list.group_id.chars().take(8).collect::<String>(),
             epoch.seq,
             list.changed.len(),
+            list.without.len(),
             if list.hands_over.is_some() {
                 ", handed over to our primary device"
             } else {

@@ -8,6 +8,7 @@ use crypto_core::Account;
 /// The payloads a sticker rides in, as v0.1.73 shipped them: same tag, same
 /// renaming, same fields, no `deny_unknown_fields`. **Frozen: they stand for the installed
 /// clients.**
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum ChatPayloadV0173 {
@@ -107,6 +108,7 @@ fn payloads(sticker: Option<Sticker>) -> Vec<ChatPayload> {
             fwd: false,
             sticker: sticker.clone(),
             after: Some(id()),
+            epoch: None,
         },
         ChatPayload::SelfText {
             peer_key: key(),

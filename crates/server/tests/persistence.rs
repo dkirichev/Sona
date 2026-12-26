@@ -224,6 +224,19 @@ async fn what_was_shed_does_not_come_back_with_a_restart() {
         )
     };
     let mailbox = |i: usize| IdentityHash::from_identifier(&format!("shed-{i}"));
+    // Each is somebody's: the directory has a record of it.
+    {
+        let db = Db::open(&db_path, &[5u8; 32]).unwrap();
+        let record = server::state::DirectoryEntry {
+            identity_key: "identity".into(),
+            signing_key: "signing".into(),
+            one_time_keys: Default::default(),
+            fallback_key: None,
+        };
+        for i in 0..COUNT + 100 {
+            db.upsert_directory(mailbox(i).as_str(), &record).unwrap();
+        }
+    }
     // Each to a mailbox of its own, and from many addresses: one could not fill it in a minute.
     let post = async |state: &AppState, i: usize, size: usize| {
         let body = json!({

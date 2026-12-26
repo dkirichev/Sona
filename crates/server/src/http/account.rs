@@ -31,7 +31,7 @@ pub(crate) async fn register(
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     let hash = req.entry.username_hash.clone();
-    if IdentityHash::from_hex(&hash).is_none() {
+    if !well_spelled(&hash) {
         return (StatusCode::BAD_REQUEST, "malformed username_hash").into_response();
     }
     let identity_key = req.entry.identity_key.clone();
@@ -67,6 +67,10 @@ pub(crate) async fn register(
     let proofs = proofs_about(req.key_proof.as_slice(), &keys);
 
     let mut inner = state.lock_inner();
+    // A mailbox belongs to the keys it was made for. Asked before anything is used up.
+    if !crate::mailbox::may_bind(&inner, &req.entry) {
+        return (StatusCode::CONFLICT, "this mailbox is somebody else's").into_response();
+    }
     // Username-change backstop: a release is the rename's signature move, so cap
     // releases per key and rolling week. Budget is keyed by the key that SIGNED the
     // entry (the authorizing/previous key) and the signature is verified before any
@@ -170,6 +174,7 @@ pub(crate) async fn register(
     if let Some(db) = &inner.db {
         let _ = db.append_kt_entry(&entry_for_db);
     }
+    inner.derived.account(&hash);
     hold_proofs(&mut inner, &proofs);
     // A release changes only the log: the owner keeps the mailbox (and its one-time-key
     // stock) through the grace period, so peers who missed the rename can still reach
@@ -250,14 +255,11 @@ pub(crate) async fn delete_account(
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
-    if IdentityHash::from_hex(&req.hash).is_none() {
+    if !well_spelled(&req.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     if req.alias_hashes.len() > MAX_DELETE_ALIASES
-        || req
-            .alias_hashes
-            .iter()
-            .any(|a| IdentityHash::from_hex(a).is_none())
+        || req.alias_hashes.iter().any(|a| !well_spelled(a))
     {
         return (StatusCode::BAD_REQUEST, "malformed alias hashes").into_response();
     }
@@ -390,7 +392,7 @@ pub(crate) async fn challenge(
     let Some(key) = client_key(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
-    if IdentityHash::from_hex(&q.hash).is_none() {
+    if !well_spelled(&q.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let nonce = {

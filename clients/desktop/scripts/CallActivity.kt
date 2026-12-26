@@ -67,6 +67,12 @@ class CallActivity : Activity() {
     private const val ACTION_ANSWER = "app.sona.messenger.ANSWER_AND_SHOW"
     /// How long an answer waits for a keyguard that is already on its way out.
     private const val KEYGUARD_LEAVING_MS = 1_000L
+    /// The same where the phone is unlocked already, behind a keyguard that is still there: it was
+    /// unlocked for this answer, and a busy phone takes longer to clear it away.
+    private const val UNLOCKED_LEAVING_MS = 4_000L
+    /// A keyguard that refuses to be asked this soon was not looked at by anybody: it was on its
+    /// way out already ([askToGo]).
+    private const val REFUSED_AT_ONCE_MS = 500L
 
     /// The screen currently up, if any, so the ring ending anywhere else takes it down.
     /// A call screen that outlives its ring is an Answer button for a call that is over.
@@ -89,6 +95,33 @@ class CallActivity : Activity() {
 
     @JvmStatic
     fun answered(callId: String): Boolean = callId.isNotEmpty() && answeredId == callId
+
+    /// What the lock screen did, as `call/keyguard.rs` counts it.
+    private const val ASKED = 0
+    private const val PROVED = 1
+    private const val NOTHING_ASKED = 2
+    private const val STAYS = 3
+
+    /// Answers given in front of a lock screen, counted: what becomes of that lock screen is
+    /// told to Rust under the number, and counts for that answer alone.
+    private val presses = java.util.concurrent.atomic.AtomicLong(0)
+
+    /// The number the unlock window tells it under. Not an extra of its intent, which says
+    /// nothing but "unlock": only this process gives and takes these.
+    @Volatile private var unlockPress = 0L
+
+    /// The unlock window is about to be started for an answer given elsewhere (a headset, a
+    /// watch): the number it will use.
+    fun expectUnlock(): Long = presses.incrementAndGet().also { unlockPress = it }
+
+    private fun tell(press: Long, what: Int) {
+      if (press == 0L) return
+      try {
+        NotificationBridge.nativeKeyguard(press, what)
+      } catch (_: Throwable) {
+        // Native library not loaded: there is no answer waiting there either.
+      }
+    }
 
     /// Is the ring screen currently driving an unlock of its own? Bounded by the same
     /// window Rust gives the answer (`UNLOCK_TO_ANSWER_SECS`, plus slack), so a stale flag
@@ -200,6 +233,8 @@ class CallActivity : Activity() {
   private var unlockResolved = false
   /// Started by the notification's Answer, and the answer has not been given yet.
   private var answerDue = false
+  /// … and the phone was locked for real since then: if it is not any more, somebody unlocked it.
+  private var wasSecured = false
   private val main = Handler(Looper.getMainLooper())
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -237,7 +272,7 @@ class CallActivity : Activity() {
   /// what the first version of this did.
   override fun onResume() {
     super.onResume()
-    if (answerDue) answerWhenUncovered(SystemClock.elapsedRealtime() + KEYGUARD_LEAVING_MS)
+    if (answerDue) answerWhenUncovered(SystemClock.elapsedRealtime())
     if (!unlockMode || unlockResolved || unlockRequested) return
     unlockRequested = true
     requestUnlock()
@@ -260,6 +295,7 @@ class CallActivity : Activity() {
   private fun bind(intent: Intent?, pressed: Boolean) {
     main.removeCallbacksAndMessages(null)
     answerDue = false
+    wasSecured = false
     unlockMode = intent?.getBooleanExtra(EXTRA_UNLOCK, false) ?: false
     if (unlockMode) {
       // Not a ring: the user has already pressed Answer and Rust has already stopped the
@@ -293,13 +329,16 @@ class CallActivity : Activity() {
   /// do it a second time. So a keyguard gets a moment to be gone; one that stays (a phone that
   /// starts us in front of it) is dealt with as when the button on this screen is pressed.
   /// The ringtone does not wait.
-  private fun answerWhenUncovered(until: Long) {
+  private fun answerWhenUncovered(since: Long) {
     if (!answerDue) return
     NotificationBridge.stopRing(callId)
     val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    if (kg?.isKeyguardLocked == true && SystemClock.elapsedRealtime() < until) {
+    val secured = kg?.isDeviceLocked == true
+    if (secured) wasSecured = true
+    val leaves = if (secured) KEYGUARD_LEAVING_MS else UNLOCKED_LEAVING_MS
+    if (kg?.isKeyguardLocked == true && SystemClock.elapsedRealtime() < since + leaves) {
       main.removeCallbacksAndMessages(null)
-      main.postDelayed({ answerWhenUncovered(until) }, 50)
+      main.postDelayed({ answerWhenUncovered(since) }, 50)
       return
     }
     giveAnswer()
@@ -415,24 +454,75 @@ class CallActivity : Activity() {
   /// ended up on the home screen with a call ringing out of sight.
   private fun requestUnlock() {
     val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val press = unlockPress
     if (Build.VERSION.SDK_INT >= 26 && kg?.isKeyguardLocked == true) {
-      try {
-        kg.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-          override fun onDismissSucceeded() = finishUnlock(open = true)
-          // Cancelled or refused: the vault never opens and Rust's own deadline expires on
-          // its own terms. Nothing is opened — bringing the app forward against a user who
-          // just backed out of the credential prompt would be arguing with them.
-          override fun onDismissCancelled() = finishUnlock(open = false)
-          override fun onDismissError() = finishUnlock(open = false)
-        })
-      } catch (_: Throwable) {
-        finishUnlock(open = false)
-      }
+      tell(press, ASKED)
+      // Cancelled or refused: the vault never opens and Rust's own deadline expires on
+      // its own terms. Nothing is opened — bringing the app forward against a user who
+      // just backed out of the credential prompt would be arguing with them.
+      askToGo(kg, press, kg.isDeviceLocked, { finishUnlock(open = it) }, { finishUnlock(open = false) })
       return
     }
+    tell(press, NOTHING_ASKED)
     // No keyguard (or too old to ask): the device is already usable, so the only thing
     // between the user and the call is Sona's own vault screen.
     finishUnlock(open = true)
+  }
+
+  /// Ask the lock screen to go, for the answer given as `press`, and tell Rust what comes of it:
+  /// a phone that was `secured` as the answer was given (`isDeviceLocked`) opens for nobody who
+  /// has not proved themselves to it, and Sona does not ask them for the same again. One that a
+  /// swipe opens, or that a trusted device holds open, is only `isKeyguardLocked`: that proves
+  /// nothing, and Rust asks as before.
+  ///
+  /// `done(true)` once it is gone, `done(false)` if it stays, `refused` if it cannot be asked.
+  ///
+  /// One that is leaving already, for the PIN that was typed to get here, still counts as locked
+  /// until it has left. Asked meanwhile, it refuses at once, or never says anything at all. That
+  /// is nobody backing out: so it is looked at here too while it may still be leaving, and if it
+  /// goes, it went for that PIN. (The call was on, and this window closed without bringing the
+  /// app forward; or it stayed, and Rust asked for the same PIN again.)
+  private fun askToGo(
+    kg: KeyguardManager,
+    press: Long,
+    secured: Boolean,
+    done: (Boolean) -> Unit,
+    refused: () -> Unit,
+  ) {
+    val asked = SystemClock.elapsedRealtime()
+    var refusedAtOnce = false
+    var over = false
+    fun end(gone: Boolean) {
+      if (over) return
+      over = true
+      tell(press, if (!gone) STAYS else if (secured) PROVED else NOTHING_ASKED)
+      done(gone)
+    }
+    fun look() {
+      if (over) return
+      if (!kg.isKeyguardLocked && !kg.isDeviceLocked) return end(true)
+      if (SystemClock.elapsedRealtime() < asked + UNLOCKED_LEAVING_MS) {
+        main.postDelayed({ look() }, 50)
+      } else if (refusedAtOnce) {
+        end(false)
+      }
+    }
+    try {
+      kg.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+        override fun onDismissSucceeded() = end(true)
+        override fun onDismissCancelled() = refusal()
+        override fun onDismissError() = refusal()
+        private fun refusal() {
+          refusedAtOnce = SystemClock.elapsedRealtime() < asked + REFUSED_AT_ONCE_MS
+          if (!refusedAtOnce) end(false)
+        }
+      })
+      look()
+    } catch (_: Throwable) {
+      over = true
+      tell(press, NOTHING_ASKED)
+      refused()
+    }
   }
 
   private fun finishUnlock(open: Boolean) {
@@ -491,10 +581,15 @@ class CallActivity : Activity() {
 
   private fun giveAnswer() {
     val kg = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-    // Before the answer goes out: Rust asks for its own prompt unless this window has one.
-    if (kg?.isKeyguardLocked == true) unlockHandledAt = SystemClock.elapsedRealtime()
+    val locked = kg?.takeIf { it.isKeyguardLocked }
+    // Before the answer goes out: Rust asks for its own prompt unless this window has one, and
+    // waits with its own question until it hears what the lock screen did.
+    val press = if (locked != null) presses.incrementAndGet() else 0L
+    val secured = wasSecured || locked?.isDeviceLocked == true
+    if (locked != null) unlockHandledAt = SystemClock.elapsedRealtime()
+    tell(press, ASKED)
     answeredId = callId
-    sendAnswer()
+    sendAnswer(press)
     // Ask for the credential prompt from **here**, and nowhere else.
     //
     // This activity is resumed and visible — the user just tapped a button on it — which is
@@ -505,20 +600,13 @@ class CallActivity : Activity() {
     //
     // There is no Sona UI in this: the bouncer is the platform's own prompt. Nothing of
     // ours is drawn over it, and nothing needs to be.
-    if (kg?.isKeyguardLocked == true) {
-      try {
-        kg.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-          // Unlocked. Bring the app forward from this activity, which still has a
-          // background-activity-start grant; Rust's runtime thread does not (E-4).
-          override fun onDismissSucceeded() = openAppAndFinish()
-          // Backed out of: the vault never opens, Rust's own deadline expires on its terms,
-          // and this window must not sit in front of the keyguard meanwhile.
-          override fun onDismissCancelled() = finishAndRemoveTask()
-          override fun onDismissError() = finishAndRemoveTask()
-        })
-      } catch (_: Throwable) {
-        openAppAndFinish()
-      }
+    if (locked != null) {
+      // Gone: bring the app forward from this activity, which still has a
+      // background-activity-start grant; Rust's runtime thread does not (E-4).
+      // Backed out of: the vault never opens, Rust's own deadline expires on its terms,
+      // and this window must not sit in front of the keyguard meanwhile.
+      val done = { gone: Boolean -> if (gone) openAppAndFinish() else finishAndRemoveTask() }
+      askToGo(locked, press, secured, done) { openAppAndFinish() }
       return
     }
     // No keyguard: only Sona's own vault screen stands between the user and the call.
@@ -548,12 +636,12 @@ class CallActivity : Activity() {
     finishAndRemoveTask()
   }
 
-  private fun sendAnswer() {
+  private fun sendAnswer(press: Long = 0L) {
     answerDue = false
-    send("answer_call")
+    send("answer_call", press)
   }
 
-  private fun send(action: String) {
+  private fun send(action: String, press: Long = 0L) {
     if (callId.isEmpty()) return
     // The ringtone stops now, from this process, for the same reason the shade's own
     // actions stop it here: after a locked wake the notification outlives the process that
@@ -571,7 +659,7 @@ class CallActivity : Activity() {
     }
     try {
       NotificationBridge.nativeNotifAction(
-        JSONObject().put("action", action).put("call_id", callId).toString()
+        JSONObject().put("action", action).put("call_id", callId).put("press", press).toString()
       )
     } catch (_: Throwable) {
       // Native library not loaded (the process is going down): the notification is already

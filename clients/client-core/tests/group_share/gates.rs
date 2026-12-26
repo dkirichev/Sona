@@ -518,9 +518,9 @@ async fn gate_a_share_started_stopped_and_started_again() {
                 ));
             }
         }
-        let emptied = notes(&out, 0, (12_000, 17_000))
-            .iter()
-            .any(|(_, n)| n.contains("Viewers { full: [], thumb: [], limited: [] }"));
+        let emptied = notes(&out, 0, (12_000, 17_000)).iter().any(|(_, n)| {
+            n.contains("Viewers { track: Screen, full: [], thumb: [], limited: [] }")
+        });
         if !emptied {
             bad.push(format!(
                 "{via:?}: the sharer's audience not emptied at the stop"

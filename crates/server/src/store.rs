@@ -14,10 +14,18 @@ use std::sync::Arc;
 
 use protocol_types::{Envelope, IdentityHash};
 
+mod row;
+#[cfg(test)]
+mod tests;
 mod total;
+mod unclaimed;
+pub(crate) use row::copy_tag;
+pub use row::{CopyTag, RowId};
 pub(crate) use total::envelope_bytes;
 use total::Total;
 pub use total::{DEFAULT_MAX_QUEUE_BYTES, LEAST_QUEUE_BYTES};
+pub use unclaimed::MAX_UNCLAIMED;
+use unclaimed::{Claimed, Unclaimed};
 
 /// Max undelivered messages held per recipient mailbox — a **backstop on count**, not
 /// the primary bound; [`MAX_MAILBOX_BYTES`] is. Over either limit the mailbox evicts its
@@ -52,19 +60,14 @@ pub use protocol_types::LARGE_ENVELOPE;
 /// state can't accumulate forever (M-3). 30 days is generous for offline delivery.
 pub const MAX_MESSAGE_TTL_SECS: u64 = 30 * 24 * 3600;
 
-/// Hard cap on the number of distinct recipient mailboxes held in memory. Per-mailbox
-/// depth is already capped; this bounds the *count* so a flood to millions of random
-/// recipient hashes can't exhaust memory (M-3). Large enough not to bite real deployments.
-pub const MAX_MAILBOXES: usize = 500_000;
-
 /// How long a mailbox remembers the id of a message its owner took (acked), and how many
-/// it remembers: a copy of that message posted again meanwhile is the duplicate it is (see
+/// it remembers: that message posted again meanwhile is the duplicate it is (see
 /// [`MessageStore::enqueue`]). A sender's attempt written into a connection that died is
 /// still transmitted when the network comes back — the kernel retransmits a closed socket's
 /// unacknowledged data for up to about a quarter of an hour — and its first copy may long
 /// have been delivered and taken by then. Stored again, the copy reached the recipient as a
-/// message that cannot be opened (its keys were spent by the first). Only the id is kept,
-/// in memory, never the message.
+/// message that cannot be opened (its keys were spent by the first). Only the id and a tag of
+/// the ciphertext ([`CopyTag`]) are kept, in memory, never the message.
 pub const TAKEN_KEEP_SECS: u64 = 3600;
 pub const TAKEN_KEEP_PER_MAILBOX: usize = 512;
 /// Over all mailboxes; past it nothing more is remembered until the prune frees some.
@@ -91,8 +94,6 @@ pub enum RelayError {
     /// by a flood — eviction handles those — so this stays an honest client error.
     #[error("rejected: message is too large for a mailbox")]
     MailboxFull,
-    #[error("rejected: relay is at capacity")]
-    StoreFull,
 }
 
 /// Whether a held message is on disk yet. The relay holds a message in memory from the
@@ -159,21 +160,39 @@ pub struct Stored {
     /// `true` = newly stored; `false` = nothing new (an already-expired message, or an
     /// idempotent duplicate the relay already holds).
     pub stored: bool,
-    /// Ids evicted from the mailbox to make room, oldest first. The caller must delete
+    /// What was evicted from the mailbox to make room, oldest first. The caller must delete
     /// these from durable storage too, or a restart would reload what was evicted.
-    pub evicted: Vec<String>,
+    pub evicted: Vec<RowId>,
     /// What had to go from any mailbox because the relay as a whole held too much ([`total`]):
-    /// mailbox and id. To be deleted from durable storage as well.
-    pub shed: Vec<(String, String)>,
+    /// mailbox and row. To be deleted from durable storage as well.
+    pub shed: Vec<(String, RowId)>,
+    /// What went from mailboxes without an owner ([`unclaimed`]).
+    /// To be deleted likewise.
+    pub unclaimed: Vec<(String, RowId)>,
+    /// For a newly stored message: the tag in its row's name, if it has one ([`RowId`]).
+    pub copy: Option<CopyTag>,
     /// For a newly stored message: its durability, with its first write counted. The
     /// caller submits that insert and settles it once done ([`Durable::settle`]); until
     /// then the message is held but handed to nobody.
     pub durable: Option<Arc<Durable>>,
 }
 
+impl Stored {
+    /// Everything that went for it, by mailbox: `to` is the message's own.
+    pub fn gone(&mut self, to: &str) -> Vec<(String, RowId)> {
+        let here = self.evicted.drain(..).map(|row| (to.to_owned(), row));
+        let mut gone: Vec<_> = here.collect();
+        gone.append(&mut self.shed);
+        gone.append(&mut self.unclaimed);
+        gone
+    }
+}
+
 /// One held message.
 struct Held {
     env: Envelope,
+    /// The tag in its row's name, if it has one ([`RowId`]).
+    copy: Option<CopyTag>,
     durable: Arc<Durable>,
     /// What it costs ([`envelope_bytes`]).
     bytes: usize,
@@ -181,17 +200,36 @@ struct Held {
     seq: u64,
 }
 
+impl Held {
+    fn row(&self) -> RowId {
+        RowId {
+            msg_id: self.env.msg_id.clone(),
+            copy: self.copy,
+        }
+    }
+}
+
+/// A message its owner took lately.
+struct Taken {
+    msg_id: String,
+    copy: CopyTag,
+    /// When it is forgotten.
+    until: u64,
+}
+
 /// In-memory blind message store. Keyed only by recipient hash.
 #[derive(Default)]
 pub struct MessageStore {
     mailboxes: HashMap<String, Vec<Held>>,
-    /// Per mailbox, the ids of messages its owner took lately, each with the time it is
-    /// forgotten, oldest first (see [`TAKEN_KEEP_SECS`]).
-    taken: HashMap<String, VecDeque<(String, u64)>>,
+    /// Per mailbox, the messages its owner took lately, oldest first (see
+    /// [`TAKEN_KEEP_SECS`]).
+    taken: HashMap<String, VecDeque<Taken>>,
     /// Entries in `taken`, over every mailbox.
     taken_total: usize,
     /// What all mailboxes hold together, and may.
     total: Total,
+    /// Which mailboxes have no owner.
+    unclaimed: Unclaimed,
 }
 
 impl MessageStore {
@@ -203,7 +241,8 @@ impl MessageStore {
     /// logic is testable without a clock). Enforces every relay invariant, fail-closed.
     ///
     /// [`Stored::stored`] is `false` for an already-expired message or an **idempotent
-    /// duplicate** the relay already holds. Delivery is at-least-once: a client whose ACK
+    /// duplicate** the relay already holds or its owner took: the same id with the same
+    /// ciphertext ([`RowId`] says what another ciphertext is). Delivery is at-least-once: a client whose ACK
     /// was lost retries the same `msg_id`, and a message the recipient already received
     /// must return success, not an error — otherwise the sender shows "Not sent" for a
     /// message that went through. The caller skips the live push, the wake, and the DB
@@ -220,7 +259,58 @@ impl MessageStore {
     /// terminals) is always the newest thing in the mailbox. It is not free — a determined flood can still push
     /// a genuine queued message out — but "expensive and lossy" beats "cheap and total",
     /// and honest senders keep getting `202` and real delivery instead of a hard failure.
-    pub fn enqueue(&mut self, mut env: Envelope, now: u64) -> Result<Stored, RelayError> {
+    ///
+    /// The mailbox is taken for one that has an owner; see [`enqueue_for`](Self::enqueue_for).
+    pub fn enqueue(&mut self, env: Envelope, now: u64) -> Result<Stored, RelayError> {
+        self.enqueue_for(env, now, &|_| true)
+    }
+
+    /// [`enqueue`](Self::enqueue), with a way to ask whether a mailbox has an owner: whether
+    /// the directory has a record of its hash ([`unclaimed`]).
+    pub fn enqueue_for(
+        &mut self,
+        env: Envelope,
+        now: u64,
+        claimed: &dyn Fn(&str) -> bool,
+    ) -> Result<Stored, RelayError> {
+        self.hold(env, now, None, claimed)
+    }
+
+    /// Hold again what is on the disk, in the order it was queued. `copy`: the tag in its row's
+    /// name. The bounds are kept while it is loaded, by the same rules, so that never more is
+    /// held than may be. Every row that is not held afterwards, by mailbox: to be deleted.
+    pub fn reload(
+        &mut self,
+        env: Envelope,
+        copy: Option<CopyTag>,
+        now: u64,
+        claimed: &dyn Fn(&str) -> bool,
+    ) -> Vec<(String, RowId)> {
+        let to = env.to.as_str().to_owned();
+        let msg_id = env.msg_id.clone();
+        match self.hold(env, now, Some(copy), claimed) {
+            Ok(mut stored) => {
+                let mut gone = stored.gone(&to);
+                match stored.durable {
+                    Some(durable) => {
+                        durable.settle(true);
+                    }
+                    None => gone.push((to, RowId { msg_id, copy })),
+                }
+                gone
+            }
+            Err(_) => vec![(to, RowId { msg_id, copy })],
+        }
+    }
+
+    /// `on_disk`: it has a row already, with this tag in its name.
+    fn hold(
+        &mut self,
+        mut env: Envelope,
+        now: u64,
+        on_disk: Option<Option<CopyTag>>,
+        claimed: Claimed,
+    ) -> Result<Stored, RelayError> {
         if !env.is_zk_clean() {
             return Err(RelayError::ZkViolation);
         }
@@ -238,29 +328,35 @@ impl MessageStore {
             return Err(RelayError::MailboxFull);
         }
 
-        // Bound the number of distinct mailboxes: a brand-new recipient hash is refused
-        // once the relay is at capacity (existing mailboxes still accept up to their depth).
         let key = env.to.as_str().to_string();
         // Already delivered and taken: a late copy of it (see [`TAKEN_KEEP_SECS`]). The same
         // answer as for a message still held — success, nothing new.
-        if self
-            .taken
-            .get(&key)
-            .is_some_and(|ids| ids.iter().any(|(id, _)| *id == env.msg_id))
-        {
-            return Ok(Stored::default());
+        if let Some(taken) = self.taken.get(&key) {
+            let mut under_its_id = taken.iter().filter(|t| t.msg_id == env.msg_id).peekable();
+            if under_its_id.peek().is_some() {
+                let tag = copy_tag(&env.ciphertext);
+                if under_its_id.any(|t| t.copy == tag) {
+                    return Ok(Stored::default());
+                }
+            }
         }
-        if !self.mailboxes.contains_key(&key) && self.mailboxes.len() >= MAX_MAILBOXES {
-            return Err(RelayError::StoreFull);
-        }
-        let mailbox = self.mailboxes.entry(key).or_default();
+        let mailbox = self.mailboxes.entry(key.clone()).or_default();
         // Already holding this exact message: idempotent success (a retry after a lost
         // ACK), NOT a rejection. Re-storing would double-deliver; erroring would strand
         // a delivered message as "Not sent" on the sender. Checked before any eviction so
         // a retry can never cost the mailbox a message.
-        if mailbox.iter().any(|m| m.env.msg_id == env.msg_id) {
+        let same_id = |m: &&Held| m.env.msg_id == env.msg_id;
+        if mailbox
+            .iter()
+            .filter(same_id)
+            .any(|m| m.env.ciphertext == env.ciphertext)
+        {
             return Ok(Stored::default());
         }
+        let copy = on_disk.unwrap_or_else(|| {
+            let another = mailbox.iter().find(same_id);
+            another.map(|_| copy_tag(&env.ciphertext))
+        });
         // Shed oldest-first until the newcomer fits. Expired entries go first and for
         // free — they were already dead, they just had not been swept yet.
         self.total.less(drop_expired(mailbox, now));
@@ -278,20 +374,24 @@ impl MessageStore {
             let old = mailbox.remove(at);
             held -= old.bytes;
             self.total.less(old.bytes);
-            evicted.push(old.env.msg_id);
+            evicted.push(old.row());
         }
         let durable = Durable::queued();
         let seq = self.total.arrived(cost);
         mailbox.push(Held {
             env,
+            copy,
             durable: durable.clone(),
             bytes: cost,
             seq,
         });
+        let unclaimed = self.arrived_in(&key, seq, cost, claimed);
         Ok(Stored {
             stored: true,
             evicted,
+            unclaimed,
             shed: self.shed(seq),
+            copy,
             durable: Some(durable),
         })
     }
@@ -306,9 +406,9 @@ impl MessageStore {
             !mailbox.is_empty()
         });
         self.count_again();
-        self.taken.retain(|_, ids| {
-            ids.retain(|(_, until)| *until > now);
-            !ids.is_empty()
+        self.taken.retain(|_, taken| {
+            taken.retain(|t| t.until > now);
+            !taken.is_empty()
         });
         self.taken_total = self.taken.values().map(VecDeque::len).sum();
     }
@@ -337,28 +437,37 @@ impl MessageStore {
     }
 
     /// Remove a delivered message by id (called on a client delivery receipt), and remember
-    /// its id for a while (see [`TAKEN_KEEP_SECS`]) — only if it was held: an ack names
-    /// nothing else into the memory. `true` if it was held: only then is there a row on
-    /// disk for the ack to delete (every row the queue holds on disk is held here too).
+    /// it for a while (see [`TAKEN_KEEP_SECS`]) — only if it was held: an ack names
+    /// nothing else into the memory. `true` if it was held.
     pub fn ack(&mut self, to: &IdentityHash, msg_id: &str, now: u64) -> bool {
-        let Some(mailbox) = self.mailboxes.get_mut(to.as_str()) else {
-            return false;
-        };
-        let Some(at) = mailbox.iter().position(|m| m.env.msg_id == msg_id) else {
-            return false;
-        };
+        self.take(to, msg_id, now).is_some()
+    }
+
+    /// [`ack`](Self::ack), saying which row on the disk is to go for it. `None`: nothing was
+    /// held, so there is none (every row the queue holds on disk is held here too).
+    pub fn take(&mut self, to: &IdentityHash, msg_id: &str, now: u64) -> Option<RowId> {
+        let mailbox = self.mailboxes.get_mut(to.as_str())?;
+        // Of several copies the one handed over first ([`RowId`]); one that is not on the disk
+        // yet has been handed to nobody.
+        let its = |m: &Held| m.env.msg_id == msg_id;
+        let handed = |m: &Held| its(m) && m.durable.is_stored();
+        let at = mailbox.iter().position(handed);
+        let at = at.or_else(|| mailbox.iter().position(its))?;
+        let held = mailbox.remove(at);
+        let row = held.row();
         let Held {
             env: taken, bytes, ..
-        } = mailbox.remove(at);
+        } = held;
         self.total.less(bytes);
         if taken.msg_id.len() > TAKEN_ID_MAX {
-            return true;
+            return Some(row);
         }
         // A copy after the message's own expiry would be dropped as expired anyway.
         let until = taken
             .expires_at
             .unwrap_or(u64::MAX)
             .min(now.saturating_add(TAKEN_KEEP_SECS));
+        let copy = copy_tag(&taken.ciphertext);
         let ids = self.taken.entry(to.as_str().to_string()).or_default();
         if ids.len() >= TAKEN_KEEP_PER_MAILBOX {
             ids.pop_front();
@@ -368,21 +477,26 @@ impl MessageStore {
             if ids.is_empty() {
                 self.taken.remove(to.as_str());
             }
-            return true;
+            return Some(row);
         }
-        ids.push_back((taken.msg_id, until));
+        ids.push_back(Taken {
+            msg_id: taken.msg_id,
+            copy,
+            until,
+        });
         self.taken_total += 1;
-        true
+        Some(row)
     }
 
-    /// The copy of `msg_id` this mailbox holds, if it holds one, with its durability (an
-    /// idempotent retry re-persists the held copy, never the retry's).
-    pub fn held(&self, to: &IdentityHash, msg_id: &str) -> Option<(&Envelope, &Arc<Durable>)> {
+    /// The message this mailbox holds that `env` is a repeat of, if it holds one, with the tag
+    /// in its row's name and its durability (an idempotent retry re-persists the held copy,
+    /// never the retry's).
+    pub fn held(&self, env: &Envelope) -> Option<(&Envelope, Option<CopyTag>, &Arc<Durable>)> {
         self.mailboxes
-            .get(to.as_str())?
+            .get(env.to.as_str())?
             .iter()
-            .find(|m| m.env.msg_id == msg_id)
-            .map(|m| (&m.env, &m.durable))
+            .find(|m| m.env.msg_id == env.msg_id && m.env.ciphertext == env.ciphertext)
+            .map(|m| (&m.env, m.copy, &m.durable))
     }
 
     /// A write of a held message failed: if it is still this copy (`durable`), no other
@@ -402,6 +516,12 @@ impl MessageStore {
         true
     }
 
+    /// How many messages it holds, and in how many mailboxes.
+    pub fn waiting(&self) -> (usize, usize) {
+        let held = self.mailboxes.values().filter(|m| !m.is_empty());
+        held.fold((0, 0), |(all, boxes), m| (all + m.len(), boxes + 1))
+    }
+
     pub fn depth(&self, to: &IdentityHash) -> usize {
         self.mailboxes.get(to.as_str()).map_or(0, |m| m.len())
     }
@@ -413,6 +533,7 @@ impl MessageStore {
         for m in self.mailboxes.remove(to).unwrap_or_default() {
             self.total.less(m.bytes);
         }
+        self.unclaimed.forget(to);
         if let Some(ids) = self.taken.remove(to) {
             self.taken_total -= ids.len();
         }
@@ -432,455 +553,4 @@ fn drop_expired(mailbox: &mut Vec<Held>, now: u64) -> usize {
 
 fn expired(env: &Envelope, now: u64) -> bool {
     matches!(env.expires_at, Some(exp) if exp <= now)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use protocol_types::{PayloadKind, WakeClass};
-
-    fn env_for(to: &str, msg_id: &str, expires_at: Option<u64>) -> Envelope {
-        Envelope {
-            to: IdentityHash::from_identifier(to),
-            ciphertext: "Y2lwaGVy".into(),
-            kind: PayloadKind::Message,
-            msg_id: msg_id.into(),
-            expires_at,
-            wake: Default::default(),
-            raw_identifier: None,
-        }
-    }
-
-    fn call_env(to: &str, msg_id: &str, expires_at: Option<u64>, wake: WakeClass) -> Envelope {
-        Envelope {
-            wake,
-            ..env_for(to, msg_id, expires_at)
-        }
-    }
-
-    #[test]
-    fn enqueue_and_fetch_round_trip() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store.enqueue(env_for("bob", "m1", None), 1000).unwrap();
-        let msgs = store.fetch(&bob, 1000);
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].msg_id, "m1");
-    }
-
-    #[test]
-    fn zk_violation_is_rejected() {
-        let mut store = MessageStore::new();
-        let mut bad = env_for("bob", "m1", None);
-        bad.raw_identifier = Some("bob-real-uuid".into());
-        assert_eq!(store.enqueue(bad, 1000), Err(RelayError::ZkViolation));
-    }
-
-    #[test]
-    fn duplicate_msg_id_is_idempotent() {
-        let mut store = MessageStore::new();
-        // First store is "newly stored"; a re-post of the same id is idempotent success
-        // (Ok(false) = already held), NOT an error — an at-least-once retry of a message
-        // the recipient already received must not surface to the sender as "Not sent".
-        assert!(
-            store
-                .enqueue(env_for("bob", "m1", None), 1000)
-                .unwrap()
-                .stored
-        );
-        assert!(
-            !store
-                .enqueue(env_for("bob", "m1", None), 1000)
-                .unwrap()
-                .stored
-        );
-        // And it did not double-store.
-        assert_eq!(
-            store
-                .fetch(&IdentityHash::from_identifier("bob"), 1000)
-                .len(),
-            1
-        );
-    }
-
-    /// SP-03: a full mailbox must EVICT, never refuse. The count backstop and the byte
-    /// budget both shed oldest-first, and the newcomer always lands — the whole point is
-    /// that no amount of junk can make a mailbox reject a legitimate sender.
-    #[test]
-    fn an_over_full_mailbox_evicts_its_oldest_instead_of_refusing() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        for i in 0..MAX_MAILBOX_DEPTH {
-            store
-                .enqueue(env_for("bob", &format!("m{i}"), None), 1000)
-                .unwrap();
-        }
-        let out = store
-            .enqueue(env_for("bob", "legit", None), 1000)
-            .expect("must not refuse");
-        assert!(out.stored);
-        assert_eq!(out.evicted, vec!["m0".to_string()], "oldest arrival goes");
-        assert_eq!(store.depth(&bob), MAX_MAILBOX_DEPTH);
-        let held = store.fetch(&bob, 1000);
-        assert!(held.iter().any(|m| m.msg_id == "legit"));
-        assert!(!held.iter().any(|m| m.msg_id == "m0"));
-    }
-
-    /// The byte budget is the real bound: a flood of large envelopes hits it long before
-    /// the count backstop, and still cannot block delivery.
-    #[test]
-    fn the_byte_budget_evicts_before_the_count_backstop() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        let big = |id: &str| Envelope {
-            ciphertext: "A".repeat(512 * 1024),
-            ..env_for("bob", id, None)
-        };
-        let junk = 32;
-        let shed: usize = (0..junk)
-            .map(|i| {
-                store
-                    .enqueue(big(&format!("junk{i}")), 1000)
-                    .unwrap()
-                    .evicted
-                    .len()
-            })
-            .sum();
-        assert!(
-            shed > 0,
-            "the byte budget must bind long before the count cap"
-        );
-        assert!(store.depth(&bob) < junk);
-        assert!(
-            store.depth(&bob) < MAX_MAILBOX_DEPTH,
-            "count cap was never reached — bytes did the work"
-        );
-        // And a normal-sized message still lands, which is the whole point.
-        assert!(
-            store
-                .enqueue(env_for("bob", "legit", None), 1000)
-                .unwrap()
-                .stored
-        );
-        assert!(store.fetch(&bob, 1000).iter().any(|m| m.msg_id == "legit"));
-    }
-
-    /// Over the byte budget the large ones go, oldest first, and what is not large stays,
-    /// however old it is: hundreds of pictures do not push out one text.
-    #[test]
-    fn large_envelopes_go_before_older_small_ones() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        let sized = |id: String, len: usize| Envelope {
-            ciphertext: "A".repeat(len),
-            ..env_for("bob", &id, None)
-        };
-        let mut evicted = Vec::new();
-        for i in 0..400 {
-            for env in [
-                sized(format!("text{i}"), LARGE_ENVELOPE / 8),
-                sized(format!("picture{i}"), 40 * 1024),
-            ] {
-                evicted.extend(store.enqueue(env, 1000).unwrap().evicted);
-            }
-        }
-        let gone: Vec<String> = (0..evicted.len()).map(|i| format!("picture{i}")).collect();
-        assert_eq!(evicted, gone, "pictures only, oldest first");
-        assert!(gone.len() > 200);
-        let held = store.fetch(&bob, 1000);
-        assert_eq!(held.len(), 800 - gone.len());
-        let bytes: usize = held.iter().map(envelope_bytes).sum();
-        assert!(bytes <= MAX_MAILBOX_BYTES);
-
-        // With nothing large left to give, the oldest goes as ever.
-        let mut store = MessageStore::new();
-        let len = LARGE_ENVELOPE - 1;
-        let mut evicted = Vec::new();
-        while evicted.is_empty() {
-            let id = format!("t{}", store.depth(&bob));
-            evicted = store.enqueue(sized(id, len), 1000).unwrap().evicted;
-        }
-        assert_eq!(evicted, ["t0"]);
-    }
-
-    /// Eviction must never cost a mailbox a message on an at-least-once retry: the
-    /// duplicate check runs first, so a retry is idempotent success and evicts nothing.
-    #[test]
-    fn an_idempotent_retry_into_a_full_mailbox_evicts_nothing() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        for i in 0..MAX_MAILBOX_DEPTH {
-            store
-                .enqueue(env_for("bob", &format!("m{i}"), None), 1000)
-                .unwrap();
-        }
-        let out = store.enqueue(env_for("bob", "m7", None), 1000).unwrap();
-        assert!(!out.stored);
-        assert!(out.evicted.is_empty());
-        assert_eq!(store.depth(&bob), MAX_MAILBOX_DEPTH);
-    }
-
-    /// A single envelope larger than a whole mailbox budget is an honest client error,
-    /// not a flood — this is the only path left that refuses.
-    #[test]
-    fn one_oversized_envelope_is_still_refused() {
-        let mut store = MessageStore::new();
-        let huge = Envelope {
-            ciphertext: "A".repeat(MAX_MAILBOX_BYTES + 1),
-            ..env_for("bob", "huge", None)
-        };
-        assert_eq!(store.enqueue(huge, 1000), Err(RelayError::MailboxFull));
-    }
-
-    #[test]
-    fn expired_messages_are_pruned_on_fetch() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store
-            .enqueue(env_for("bob", "live", Some(2000)), 1000)
-            .unwrap();
-        store
-            .enqueue(env_for("bob", "alsolive", None), 1000)
-            .unwrap();
-        let msgs = store.fetch(&bob, 2500);
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].msg_id, "alsolive");
-    }
-
-    #[test]
-    fn none_expiry_is_clamped_to_the_ttl_ceiling() {
-        // A client that sets expires_at:None must not create an immortal message (M-3):
-        // it lands with the default ceiling and prunes once past it.
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store.enqueue(env_for("bob", "m1", None), 1000).unwrap();
-        let stored = store.fetch(&bob, 1000);
-        assert_eq!(stored[0].expires_at, Some(1000 + MAX_MESSAGE_TTL_SECS));
-        // Past the ceiling it is gone.
-        assert!(store
-            .fetch(&bob, 1000 + MAX_MESSAGE_TTL_SECS + 1)
-            .is_empty());
-    }
-
-    #[test]
-    fn oversized_expiry_is_pulled_back_to_the_ceiling() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        // Requested far past the ceiling → clamped.
-        store
-            .enqueue(env_for("bob", "m1", Some(u64::MAX)), 1000)
-            .unwrap();
-        assert_eq!(
-            store.fetch(&bob, 1000)[0].expires_at,
-            Some(1000 + MAX_MESSAGE_TTL_SECS)
-        );
-    }
-
-    /// Call signaling sets a call-scale expiry (~65 s). The relay must keep it exactly:
-    /// clamping is a ceiling, never an extension, or a stale ring/terminal could be
-    /// served to a device that reconnects minutes later.
-    #[test]
-    fn a_call_scale_expiry_is_kept_exactly_and_never_extended() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        let deadline = 1000 + 65;
-        store
-            .enqueue(
-                call_env("bob", "offer", Some(deadline), WakeClass::Call),
-                1000,
-            )
-            .unwrap();
-        assert_eq!(store.fetch(&bob, 1000)[0].expires_at, Some(deadline));
-        // One second past its own deadline the offer is gone, long before the generic
-        // 30-day ceiling — a late reconnect can never be rung by it.
-        assert!(store.fetch(&bob, deadline + 1).is_empty());
-        assert_eq!(store.depth(&bob), 0);
-    }
-
-    /// A duplicate control (an at-least-once outbox retry) is idempotent success, and
-    /// must not push the original's deadline out.
-    #[test]
-    fn a_duplicate_control_neither_double_stores_nor_extends_the_deadline() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store
-            .enqueue(
-                call_env("bob", "terminal", Some(1065), WakeClass::CallControl),
-                1000,
-            )
-            .unwrap();
-        // Same msg_id, a much later expiry: accepted (the sender's ACK may have been
-        // lost) but nothing changes.
-        assert_eq!(
-            store.enqueue(
-                call_env("bob", "terminal", Some(9999), WakeClass::CallControl),
-                1010,
-            ),
-            Ok(Stored::default())
-        );
-        assert_eq!(store.depth(&bob), 1);
-        assert_eq!(store.fetch(&bob, 1010)[0].expires_at, Some(1065));
-    }
-
-    /// A control that arrives after its own deadline is accepted (the sender must not
-    /// show a failure for a call that is over anyway) and stored nowhere.
-    #[test]
-    fn an_already_expired_control_is_accepted_but_never_stored() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        assert_eq!(
-            store.enqueue(
-                call_env("bob", "late", Some(999), WakeClass::CallControl),
-                1000,
-            ),
-            Ok(Stored::default())
-        );
-        assert_eq!(store.depth(&bob), 0);
-    }
-
-    #[test]
-    fn prune_drops_expired_and_empty_mailboxes() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store
-            .enqueue(env_for("bob", "gone", Some(2000)), 1000)
-            .unwrap();
-        store.prune(2500);
-        assert_eq!(store.depth(&bob), 0);
-        assert!(store.mailboxes.is_empty()); // empty mailbox reaped, not just emptied
-    }
-
-    #[test]
-    fn ack_removes_delivered_message() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store.enqueue(env_for("bob", "m1", None), 1000).unwrap();
-        store.ack(&bob, "m1", 1000);
-        assert_eq!(store.depth(&bob), 0);
-    }
-
-    /// A copy of a message posted again after the recipient took the first (a sender's
-    /// attempt on a connection that died, transmitted when the network came back) is the
-    /// duplicate it is: success, nothing stored — not a second delivery that cannot open.
-    #[test]
-    fn a_late_copy_of_a_taken_message_is_not_delivered_again() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store
-            .enqueue(env_for("bob", "m1", Some(5000)), 1000)
-            .unwrap();
-        store.ack(&bob, "m1", 1010);
-        let again = store
-            .enqueue(env_for("bob", "m1", Some(5000)), 1020)
-            .unwrap();
-        assert!(!again.stored);
-        assert!(store.fetch(&bob, 1020).is_empty());
-        // Another mailbox's copy of the same logical message is its own.
-        assert!(
-            store
-                .enqueue(env_for("carol", "m1", Some(5000)), 1020)
-                .unwrap()
-                .stored
-        );
-        // Forgotten after the keep (or the message's own expiry, whichever is first); an
-        // ack of something never held names nothing.
-        store.ack(&bob, "never-held", 1030);
-        store.prune(1010 + TAKEN_KEEP_SECS);
-        assert!(store.taken.is_empty());
-        assert!(
-            store
-                .enqueue(env_for("bob", "m1", Some(9000)), 4700)
-                .unwrap()
-                .stored
-        );
-    }
-
-    /// An ack says whether it took a held message: only then is there a row to delete.
-    #[test]
-    fn an_ack_says_whether_it_took_a_held_message() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        store.enqueue(env_for("bob", "m1", None), 1000).unwrap();
-        assert!(!store.ack(&bob, "never-held", 1000));
-        assert!(!store.ack(&IdentityHash::from_identifier("carol"), "m1", 1000));
-        assert!(store.ack(&bob, "m1", 1000));
-        assert!(!store.ack(&bob, "m1", 1000), "taken already");
-    }
-
-    /// A held message whose write failed is dropped only once no write of it is in flight
-    /// and none was committed — and only that copy, not a later one under the same id. The
-    /// first write to commit is the one that hands it over; the backlog hands over only
-    /// what is committed.
-    #[test]
-    fn a_message_whose_write_failed_is_held_no_longer() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        let first = store.enqueue(env_for("bob", "m1", None), 1000).unwrap();
-        let durable = first.durable.unwrap();
-        assert!(!store.backlog(&bob, 1000)[0].1.is_stored());
-        // A retry writes the held copy again while the first write is in flight.
-        durable.rewrite();
-        assert!(!durable.settle(false), "the first write failed");
-        assert!(
-            !store.drop_lost(&bob, "m1", &durable),
-            "a write of it is still in flight"
-        );
-        assert!(durable.settle(true), "the retry's commit hands it over");
-        assert!(!store.drop_lost(&bob, "m1", &durable), "it is on disk");
-        assert!(store.backlog(&bob, 1000)[0].1.is_stored());
-        durable.rewrite();
-        assert!(!durable.settle(true), "handed over once");
-
-        // Nothing else in flight, nothing committed: dropped, and the next copy is new.
-        let lost = store.enqueue(env_for("bob", "m2", None), 1000).unwrap();
-        let lost = lost.durable.unwrap();
-        assert!(!lost.settle(false));
-        assert!(store.drop_lost(&bob, "m2", &lost));
-        assert_eq!(store.depth(&bob), 1);
-        let again = store.enqueue(env_for("bob", "m2", None), 1000).unwrap();
-        assert!(again.stored);
-        assert!(
-            !store.drop_lost(&bob, "m2", &lost),
-            "a stale failure does not drop a later copy"
-        );
-        assert_eq!(store.depth(&bob), 2);
-        // One nobody dropped goes with the reaper's prune.
-        let orphan = store.enqueue(env_for("bob", "m3", None), 1000).unwrap();
-        orphan.durable.unwrap().settle(false);
-        store.prune(1000);
-        assert_eq!(store.depth(&bob), 2);
-    }
-
-    #[test]
-    fn the_memory_of_taken_ids_is_bounded() {
-        let mut store = MessageStore::new();
-        let bob = IdentityHash::from_identifier("bob");
-        for i in 0..(TAKEN_KEEP_PER_MAILBOX + 10) {
-            let id = format!("m{i}");
-            store.enqueue(env_for("bob", &id, None), 1000).unwrap();
-            store.ack(&bob, &id, 1000);
-        }
-        assert_eq!(store.taken[bob.as_str()].len(), TAKEN_KEEP_PER_MAILBOX);
-        assert_eq!(store.taken_total, TAKEN_KEEP_PER_MAILBOX);
-        // The oldest are the ones forgotten.
-        assert!(
-            store
-                .enqueue(env_for("bob", "m0", None), 1000)
-                .unwrap()
-                .stored
-        );
-        assert!(
-            !store
-                .enqueue(env_for("bob", "m20", None), 1000)
-                .unwrap()
-                .stored
-        );
-        // An id longer than any client's is not kept.
-        let long = "x".repeat(TAKEN_ID_MAX + 1);
-        store.enqueue(env_for("bob", &long, None), 1000).unwrap();
-        store.ack(&bob, &long, 1000);
-        assert_eq!(store.taken_total, TAKEN_KEEP_PER_MAILBOX);
-        store.purge(bob.as_str());
-        assert_eq!(store.taken_total, 0);
-    }
 }

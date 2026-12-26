@@ -163,6 +163,7 @@ fn stop_platform_capture(was: Capturing) {
         if was.camera {
             crate::android_media::set_camera_capture(false);
         }
+        crate::android_media::front_camera();
     }
     // The desktop's capture threads stop by themselves once the engine stops asking for
     // frames (`media_shell::CAPTURE_LINGER`); the switches cleared above are what stop it
@@ -194,6 +195,8 @@ pub(crate) struct CallMedia {
     /// The other side's mutes, as far as they say ([`super::peer_mic`]): here because they
     /// too are the call's, not a session's.
     pub(crate) mics: super::peer_mic::PeerMics,
+    /// What of the peer's is watched in a 1:1 call ([`super::watch`]): likewise.
+    pub(crate) watch: super::watch::CallWatch,
     _capture: Arc<CaptureGuard>,
 }
 
@@ -269,6 +272,7 @@ impl CallMedia {
         CallMedia {
             mute: mute.unwrap_or_else(|| Mute::new(toggles.muted.clone())),
             mics: Default::default(),
+            watch: super::watch::CallWatch::over(toggles.watch.clone()),
             _capture: Arc::new(CaptureGuard {
                 toggles: toggles.clone(),
                 stop,

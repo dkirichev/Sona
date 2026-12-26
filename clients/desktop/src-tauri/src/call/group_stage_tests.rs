@@ -1,5 +1,7 @@
-//! The stage on its own: what the page is told about members' streams, and what it says
-//! back — no engine, no session.
+//! The stage on its own: what the page is told about members' streams, and the one of them
+//! watched here — no engine, no session.
+
+use std::time::Duration;
 
 use super::*;
 use serde_json::json;
@@ -25,8 +27,8 @@ fn off_event(id: u8, user: &str, why: &str) -> Value {
     })
 }
 
-/// A share comes on, is served as a thumbnail and then reduced, stops; a camera (out of
-/// scope this round) never reaches the page.
+/// A share comes on, is watched, is served as a thumbnail and then reduced, stops. The same
+/// member's camera is a stream of its own.
 #[test]
 fn a_share_is_told_on_served_and_off() {
     let stage = GroupStage::new(true);
@@ -34,11 +36,23 @@ fn a_share_is_told_on_served_and_off() {
         stage.track_on(CAROL, "carol", Track::Screen, 1000),
         Some(on_event(3, "carol", 1000, None))
     );
-    assert_eq!(stage.track_on(CAROL, "carol", Track::Camera, 1000), None);
     assert_eq!(
-        stage.serving(CAROL, Track::Camera, Layer::Full, false),
-        None
+        stage.track_on(CAROL, "carol", Track::Camera, 1000).unwrap()["id"],
+        4
     );
+    assert_eq!(
+        stage.track_on(CAROL, "carol", Track::ScreenAudio, 1000),
+        None,
+        "not a picture"
+    );
+    for track in [Track::Camera, Track::Screen] {
+        assert_eq!(
+            stage.serving(CAROL, track, Layer::Full, false),
+            None,
+            "nobody watches it"
+        );
+    }
+    assert_eq!(stage.watch("carol", Track::Screen), Ok(None));
     assert_eq!(
         stage.serving(CAROL, Track::Screen, Layer::Thumb, false),
         Some(on_event(3, "carol", 1000, Some("thumb")))
@@ -63,7 +77,8 @@ fn a_share_is_told_on_served_and_off() {
     );
     assert_eq!(
         stage.streams_status(),
-        json!([{ "username": "carol", "stream": "screen", "id": 3, "since": 1000 }])
+        json!([{ "username": "carol", "stream": "screen", "id": 3, "since": 1000 },
+               { "username": "carol", "stream": "camera", "id": 4, "since": 1000 }])
     );
     let end = stage
         .track_off(CAROL, Track::Screen, Ended::Stopped)
@@ -71,7 +86,7 @@ fn a_share_is_told_on_served_and_off() {
     assert_eq!(end.id, 3);
     assert_eq!(end.event, off_event(3, "carol", "stopped"));
     assert_eq!(stage.track_off(CAROL, Track::Screen, Ended::Stopped), None);
-    assert_eq!(stage.streams_status(), json!([]));
+    assert_eq!(stage.streams_status().as_array().unwrap().len(), 1);
     // Stopped is over: back on, it is a new share (since, served).
     assert_eq!(
         stage.track_on(CAROL, "carol", Track::Screen, 5000),
@@ -80,96 +95,73 @@ fn a_share_is_told_on_served_and_off() {
     );
 }
 
-/// What the sharer said it serves before its announcement is handled: the announcement
-/// carries it, with when the stream began (not "never").
-#[test]
-fn serving_said_first_comes_with_the_announcement() {
-    let stage = GroupStage::new(true);
-    assert_eq!(
-        stage.serving(CAROL, Track::Screen, Layer::Thumb, false),
-        None
-    );
-    assert_eq!(
-        stage.track_on(CAROL, "carol", Track::Screen, 700),
-        Some(on_event(3, "carol", 700, Some("thumb")))
-    );
-}
-
 /// A dropped leg ends its streams ("dropped") but keeps when they began, what was served
-/// and what the page said of them: back, the share is the same share in the same place.
-/// A leave forgets all of it and gives the id back.
+/// and that one is watched: back, the share is the same share in the same place, and is
+/// watched as it was. A leave forgets all of it and gives the id back.
 #[test]
 fn a_drop_keeps_the_stream_and_a_leave_does_not() {
     let stage = GroupStage::new(true);
     stage.track_on(CAROL, "carol", Track::Screen, 1000);
+    stage.watch("carol", Track::Screen).unwrap();
     stage.serving(CAROL, Track::Screen, Layer::Full, false);
-    assert!(stage.page_says(3, Some(false)));
     let ended = stage.member_off(CAROL, Ended::Dropped);
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].event, off_event(3, "carol", "dropped"));
-    assert_eq!(stage.focus().get(CAROL), Layer::Full, "the pick is kept");
-    assert_eq!(
-        stage.audible(CAROL, Some("carol")),
-        Some(50),
-        "still on stage"
-    );
+    let carols = Some((CAROL.to_string(), Track::Screen));
+    assert_eq!(stage.engine_watch().get(), carols, "still watched");
     assert_eq!(
         stage.track_on(CAROL, "carol", Track::Screen, 9000),
         Some(on_event(3, "carol", 1000, Some("full"))),
         "the same stream, in the same place in the order"
     );
-    // The leave: the id goes back, the page's word with it.
-    stage.page_says(3, Some(true));
+    // The leave: the id goes back, and she is not watched any more.
     let ended = stage.release_member(CAROL);
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].event, off_event(3, "carol", "left"));
     assert_eq!(stage.get(CAROL, Track::Screen), None);
-    assert_eq!(
-        stage.focus().get(CAROL),
-        Layer::Full,
-        "forgotten: a page that says nothing gets the full stream"
-    );
-    // A frame still in flight from the leaver takes nothing back...
+    assert_eq!(stage.engine_watch().get(), None);
+    // A frame still in flight from the leaver takes nothing back.
     assert_eq!(stage.frame_id(CAROL, Track::Screen), None);
-    // ...nor does a page word about the id she had.
-    assert!(!stage.page_says(3, Some(false)));
+    assert_eq!(stage.get(CAROL, Track::Screen), None);
     // Back in the call (her announcement): a member again, her old id again.
     assert_eq!(
         stage.track_on(CAROL, "carol", Track::Screen, 20_000),
         Some(on_event(3, "carol", 20_000, None))
     );
+    assert_eq!(stage.frame_id(CAROL, Track::Screen), None, "not of itself");
+    assert_eq!(stage.watch("carol", Track::Screen), Ok(None));
     assert_eq!(stage.frame_id(CAROL, Track::Screen), Some(3));
 }
 
-/// A frame of a share not announced yet binds its id (the page holds it until the
-/// announcement); anything but a share binds nothing.
+/// A member on two devices for a moment (the call moving from one to the other): the stream
+/// that came on last is the one watched. Watching another gives back the id of the one it
+/// ends, whose tile comes down.
 #[test]
-fn a_frame_before_the_announcement_binds_the_same_id() {
+fn a_member_s_stream_is_watched_on_the_device_it_came_on_last() {
     let stage = GroupStage::new(true);
-    assert_eq!(stage.frame_id(DAVE, Track::Screen), Some(3));
-    assert_eq!(stage.frame_id(DAVE, Track::Camera), None);
-    assert_eq!(stage.get(DAVE, Track::Camera), None);
+    stage.track_on(CAROL, "carol", Track::Camera, 1); // 3
+    stage.track_on("carol-desktop", "carol", Track::Camera, 2); // 4
+    stage.track_on(DAVE, "dave", Track::Screen, 3); // 5
+    assert_eq!(stage.watch("carol", Track::Camera), Ok(None));
     assert_eq!(
-        stage.track_on(DAVE, "dave", Track::Screen, 1),
-        Some(on_event(3, "dave", 1, None))
+        stage.engine_watch().get(),
+        Some(("carol-desktop".into(), Track::Camera))
     );
+    assert_eq!(stage.watch("dave", Track::Screen), Ok(Some(4)));
+    assert_eq!(stage.unwatch(), Some(5));
+    assert_eq!(stage.unwatch(), None);
+    assert!(stage.watch("dave", Track::Camera).is_err(), "not on");
 }
 
-/// Only the share on the stage is heard, at its sharer's own level; with no stage said, one
-/// sharer's at a time.
+/// Only the share watched here is heard, at its sharer's own level.
 #[test]
-fn only_the_stage_s_share_is_heard_at_its_sharer_s_level() {
+fn only_the_share_watched_is_heard_at_its_sharer_s_level() {
     let stage = GroupStage::new(true);
     stage.track_on(CAROL, "carol", Track::Screen, 1);
     stage.track_on(DAVE, "dave", Track::Screen, 2);
-    // Nothing said yet: whoever's sound came first, until it pauses.
-    assert_eq!(stage.audible(CAROL, Some("carol")), Some(50));
+    assert_eq!(stage.audible(CAROL, Some("carol")), None);
     assert_eq!(stage.audible(DAVE, Some("dave")), None);
-    // Dave on the stage, Carol a thumbnail.
-    assert!(stage.page_says(4, Some(false)));
-    assert!(stage.page_says(3, Some(true)));
-    assert_eq!(stage.focus().get(DAVE), Layer::Full);
-    assert_eq!(stage.focus().get(CAROL), Layer::Thumb);
+    stage.watch("dave", Track::Screen).unwrap();
     assert_eq!(stage.audible(CAROL, Some("carol")), None);
     assert_eq!(stage.audible(DAVE, Some("dave")), Some(50));
     stage.set_share_gain("dave", 140);
@@ -180,37 +172,35 @@ fn only_the_stage_s_share_is_heard_at_its_sharer_s_level() {
     stage.set_share_muted("dave", false);
     assert_eq!(stage.share_volume("dave"), (140, false));
     assert_eq!(stage.share_volume("carol"), (50, false), "per sharer");
-    // Dave leaves the stage for a thumbnail: nobody is on it, and no one is heard until
-    // the page puts someone there (nor is a thumbnail's sound).
-    assert!(stage.page_says(4, Some(true)));
+    // Not watched any more: not heard. Nor is the share of a member whose camera is.
+    stage.unwatch();
     assert_eq!(stage.audible(DAVE, Some("dave")), None);
-    // Absent `thumb` is the full stream (a page that says nothing gets it).
-    assert!(stage.page_says(3, None));
-    assert_eq!(stage.audible(CAROL, Some("carol")), Some(50));
-    // An id nobody holds, or a 1:1 one, is not a member's stream.
-    assert!(!stage.page_says(9, Some(false)));
-    assert!(!stage.page_says(2, Some(false)));
+    stage.track_on(DAVE, "dave", Track::Camera, 3);
+    stage.watch("dave", Track::Camera).unwrap();
+    assert_eq!(stage.audible(DAVE, Some("dave")), None);
 }
 
-/// Who receives our share, by name; several devices of one member are one name.
+/// Who receives our share, by name; several devices of one member are one name. Our camera's
+/// audience is its own.
 #[test]
 fn reach_is_by_name() {
     let stage = GroupStage::new(true);
     stage.set_viewers(
+        Track::Screen,
         vec![CAROL.into(), "carol-phone".into()],
-        vec![DAVE.into()],
+        vec![DAVE.into(), "frank-key".into()],
         vec![DAVE.into()],
     );
     let name = |key: &str| key.split('-').next().unwrap().to_string();
     assert_eq!(
-        stage.reach(name, vec!["erin".into()]),
-        json!({ "seen": ["carol", "dave"], "cant": ["erin"], "limited": ["dave"] })
+        stage.reach(Track::Screen, name, vec!["erin".into()]),
+        json!({ "watchers": ["carol", "dave"], "seen": ["carol", "dave", "frank"],
+                "cant": ["erin"], "limited": ["dave"] })
     );
-    stage.set_viewers(Vec::new(), Vec::new(), Vec::new());
-    assert_eq!(
-        stage.reach(name, Vec::new()),
-        json!({ "seen": [], "cant": [], "limited": [] })
-    );
+    let nobody = json!({ "watchers": [], "seen": [], "cant": [], "limited": [] });
+    assert_eq!(stage.reach(Track::Camera, name, Vec::new()), nobody);
+    stage.set_viewers(Track::Screen, Vec::new(), Vec::new(), Vec::new());
+    assert_eq!(stage.reach(Track::Screen, name, Vec::new()), nobody);
 }
 
 /// A member whose leg dropped is reconnecting until they are heard (on any device), leave,
@@ -247,6 +237,34 @@ fn reconnecting_lasts_until_back_gone_or_the_window() {
     assert_eq!(stage.next_lapse(), None);
 }
 
+/// A stream watched here whose owner drops is waited for as long as they are: not back, it
+/// ends ("lost"); back without it, it ends soon after ("stopped").
+#[test]
+fn a_stream_watched_is_waited_for_with_its_owner() {
+    let over = |stage: &GroupStage| stage.watch_news().pop().unwrap()["reason"].clone();
+    let stage = GroupStage::new(true);
+    let until = TokioInstant::now() + Duration::from_secs(120);
+    let drop_carol = || {
+        stage.heard(CAROL, "carol");
+        stage.track_on(CAROL, "carol", Track::Camera, 1);
+        stage.watch("carol", Track::Camera).unwrap();
+        stage.watch_news();
+        stage.member_off(CAROL, Ended::Dropped);
+        stage.dropped(CAROL, "carol", until);
+        assert_eq!(stage.next_lapse(), Some(until));
+    };
+    drop_carol();
+    stage.lapsed(until, &HashSet::new());
+    assert_eq!(over(&stage), "lost");
+    drop_carol();
+    stage.heard(CAROL, "carol");
+    let soon = stage.next_lapse().expect("waiting for her camera");
+    assert!(soon < until);
+    stage.lapsed(soon, &HashSet::new());
+    assert_eq!(over(&stage), "stopped");
+    assert_eq!((stage.next_lapse(), stage.watching()), (None, Value::Null));
+}
+
 /// The live stage is the newest call's, and a call that ends lets go of its own only.
 #[test]
 fn the_live_stage_is_let_go_by_its_own_call_only() {
@@ -266,4 +284,31 @@ fn the_live_stage_is_let_go_by_its_own_call_only() {
     // A voice call's stage is never live.
     let voice = CallStage::voice(GroupStage::new(false));
     assert!(live().is_none() && !voice.media());
+}
+
+/// A preview goes to the page by the member's name, of what is on and not watched; the latest
+/// is there for a page that reloads, and goes with its stream.
+#[test]
+fn a_preview_is_of_a_stream_that_is_on_and_not_watched() {
+    let stage = GroupStage::new(true);
+    let preview = |n: u16| client_core::media::preview::Preview {
+        aspect: n,
+        data: "AAAA".into(),
+    };
+    let of = |aspect: f64| {
+        json!({
+            "kind": "preview", "username": "alice", "stream": "camera",
+            "aspect": aspect, "data": "AAAA",
+        })
+    };
+    assert_eq!(stage.preview("a-key", Track::Camera, preview(150)), None);
+    stage.track_on("a-key", "alice", Track::Camera, 1);
+    let told = stage.preview("a-key", Track::Camera, preview(150));
+    assert_eq!(told, Some(of(1.5)));
+    stage.preview("a-key", Track::Camera, preview(56));
+    assert_eq!(stage.previews(), json!([of(0.56)]));
+    stage.watch("alice", Track::Camera).unwrap();
+    assert_eq!(stage.preview("a-key", Track::Camera, preview(150)), None);
+    stage.track_off("a-key", Track::Camera, Ended::Stopped);
+    assert_eq!(stage.previews(), json!([]));
 }

@@ -500,17 +500,20 @@ fn a_request_from_a_contacts_laptop_joins_their_conversation() {
         name: "Walks".into(),
         disappearing_secs: Some(60),
         avatar: None,
+        beside: None,
     });
     // Somebody in it changed its name and timer before bob had accepted the invite.
     h.apply(&InboundEvent::GroupRenamed {
         sender_identity_key: "carol-laptop".into(),
         group_id: "g".into(),
         name: "Hikes".into(),
+        at: None,
     });
     h.apply(&InboundEvent::GroupTimerUpdate {
         sender_identity_key: "carol-laptop".into(),
         group_id: "g".into(),
         disappearing_secs: Some(3600),
+        at: None,
     });
     assert!(h.group("g").is_none());
     assert_eq!(h.move_request("carol-laptop", "carol"), None);

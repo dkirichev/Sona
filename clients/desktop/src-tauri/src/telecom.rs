@@ -42,7 +42,7 @@ mod android {
     fn with_bridge<T>(
         f: impl for<'a> FnOnce(&mut jni::JNIEnv<'a>, &JClass<'a>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let ctx = ndk_context::android_context();
+        let ctx = client_core::android_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
             .map_err(|e| format!("JavaVM: {e}"))?;
         let mut env = vm

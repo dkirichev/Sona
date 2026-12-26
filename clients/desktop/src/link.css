@@ -1,0 +1,33 @@
+/* Sona — linking a device (12-link.js), and its chats on their way (13-handover.js). */
+
+#lk-form, #lk-codebox, #lk-again { display: flex; flex-direction: column; align-items: center; width: 100%; }
+#lk-form[hidden], #lk-codebox[hidden], #lk-again[hidden] { display: none; }
+#lk-form .field, #lk-again .field { width: 100%; }
+.lk-wait {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  margin: 10px 0 6px; font-size: 14px; color: var(--brand-2);
+}
+.lk-wait .spin {
+  flex: 0 0 auto; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--line-2); border-top-color: var(--brand); animation: spin .8s linear infinite;
+}
+.screen:not(.is-active) .lk-wait .spin { animation: none; }
+
+/* Above the chat list: how much is here. */
+.handover {
+  display: block; width: auto; margin: 6px 14px 8px; padding: 9px 12px 10px; text-align: left;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--muted);
+  font: inherit; font-size: 12.5px; line-height: 17px;
+}
+.handover[hidden] { display: none; }
+.handover-bar { display: block; height: 3px; margin-top: 7px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.handover-bar i { display: block; width: 0; height: 100%; border-radius: 2px; background: var(--brand); transition: width .4s ease; }
+.devrow-body .dev-handing { color: var(--brand-2); font-size: 12px; font-style: normal; line-height: 1.35; }
+.devrow-body .dev-handing[data-state="waiting"] { color: var(--muted); }
+/* On a phone the buttons of a device have a line of their own. */
+@media (max-width: 520px) {
+  .devrow:has(.dev-revoke) { flex-wrap: wrap; }
+  .devrow:has(.dev-revoke) .devrow-body { flex: 1 1 calc(100% - 44px); }
+  .devrow .dev-promote { margin-left: 32px; }
+  .devrow .dev-revoke { margin-left: auto; }
+}

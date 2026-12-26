@@ -136,6 +136,8 @@ pub(crate) fn answer_plan(s: &mut Session, ring: &str) -> AnswerPlan {
         ring_handle,
         group: is_group,
         needs_presence,
+        press: 0,
+        vouched: false,
         wants_credential: false,
         expires_at: deadline,
     });
@@ -149,7 +151,7 @@ pub(crate) fn answer_plan(s: &mut Session, ring: &str) -> AnswerPlan {
 
 /// Open the vault without a human, where the device is configured for it. Only reachable
 /// with "Require app unlock to answer" off — the setting exists precisely to forbid this.
-pub(crate) async fn silent_unlock(inner: &Arc<Mutex<Session>>) -> bool {
+async fn silent_unlock(inner: &Arc<Mutex<Session>>) -> bool {
     let mut s = inner.lock().await;
     let Some(account) = attempt_auto_unlock(&mut s) else {
         return false;
@@ -159,16 +161,61 @@ pub(crate) async fn silent_unlock(inner: &Arc<Mutex<Session>>) -> bool {
 
 /// Bring the app forward so the user can unlock. The unlock surface itself is the app's
 /// existing one (biometric, PIN, or password, whichever this device has) — no separate
-/// credential path is introduced for calls.
-pub(crate) fn open_unlock_surface() {
-    #[cfg(target_os = "android")]
-    notifier::open_app_for_unlock();
+/// credential path is introduced for calls. Returns the number under which a window of its own
+/// says what the lock screen does ([`super::keyguard`]), `0` where there is none.
+fn open_unlock_surface() -> i64 {
+    notifier::open_app_for_unlock()
+}
+
+/// Hold an answer until this device may act on it: the ring stops, the way to unlock comes up, and
+/// one deadline ends the attempt.
+pub(crate) async fn hold_for_unlock(
+    inner: &Arc<Mutex<Session>>,
+    ring: &str,
+    call_instance_id: String,
+    deadline: u64,
+    needs_presence: bool,
+) {
+    // The user pressed Answer: the ringtone stops now, whatever happens next. On a
+    // locked phone that ring is one insistent notification, and leaving it sounding
+    // through the unlock would be the phone ignoring the button.
+    eng().accept_ring(ring, false);
+    // No claim, no microphone, no media room until the vault opens. Siblings keep
+    // ringing meanwhile — this device has not won anything yet.
+    //
+    // "Require app unlock to answer" is what decides whether a device that *can*
+    // open itself silently is allowed to: with the setting on (the default), an
+    // answer always costs a human unlock, even where auto-unlock is configured.
+    let may_auto = !inner.lock().await.prefs.require_unlock_to_answer;
+    if may_auto && silent_unlock(inner).await {
+        resume_pending_unlock(inner).await;
+        return;
+    }
+    let press = open_unlock_surface();
+    // The vault is open and cannot be the human check, so ask for one outright.
+    // Asynchronous by construction: the platform callback has already returned.
+    if needs_presence {
+        if press > 0 {
+            let mut s = inner.lock().await;
+            let pending = s.pending_unlock.as_mut();
+            if let Some(p) = pending.filter(|p| p.call_instance_id == call_instance_id) {
+                p.press = press;
+            }
+        }
+        spawn_presence_prompt(
+            inner.clone(),
+            call_instance_id.clone(),
+            ring.to_string(),
+            deadline,
+        );
+    }
+    spawn_unlock_deadline(inner.clone(), call_instance_id, ring.to_string(), deadline);
 }
 
 /// The whole attempt is bounded: a phone answered from a pocket and never unlocked must
 /// not leave Telecom connecting forever. Timing out disconnects **only this device's**
 /// system call — no decline goes on the wire, because a sibling may still answer (§3.3).
-pub(crate) fn spawn_unlock_deadline(
+fn spawn_unlock_deadline(
     inner: Arc<Mutex<Session>>,
     call_instance_id: String,
     presented_as: String,
@@ -231,17 +278,29 @@ fn presence_is_fresh(s: &Session) -> bool {
 
 /// Ask the OS to vouch for whoever is holding the phone, then finish the answer.
 ///
+/// Not where the phone's own lock was opened for this very answer: that was the question
+/// ([`super::keyguard`]).
+///
 /// Android-only, like the setting itself (§8): nothing off Android arms `needs_presence`.
 /// Asynchronous by construction — the platform callback returned long before this runs, and
 /// the same [`UNLOCK_TO_ANSWER_SECS`] deadline bounds the whole attempt.
 #[cfg(target_os = "android")]
-pub(crate) fn spawn_presence_prompt(
+fn spawn_presence_prompt(
     inner: Arc<Mutex<Session>>,
     call_instance_id: String,
     presented_as: String,
     deadline: u64,
 ) {
+    use super::keyguard::Next;
     eng().spawn(async move {
+        match super::keyguard::before_the_prompt(&inner, &call_instance_id, deadline).await {
+            Next::Prompt => {}
+            Next::Vouched => {
+                resume_pending_unlock(&inner).await;
+                return;
+            }
+            Next::Over => return,
+        }
         // `BiometricPrompt` needs an Activity and `open_unlock_surface` has only just asked
         // for one — over the keyguard, through A-11's full-screen intent, which takes a
         // moment. Waiting is bounded by the answer's own deadline, whose task owns the
@@ -274,7 +333,7 @@ pub(crate) fn spawn_presence_prompt(
 }
 
 #[cfg(not(target_os = "android"))]
-pub(crate) fn spawn_presence_prompt(
+fn spawn_presence_prompt(
     _inner: Arc<Mutex<Session>>,
     _call_instance_id: String,
     _presented_as: String,
@@ -349,8 +408,9 @@ pub(crate) async fn resume_pending_unlock(inner: &Arc<Mutex<Session>>) -> bool {
         // vault is open, the offer is here — which is exactly the trap: without an explicit
         // gate the answer completes the instant it is armed and the setting is decoration.
         // No claim, no microphone, until a human has been vouched for since the button was
-        // pressed. The prompt stays up; the deadline still bounds the wait.
-        if pending.needs_presence && !presence_is_fresh(&s) {
+        // pressed: by the phone's own lock, opened for this answer, or by the prompt. The
+        // prompt stays up; the deadline still bounds the wait.
+        if pending.needs_presence && !pending.vouched && !presence_is_fresh(&s) {
             s.pending_unlock = Some(pending);
             return false;
         }

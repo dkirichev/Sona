@@ -16,7 +16,8 @@
 //!   having moved, not a reorder, and arrival wins.
 //! * **Our own copies say where they go.** A copy of our message from another of our
 //!   devices names the message it followed there (`after`); it goes right after that one
-//!   here, however late it arrives — but below what that device sent before it. From a sender too old to name it (or if that message
+//!   here, however late it arrives — but below what that device sent before it, and what
+//!   others of ours sent after the same message and earlier. From a sender too old to name it (or if that message
 //!   is not here), a copy that arrives promptly ([`OWN_COPY_PROMPT_SECS`]) goes back above
 //!   what arrived here after it was sent, and a late one stays where it arrives.
 //!
@@ -31,7 +32,7 @@ use crate::multidevice::SELF_SYNC_MAX_JITTER_SECS;
 
 /// How far back by its own clock a device's message may be placed above that device's
 /// later messages. Covers every real reorder — self-sync copies are jittered by at most
-/// [`SELF_SYNC_MAX_JITTER_SECS`], racing posts by a round trip — while a device whose
+/// [`SELF_SYNC_MAX_JITTER_SECS`] (from v0.1.75 and before), racing posts by a round trip — while a device whose
 /// clock steps back by more than this (an NTP correction, a fixed time zone) does not get
 /// its next message filed above its last minute of conversation.
 pub(crate) const REORDER_SPAN_SECS: u64 = 60;
@@ -228,6 +229,18 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
         while at < len && same_device(&msgs[at]) && msgs[at].sent_at <= m.sent_at {
             at += 1;
         }
+        // Another of our devices, or this one, may have sent something after that very message,
+        // neither knowing of the other's yet. Every device puts the two in one order: by the time
+        // each was sent with, and then by their ids.
+        let ours = |p: &StoredMessage| p.direction == m.direction && p.sender == m.sender;
+        let key = |p: &StoredMessage| (p.sent_at, p.msg_id.clone());
+        for (i, p) in msgs.iter().enumerate().skip(at) {
+            match p.system {
+                true => continue, // each device's own
+                false if ours(p) && key(p) < key(m) => at = i + 1,
+                false => break,
+            }
+        }
         // `pos` is above what that device's clock puts later. If the place it names is itself
         // one of those, or the last of them before that place is later by more than copies ever
         // overtake each other by, the clock was set back between: the place it names stands.
@@ -255,16 +268,20 @@ fn place(msgs: &[StoredMessage], m: &StoredMessage, source: Source) -> usize {
     pos
 }
 
+/// When `m` reached the device that has it.
+fn came(m: &StoredMessage) -> u64 {
+    match m.received_at {
+        0 => m.sent_at, // kept by a version that did not note it
+        at => at,
+    }
+}
+
 /// Two threads this device kept apart that turned out to be one conversation: together, in the
 /// order their messages reached it.
 pub(crate) fn join_threads(
     one: Vec<StoredMessage>,
     other: Vec<StoredMessage>,
 ) -> Vec<StoredMessage> {
-    let came = |m: &StoredMessage| match m.received_at {
-        0 => m.sent_at, // kept by a version that did not note it
-        at => at,
-    };
     let known: HashSet<String> = one.iter().map(|m| m.msg_id.clone()).collect();
     let mut other = other.into_iter().filter(|m| !known.contains(&m.msg_id));
     let mut next = other.next();
@@ -316,4 +333,21 @@ pub(crate) fn merge_threads(dst: &mut Vec<StoredMessage>, src: &[StoredMessage])
         out.extend(run.into_iter().flatten());
     }
     *dst = out;
+}
+
+/// [`merge_threads`] for `src` that is a stretch of the thread without a gap, as another device of
+/// ours has it, and need not begin where `dst` does. What it has before the first message that is
+/// in both goes right above that one. With none in both all of it goes above what came later than
+/// its last message: a stretch of older messages to the top, one that this device missed to the
+/// end, or above what it was sent since. (Only there two devices' clocks are compared.)
+pub(crate) fn merge_stretch(dst: &mut Vec<StoredMessage>, src: &[StoredMessage]) {
+    let Some(last) = src.last().map(came) else {
+        return;
+    };
+    let ids: HashSet<&str> = src.iter().map(|m| m.msg_id.as_str()).collect();
+    let both = dst.iter().position(|m| ids.contains(m.msg_id.as_str()));
+    let from = both.or_else(|| dst.iter().position(|m| came(m) >= last));
+    let mut rest = dst.split_off(from.unwrap_or(dst.len()));
+    merge_threads(&mut rest, src);
+    dst.append(&mut rest);
 }

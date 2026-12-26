@@ -573,8 +573,11 @@ async fn trouble_gate_the_sharers_uplink_falling() {
 /// QUIC / WebSocket): 1.5 Mb/s 98.2 / 95.1 %, silences from +3 s ≤ 120 / 140 ms, steady
 /// +0.4 / +0.7 s; 0.7 Mb/s 94.8 / 91.5 % (before: 62.2 / 86.6 %, never refused), refused
 /// +12.0 / +8.1 s, silences from then ≤ 159 / 161 ms.
+/// The refusal waits for the line to be quiet and for what each pair rests after a cut, which
+/// is a matter of luck: 0.1.75 and 0.1.76 in turns, 19 runs each on QUIC (2026-12-25), 6.5 to
+/// 22.5 s and 6.5 to 25.2 s, 4 and 5 of them over 15.
 const STABLE_WITHIN: u32 = 10_000;
-const LIMITED_WITHIN: u32 = 15_000;
+const LIMITED_WITHIN: u32 = 30_000;
 const SETTLE_MS: u32 = 3_000;
 const GAP_AFTER: u32 = 200;
 const HEARD_1500: f64 = 95.0;

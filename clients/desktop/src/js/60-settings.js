@@ -8,14 +8,12 @@ async function openSettings() {
   // and keeps its place.)
   const pane = $('[data-screen="settings"] .pane');
   if (pane) pane.scrollTop = 0;
+  showSection(null); // the menu (67-setmenu.js)
   show('settings');
   try {
     const st = await invoke('app_status');
     $('#se-user').textContent = st.account_id || '—';
     $('#se-relay').textContent = st.base_url || '—';
-    // The invite QR carries the shared access token — for an open relay there is no
-    // token and nothing to gate, so the button would only confuse.
-    $('#se-relay-qr').hidden = !st.private_relay;
   } catch (e) { /* ignore */ }
   $('#se-audit-res').textContent = '';
   $('#se-audit-res').className = '';
@@ -49,7 +47,7 @@ let myAvatar = null;
 function paintMyAvatar() {
   const el = $('#se-avatar');
   const label = $('#se-user').textContent || '?';
-  el.innerHTML = avatarInner(myAvatar, label, false) + `<span class="av-cam">${icon('cam')}</span>`;
+  el.innerHTML = avatarInner(myAvatar, label, false) + `<span class="av-cam">${icon('camera')}</span>`;
   el.style.setProperty('--av-h', hue(label));
   $('#se-avatar-rm').hidden = !isAvatar(myAvatar);
 }
@@ -76,53 +74,12 @@ async function refitMyAvatar() {
 $('#se-avatar').onclick = async () => { const a = await pickAvatar(); if (a) saveMyAvatar(a); };
 $('#se-avatar-rm').onclick = () => saveMyAvatar(null);
 
-// ── Relay row: copy address, invite QR (private relays), explainer ───────────────
+// ── Relay row: copy address ─────────────────────────────────────────────────────
 $('#se-relay-copy').onclick = async () => {
   const url = $('#se-relay').textContent;
   if (!url || url === '—') return;
   toast((await copyText(url)) ? 'Relay address copied' : 'Copy failed', 'ok');
 };
-$('#se-relay-qr').onclick = async () => {
-  let inviteStr;
-  try { inviteStr = await invoke('relay_invite'); } catch (e) { return toast(say(e), 'err'); }
-  const card = openModal(
-    `<h3>Invite to this relay</h3>
-     <p>Scan on the new member's connect screen (<em>Scan an invite QR</em>) — it fills
-        the relay address, the access token, and the pinned key in one go.</p>
-     <div class="invite-qr" id="mo-invite-qr"></div>
-     <p class="hint"><strong>Treat it like a key to the door:</strong> the QR contains the
-        relay's shared access token. Share it only with people you'd let onto the relay.</p>
-     <button class="btn btn-ghost btn-sm" id="mo-invite-copy">Copy as text instead</button>`);
-  const box = card.querySelector('#mo-invite-qr');
-  try {
-    const qr = qrcode(0, 'M');
-    qr.addData(inviteStr, 'Byte');
-    qr.make();
-    box.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 0, scalable: true, alt: { text: 'relay invite' } });
-  } catch (_) { box.textContent = 'QR too dense — use the text copy below'; }
-  card.querySelector('#mo-invite-copy').onclick = async () =>
-    toast((await copyText(inviteStr)) ? 'Invite copied — paste it into the relay address field' : 'Copy failed', 'ok');
-};
-$('#se-relay-info').onclick = () => {
-  const qrVisible = !$('#se-relay-qr').hidden;
-  openModal(
-    `<h3>Sharing this relay</h3>
-     <p><strong>Copy</strong> puts the relay address on the clipboard — handy for telling
-        someone where to connect without typing it.</p>
-     ${qrVisible
-        ? `<p><strong>Invite QR</strong> appears because this relay is private (it requires
-           an access token). The QR bundles the address, the token, and the relay's pinned
-           key so a new member sets up with one scan. The token is a shared secret — anyone
-           holding it can use the relay, so share invites only with people you trust. To
-           evict someone, the relay operator rotates the token.</p>`
-        : `<p>This relay is public (no access token configured), so there is no invite QR —
-           anyone can connect with just the address.</p>`}
-     <p>The pinned key in an invite is the relay's <em>Key Transparency</em> key: it lets
-        the new member verify the relay never swaps anyone's identity keys unnoticed.</p>
-     <button class="btn" id="mo-ok">Got it</button>`)
-    .querySelector('#mo-ok').onclick = closeModal;
-};
-
 // ── Privacy settings (B/C/D) ─────────────────────────────────────────────────────
 const NOTIF_LABELS = { sender_message: 'Sender & message', sender: 'Sender only', generic: "Generic" };
 // Internal call-control records only — never call audio, and never the call history in
@@ -132,9 +89,8 @@ const CALL_RETENTION_LABELS = { 0: 'Until the call ends', 86400: '24 hours', 604
 async function renderPrivacy() {
   let p;
   try { p = await invoke('privacy_prefs'); } catch (_) { return; }
-  const setState = (id, on) => { const e = $(id); e.textContent = on ? 'On' : 'Off'; e.className = on ? 'ok' : ''; };
-  setState('#se-typing-state', p.send_typing);
-  setState('#se-receipts-state', p.send_receipts);
+  setSwitch('#se-typing', p.send_typing);
+  setSwitch('#se-receipts', p.send_receipts);
   $('#se-notif-state').textContent = NOTIF_LABELS[p.notif_level] || 'Sender only';
   // Call-record retention is an Android-only control: it governs the phone's own
   // call-control store (the records that let a locked device stop ringing), which no
@@ -142,9 +98,7 @@ async function renderPrivacy() {
   // Answering from a lock screen is a phone problem: desktop is unlocked whenever it is
   // usable, so the control only means something on Android.
   $('#se-callunlock').hidden = !IS_ANDROID;
-  const unlockState = $('#se-callunlock-state');
-  unlockState.textContent = p.require_unlock_to_answer ? 'On' : 'Off';
-  unlockState.className = p.require_unlock_to_answer ? 'ok' : '';
+  setSwitch('#se-callunlock', p.require_unlock_to_answer);
   $('#se-callret').hidden = !IS_ANDROID;
   $('#se-callret-state').textContent = CALL_RETENTION_LABELS[p.call_retention_secs] || '7 days';
   cur.privacy = p;
@@ -152,67 +106,29 @@ async function renderPrivacy() {
   try {
     const rp = await invoke('msg_request_prefs');
     cur.reqPrefs = rp;
-    const st = $('#se-reqs-state');
-    st.textContent = rp.enabled ? 'On' : 'Off';
-    st.className = rp.enabled ? 'ok' : '';
+    setSwitch('#se-reqs', rp.enabled);
     // The sub-choice only means something while requests are on.
     $('#se-reqtext').hidden = !rp.enabled;
-    $('#se-reqtext-state').textContent = rp.allow_text ? 'Travels along' : 'Request only';
+    setSwitch('#se-reqtext', rp.allow_text);
   } catch (_) {}
 }
 
-// Master switch: ask-first (requests) vs open messaging.
-$('#se-reqs').onclick = () => {
+// Master switch: ask-first (requests) vs open messaging. Off lets everybody in, so that is asked.
+async function saveReqPrefs(enabled, allowText) {
+  try { await invoke('set_msg_request_prefs', { enabled, allowText }); } catch (e) { toast(say(e), 'err'); }
+  await renderPrivacy();
+}
+$('#se-reqs').onclick = async () => {
   const p = cur.reqPrefs || { enabled: true, allow_text: false };
-  const card = openModal(
-    `<h3>Message requests</h3>
-     <p>Who can start a conversation with you.</p>
-     <div class="modal-list">
-       <button data-v="on" ${p.enabled ? 'class="sel"' : ''}>${icon('users')}Ask first${p.enabled ? '<em>current</em>' : ''}
-         <small>Someone new shows up as a request — nothing rings, nothing lands in your
-         chats, until you accept. Recommended.</small></button>
-       <button data-v="off" ${!p.enabled ? 'class="sel"' : ''}>${icon('chat')}Open${!p.enabled ? '<em>current</em>' : ''}
-         <small>Anyone who knows your username can message and call you directly.
-         Pending requests are accepted when you switch.</small></button>
-     </div>
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  card.querySelectorAll('[data-v]').forEach((b) => {
-    b.onclick = async () => {
-      closeModal();
-      try {
-        await invoke('set_msg_request_prefs', { enabled: b.dataset.v === 'on', allowText: p.allow_text });
-        await renderPrivacy();
-      } catch (e) { toast(say(e), 'err'); }
-    };
-  });
-  card.querySelector('#mo-no').onclick = closeModal;
+  if (p.enabled && !(await confirmModal('Let anyone message you?',
+    'Everybody who knows your username can then message and call you directly. Requests that are waiting are accepted.',
+    'Let anyone in'))) return;
+  saveReqPrefs(!p.enabled, p.allow_text);
 };
-
 // Sub-choice: does a requester's first message travel along with the request?
 $('#se-reqtext').onclick = () => {
   const p = cur.reqPrefs || { enabled: true, allow_text: false };
-  const card = openModal(
-    `<h3>Message with request</h3>
-     <p>What happens to a new person's first message while their request waits.</p>
-     <div class="modal-list">
-       <button data-v="off" ${!p.allow_text ? 'class="sel"' : ''}>${icon('shield')}Request only${!p.allow_text ? '<em>current</em>' : ''}
-         <small>You only see that they want to chat — their messages stay out until you
-         accept. Recommended.</small></button>
-       <button data-v="on" ${p.allow_text ? 'class="sel"' : ''}>${icon('chat')}Message travels along${p.allow_text ? '<em>current</em>' : ''}
-         <small>Their first messages ride with the request, so you can read them before
-         deciding.</small></button>
-     </div>
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  card.querySelectorAll('[data-v]').forEach((b) => {
-    b.onclick = async () => {
-      closeModal();
-      try {
-        await invoke('set_msg_request_prefs', { enabled: p.enabled, allowText: b.dataset.v === 'on' });
-        await renderPrivacy();
-      } catch (e) { toast(say(e), 'err'); }
-    };
-  });
-  card.querySelector('#mo-no').onclick = closeModal;
+  saveReqPrefs(p.enabled, !p.allow_text);
 };
 $('#se-typing').onclick = async () => {
   const v = !(cur.privacy && cur.privacy.send_typing);
@@ -260,6 +176,7 @@ $('#se-proxy').onclick = async () => {
        ${cur ? '<button class="btn btn-ghost btn-sm" id="mo-clear">Turn off</button>' : ''}
        <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>
      </div>`);
+  enterPresses(['#mo-proxy'], '#mo-save');
   card.querySelector('#mo-save').onclick = async () => {
     const v = card.querySelector('#mo-proxy').value.trim();
     if (!v) return;
@@ -316,10 +233,8 @@ async function handleNavigate(p) {
 
 
 // ── Devices: list, link, revoke, self-audit, re-sync, primary transfer ───────────
-let linkedHistoryPending = false; // this (linked) device's history didn't transfer at link
 async function renderDevices() {
   const box = $('#se-devices');
-  $('#se-resync').hidden = !linkedHistoryPending;
   let devices = [];
   try { devices = await invoke('list_devices'); }
   catch (_) { box.innerHTML = '<div class="hint devrow-hint">Unavailable.</div>'; return; }
@@ -328,6 +243,7 @@ async function renderDevices() {
   const mine = devices.find((d) => d.is_this_device);
   const iAmPrimary = !devices.length || !!(mine && mine.is_primary);
   $('#se-link').hidden = !iAmPrimary;
+  $('#se-resync').hidden = iAmPrimary; // (13-handover.js)
   // Renaming and account deletion are primary-only ceremonies (the account key lives there).
   $('#se-chuser').hidden = !iAmPrimary;
   $('#se-delacct').hidden = !iAmPrimary;
@@ -338,10 +254,10 @@ async function renderDevices() {
       const label = d.is_this_device ? 'This device' : (d.is_primary ? 'Primary device' : 'Linked device');
       const idShort = d.is_primary ? 'primary' : d.device_id.slice(0, 10) + '…';
       const acts = (iAmPrimary && !d.is_this_device && !d.is_primary)
-        ? `<button class="btn btn-sm btn-ghost dev-promote" data-id="${escapeHtml(d.device_id)}">Make primary…</button>
+        ? `${d.state ? '' : `<button class="btn btn-sm btn-ghost dev-promote" data-id="${escapeHtml(d.device_id)}">Make primary…</button>`}
            <button class="btn btn-sm btn-danger dev-revoke" data-id="${escapeHtml(d.device_id)}" data-runs="${escapeHtml(d.runs)}">Revoke</button>` : '';
       return `<div class="devrow"><span class="rowico" data-icon="${d.is_primary ? 'shield' : 'lock'}"></span>
-        <div class="devrow-body"><b>${escapeHtml(label)}</b><em class="mono">${escapeHtml(idShort)}</em></div>${acts}</div>`;
+        <div class="devrow-body"><b>${escapeHtml(label)}</b><em class="mono">${escapeHtml(idShort)}</em>${handingNote(d.state)}</div>${acts}</div>`;
     }).join('');
     $$('[data-icon]', box).forEach((el) => (el.innerHTML = icon(el.dataset.icon)));
     $$('.dev-revoke', box).forEach((b) => (b.onclick = () => revokeDevice(b.dataset.id, b.dataset.runs)));
@@ -417,7 +333,8 @@ function looksLikeLinkRequest(text) {
 // Open the camera and scan until a QR matching `accept` is read (default: a device
 // link code). Resolves the decoded text, or null on cancel. The stream stays inside
 // this function and is stopped on every exit.
-async function scanQr(accept = looksLikeLinkRequest) {
+async function scanQr(accept = looksLikeLinkRequest, hint = 'Point the camera at the QR code on your new device') {
+  const asked = scrubs;
   await loadJsQR();
   let stream;
   try {
@@ -429,7 +346,9 @@ async function scanQr(accept = looksLikeLinkRequest) {
     throw new Error(e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')
       ? 'camera permission denied' : 'camera unavailable');
   }
+  if (asked !== scrubs) { stream.getTracks().forEach((t) => t.stop()); return null; } // locked meanwhile
   const ui = $('#scanui'), video = $('#scan-video');
+  $('#scan-hint').textContent = hint;
   video.srcObject = stream;
   ui.hidden = false;
   try { await video.play(); } catch (_) {}
@@ -468,15 +387,14 @@ $('#se-link').onclick = () => {
   const canScan = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   const card = openModal(
     `<h3>Link a device</h3>
-     <p>On your new device, tap <em>Link this as a new device</em> — it shows a QR code.
-        Scan it here (or paste the text code). Your password authorizes it and seals your
-        history for transfer.</p>
+     <p>On the new device, choose <em>I already have an account</em>: it shows a code. Scan
+        it here, or paste it as text. Your password approves it and protects your chats on the way.</p>
      ${canScan ? '<button class="btn" id="mo-scan">Scan QR code</button>' : ''}
      <textarea id="mo-code" class="mono linkcode" rows="4" placeholder="…or paste the link code" spellcheck="false"></textarea>
      <p class="hint mono fingerprint" id="mo-fpr" hidden></p>
      <p class="hint" id="mo-attest" hidden></p>
      <input id="mo-pw" type="password" autocomplete="current-password" placeholder="account password" />
-     <button class="btn" id="mo-ok">Authorize device</button>
+     <button class="btn" id="mo-ok">Approve this device</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   const codeEl = card.querySelector('#mo-code');
   const fprEl = card.querySelector('#mo-fpr');
@@ -523,7 +441,7 @@ $('#se-link').onclick = () => {
         codeEl.value = text;
         await updateFpr();
         card.querySelector('#mo-pw').focus();
-        toast('Code scanned — check the key fingerprint matches the new device', 'ok');
+        toast('Code scanned. Check that the new device shows the same key', 'ok');
       }
     } catch (e) { busy(scanBtn, false); toast(say(e), 'err'); }
   };
@@ -534,14 +452,15 @@ $('#se-link').onclick = () => {
     if (!linkRequest) return toast('Scan or paste the link code', 'err');
     if (!accountPassword) return toast('Enter your password', 'err');
     const btn = card.querySelector('#mo-ok');
-    busy(btn, true, 'Authorizing…');
+    busy(btn, true, 'Approving…');
     try {
       await invoke('authorize_device', { linkRequest, accountPassword });
       closeModal();
-      toast('Device authorized — finish on the new device', 'ok');
+      toast('Approved. Your chats are on their way to it: keep Sona open here until they are.', 'ok', 5000);
       renderDevices();
-    } catch (e) { toast(say(e), 'err'); busy(btn, false); }
+    } catch (e) { toast(sayApproval(e), 'err', 5000); busy(btn, false); }
   };
+  card.querySelector('#mo-pw').addEventListener('keydown', (e) => { if (e.key === 'Enter') card.querySelector('#mo-ok').click(); });
 };
 
 // ── Primary-ownership transfer ────────────────────────────────────────────────────
@@ -573,38 +492,36 @@ function transferPrimaryModal(deviceId) {
   };
 }
 
-let demotionTimer = null;
-function startDemotionWatch(intervalMs = 5000) {
-  if (demotionTimer) return;
-  let ticks = 0;
-  demotionTimer = setInterval(async () => {
-    ticks += 1;
-    let res = 'pending';
-    try { res = await invoke('check_transfer_cmd'); } catch (_) { /* offline — keep trying */ }
-    if (res === 'demoted') {
-      clearInterval(demotionTimer); demotionTimer = null;
-      toast('Primary role transferred — this is now a linked device', 'ok');
-      if (current === 'settings') renderDevices();
-    } else if (res === 'none') {
-      clearInterval(demotionTimer); demotionTimer = null;
-    } else if (ticks > 24 && intervalMs < 60000) {
-      // Still pending after ~2 min of snappy polling: NEVER give up while the offer is
-      // out (once the target accepts, the account mailbox is no longer ours — this poll
-      // is the only way this device learns it must demote), just slow to once a minute.
-      clearInterval(demotionTimer); demotionTimer = null;
-      startDemotionWatch(60000);
-    }
-  }, intervalMs);
+// Whether the other device has taken the role over: once it has, the account's mailbox is not this
+// one's any more, so nothing but asking tells. Every few seconds while an offer is out, after two
+// minutes once a minute, for as long as it is out. Without one ('primary') hardly ever: only for
+// an offer whose note was lost with the app.
+const demotion = { timer: null, asks: 0, looks: 0, state: '' };
+function startDemotionWatch() {
+  Object.assign(demotion, { asks: 0, looks: demotion.looks + 1, state: 'pending' });
+  clearTimeout(demotion.timer);
+  demotion.timer = setTimeout(demotionLook, 5000);
 }
-
-// Re-arm the demotion watch after a restart/unlock while a transfer is still pending.
-async function resumeDemotionWatch() {
-  try {
-    const res = await invoke('check_transfer_cmd');
-    if (res === 'pending') startDemotionWatch();
-    else if (res === 'demoted') toast('Primary role transferred — this is now a linked device', 'ok');
-  } catch (_) { /* best-effort */ }
+async function demotionLook() {
+  const look = ++demotion.looks;
+  let res = '';
+  // (No connection: an offer is still out if it was.)
+  try { res = await invoke('check_transfer_cmd'); } catch (_) { if (demotion.state === 'pending') res = 'pending'; }
+  if (look !== demotion.looks) return; // another look, or a new offer, came after this one
+  demotion.state = res;
+  if (res === 'demoted') {
+    toast('Primary role transferred. This is now a linked device', 'ok');
+    if (current === 'settings') renderDevices();
+  }
+  const wait = { pending: ++demotion.asks > 24 ? 60000 : 5000, primary: 600000, '': 60000 }[res];
+  clearTimeout(demotion.timer);
+  demotion.timer = wait ? setTimeout(demotionLook, wait) : null;
 }
+// After every unlock, and back from the other device, where the offer was perhaps just accepted.
+function resumeDemotionWatch() { return demotionLook(); }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && demotion.state === 'pending') demotionLook();
+});
 
 // The relay revoked this device (it was unlinked on another device). Hard lockout:
 // close everything transient and pin the UI on the explanation screen — messaging is
@@ -614,7 +531,7 @@ function showRevoked() {
   show('revoked');
 }
 listen('revoked', showRevoked);
-$('#rv-relink').onclick = () => show('link');
+$('#rv-relink').onclick = () => openLink();
 $('#rv-newacc').onclick = () => show('create');
 
 // The relay's access gate refused this device's shared token — the operator rotated it
@@ -645,51 +562,3 @@ listen('primary_transfer', async () => {
     if (current === 'settings') renderDevices();
   } catch (e) { toast(say(e), 'err'); }
 });
-
-// Linked device: history transfer expired — ask the primary to re-export, then poll.
-$('#se-resync').onclick = async () => {
-  const password = await passwordPrompt('Re-sync history',
-    'Your account password unlocks the re-exported history once your primary device sends it.');
-  if (!password) return;
-  toast('Requesting history from your primary…', '');
-  let prov;
-  try { prov = await invoke('request_resync'); }
-  catch (e) { return toast(say(e), 'err'); }
-  const [provisioningId, linkSecretB64] = prov;
-  // Poll for a minute; the primary approves with its password on its side.
-  let tries = 0;
-  const timer = setInterval(async () => {
-    tries += 1;
-    let got = false;
-    try {
-      got = await invoke('poll_resync_cmd', { provisioningId, linkSecretB64, accountPassword: password });
-    } catch (e) { clearInterval(timer); return toast(say(e), 'err'); }
-    if (got) {
-      clearInterval(timer);
-      linkedHistoryPending = false;
-      toast('History synced', 'ok');
-      renderDevices();
-      loadChats();
-    } else if (tries >= 20) {
-      clearInterval(timer);
-      toast('No history yet — approve the request on your primary device, then retry', '');
-    }
-  }, 3000);
-};
-
-// Primary: a linked device asked to re-sync history — prompt for the password to allow.
-listen('resync_request', async (ev) => {
-  const { sender_key, provisioning_id, link_secret_b64 } = ev.payload || {};
-  if (!provisioning_id) return;
-  const password = await passwordPrompt('Sync history to your other device?',
-    'One of your devices asked for your chat history. Enter your password to seal and send it.');
-  if (!password) return;
-  try {
-    await invoke('fulfill_resync_cmd', {
-      senderKey: sender_key, provisioningId: provisioning_id,
-      linkSecretB64: link_secret_b64, accountPassword: password,
-    });
-    toast('History sent to your device', 'ok');
-  } catch (e) { toast(say(e), 'err'); }
-});
-

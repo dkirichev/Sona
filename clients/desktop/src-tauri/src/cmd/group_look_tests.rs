@@ -54,6 +54,7 @@ fn from_the_laptop(t: &Linked, id: &str) -> InboundEvent {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     }
 }
@@ -163,6 +164,7 @@ async fn a_group_notification_names_the_member() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     };
     s.history.know_this_device(&t.alice_key, "alice-signs");
@@ -317,4 +319,42 @@ async fn nothing_of_a_contact_who_moved_is_lost_while_it_is_asked() {
     let shown = s.history.messages(&t.bob_key).iter();
     let shown: Vec<_> = shown.map(|m| m.body.as_str()).collect();
     assert_eq!(shown, ["one", "two", "three"]);
+}
+
+/// A new timer is said in the group's thread if it counts: not the one that a later one, set here,
+/// had replaced before it arrived.
+#[tokio::test]
+async fn a_timer_that_does_not_count_is_not_said_in_the_thread() {
+    let t = linked();
+    let group = t.group_id.as_str();
+    let mut s = t.inner.lock().await;
+    let history = &mut s.history;
+    history.set_group_timer(group, Some(60));
+    let news = client_core::history::GroupNews::Timer { secs: Some(60) };
+    assert!(history.tell_group(group, news, now_secs()));
+    let now = now_secs() * 1000;
+    let hour = 3_600_000;
+    // (Without a time, as v0.1.75 says it, it counts as it arrives.)
+    let told = [
+        (Some(now - hour), 100, 0),
+        (Some(now - hour), 60, 0),
+        (Some(now + hour), 200, 1),
+        (Some(now), 300, 1),
+        (None, 400, 2),
+    ];
+    for (at, secs, said) in told {
+        let event = InboundEvent::GroupTimerUpdate {
+            sender_identity_key: t.bob_key.clone(),
+            group_id: group.into(),
+            disappearing_secs: Some(secs),
+            at,
+        };
+        history.apply(&event);
+        crate::group_look::timer_chip(history, &event);
+        let g = history.group(group).unwrap();
+        let lines = g.messages.iter().filter(|m| m.system).count();
+        assert_eq!(lines, said, "{at:?}");
+    }
+    let g = history.group(group).unwrap();
+    assert_eq!(g.disappearing_secs, Some(400));
 }

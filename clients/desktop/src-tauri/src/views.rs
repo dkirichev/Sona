@@ -20,6 +20,8 @@ pub(crate) struct StatusView {
     /// An access token is configured for this relay (private relay). Drives the
     /// invite-QR button in settings — meaningless to show for an open relay.
     pub(crate) private_relay: bool,
+    /// This (new) device was being linked to an account when it was closed.
+    pub(crate) linking: bool,
 }
 
 /// One row in the chat list — a 1:1 chat or a group.
@@ -88,6 +90,9 @@ pub(crate) struct MsgView {
     pub(crate) voice: bool,
     /// Voice messages: recorded length in seconds.
     pub(crate) duration_secs: u32,
+    /// A picture's size, if its sender said it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pic: Option<(u32, u32)>,
     /// Delivery state for outgoing messages: "sending" (not out yet) | "failed" | "sent" |
     /// "delivered" | "seen".
     pub(crate) status: &'static str,
@@ -209,12 +214,13 @@ impl From<&StoredMessage> for MsgView {
             attachment: m.attachment.is_some(),
             voice: m.attachment.as_ref().is_some_and(|a| a.voice),
             duration_secs: m.attachment.as_ref().map_or(0, |a| a.duration_secs),
+            pic: m.attachment.as_ref().and_then(|a| a.picture_size()),
             status: status_str(m.status),
             failed: None,
             in_doubt: false,
             edited: m.edited,
-            reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(quoted),
+            reply_to_id: m.answers().map(|r| r.msg_id.clone()),
+            reply_preview: m.answers().map(quoted),
             reactions: group_reactions(&m.reactions),
             caption: m.attachment.as_ref().and_then(|a| a.caption.clone()),
             peaks: m
@@ -244,12 +250,13 @@ impl From<&client_core::Unsent> for MsgView {
             attachment: m.attachment.is_some(),
             voice: m.attachment.as_ref().is_some_and(|a| a.voice),
             duration_secs: m.attachment.as_ref().map_or(0, |a| a.duration_secs),
+            pic: m.attachment.as_ref().and_then(|a| a.picture_size()),
             status: "sending",
             failed: None,
             in_doubt: false,
             edited: false,
-            reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(quoted),
+            reply_to_id: m.answers().map(|r| r.msg_id.clone()),
+            reply_preview: m.answers().map(quoted),
             reactions: Vec::new(),
             caption: m.attachment.as_ref().and_then(|a| a.caption.clone()),
             peaks: m
@@ -547,6 +554,8 @@ pub(crate) struct DeviceView {
     /// The groups whose members only this device can change, by name: "" as a rule, for a linked
     /// one.
     pub(crate) runs: String,
+    /// How a device linked from here is doing (`cmd::handover::state_of`).
+    pub(crate) state: &'static str,
 }
 
 /// Hardware-attestation verdict for a scanned link request (advisory, shown in the
@@ -559,12 +568,25 @@ pub(crate) struct AttestView {
     pub(crate) detail: String,
 }
 
-#[derive(Serialize)]
-pub(crate) struct LinkCompleteView {
-    pub(crate) account_id: String,
-    /// `false` = the device is linked and works, but pre-existing history did not transfer
-    /// (blob expired) — the UI should offer a re-sync.
+/// What a new device found when it looked whether it is approved.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct LinkLookView {
+    /// "waiting", "password" (what is there does not open with the password typed here) or
+    /// "done".
+    pub(crate) state: String,
+    pub(crate) account_id: Option<String>,
+    /// `false`: linked, but the chats are not on the relay any more. They can be asked for.
     pub(crate) history_synced: bool,
+}
+
+impl LinkLookView {
+    pub(crate) fn of(state: &str) -> Self {
+        Self {
+            state: state.into(),
+            account_id: None,
+            history_synced: false,
+        }
+    }
 }
 
 /// Everything the lock screen and the settings' security section need in one shot.

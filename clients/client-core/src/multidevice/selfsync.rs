@@ -1,5 +1,5 @@
 use super::*;
-use crate::history::{Change, LeftOut};
+use crate::history::{Change, LeftOut, Setting};
 
 impl Client {
     /// Prepare a fan-out of a text message to `contact` across all its devices, plus a
@@ -82,16 +82,19 @@ impl Client {
                 sticker: None,
                 after: after.clone(),
             };
-        self.prepare_fanout(
-            routes,
-            account,
-            history,
-            contact,
-            recipient_payload,
-            Some(&self_of),
-            Some(ts),
-        )
-        .await
+        let fan = self
+            .prepare_fanout(
+                routes,
+                account,
+                history,
+                contact,
+                recipient_payload,
+                Some(&self_of),
+                Some(ts),
+            )
+            .await?;
+        self.owe_message(history, contact, &fan);
+        Ok(fan)
     }
     /// Prepare a fan-out of an attachment reference across a contact's devices, with a
     /// self-sync copy to the sender's own devices.
@@ -123,16 +126,19 @@ impl Client {
                 fwd: forwarded,
                 after: after.clone(),
             };
-        self.prepare_fanout(
-            None,
-            account,
-            history,
-            contact,
-            recipient_payload,
-            Some(&self_of),
-            Some(attachment.ts),
-        )
-        .await
+        let fan = self
+            .prepare_fanout(
+                None,
+                account,
+                history,
+                contact,
+                recipient_payload,
+                Some(&self_of),
+                Some(attachment.ts),
+            )
+            .await?;
+        self.owe_message(history, contact, &fan);
+        Ok(fan)
     }
     /// Prepare a fan-out of a read (`seen`) receipt: sent to the contact's devices, and
     /// self-synced to the sender's own devices so every device clears the unread badge.
@@ -202,6 +208,7 @@ impl Client {
         emoji: String,
         add: bool,
     ) -> Result<Fanout> {
+        let what = Setting::reaction(&target_msg_id, &emoji);
         let recipient_payload = ChatPayload::Reaction {
             target_msg_id: target_msg_id.clone(),
             emoji: emoji.clone(),
@@ -215,16 +222,19 @@ impl Client {
                 emoji: emoji.clone(),
                 add,
             };
-        self.prepare_fanout(
-            None,
-            account,
-            history,
-            contact,
-            recipient_payload,
-            Some(&self_of),
-            None,
-        )
-        .await
+        let fan = self
+            .prepare_fanout(
+                None,
+                account,
+                history,
+                contact,
+                recipient_payload,
+                Some(&self_of),
+                None,
+            )
+            .await?;
+        self.note_untold(history, contact, &what, &fan);
+        Ok(fan)
     }
     /// Prepare a fan-out of a 1:1 message-pin toggle: sent to the contact's devices, and
     /// self-synced to the sender's own devices so every device shows the same pins.
@@ -236,6 +246,7 @@ impl Client {
         msg_id: String,
         pin: bool,
     ) -> Result<Fanout> {
+        let what = Setting::pin(&msg_id);
         let recipient_payload = ChatPayload::PinMsg {
             msg_id: msg_id.clone(),
             pin,
@@ -245,21 +256,25 @@ impl Client {
             msg_id: msg_id.clone(),
             pin,
         };
-        self.prepare_fanout(
-            None,
-            account,
-            history,
-            contact,
-            recipient_payload,
-            Some(&self_of),
-            None,
-        )
-        .await
+        let fan = self
+            .prepare_fanout(
+                None,
+                account,
+                history,
+                contact,
+                recipient_payload,
+                Some(&self_of),
+                None,
+            )
+            .await?;
+        self.note_untold(history, contact, &what, &fan);
+        Ok(fan)
     }
     /// Prepare a fan-out of a disappearing-timer change: sent to every one of the
     /// contact's devices (so all of them stamp the same `delete_at` on the messages that
     /// follow), and self-synced to the sender's own devices (so a timer set on one of our
-    /// devices governs the copies every other device records too).
+    /// devices governs the copies every other device records too). As it was set
+    /// ([`History::set_timer_here`]), which is first.
     pub async fn prepare_timer_fanout(
         &self,
         account: &mut Account,
@@ -267,21 +282,32 @@ impl Client {
         contact: &Contact,
         secs: Option<u64>,
     ) -> Result<Fanout> {
-        let recipient_payload = ChatPayload::Timer { secs };
+        let what = Setting::timer();
+        let set = history.timer_set(&contact.identity_key);
+        let at = set.as_ref().map(|(at, _)| *at);
+        let recipient_payload = ChatPayload::Timer {
+            secs,
+            at,
+            from: account.account_id().to_string(),
+        };
         let self_of = move |peer_key: String, _pu: String, _mid: String| ChatPayload::SelfTimer {
             peer_key,
             secs,
+            set: set.clone(),
         };
-        self.prepare_fanout(
-            None,
-            account,
-            history,
-            contact,
-            recipient_payload,
-            Some(&self_of),
-            None,
-        )
-        .await
+        let fan = self
+            .prepare_fanout(
+                None,
+                account,
+                history,
+                contact,
+                recipient_payload,
+                Some(&self_of),
+                None,
+            )
+            .await?;
+        self.note_untold(history, contact, &what, &fan);
+        Ok(fan)
     }
     /// Prepare an ephemeral typing fan-out: one sealed copy per recipient device we
     /// ALREADY share a session with. Deliberately cheap and network-free: typing fires
@@ -395,6 +421,9 @@ impl Client {
     /// (encrypted) payload but get a fresh random id on the *envelope*, because the
     /// envelope id is the relay's dedup token and the recipient of this message learns the
     /// shared one (SP-06).
+    ///
+    /// A device the relay has no keys for (one that is being linked) stops nobody: it is left out,
+    /// and named in [`Fanout`]. Only a contact with no keys for any device is not reached.
     #[allow(clippy::type_complexity)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_fanout(
@@ -430,14 +459,23 @@ impl Client {
             .as_str()
             .to_string();
 
+        let mut without = Vec::new();
+        let mut no_keys = None;
         let mut immediate = Vec::new();
         for d in &rec.devices {
             let mailbox = device_mailbox_hash(&rec_hash, &d.device_id)
                 .ok_or_else(|| ClientError::Protocol("bad device mailbox".into()))?
                 .as_str()
                 .to_string();
-            self.device_session(routes, account, &mailbox, &d.identity_key)
-                .await?;
+            let session = self.device_session(routes, account, &mailbox, &d.identity_key);
+            match session.await {
+                Err(e) if untold::has_no_keys(&e) => {
+                    without.push(((mailbox, d.identity_key.clone()), false));
+                    no_keys = Some(e);
+                    continue;
+                }
+                session => session?,
+            }
             immediate.push(seal_payload_to(
                 account,
                 &mailbox,
@@ -445,6 +483,10 @@ impl Client {
                 &recipient_payload,
                 &msg_id,
             )?);
+        }
+
+        if let Some(e) = no_keys.filter(|_| immediate.is_empty()) {
+            return Err(e);
         }
 
         let mut deferred = Vec::new();
@@ -461,8 +503,14 @@ impl Client {
                     .ok_or_else(|| ClientError::Protocol("bad device mailbox".into()))?
                     .as_str()
                     .to_string();
-                self.device_session(routes, account, &mailbox, &d.identity_key)
-                    .await?;
+                let session = self.device_session(routes, account, &mailbox, &d.identity_key);
+                match session.await {
+                    Err(e) if untold::has_no_keys(&e) => {
+                        without.push(((mailbox, d.identity_key.clone()), true));
+                        continue;
+                    }
+                    session => session?,
+                }
                 // The payload carries the SHARED logical id — that is what every device
                 // dedups and threads on, and it must not change.
                 let payload = build_self(
@@ -473,10 +521,10 @@ impl Client {
                 // …but the ENVELOPE gets a fresh random id (SP-06). The relay's dedup is
                 // first-writer-wins on (mailbox, msg_id), and the recipient of this
                 // message learns the shared id from their own copy. Self-sync copies are
-                // deliberately delayed by up to SELF_SYNC_MAX_JITTER_SECS and drained
+                // deliberately delayed (`self_sync_delay`) and drained
                 // from the outbox later, and our own device mailboxes are derivable from
                 // the public KT roster — so a hostile recipient could post junk under
-                // that id into each of our device mailboxes inside the jitter window,
+                // that id into each of our device mailboxes inside that window,
                 // win the dedup, and have every real self-sync copy silently discarded.
                 // The relay answers 202, `outbox_ack` retires it as sent, and the message
                 // we sent from the phone simply never appears on the laptop: silent,
@@ -501,47 +549,8 @@ impl Client {
             sent_at: ts,
             immediate,
             deferred,
+            without,
         })
-    }
-    /// Seal a self-sync of our own profile picture to each of our OTHER devices. The caller
-    /// pushes these onto the durable outbox (so a change made offline still reaches every
-    /// device on the next drain) and records the picture locally. No copy is sealed to this
-    /// device. `avatar` is already sanitized by the caller (`History::set_my_avatar`).
-    pub async fn prepare_profile_selfsync(
-        &self,
-        account: &mut Account,
-        history: &mut History,
-        avatar: Option<String>,
-    ) -> Result<Vec<Envelope>> {
-        let my_username = account.account_id().to_string();
-        let me = self.resolve_account_devices(history, &my_username).await?;
-        history.adopt_self(&me);
-        let my_hash = IdentityHash::from_identifier(&my_username)
-            .as_str()
-            .to_string();
-        let my_device = history.self_device_id();
-        let msg_id = random_msg_id();
-        let payload = ChatPayload::SelfProfile { avatar };
-        let mut out = Vec::new();
-        for d in &me.devices {
-            if d.device_id == my_device {
-                continue; // never sync to ourselves
-            }
-            let mailbox = device_mailbox_hash(&my_hash, &d.device_id)
-                .ok_or_else(|| ClientError::Protocol("bad device mailbox".into()))?
-                .as_str()
-                .to_string();
-            self.ensure_device_session(account, &mailbox, &d.identity_key)
-                .await?;
-            out.push(seal_payload_to(
-                account,
-                &mailbox,
-                &d.identity_key,
-                &payload,
-                &msg_id,
-            )?);
-        }
-        Ok(out)
     }
     /// Send a group message with **per-device fan-out**: to every device of every other
     /// member (resolved from each member's verified roster) AND to our own other devices
@@ -595,6 +604,7 @@ impl Client {
             fwd: forwarded,
             sticker: None,
             after: None,
+            epoch: None,
         };
         let own = with_after(&payload, history.group_anchor_for(&group.id, None));
         let (msg_id, members, own) = self
@@ -641,6 +651,7 @@ impl Client {
             name: name.to_string(),
             disappearing_secs: Some(timer_secs.unwrap_or(0)),
             avatar,
+            beside: None,
         };
         self.fan_group_payload(account, history, group, &payload)
             .await
@@ -666,6 +677,7 @@ impl Client {
             expire_secs: Some(history.group_timer(&group.id).unwrap_or(0)),
             fwd: forwarded,
             after: None,
+            epoch: None,
         };
         let own = with_after(&payload, history.group_anchor_for(&group.id, None));
         let msg_id = self
@@ -686,6 +698,7 @@ impl Client {
         let payload = ChatPayload::GroupTimer {
             group_id: group.id.clone(),
             secs,
+            at: None,
         };
         self.fan_group_payload(account, history, group, &payload)
             .await
@@ -1150,6 +1163,8 @@ impl Client {
         let payload = ChatPayload::SyncRequest {
             provisioning_id: provisioning_id.clone(),
             link_secret_b64: link_secret_b64.clone(),
+            shown: None,
+            since: None,
         };
         let env = seal_payload_to(
             account,
@@ -1201,7 +1216,8 @@ impl Client {
     ) -> Result<()> {
         let link_secret = csync::link_secret_from_b64(link_secret_b64)
             .ok_or_else(|| ClientError::Protocol("bad link secret".into()))?;
-        let blob = csync::seal_history(password, &link_secret, &history.export_plaintext())
+        let plain = history.export_within(csync::MOST_IN_ONE_PIECE);
+        let blob = csync::seal_history(password, &link_secret, &plain)
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
         let resp = self
             .bulk
@@ -1318,7 +1334,7 @@ impl Client {
         password: &str,
         link_secret: &[u8; csync::LINK_SECRET_LEN],
     ) -> Result<String> {
-        let plaintext = history.export_plaintext();
+        let plaintext = history.export_within(csync::MOST_IN_ONE_PIECE);
         let blob = csync::seal_history(password, link_secret, &plaintext)
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
         self.upload_sync_blob(blob).await

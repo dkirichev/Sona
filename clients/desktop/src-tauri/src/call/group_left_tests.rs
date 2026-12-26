@@ -287,3 +287,46 @@ async fn a_return_on_another_device_is_not_held_against_its_clock() {
     sent(now_secs() - 2).await;
     assert!(!gone().await, "the return is passed over");
 }
+
+/// `from`'s leave of the mesh's call, said at `at`, reaches `to`.
+async fn left(mesh: &Mesh, to: usize, from: usize, at: u64) {
+    let sender = &mesh.nodes[from].dev.key;
+    let mut event = terminal(&mesh.g, sender, CallTerminalReason::DeclinedHere);
+    if let InboundEvent::GroupCallTerminalV2 { expires_at, .. } = &mut event {
+        *expires_at = at + client_core::callstate::CALL_SIGNAL_TTL_SECS;
+    }
+    let dev = &mesh.nodes[to].dev;
+    handle_call_signal(&dev.inner, &dev.client, event).await;
+}
+
+/// The other way round: the leave arrives after the offer of the return that followed it. The
+/// member is in the call, for who is in it and for who is not; the next leave counts.
+#[tokio::test]
+async fn a_leave_older_than_the_return_says_nothing() {
+    let mesh = mesh_of(3, CADENCE, false, CALL_RING_TIMEOUT_SECS).await;
+    let at = now_secs();
+    let (returns, rest) = (1, others(&mesh, 1));
+    let (inside, outside) = (rest[0], rest[1]);
+    mesh.leave(outside, false).await;
+    let name = &mesh.nodes[returns].name;
+    for &j in &rest {
+        offered(&mesh, j, returns, at + 1, true).await;
+        left(&mesh, j, returns, at).await;
+    }
+    let gone = || async {
+        let s = mesh.nodes[inside].dev.inner.lock().await;
+        let call = s.group_call.as_ref().expect("in the call");
+        call.departed.contains(name)
+    };
+    let known = || async {
+        let seen = mesh.seen(outside).await;
+        seen.is_some_and(|seen| seen.present.values().any(|there| there == name))
+    };
+    assert!(!gone().await, "marked as gone while they come in");
+    assert!(known().await, "not known to be in it any more");
+    for &j in &rest {
+        left(&mesh, j, returns, at + 2).await;
+    }
+    assert!(gone().await, "a later leave counts for the call");
+    assert!(!known().await, "a later leave counts outside it");
+}

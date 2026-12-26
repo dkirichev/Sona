@@ -281,6 +281,10 @@ async fn a_group_message_written_offline_goes_out_once_to_everyone() {
     let stored: Vec<_> = g.messages.iter().filter(|m| !m.system).collect();
     assert_eq!(stored.len(), 2);
     assert_eq!(stored[1].attachment.as_ref().unwrap().filename, "a.png");
+    // It is the answer it was sent as, with what it answers above it.
+    let answers = stored[1].answers().expect("an answer");
+    let quote = (answers.msg_id.as_str(), answers.preview.as_str());
+    assert_eq!(quote, (text.msg_id.as_str(), "all"));
     assert!(stored[1].forwarded && !stored[0].forwarded);
 }
 

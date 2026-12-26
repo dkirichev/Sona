@@ -140,7 +140,24 @@ impl News {
                 sender_identity_key: device,
                 peer_key,
                 ..
-            } => own(device, peer_key, None),
+            } => own(device, peer_key, None).or_else(|| {
+                let ours = history.is_own_device(device) && history.group(peer_key).is_some();
+                ours.then(|| Self::of(peer_key))
+            }),
+            // (What arrived, and nothing else: that comes after nearly every message we send.)
+            InboundEvent::SelfNews {
+                sender_identity_key: device,
+                news,
+            } if news.only_arrived() => {
+                let mut its = Some(Self::default());
+                for one in &news.delivered {
+                    match (&mut its, own(device, &one.convo, None)) {
+                        (Some(its), Some(more)) => its.add(more),
+                        _ => its = None,
+                    }
+                }
+                its
+            }
             _ => None,
         }
         .unwrap_or(Self::Anything)

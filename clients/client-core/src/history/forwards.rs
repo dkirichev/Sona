@@ -12,7 +12,8 @@
 
 use super::*;
 
-/// How many are kept (oldest forgotten first), and for how long.
+/// How many are kept for each device (its oldest forgotten first), and for how long. One that is
+/// off for a month takes nothing from the others.
 const KEPT: usize = 5000;
 const KEEP_SECS: u64 = 30 * 24 * 3600;
 
@@ -58,8 +59,11 @@ impl History {
             key: device.1.clone(),
             since: now,
         });
-        let excess = self.forwards.len().saturating_sub(KEPT);
-        self.forwards.drain(..excess);
+        let its = |f: &Forward| f.mailbox == device.0;
+        if self.forwards.iter().filter(|f| its(f)).count() > KEPT {
+            let oldest = self.forwards.iter().position(its);
+            self.forwards.remove(oldest.expect("there are some"));
+        }
     }
 
     /// Does something wait to be passed on to the device at `mailbox`?
@@ -95,5 +99,35 @@ impl History {
     pub(super) fn forwards_move(&mut self, from: &str, to: &str) {
         let its = self.forwards.iter_mut().filter(|f| f.convo == from);
         its.for_each(|f| f.convo = to.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tablet that is off for weeks, and a laptop that was only just closed: what waits for the
+    /// tablet does not push out what waits for the laptop, nor the other way round.
+    #[test]
+    fn what_waits_for_one_device_takes_no_room_from_another() {
+        let mut h = History::new();
+        h.record("bob", Direction::Incoming, "first", "hi", 1);
+        h.record("bob", Direction::Incoming, "m", "hi", 2);
+        let device = |name: &str| (format!("at {name}"), name.to_string());
+        let (tablet, laptop) = (device("tablet"), device("laptop"));
+        let from = ("bob", "bob");
+        h.forward_later(from, "first", &laptop);
+        h.forward_later(from, "first", &tablet);
+        for _ in 0..KEPT - 1 {
+            h.forward_later(from, "m", &tablet);
+        }
+        let count = |h: &History, to: &str| h.forwards.iter().filter(|f| f.key == to).count();
+        assert_eq!((count(&h, "tablet"), count(&h, "laptop")), (KEPT, 1));
+        h.forward_later(from, "m", &tablet);
+        h.forward_later(from, "m", &laptop);
+        assert_eq!((count(&h, "tablet"), count(&h, "laptop")), (KEPT, 2));
+        let next = |h: &mut History, at: &str| h.take_forwards(at, 1).pop().unwrap().msg_id;
+        assert_eq!(next(&mut h, "at laptop"), "first");
+        assert_eq!(next(&mut h, "at tablet"), "m", "its own oldest went");
     }
 }

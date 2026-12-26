@@ -73,10 +73,13 @@ pub struct Unsent {
     pub typed_at: u64,
     #[serde(default)]
     pub sealed: Option<Sealed>,
-    /// For a group: the keys of members who were let in here after it was written. It is not for
-    /// them, however long it waits.
+    /// For a group: the keys of members who were let in after it was written, as far as this device
+    /// knew. It is not for them, however long it waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_for: Vec<String>,
+    /// For a group: the number of the list of members it was written under (see `had`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     /// Why it will not go out by itself (`None`: it is waiting to).
     #[serde(default)]
     pub failed: Option<String>,
@@ -222,8 +225,9 @@ impl Unsent {
 
 impl History {
     /// Record a message the user just sent.
-    pub fn queue_unsent(&mut self, m: Unsent) {
+    pub fn queue_unsent(&mut self, mut m: Unsent) {
         if self.unsent_by_id(&m.msg_id).is_none() {
+            m.epoch = m.epoch.or_else(|| self.list_of(&m.convo));
             self.unsent.push(m);
         }
     }
@@ -340,7 +344,9 @@ impl History {
             }
         }
         if m.group {
-            self.mark_group_seen(&m.convo);
+            // (It alone: what came while it waited, nobody has seen.)
+            self.mark_read(&m.convo, std::slice::from_ref(&m.msg_id));
+            self.written_under(&m.convo, &m.msg_id, m.epoch);
         }
         if m.forwarded {
             if m.group {
@@ -839,13 +845,14 @@ impl History {
             .collect()
     }
 
-    /// Copies for `mailbox` (`None`: for any) that only sit out their jitter are due now: what is
-    /// to follow them cannot wait. (One held until something else got in stays held.)
+    /// Copies for `mailbox` (`None`: for any) that only sit out their delay are due now: it is
+    /// over, or what is to follow them cannot wait. (One held until something else got in stays
+    /// held.)
     pub fn outbox_hurry(&mut self, mailbox: Option<&str>, now: u64) {
-        let jitter = now.saturating_add(crate::multidevice::SELF_SYNC_MAX_JITTER_SECS);
+        let soon = now.saturating_add(crate::multidevice::SELF_SYNC_MAX_JITTER_SECS);
         for i in &mut self.outbox {
             let theirs = mailbox.is_none_or(|m| i.envelope.to.as_str() == m);
-            if theirs && i.due_at <= jitter {
+            if theirs && i.due_at <= soon {
                 i.due_at = 0;
             }
         }

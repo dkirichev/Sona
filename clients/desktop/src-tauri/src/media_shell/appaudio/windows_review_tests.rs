@@ -89,8 +89,10 @@ fn switching_system_audio_over_a_ticked_application_keeps_it() {
         hole < Duration::from_millis(1000),
         "the ticked application went missing for {hole:?}"
     );
+    // (Sent twice it is 6 dB louder. Sent once, the loudest fifth of a second has measured 1.6 dB
+    // over what was played.)
     assert!(
-        db(loudest) < db(AMPLITUDE) + 1.5,
+        db(loudest) < db(AMPLITUDE) + 3.0,
         "the ticked application was sent twice: {:.1} dBFS",
         db(loudest)
     );

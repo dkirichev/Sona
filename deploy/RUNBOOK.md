@@ -81,10 +81,22 @@ clients ── https://your.relay.domain ─▶ YOUR.VPS.IP   (DNS-only / grey c
 ## Every subsequent deploy
 
 ```sh
-./deploy/push.sh                          # build (bookworm container) → scp → atomic swap → restart
+# 1. a copy of the database, made by SQLite itself (a plain cp of a running relay's file misses its log)
+ssh YOUR-VPS 'mkdir -p -m 700 /root/sona-backup &&
+              sqlite3 /var/lib/sona/relay.sqlite ".backup /root/sona-backup/relay-$(date +%F-%H%M).sqlite"'
+# 2. build (bookworm container) → scp → keep the installed pair → atomic swap → restart
+./deploy/push.sh
 ```
 
-`--build` builds without touching the VPS; `--clean` drops the container build cache.
+(`apt install sqlite3` on the server, once.) `--build` builds without touching the VPS; `--clean` drops
+the container build cache. The binaries that were installed stay beside the new ones as
+`/usr/local/bin/sona-relay.previous` and `sona-auditor.previous`: one pair, the last one that
+was different. The script waits until the relay answers and fails if it does not run.
+
+After it: `journalctl -u sona-relay -n 20` shows the `[KT]` line (as many records as before),
+`[queue] … messages wait in … mailboxes`, and no `[drop]`. A `[drop]` line later on counts messages
+the relay let go of to stay in its bounds, or sockets that did not keep up; one now and then is a
+device that is never coming back, one every minute is worth a look.
 
 ## Publishing a client release
 
@@ -165,7 +177,65 @@ Everything else stays default-deny. The relay's HTTP port `5002` is loopback-onl
 
 ## Rollback
 
-Nothing here is destructive, but to undo:
+### The binaries
+
+```sh
+./deploy/push.sh --rollback
+```
+
+The previous relay and auditor take the place of the current ones and are restarted; the current ones become
+the previous, so the same command goes forward again. It needs no build and no docker. By hand, on
+the server:
+
+```sh
+cd /usr/local/bin
+cp -p sona-relay sona-relay.failed && cp -p sona-relay.previous .r && mv .r sona-relay
+cp -p sona-auditor sona-auditor.failed && cp -p sona-auditor.previous .a && mv .a sona-auditor
+systemctl restart sona-relay sona-auditor
+```
+
+(`cp` into a new name and `mv` over the old one: a running program cannot be written over.) To go back further
+than one release, check out its tag and `./deploy/push.sh` that.
+
+Clients notice nothing: they ask the relay what it can do, and go by the answer.
+
+### The database: leave it
+
+The older relay runs on the database as the newer one left it, unless the notes of the release say
+otherwise. **Do not put the copy back just because the binaries went back.** Between the copy and
+now people registered, linked devices and changed keys, and every client and auditor has seen
+the log that says so. With the copy in its place
+
+* the key log is shorter than one they have already seen. That is what a dishonest relay looks like, and they
+  say so; it cannot be taken back;
+* accounts and devices made since then are gone, and renames undone;
+* messages that waited are lost, and messages that were read come a second time.
+
+The copy goes back in one case only: the file itself is damaged (`sqlite3 relay.sqlite "PRAGMA
+integrity_check"` does not say `ok`, or the relay cannot open it). Try what is left of the damaged file
+first; the log is the table `kt_entries`, and every row of it that can be saved is worth it:
+
+```sh
+systemctl stop sona-relay
+cd /var/lib/sona && mkdir -m 700 /root/sona-damaged && cp -p relay.sqlite* /root/sona-damaged/
+sqlite3 relay.sqlite ".recover" | sqlite3 /root/recovered.sqlite
+sqlite3 /root/recovered.sqlite "PRAGMA integrity_check; PRAGMA user_version; SELECT COUNT(*) FROM kt_entries"
+# the recovered file if it is whole, has the same user_version as the copy and at least as many
+# entries, else the copy (also if this sqlite3 does not know .recover):
+sqlite3 /root/sona-backup/relay-….sqlite "PRAGMA user_version; SELECT COUNT(*) FROM kt_entries"
+cp /root/recovered.sqlite relay.sqlite.new
+chown --reference=relay.sqlite relay.sqlite.new && chmod --reference=relay.sqlite relay.sqlite.new
+rm -f relay.sqlite-wal relay.sqlite-shm && mv relay.sqlite.new relay.sqlite
+systemctl start sona-relay && journalctl -u sona-relay -n 20 --no-pager
+```
+
+(The `-wal` and `-shm` files belong to the old file. Left beside another one they damage it.) If the log got
+shorter by that, tell the people who use the relay before they find out.
+
+`STORAGE_KEY` and `KT_SIGNING_KEY` in `/etc/sona/relay.env` belong to the database: a copy of it is worth
+nothing without them.
+
+### Taking the relay down
 
 ```sh
 ssh YOUR-VPS 'systemctl disable --now sona-relay sona-auditor caddy

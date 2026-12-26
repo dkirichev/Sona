@@ -1,11 +1,12 @@
 //! Message pinning. A pin is shared conversation metadata (both sides / all members
 //! already hold the plaintext), so either side of a 1:1 and any group member may pin.
 //! 1:1 pins fan out to the peer's devices + self-sync to our own (reaction-shaped);
-//! group pins are told to the group as anything done to it is. Note-to-self pins are purely local.
+//! group pins are told to the group as anything done to it is. Note-to-self pins are
+//! told to our own other devices only.
 
 use super::group_news::{change, ours, tell};
 use crate::*;
-use client_core::history::GroupNews;
+use client_core::history::{GroupNews, Setting};
 use client_core::NOTE_TO_SELF_PEER;
 
 /// Pin (or unpin) a 1:1 message: flip it locally, then sync the peer (and our own
@@ -28,10 +29,10 @@ pub async fn set_msg_pinned(
     if !s.history.set_msg_pinned(peer.trim(), msg_id.trim(), pin) {
         return Err("no such message".into());
     }
-    // Note-to-self: no peer exists — the local flip is the whole operation. (Multi-device
-    // note pins stay per-device; a note pin is a bookmark, not shared state.)
+    // Note-to-self: no peer exists, only our own other devices.
     if peer.trim() == NOTE_TO_SELF_PEER {
-        return s.persist();
+        s.history.tell_of_note_pin(msg_id.trim(), pin);
+        return cmd::own::save_and_tell(&state.inner, &mut s);
     }
     // Undo the local flip when the sync cannot be sent: a pin only one side has is
     // exactly what this command exists to prevent.
@@ -64,7 +65,9 @@ pub async fn set_msg_pinned(
         // Same durability shape as reactions: every copy — the peer's and our own
         // devices' — is queued in the outbox and persisted before anything is posted,
         // so a pin made offline is delivered later rather than lost.
-        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        let what = Setting::pin(msg_id.trim());
+        let history = &mut sess.history;
+        history.outbox_push_setting(peer.trim(), &what, fan.immediate);
         sess.history.outbox_push(fan.deferred, 0);
         sess.persist()?;
         drop(s);

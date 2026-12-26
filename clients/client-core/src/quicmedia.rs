@@ -187,6 +187,7 @@ const KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Transport settings for a call: real-time media, not a bulk transfer.
 fn realtime_transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
+    t.congestion_controller_factory(Arc::new(crate::quicback::TryingConfig));
     t.datagram_send_buffer_size(DATAGRAM_QUEUE_BYTES);
     t.keep_alive_interval(Some(KEEP_ALIVE));
     t.max_idle_timeout(Some(
@@ -370,6 +371,7 @@ impl QuicMedia {
             .map_err(|e| err(e.to_string()))?
             .await
             .map_err(|e| err(e.to_string()))?;
+        let mut asking = Asking(Some((conn.clone(), endpoint.clone())));
 
         // Join: our first bidi stream carries the call id (+ the access token line on a
         // private relay); the server talks back in newline-framed JSON for the rest of
@@ -384,6 +386,12 @@ impl QuicMedia {
             .write_all(&join)
             .await
             .map_err(|e| err(e.to_string()))?;
+
+        tokio::spawn(crate::quicback::move_when_silent(
+            conn.clone(),
+            endpoint.clone(),
+            bind,
+        ));
 
         let (ev_tx, events) = tokio::sync::mpsc::unbounded_channel();
 
@@ -570,6 +578,7 @@ impl QuicMedia {
         // Kept, not consumed: the session needs the `peers` count to know whether the peer is
         // already in the room.
         media.pending = Some(ack);
+        asking.0 = None; // let in: the session's from here
         Ok(media)
     }
 
@@ -684,11 +693,31 @@ impl QuicMedia {
     }
 
     fn close_with(self, reason: &[u8]) {
-        self.conn.close(0u32.into(), reason);
-        let endpoint = self.endpoint;
-        tokio::spawn(async move {
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.wait_idle()).await;
-        });
+        close(&self.conn, self.endpoint, reason);
+    }
+}
+
+/// Close `conn`, and see to it that the relay is told.
+fn close(conn: &quinn::Connection, endpoint: quinn::Endpoint, reason: &[u8]) {
+    conn.close(0u32.into(), reason);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.wait_idle()).await;
+    });
+}
+
+/// A connection on which the relay is being asked for a seat in a room. The whole attempt has a
+/// limit (`quicfind`), up long before [`JOIN_ACK_TIMEOUT`], and all that happens to it then is
+/// that it is dropped. The receive pumps hold the connection too: it stayed up, and so did its
+/// seat, for this very client to find the room full. Dropped before it is let in, this closes it.
+struct Asking(Option<(quinn::Connection, quinn::Endpoint)>);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if let Some((conn, endpoint)) = self.0.take() {
+            close(&conn, endpoint, b"join-given-up");
+        }
     }
 }

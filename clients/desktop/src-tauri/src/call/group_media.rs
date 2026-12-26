@@ -3,7 +3,7 @@
 //! Two engines: `client_core::groupcall::run_group_call`, voice only — what every group
 //! call has run until now and still runs with group sharing off, exactly as before — and
 //! the group media engine (`client_core::groupshare::run::run_group_media`), voice plus
-//! screen shares both ways. The second runs only with group sharing on
+//! cameras and screens both ways. The second runs only with group sharing on
 //! (`client_core::groupshare::enabled`: `SONA_GROUP_SHARE`, else its default) *and* a build
 //! that carries it (`run::ENGINE_BUILT`): a build without the engine keeps the voice-only
 //! one.
@@ -11,7 +11,7 @@
 //! Both are assembled here into the call's [`GroupCallCtl`] and the tasks that run it (the
 //! engine, and the event pump in `group_pump`), for `group::spawn_group_call` to spawn and
 //! install. The media engine is handed what the 1:1 engine is (`call::engine`): the
-//! microphone and speaker, our screen and its sound, the encoders — and a sink that names
+//! microphone and speaker, our camera, our screen and its sound, the encoders — and a sink that names
 //! the member every frame came from (`media_shell::GroupShellSink`).
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use std::sync::Mutex as StdMutex;
 
 use client_core::call::AudioIo;
 use client_core::groupcall::GroupLeg;
-use client_core::groupshare::api::{GroupMediaEvent, GroupMediaIo, GroupMediaShared};
+use client_core::groupshare::api::{GroupMediaEvent, GroupMediaIo, GroupMediaShared, Viewing};
 use client_core::groupshare::PeerCaps;
 use client_core::media::{EncoderFactory, MediaToggles, ScreenAudioSource, VideoSource};
 use tokio::sync::{mpsc, watch};
@@ -37,7 +37,7 @@ use crate::*;
 pub(crate) enum Engine {
     /// `run_group_call`: voice only, as v0.1.69.
     Voice,
-    /// `run_group_media`: voice and screen shares.
+    /// `run_group_media`: voice, cameras and screen shares.
     Media,
 }
 
@@ -201,6 +201,7 @@ impl Parts {
             caps_seen: Default::default(),
             caps_owed: Default::default(),
             leg_tx: self.leg_tx,
+            leg_ends: Default::default(),
             stop: self.stop,
             rejoin: None,
             takeover: Default::default(),
@@ -239,7 +240,9 @@ pub(crate) fn voice<A: AudioIo>(
 }
 
 /// What the platform plugs into the media engine besides the microphone and speaker.
-pub(crate) struct Platform<S, SA> {
+pub(crate) struct Platform<C, S, SA> {
+    /// Our camera, as the 1:1 path captures it (its preview is channel id 101).
+    pub(crate) camera: C,
     /// Our screen, as the 1:1 path captures it (its preview is channel id 102).
     pub(crate) screen: S,
     /// Our share's sound.
@@ -258,9 +261,10 @@ pub(crate) struct Platform<S, SA> {
 /// This machine's platform, for a call with these switches.
 pub(crate) fn platform(
     toggles: &MediaToggles,
-) -> Platform<media_shell::SlotSource, media_shell::SystemAudioSource> {
+) -> Platform<media_shell::SlotSource, media_shell::SlotSource, media_shell::SystemAudioSource> {
     let ui = eng().media_ui.clone();
     Platform {
+        camera: media_shell::SlotSource::camera(ui.clone()),
         screen: media_shell::SlotSource::screen(ui.clone(), toggles.screen_width.clone()),
         screen_audio: media_shell::SystemAudioSource::new(),
         // Hardware H.264 where this machine has proved it works, as a 1:1 call has it;
@@ -287,22 +291,23 @@ fn begin_platform(toggles: &MediaToggles) {
 }
 
 /// A call on the group media engine, run by `run` (`run_group_media`; a test's own).
-pub(crate) fn media<A, S, SA, R, F>(
+pub(crate) fn media<A, C, S, SA, R, F>(
     inner: &Arc<Mutex<Session>>,
     client: &Arc<Client>,
     setup: Setup,
     audio: A,
     aux: crate::audio::AuxSink,
-    platform: Platform<S, SA>,
+    platform: Platform<C, S, SA>,
     run: R,
 ) -> Assembled
 where
     A: AudioIo,
+    C: VideoSource,
     S: VideoSource,
     SA: ScreenAudioSource,
     R: FnOnce(
             mpsc::UnboundedReceiver<GroupLeg>,
-            GroupMediaIo<A, S, SA, GroupShellSink>,
+            GroupMediaIo<A, C, S, SA, GroupShellSink>,
             GroupMediaShared,
             watch::Receiver<bool>,
             mpsc::UnboundedSender<GroupMediaEvent>,
@@ -317,6 +322,7 @@ where
     let stage = GroupStage::new(true);
     let io = GroupMediaIo {
         audio,
+        camera: platform.camera,
         screen: platform.screen,
         screen_audio: platform.screen_audio,
         sink: GroupShellSink::new(
@@ -334,7 +340,7 @@ where
         toggles,
         gains: parts.gains.clone(),
         caps: setup.peer_caps.clone(),
-        focus: stage.focus(),
+        viewing: Viewing::Watch(stage.engine_watch()),
     };
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let engine = {

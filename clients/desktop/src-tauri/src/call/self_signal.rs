@@ -122,6 +122,16 @@ pub(super) fn in_group_call(s: &Session, call_instance_id: &str) -> bool {
             .is_some_and(|start| start.call_instance == call_instance_id)
 }
 
+/// The call `call_instance_id` is a group's here: this device is in it, or it rings or is being
+/// answered. What two people tell each other about a call of their own is not about it.
+pub(super) fn is_a_groups(s: &Session, call_instance_id: &str) -> bool {
+    let rings = s.group_incoming.as_ref();
+    let answered = s.group_claiming.as_ref();
+    in_group_call(s, call_instance_id)
+        || rings.is_some_and(|ring| ring.call_instance == call_instance_id)
+        || answered.is_some_and(|claim| claim.offer.call_instance == call_instance_id)
+}
+
 fn answered_elsewhere(reason: client_core::callstate::CallTerminalReason) -> bool {
     reason == client_core::callstate::CallTerminalReason::AnsweredElsewhere
 }

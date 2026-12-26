@@ -45,7 +45,7 @@ pub(super) fn audio_thread(
     // arrive off the network it never builds one at all, and sits a hair above empty
     // where every jitter event is a hardware underrun. Handing over the whole cushion at
     // once is what puts 60 ms into the track for it to ride out.
-    let mut mix = Mixdown::new();
+    let mut mix = Mixdown::new(&cue::CUES);
     // Device time for the shared-audio buffer, and the pacing of frames that carry
     // shared audio only (see the loop below).
     let mut last_pass = std::time::Instant::now();
@@ -85,9 +85,8 @@ pub(super) fn audio_thread(
             0,
             &starving,
         );
-        // One 20 ms step per frame handed to the track: voice and/or peer screen audio,
-        // summed exactly like the desktop playout callback (stereo aux downmixed — the
-        // voice path is mono end-to-end).
+        // One 20 ms step per frame handed to the track: voice, peer screen audio and the
+        // call's own sounds, summed exactly like the desktop playout callback.
         //
         // Voice sets the pace: every voice frame queued is handed over at once, as it
         // always was, which is what puts a cushion into the track. Shared audio has a
@@ -106,13 +105,10 @@ pub(super) fn audio_thread(
                 break;
             };
             credit_ms = (credit_ms - 20).max(-200);
-            let (voice, aux_frame) = (step.voice, step.aux);
             // The listener's level for the shared audio, on that contribution only.
             let share = client_core::call::gain_factor(share_audio_gain());
-            for (i, out) in mixed.iter_mut().enumerate() {
-                let v = voice.map_or(0.0, |f| f[i] as f32);
-                let a = aux_frame.map_or(0.0, |f| (f[2 * i] as f32 + f[2 * i + 1] as f32) / 2.0);
-                *out = (v + a * share).clamp(-32768.0, 32767.0) as i16;
+            for (out, sample) in mixed.iter_mut().zip(step.samples(share)) {
+                *out = sample.clamp(-32768.0, 32767.0) as i16;
             }
             crate::android_media::push_playout_frame(&mixed);
         }

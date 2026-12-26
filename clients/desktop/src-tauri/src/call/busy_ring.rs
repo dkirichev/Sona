@@ -139,7 +139,11 @@ pub(super) fn group_told_busy(
     }
     super::ring_kept::known_here(s, &ring.call_instance);
     let blocked = ring.offers.keys().any(|key| s.history.peer_blocked(key));
-    if blocked || super::group_seen::busy_with(s, &ring.group_id) {
+    if blocked {
+        return;
+    }
+    if super::group_seen::busy_with(s, &ring.group_id) {
+        super::group_other::rang_here(inner, s, &ring);
         return;
     }
     if !others_ring(s) {

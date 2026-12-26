@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use client_core::groupcall::GroupCallEvent;
 use client_core::groupshare::api::GroupMediaEvent;
-use client_core::groupshare::{PeerCaps, GROUP_SHARE_CAP};
+use client_core::groupshare::{supports_group_camera, supports_group_share, PeerCaps};
 use client_core::media::{MediaToggles, Track};
 use tokio::time::Instant;
 
@@ -186,8 +186,8 @@ impl Pump {
             GroupMediaEvent::Speaking { .. } | GroupMediaEvent::SelfSpeaking { .. } => true, // above
             // Only the group media engine says any of these, and only with the flag on.
             _ if !self.on => true,
-            GroupMediaEvent::Capable { peer_key } => {
-                self.capable(&peer_key).await;
+            GroupMediaEvent::Capable { peer_key, cap } => {
+                self.capable(&peer_key, cap).await;
                 true
             }
             GroupMediaEvent::PeerTrack {
@@ -209,13 +209,24 @@ impl Pump {
                 }
                 true
             }
+            GroupMediaEvent::Preview {
+                peer_key,
+                track,
+                preview,
+            } => {
+                if let Some(event) = self.stage.preview(&peer_key, track, preview) {
+                    eng().emit("group_call", event);
+                }
+                true
+            }
             GroupMediaEvent::Viewers {
+                track,
                 full,
                 thumb,
                 limited,
             } => {
-                self.stage.set_viewers(full, thumb, limited);
-                self.reach().await;
+                self.stage.set_viewers(track, full, thumb, limited);
+                self.reach(track).await;
                 true
             }
         }
@@ -492,19 +503,19 @@ impl Pump {
         }
     }
 
-    /// A member device proved `gshare1` on its leg though no offer of its said so: known
-    /// from now on as if one had, and the page told.
-    async fn capable(&self, peer_key: &str) {
-        if !self.caps.group_share(peer_key) {
-            let mut caps = self.caps.get(peer_key).unwrap_or_default();
-            caps.push(GROUP_SHARE_CAP.to_string());
-            self.caps.learn(peer_key, &caps);
-        }
+    /// A member device proved `cap` (`gshare1`, `gcam1`) on its leg though no offer of its
+    /// said so: known from now on as if one had, and the page told.
+    async fn capable(&self, peer_key: &str, cap: &str) {
+        self.caps.proved(peer_key, cap);
         let username = self.connected.lock().unwrap().get(peer_key).cloned();
         if let Some(username) = username {
             eng().emit(
                 "group_call",
-                super::group_share::peer_connected_event(&username, Some(true), true),
+                super::group_share::peer_connected_event(
+                    &username,
+                    self.caps.get(peer_key).as_deref(),
+                    true,
+                ),
             );
         }
         self.reach_if_sharing().await;
@@ -527,8 +538,14 @@ impl Pump {
     async fn track(&self, peer_key: &str, track: Track, on: bool) {
         if on {
             let username = self.name(peer_key).await;
+            let begins = self.stage.begins(peer_key, track);
             if let Some(event) = self.stage.track_on(peer_key, &username, track, now_ms()) {
                 eng().emit("group_call", event);
+            }
+            if begins {
+                let (stage, peer) = (self.stage.clone(), peer_key.to_string());
+                let still = move || stage.is_on(&peer, track);
+                super::sounds::came_on(self.stage.met(peer_key), track, still);
             }
         } else if let Some(end) = self.stage.track_off(peer_key, track, Ended::Stopped) {
             self.ended_streams(vec![end]);
@@ -537,11 +554,13 @@ impl Pump {
 
     /// Streams that ended: the page told, and their tiles taken down on the channel too
     /// (the engine says so as well; whichever comes first takes the tile down).
+    /// And if one of them was watched here, that it is not any more.
     fn ended_streams(&self, ended: Vec<StreamEnd>) {
         for end in ended {
             eng().emit("group_call", end.event);
             media_shell::stream_off(&self.ui, end.id);
         }
+        super::group_watch::tell(&self.stage);
     }
 
     /// Reconnecting members whose window ran out without them coming back: gone, as far as
@@ -557,29 +576,32 @@ impl Pump {
                 serde_json::json!({ "kind": "peer_left", "username": username, "reason": "lost" }),
             );
         }
+        super::group_watch::tell(&self.stage);
     }
 
-    /// Our share's reach, when we are sharing (membership changed).
+    /// The reach of whichever of our camera and share is on (membership changed).
     async fn reach_if_sharing(&self) {
-        if self
-            .toggles
-            .screen_on
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.reach().await;
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.toggles.camera_on.load(Relaxed) {
+            self.reach(Track::Camera).await;
+        }
+        if self.toggles.screen_on.load(Relaxed) {
+            self.reach(Track::Screen).await;
         }
     }
 
-    /// `share_reach`: who sees our share, who cannot (older versions), who is held on the
-    /// thumbnail.
-    async fn reach(&self) {
+    /// `share_reach`: who watches our camera or our share, who sees something of it, who
+    /// cannot (older versions), who is held on the small picture.
+    async fn reach(&self, track: Track) {
         let s = self.inner.lock().await;
         let connected = self.connected.lock().unwrap().clone();
         let mut event = self.stage.reach(
+            track,
             |key| self.name_in(&s, &connected, key),
-            cant(&connected, &self.caps),
+            cant(&connected, &self.caps, track),
         );
         event["kind"] = "share_reach".into();
+        event["stream"] = super::group_stage::stream_kind(track).into();
         drop(s);
         eng().emit("group_call", event);
     }
@@ -604,10 +626,18 @@ impl Pump {
     }
 }
 
-/// The members in the call whose device in it cannot see shares (it said so: an older
-/// version). A member whose device has not said is in neither list.
-pub(crate) fn cant(connected: &HashMap<String, String>, caps: &PeerCaps) -> Vec<String> {
-    let members = super::group_share::member_caps(connected, caps);
+/// The members in the call whose device in it cannot see our `track`, a camera or a screen
+/// (it said so: an older version). A member whose device has not said is in neither list.
+pub(crate) fn cant(
+    connected: &HashMap<String, String>,
+    caps: &PeerCaps,
+    track: Track,
+) -> Vec<String> {
+    let can = match track {
+        Track::Camera => supports_group_camera,
+        _ => supports_group_share,
+    };
+    let members = super::group_share::member_caps(connected, caps, can);
     let mut cant: Vec<String> = members
         .as_object()
         .map(|m| {
@@ -652,6 +682,7 @@ pub(crate) fn member_left(
                 eng().emit("group_call", end.event);
                 media_shell::stream_off(&eng().media_ui, end.id);
             }
+            super::group_watch::tell(&call.stage);
         }
         return;
     }
@@ -674,6 +705,7 @@ pub(crate) fn member_left_in(
         eng().emit("group_call", end.event);
         media_shell::stream_off(ui, end.id);
     }
+    super::group_watch::tell(&call.stage);
     let connected = call.connected.lock().unwrap().contains_key(member_key);
     if call.stage.was_heard(member_key) && !connected && !username.is_empty() {
         eng().emit(

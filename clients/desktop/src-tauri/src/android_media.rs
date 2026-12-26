@@ -109,20 +109,17 @@ pub fn push_playout_frame(frame: &[i16; VOICE_SAMPLES]) {
 
 // ── JNI exports (called from MediaBridge.kt) ────────────────────────────────────────
 
-/// Whether ndk-context already holds a context.
-static NDK_CONTEXT_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The live Activity (raw global-ref jobject), when one is resumed/created. Separate
-/// slot from `ndk_context` (which holds the APPLICATION context so Keystore, service
+/// slot from `client_core::android_context` (the APPLICATION context, so Keystore, service
 /// control, and notifications keep working with no activity at all — docs/NOTIFICATIONS.md §4.3);
 /// only the flows that genuinely need an Activity read this: BiometricPrompt,
 /// MediaProjection consent, camera/mic permission prompts.
 static ACTIVITY_SLOT: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// Install `obj` (app context or activity) into ndk-context. `replace` forces a swap
-/// (app-context install wins over a leftover activity from the old init path).
-pub(crate) fn install_ndk_context(env: &JNIEnv, obj: &JObject, replace: bool) {
+/// Keep `obj` (the app context, or an activity where there is none) as the process's context.
+/// The first one stays.
+pub(crate) fn install_context(env: &JNIEnv, obj: &JObject) {
     let Ok(vm) = env.get_java_vm() else {
         crate::diag!("[init] no JavaVM");
         return;
@@ -132,19 +129,13 @@ pub(crate) fn install_ndk_context(env: &JNIEnv, obj: &JObject, replace: bool) {
         return;
     };
     let ptr = global.as_obj().as_raw();
-    // The context must outlive the process — leak the ref deliberately (once per
-    // install; a few bytes).
-    std::mem::forget(global);
-    unsafe {
-        if NDK_CONTEXT_SET.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            if !replace {
-                return;
-            }
-            ndk_context::release_android_context();
-        }
-        ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), ptr.cast());
+    // SAFETY: the process's own JavaVM, and a global reference that is given up below.
+    if unsafe { client_core::android_context::install(vm.get_java_vm_pointer().cast(), ptr.cast()) }
+    {
+        // The context must outlive the process: leak the reference deliberately.
+        std::mem::forget(global);
+        crate::diag!("[init] android context initialized");
     }
-    crate::diag!("[init] ndk-context initialized");
 }
 
 /// Store (or clear, with null) the live Activity. Old refs are deliberately leaked —
@@ -172,7 +163,7 @@ pub(crate) fn context_obj() -> *mut std::ffi::c_void {
     if !act.is_null() {
         return act;
     }
-    ndk_context::android_context().context()
+    client_core::android_context::android_context().context()
 }
 
 /// The live Activity alone; `None` when the app is headless/backgrounded. For flows
@@ -183,26 +174,20 @@ pub(crate) fn activity_obj() -> Option<*mut std::ffi::c_void> {
 }
 
 /// Called from MainActivity.onCreate (injected by harden-android.sh), right after the
-/// native library is loaded. Current tao/wry never initialize `ndk-context`, but the
-/// biometric gate and the Keystore device-key binding read it — without this call the
-/// first JNI user panics with "android context was not initialized" (found on-device:
-/// account creation hung forever). On activity re-creation (rotation, theme change)
-/// the old pointer would go stale, so re-initialize with the fresh activity.
+/// native library is loaded, and again for an activity created anew (rotation, theme change).
 #[no_mangle]
 pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeInitAndroidContext(
     env: JNIEnv,
     _class: JClass,
     activity: JObject,
 ) {
-    // Legacy shim (pre-context-split templates): make sure SOME context exists in
-    // ndk-context — never replacing the app context `SonaApp` installed — and record
-    // the activity in its slot. New templates call `nativeSetActivity` instead.
-    install_ndk_context(&env, &activity, false);
+    // `SonaApp` has left the application context by now; without it, better this one than none.
+    install_context(&env, &activity);
     set_activity(&env, &activity);
 }
 
 /// MainActivity lifecycle: onCreate/onResume pass the activity, onDestroy passes null.
-/// Keeps the activity slot fresh for prompt-needing flows while `ndk_context` stays on
+/// Keeps the activity slot fresh for prompt-needing flows while `android_context` stays
 /// the application context (headless-safe).
 #[no_mangle]
 pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeSetActivity(
@@ -390,6 +375,25 @@ pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeCaptureLost(
     );
 }
 
+/// The first picture of a camera that was opened (`nativeCameraFacing` in MediaBridge.kt): which
+/// one it is, whether there is another to switch to, and whether it is here because the one that
+/// was asked for `failed`. For the page: the button, and the mirrored own picture of the front one.
+#[no_mangle]
+pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeCameraFacing(
+    _env: JNIEnv,
+    _class: JClass,
+    back: jboolean,
+    both: jboolean,
+    failed: jboolean,
+) {
+    crate::eng().emit(
+        "call",
+        serde_json::json!({
+            "kind": "camera_facing", "back": back != 0, "both": both != 0, "failed": failed != 0,
+        }),
+    );
+}
+
 // ── Rust → Kotlin control calls ─────────────────────────────────────────────────────
 
 /// Resolve `MediaBridge` through the activity's classloader (as in `bio.rs`:
@@ -397,7 +401,7 @@ pub extern "system" fn Java_app_sona_messenger_MediaBridge_nativeCaptureLost(
 fn with_bridge(
     f: impl for<'a> FnOnce(&mut JNIEnv<'a>, &JClass<'a>, &JObject<'a>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let ctx = ndk_context::android_context();
+    let ctx = client_core::android_context::android_context();
     let vm =
         unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("JavaVM: {e}"))?;
     let mut env = vm
@@ -497,6 +501,47 @@ pub fn set_camera_capture(on: bool) {
     if let Err(e) = r {
         crate::diag!("[media] camera bridge: {e}");
     }
+}
+
+/// Switch a camera that is on to the back one or the front one. Whoever watches goes on watching:
+/// nothing but the pictures' source changes.
+pub fn flip_camera(back: bool) -> Result<(), String> {
+    with_bridge(|env, class, activity| {
+        env.call_static_method(
+            class,
+            "flipCamera",
+            "(Landroid/app/Activity;Z)V",
+            &[JValue::Object(activity), JValue::Bool(back.into())],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("flipCamera: {e}"))
+    })
+}
+
+/// The call is over: the next one's camera is the front one again.
+pub fn front_camera() {
+    if let Err(e) = call_no_args("frontCamera") {
+        crate::diag!("[media] camera bridge: {e}");
+    }
+}
+
+/// Whether there are a front and a back camera to switch between, and whether the back one is
+/// the one in use (or the one the camera would start with).
+pub fn camera_facing() -> Result<(bool, bool), String> {
+    let mut bits = 0;
+    with_bridge(|env, class, ctx| {
+        bits = env
+            .call_static_method(
+                class,
+                "cameraFacing",
+                "(Landroid/content/Context;)I",
+                &[JValue::Object(ctx)],
+            )
+            .and_then(|v| v.i())
+            .map_err(|e| format!("cameraFacing: {e}"))?;
+        Ok(())
+    })?;
+    Ok((bits & 1 != 0, bits & 2 != 0))
 }
 
 /// Start/stop screen share (OS consent dialog + foreground service on start). Stopping
@@ -721,7 +766,7 @@ pub fn move_task_to_back() {
     let Some(act) = activity_obj() else {
         return; // headless: nothing on screen to background
     };
-    let ctx = ndk_context::android_context();
+    let ctx = client_core::android_context::android_context();
     let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
         return;
     };

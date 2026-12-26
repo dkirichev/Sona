@@ -46,6 +46,8 @@ fn look_for_devices(s: &mut Session, now: u64) -> Vec<(String, bool)> {
     let mut owed = s.history.owed_convos(now);
     let told = s.history.group_changes_wait_for(now).into_iter();
     owed.extend(told.map(|(group, keys)| (group, true, keys)));
+    let again = s.history.taken_back_convos(now).into_iter();
+    owed.extend(again.map(|convo| (convo, false, Vec::new())));
     let changes = s.history.changes_wait_for(now);
     let note = s
         .history
@@ -152,8 +154,8 @@ fn due(s: &mut Session, convos: impl Iterator<Item = (String, bool)>) -> Vec<(St
     convos
 }
 
-/// Seal what is owed in `convo` and can be by now, ahead of anything new there; it is posted
-/// once it is on the disk.
+/// Seal what is owed in `convo` and can be by now, ahead of anything new there, and what a block
+/// took back; it is posted once it is on the disk.
 pub(crate) fn pay(
     inner: &Arc<Mutex<Session>>,
     s: &mut Session,
@@ -172,7 +174,11 @@ pub(crate) fn pay(
     let with_picture = |m| sess.stickers.with_picture(&m).into_owned();
     let client = &snap.client;
     let noted = routes.note_without_keys(account, history, convo, now_secs());
-    match client.seal_owed(routes, account, history, convo, username, with_picture) {
+    let sealed = client
+        .seal_owed(routes, account, history, convo, username, with_picture)
+        .and_then(|some| Ok(client.say_again(routes, account, history, convo)? || some))
+        .and_then(|some| Ok(client.seal_untold(routes, account, history, convo)? || some));
+    match sealed {
         Ok(false) => {}
         Ok(true) => {
             // (The mailboxes' tasks wait for that.)

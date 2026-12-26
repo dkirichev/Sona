@@ -97,7 +97,7 @@ mod android {
     fn with_bridge(
         f: impl for<'a> FnOnce(&mut jni::JNIEnv<'a>, &JClass<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let ctx = ndk_context::android_context();
+        let ctx = client_core::android_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
             .map_err(|e| format!("JavaVM: {e}"))?;
         let mut env = vm
@@ -138,16 +138,20 @@ mod android {
         }
     }
 
-    /// Bring the app forward so the user can unlock and finish answering a call.
-    pub fn open_app_for_unlock() {
-        log_err(
-            "openAppForUnlock",
-            with_bridge(|env, class| {
-                env.call_static_method(class, "openAppForUnlock", "()V", &[])
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }),
-        );
+    /// Bring the app forward so the user can unlock and finish answering a call. Returns the
+    /// number under which the window that asks the lock screen to go will say what became of it
+    /// (`call::keyguard`), `0` if the ring's own window does that already.
+    pub fn open_app_for_unlock() -> i64 {
+        let mut press = 0;
+        let r = with_bridge(|env, class| {
+            press = env
+                .call_static_method(class, "openAppForUnlock", "()J", &[])
+                .and_then(|v| v.j())
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+        log_err("openAppForUnlock", r);
+        press
     }
 
     /// Is the OS keyguard up? See `NotificationBridge.deviceLocked` for why this, and not
@@ -310,6 +314,40 @@ mod android {
                 .map_err(|e| e.to_string())
             }),
         );
+    }
+
+    /// Hand a web address to the system's browser (`cmd::links` has looked at it).
+    pub fn open_link(url: &str) -> Result<(), String> {
+        with_bridge(|env, class| {
+            let u = env.new_string(url).map_err(|e| e.to_string())?;
+            let opened = env
+                .call_static_method(
+                    class,
+                    "openLink",
+                    "(Ljava/lang/String;)Z",
+                    &[JValue::Object(&u)],
+                )
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())?;
+            opened.then_some(()).ok_or("no browser".to_string())
+        })
+    }
+
+    /// The bars of the system away from over `window`, or back (`NotificationBridge.fullscreen`).
+    pub fn fullscreen(window: &tauri::WebviewWindow, on: bool) {
+        let _ = window.with_webview(move |webview| {
+            webview.jni_handle().exec(move |_env, activity, _webview| {
+                let r = with_bridge(|env, class| {
+                    let args = [JValue::Object(activity), JValue::Bool(on.into())];
+                    env.call_static_method(class, "fullscreen", "(Landroid/app/Activity;Z)V", &args)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = r {
+                    crate::diag!("[call] fullscreen: {e}");
+                }
+            });
+        });
     }
 
     /// The system clipboard's image, if any: `{"name","mime","b64"}` JSON, `None`
@@ -516,19 +554,40 @@ mod desktop {
         use std::sync::OnceLock;
         use std::time::{Duration, Instant};
 
-        static TX: OnceLock<Sender<(String, String)>> = OnceLock::new();
+        enum Do {
+            Show {
+                /// The chat it is of, if it is of one.
+                chat: String,
+                title: String,
+                body: String,
+            },
+            /// Take down what is up of this chat.
+            Close(String),
+        }
+
+        static TX: OnceLock<Sender<Do>> = OnceLock::new();
 
         // Comfortably past any daemon's on-screen timeout; by now the banner is gone and
         // dropping the handle (letting its sender vanish) is a no-op.
         const HOLD: Duration = Duration::from_secs(30);
 
-        fn tx() -> &'static Sender<(String, String)> {
+        fn tx() -> &'static Sender<Do> {
             TX.get_or_init(|| {
-                let (tx, rx) = channel::<(String, String)>();
+                let (tx, rx) = channel::<Do>();
                 std::thread::spawn(move || {
-                    let mut live: Vec<(Instant, NotificationHandle)> = Vec::new();
-                    while let Ok((title, body)) = rx.recv() {
-                        live.retain(|(t, _)| t.elapsed() < HOLD);
+                    let mut live: Vec<(Instant, String, NotificationHandle)> = Vec::new();
+                    while let Ok(what) = rx.recv() {
+                        let (chat, title, body) = match what {
+                            Do::Show { chat, title, body } => (chat, title, body),
+                            Do::Close(chat) => {
+                                let of_it = |(_, c, _): &mut (_, String, _)| *c == chat;
+                                for (_, _, up) in live.extract_if(.., of_it) {
+                                    up.close();
+                                }
+                                continue;
+                            }
+                        };
+                        live.retain(|(t, ..)| t.elapsed() < HOLD);
                         match Notification::new()
                             .summary(&title)
                             .body(&body)
@@ -536,7 +595,7 @@ mod desktop {
                             .icon("sona-desktop")
                             .show()
                         {
-                            Ok(h) => live.push((Instant::now(), h)),
+                            Ok(h) => live.push((Instant::now(), chat, h)),
                             Err(e) => crate::diag!("[notify] {e}"),
                         }
                     }
@@ -545,12 +604,25 @@ mod desktop {
             })
         }
 
-        pub fn post(title: &str, body: &str) {
-            let _ = tx().send((title.to_string(), body.to_string()));
+        pub fn post(chat: &str, title: &str, body: &str) {
+            let _ = tx().send(Do::Show {
+                chat: chat.to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+            });
+        }
+
+        pub fn close(chat: &str) {
+            let _ = tx().send(Do::Close(chat.to_string()));
         }
     }
 
     fn plugin_show(title: &str, body: &str) {
+        show_of("", title, body);
+    }
+
+    /// `chat`: the one it is of, or empty.
+    fn show_of(chat: &str, title: &str, body: &str) {
         // Never from a test run. The call paths post rings and generics as part of their
         // ordinary work, and on Linux this reaches the session bus directly — so
         // `cargo test` would put real notifications on the developer's own desktop.
@@ -559,10 +631,11 @@ mod desktop {
         }
         #[cfg(target_os = "linux")]
         {
-            linux_notify::post(title, body);
+            linux_notify::post(chat, title, body);
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = chat;
             let Some(app) = crate::engine::global().ui_handle() else {
                 return;
             };
@@ -574,15 +647,23 @@ mod desktop {
     }
 
     /// Desktop keeps the plugin's fire-and-forget model: post the newest line only.
-    pub fn show_message(_chat_key: &str, lines: &[NotifLine]) {
+    pub fn show_message(chat_key: &str, lines: &[NotifLine]) {
         if let Some(last) = lines.last() {
-            plugin_show(&last.title, &last.body);
+            show_of(chat_key, &last.title, &last.body);
         }
     }
 
-    /// Desktop notifications can't be revoked portably through the plugin — accept the
+    /// The chat was read, here or on another of our devices. On Linux what is still up of it is
+    /// taken down. Elsewhere a notification can't be revoked through the plugin — accept the
     /// small gap (the tray model keeps desktop out of the lock-screen threat anyway).
-    pub fn cancel_chat(_chat_key: &str) {}
+    pub fn cancel_chat(chat_key: &str) {
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) {
+            linux_notify::close(chat_key);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = chat_key;
+    }
 
     pub fn show_call(_call_id: &str, title: &str, is_group: bool) {
         plugin_show(
@@ -646,7 +727,9 @@ mod desktop {
     }
 
     /// No lock screen to answer from: the desktop shell is unlocked whenever it is usable.
-    pub fn open_app_for_unlock() {}
+    pub fn open_app_for_unlock() -> i64 {
+        0
+    }
     /// No lock screen, so no prompt to revoke either.
     pub fn clear_unlock_prompt() {}
 

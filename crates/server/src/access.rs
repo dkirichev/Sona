@@ -155,6 +155,21 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Whose budget a request from `address` draws on. An IPv4 address: its own, shared by
+/// everybody behind it. An IPv6 address: that of its /64, which is what one home or one phone
+/// is given, and inside which a device takes a new address whenever it likes. (What is no
+/// address stays what it is.)
+pub fn budget_of(address: &str) -> String {
+    match address.parse().map(canonical_ip) {
+        Ok(IpAddr::V6(ip)) => {
+            let [a, b, c, d, ..] = ip.segments();
+            format!("{}/64", std::net::Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        Ok(ip) => ip.to_string(),
+        Err(_) => address.to_string(),
+    }
+}
+
 /// Whether `ip` is admitted by the configured allowlist. An empty allowlist is "off",
 /// admitting everything.
 ///
@@ -233,6 +248,18 @@ pub async fn gate(State(state): State<AppState>, req: Request, next: Next) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_ipv6_network_has_one_budget_and_an_ipv4_address_its_own() {
+        let home = budget_of("2001:db8:1:2:aaaa::1");
+        assert_eq!(home, "2001:db8:1:2::/64");
+        assert_eq!(home, budget_of("2001:0db8:0001:0002:ffff:1:2:3"));
+        assert_ne!(home, budget_of("2001:db8:1:3::1"), "the neighbour's");
+        assert_eq!(budget_of("203.0.113.7"), "203.0.113.7");
+        assert_ne!(budget_of("203.0.113.7"), budget_of("203.0.113.8"));
+        assert_eq!(budget_of("::ffff:203.0.113.7"), "203.0.113.7");
+        assert_eq!(budget_of("unknown"), "unknown");
+    }
 
     #[test]
     fn cidr_parse_and_contains() {

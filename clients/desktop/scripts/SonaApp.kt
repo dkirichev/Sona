@@ -7,7 +7,7 @@ import android.app.Application
 //
 // Application.onCreate runs before ANY component — the activity, the sticky-restarted
 // DeliveryService shell, the boot receiver, and the FCM receiver alike — so this is
-// the one place that can guarantee the native library is loaded and ndk-context holds
+// the one place that can guarantee the native library is loaded and Rust holds
 // the APPLICATION context (never the activity) for every headless start. This is what
 // turns the RC-1 "Kotlin shell without Rust" restart into a real delivery restart.
 class SonaApp : Application() {

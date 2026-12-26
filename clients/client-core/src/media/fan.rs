@@ -74,7 +74,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::uplink::{Coded, Path, Rung, Why, SCREEN, SCREEN_LADDER};
+use super::uplink::{Coded, Path, Rung, Why};
 
 /// Which of a share's streams a viewer is sent: the one type for it, on the wire
 /// (`want`/`serving`), at the engine's seam and in here.
@@ -104,11 +104,6 @@ const STUCK_FOR: Duration = Duration::from_secs(5);
 /// of the time: moved 12.5 s in; half the time or less: never.)
 const ALONE_LEAK: f64 = 0.5;
 const ALONE_OFTEN: Duration = Duration::from_secs(5);
-
-/// What the bottom rung needs of a `Path`'s verified rate (the rung over `USE`).
-fn floor_rate() -> f64 {
-    SCREEN_LADDER[SCREEN_LADDER.len() - 1].bitrate as f64 / USE
-}
 
 /// Share of a `Path`'s verified rate its rungs may ask for (`uplink`'s `USE`).
 const USE: f64 = 0.85;
@@ -232,23 +227,23 @@ pub struct Viewer {
 /// A `Path` for a pair as cold as a new share's: what the model-only rules
 /// ([`Rules::stage0`]) opened a viewer again with. (Nothing it learned is kept — not even
 /// the round trip, which its own video measures again within a frame or two.)
-pub(super) fn cold(path: &Path, now: Instant) -> Path {
+pub(super) fn cold(path: &Path, slot: usize, now: Instant) -> Path {
     let mut fresh = Path::new();
     if path.steered() {
         fresh.peer_reports(None);
     }
-    fresh.track(SCREEN, true, now);
+    fresh.track(slot, true, now);
     fresh
 }
 
 /// The same, keeping the round trip measured on the pair's control path
 /// ([`Path::round_trip`]): what the engine knows of a pair when it opens a share on it.
-pub(super) fn cold_known(path: &Path, now: Instant) -> Path {
+pub(super) fn cold_known(path: &Path, slot: usize, now: Instant) -> Path {
     let mut fresh = Path::new();
     if path.steered() {
         fresh.peer_reports(path.round_trip());
     }
-    fresh.track(SCREEN, true, now);
+    fresh.track(slot, true, now);
     fresh
 }
 
@@ -357,7 +352,9 @@ pub struct Fan {
     viewers: Vec<Viewer>,
     /// Viewers whose leg dropped, and when (see `audience`).
     gone: Vec<(Viewer, Instant)>,
-    /// The full stream's rung on [`SCREEN_LADDER`], and its width.
+    /// Which of our streams it is of: the screen or the camera.
+    stream: Stream,
+    /// The full stream's rung on its ladder, and its width.
     rung: usize,
     width: u32,
     /// A keyframe is owed, and when the last forced one went.
@@ -378,16 +375,26 @@ pub struct Fan {
     thin: thumbs::Thin,
     /// The uplink seen queuing under every copy, and what that measured (`collapse`).
     uplink: collapse::Uplink,
+    /// What our other stream's viewers showed of the uplink at the last tick (`beside`).
+    beside: beside::Beside,
 }
 
 impl Fan {
+    /// A share of the screen.
     pub fn new(rules: Rules) -> Fan {
+        Fan::of(Stream::SCREEN, rules)
+    }
+
+    /// The Fan of one of our streams (see `beside` for two at once).
+    pub fn of(stream: Stream, rules: Rules) -> Fan {
+        let bottom = stream.ladder.len() - 1;
         Fan {
             rules,
+            stream,
             viewers: Vec::new(),
             gone: Vec::new(),
-            rung: SCREEN_LADDER.len() - 1,
-            width: SCREEN_LADDER[SCREEN_LADDER.len() - 1].width,
+            rung: bottom,
+            width: stream.ladder[bottom].width,
             key_owed: false,
             last_key: None,
             room_owed: false,
@@ -397,6 +404,7 @@ impl Fan {
             thumb_at: None,
             thin: thumbs::Thin::new(),
             uplink: collapse::Uplink::default(),
+            beside: beside::Beside::default(),
         }
     }
 
@@ -424,7 +432,7 @@ impl Fan {
 
     /// The full stream's rung, and where it is on the ladder.
     pub fn rung(&self) -> Rung {
-        SCREEN_LADDER[self.rung]
+        self.stream.ladder[self.rung]
     }
 
     pub fn rung_index(&self) -> usize {
@@ -438,8 +446,8 @@ impl Fan {
         self.viewers
             .iter()
             .filter(|v| counted.contains(&v.id))
-            .max_by_key(|v| v.path.rung_index(SCREEN))
-            .map_or(self.rung(), |v| v.path.band(SCREEN))
+            .max_by_key(|v| v.path.rung_index(self.stream.slot))
+            .map_or(self.rung(), |v| v.path.band(self.stream.slot))
     }
 
     /// The capture width the full stream is encoded at.
@@ -519,23 +527,7 @@ impl Fan {
         blocked: impl Fn(u32) -> f32,
         now: Instant,
     ) {
-        for v in &mut self.viewers {
-            v.path.tick(backlog(v.id), blocked(v.id), now);
-            if v.layer == Layer::Full && v.path.take_resync(SCREEN) {
-                v.keyless = true;
-                self.key_owed = true;
-            }
-        }
-        self.gone
-            .retain(|(_, at)| now.saturating_duration_since(*at) < REJOIN_MEMORY);
-        self.note_rises();
-        self.settle_openings(now);
-        self.make_room(now);
-        self.mark_lone(now);
-        self.watch_uplink(now);
-        self.pace_thumbs(now);
-        self.demote_and_retry(now);
-        self.decide();
+        self.tick_beside(None, backlog, blocked, now);
     }
 
     /// The rung and width: the least of the counted viewers'.
@@ -547,7 +539,7 @@ impl Fan {
                 .filter(|v| counted.contains(&v.id))
                 .map(|v| &v.path)
         };
-        if let Some(rung) = paths().map(|p| p.rung_index(SCREEN)).max() {
+        if let Some(rung) = paths().map(|p| p.rung_index(self.stream.slot)).max() {
             // ... and no better than the uplink has been shown to carry for as many copies
             // as go now (see `fair`): a viewer opening on the full stream is one more copy,
             // and the share makes room for it rather than leave it to fail its opening
@@ -561,8 +553,11 @@ impl Fan {
             }
             self.rung = rung;
         }
-        if let Some(width) = paths().map(|p| p.width()).min() {
-            self.width = width;
+        // (A camera is sent at the size it has: only its rate moves.)
+        if self.stream.ladder[self.rung].width > 0 {
+            if let Some(width) = paths().map(|p| p.width()).min() {
+                self.width = width;
+            }
         }
     }
 
@@ -580,7 +575,7 @@ impl Fan {
         let mut refusing = Vec::new();
         let mut clean = 0;
         for v in self.viewers.iter().filter(|v| counted.contains(&v.id)) {
-            if v.path.may_send(SCREEN, backlog(v.id), now) {
+            if v.path.may_send(self.stream.slot, backlog(v.id), now) {
                 clean += 1;
             } else {
                 refusing.push(v);
@@ -651,7 +646,7 @@ impl Fan {
         if v.layer != Layer::Full {
             return 0;
         }
-        let own = v.path.padding(SCREEN);
+        let own = v.path.padding(self.stream.slot);
         if self.rules.trials == Trials::PerPair || self.rung == 0 {
             return own;
         }
@@ -661,11 +656,11 @@ impl Fan {
         }
         let above = self.viewers.iter().any(|o| {
             counted.contains(&o.id)
-                && o.path.padding(SCREEN) > 0
-                && o.path.rung_index(SCREEN) < self.rung
+                && o.path.padding(self.stream.slot) > 0
+                && o.path.rung_index(self.stream.slot) < self.rung
         });
         if above {
-            SCREEN_LADDER[self.rung - 1].bitrate
+            self.stream.ladder[self.rung - 1].bitrate
         } else {
             own
         }
@@ -682,7 +677,7 @@ impl Fan {
     /// The capture handed over a new frame: every full viewer's `Path` counts it.
     pub fn fresh(&mut self, now: Instant) {
         for v in self.viewers.iter_mut().filter(|v| v.layer == Layer::Full) {
-            v.path.fresh(SCREEN, now);
+            v.path.fresh(self.stream.slot, now);
         }
     }
 
@@ -690,7 +685,7 @@ impl Fan {
     /// this size? Told to every full viewer's `Path` (one encoder).
     pub fn encoder_keeps_up(&mut self, keeps_up: bool) {
         for v in self.viewers.iter_mut().filter(|v| v.layer == Layer::Full) {
-            v.path.encoder_keeps_up(SCREEN, keeps_up);
+            v.path.encoder_keeps_up(self.stream.slot, keeps_up);
         }
     }
 
@@ -700,8 +695,8 @@ impl Fan {
         self.viewers
             .iter()
             .filter(|v| counted.contains(&v.id))
-            .map(|v| v.path.cadence(SCREEN))
-            .fold(SCREEN_LADDER[self.rung].fps, f32::max)
+            .map(|v| v.path.cadence(self.stream.slot))
+            .fold(self.stream.ladder[self.rung].fps, f32::max)
     }
 
     /// Should what waits in this viewer's pacer — `backlog` bytes, the oldest of it
@@ -793,7 +788,7 @@ impl Fan {
             .viewers
             .iter()
             .filter(|v| counted.contains(&v.id))
-            .map(|v| (v.path.rung_index(SCREEN), v.id))
+            .map(|v| (v.path.rung_index(self.stream.slot), v.id))
             .collect();
         rungs.sort_unstable();
         match rungs.as_slice() {
@@ -804,6 +799,7 @@ impl Fan {
 }
 
 mod audience;
+mod beside;
 mod collapse;
 mod diag;
 mod fair;
@@ -812,6 +808,7 @@ mod rules;
 mod thumbs;
 
 pub use audience::Audience;
+pub use beside::Stream;
 pub use diag::{FanDiag, ViewerDiag};
 pub use rules::{Opening, Rules, Trials};
 

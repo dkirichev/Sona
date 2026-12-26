@@ -441,7 +441,9 @@ existing `onAvailable` nudge reconnects the moment a network returns.
 ### 7.3 Auto-lock interplay
 
 The auto-lock idle timer runs **in the engine** (webview timers freeze in the
-background — a UI-side timer is a correctness bug for a security feature). Locking
+background — a UI-side timer is a correctness bug for a security feature). It goes by the
+wall clock, and is looked at once more when the app comes to the front: a device that sleeps
+runs no timers. Locking
 wipes keys and stops delivery — that is its contract; the FGS then reads "Delivery
 paused", and in push modes locked wakes produce generics (§7.4). The push
 registration deliberately survives `lock()`.

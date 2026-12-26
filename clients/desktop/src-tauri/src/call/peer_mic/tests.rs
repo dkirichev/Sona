@@ -126,7 +126,7 @@ async fn a_group_member_s_mute_is_told_by_name_and_goes_with_their_leg() {
     assert_eq!(
         page(),
         vec![
-            json!({ "kind": "peer_connected", "username": "carol", "gshare": true }),
+            json!({ "kind": "peer_connected", "username": "carol", "gshare": true, "gcam": true }),
             json!({ "kind": "peer_muted", "username": "carol", "muted": false }),
             json!({ "kind": "peer_connected", "username": "dave" }),
             json!({ "kind": "peer_muted", "username": "carol", "muted": true }),
@@ -152,7 +152,7 @@ async fn a_group_member_s_mute_is_told_by_name_and_goes_with_their_leg() {
     assert_eq!(
         page(),
         vec![
-            json!({ "kind": "peer_connected", "username": "carol", "gshare": true }),
+            json!({ "kind": "peer_connected", "username": "carol", "gshare": true, "gcam": true }),
             json!({ "kind": "peer_muted", "username": "carol", "muted": true }),
         ]
     );

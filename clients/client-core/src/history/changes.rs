@@ -318,7 +318,16 @@ impl History {
         theirs: bool,
         now: u64,
     ) {
-        self.change_from(device, Some(peer), change, theirs, now);
+        match &change.msg_id {
+            // One of a group's messages, deleted there for ourselves.
+            Some(id) if self.groups.contains_key(peer) => {
+                if self.is_own_device(device) && change.body.is_none() {
+                    self.delete_group_message(peer, id);
+                    self.remember_gone(peer, id, true, false, now);
+                }
+            }
+            _ => self.change_from(device, Some(peer), change, theirs, now),
+        }
     }
 
     fn change_from(
@@ -395,6 +404,16 @@ impl History {
         *upto = Some(said_here.flipped());
     }
 
+    /// We deleted the conversation on another of our devices, as far as `upto`. (Once: "for both"
+    /// is told as a [`Change`] as well, and what was written after that is not part of it.)
+    pub(super) fn conversation_deleted_by_us(&mut self, convo: &str, upto: Option<&Upto>) {
+        let upto = upto.map(Upto::as_read);
+        let done = |upto: &Upto| self.is_gone(convo, &upto.done_as(), false);
+        if !upto.as_ref().is_some_and(done) {
+            self.conversation_deleted(convo, upto.as_ref(), false);
+        }
+    }
+
     /// The conversation was deleted elsewhere: by the peer (`theirs`), or by us on another
     /// device; as far as `upto`, if it says. What this device was still sending is not part of
     /// it: that goes out as something new.
@@ -424,6 +443,8 @@ impl History {
             }
             self.remember_gone(convo, &upto.done_as(), theirs, false, now);
         }
+        // The rest of it may still be on its way here from the device this one was linked by.
+        self.drop_from_taking_until(convo, upto.map_or(now, |upto| upto.at));
         if let Some(c) = self.conversations.get_mut(convo) {
             c.messages.retain(|m| !ids.contains(m.msg_id.as_str()));
             if c.messages.is_empty() {
@@ -554,7 +575,7 @@ impl History {
     }
 
     /// Is `convo` a contact's, or one there is a conversation with?
-    fn knows_convo(&self, convo: &str) -> bool {
+    pub(super) fn knows_convo(&self, convo: &str) -> bool {
         self.conversations.contains_key(convo)
             || self.contacts.values().any(|c| c.identity_key == convo)
     }
@@ -645,6 +666,12 @@ impl History {
             | InboundEvent::SelfSentFile {
                 peer_key, msg_id, ..
             } => self.is_gone(&self.thread_of(peer_key), msg_id, false),
+            InboundEvent::GroupMessage {
+                group_id, msg_id, ..
+            }
+            | InboundEvent::GroupAttachment {
+                group_id, msg_id, ..
+            } => self.is_gone(group_id, msg_id, true),
             _ => false,
         }
     }

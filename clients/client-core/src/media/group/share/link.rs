@@ -1,6 +1,6 @@
-//! One capable pair leg as our share's encoder sees it: its send queue and pacer, what its
-//! far end reports, its screen track's seal, its `Path` between shares — and what the
-//! session loop reads back of it (what it is served, whether the share's sound goes to it).
+//! One capable pair leg as our encoders see it: its send queue and pacer, what its far end
+//! reports, its camera's and screen's seals, its `Path` while it is in neither Fan — and what
+//! the session loop reads back of it (what it is served, whether the share's sound goes to it).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +10,9 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::groupshare::api::Layer;
+use crate::media::preview::Preview;
 use crate::media::send::{Outbound, Pacing, Released};
-use crate::media::uplink::Path;
+use crate::media::uplink::{Path, CAMERA, SCREEN};
 use crate::media::{Feedback, TrackSeal};
 
 /// Session loop → encode task.
@@ -21,10 +22,16 @@ pub(in crate::media::group) enum LinkMsg {
     Add(Box<Link>),
     /// That leg ended (or stopped being able to).
     Remove { leg: u64 },
-    /// What the viewer on `fan_id` asks for now (`want`, applied in sequence order).
-    Asked { fan_id: u32, layer: Layer },
-    /// The viewer on `fan_id` lost its place in the full stream (`keyframe_req`).
-    KeyReq { fan_id: u32 },
+    /// What the viewer on `fan_id` is granted now of our camera and our screen
+    /// (`want::granted`), and whether it has shown `gcam1`.
+    Asked {
+        fan_id: u32,
+        asked: [Layer; 2],
+        gcam: bool,
+    },
+    /// The viewer on `fan_id` lost its place in the full stream of our track `slot`
+    /// (`keyframe_req`).
+    KeyReq { fan_id: u32, slot: usize },
 }
 
 /// What the session loop reads of a link, written by the encode task.
@@ -32,19 +39,54 @@ pub(in crate::media::group) enum LinkMsg {
 pub(in crate::media::group) struct LinkShared {
     /// The share's own sound goes to this viewer (`Fan::sound`, and our switch).
     pub(in crate::media::group) sound: AtomicBool,
-    /// What it is served of our share (`Fan::serving`): `serving` tells it. `None` while
-    /// nothing is shared.
-    pub(in crate::media::group) serving: Mutex<Option<(Layer, bool)>>,
+    /// What it is served of our camera and our screen (`Fan::serving`): `serving` tells it.
+    /// `None` while that is not on.
+    serving: Mutex<[Option<(Layer, bool)>; 2]>,
+    /// The last preview of each, while that is on and this viewer does not watch it; with its
+    /// number.
+    preview: Mutex<[Option<(u64, Preview)>; 2]>,
 }
 
 impl LinkShared {
-    pub(in crate::media::group) fn serving(&self) -> Option<(Layer, bool)> {
-        *self.serving.lock().unwrap_or_else(|p| p.into_inner())
+    pub(in crate::media::group) fn serving(&self, slot: usize) -> Option<(Layer, bool)> {
+        self.serving.lock().unwrap_or_else(|p| p.into_inner())[slot]
     }
 
-    pub(super) fn set(&self, serving: Option<(Layer, bool)>, sound: bool) {
-        *self.serving.lock().unwrap_or_else(|p| p.into_inner()) = serving;
-        self.sound.store(sound, Ordering::Relaxed);
+    /// The preview of our track `slot` it is to have, if it has not had it: `had` is the
+    /// number of the last one that went to it.
+    pub(in crate::media::group) fn preview(
+        &self,
+        slot: usize,
+        had: Option<u64>,
+    ) -> Option<(u64, Preview)> {
+        let preview = self.preview.lock().unwrap_or_else(|p| p.into_inner());
+        preview[slot]
+            .as_ref()
+            .filter(|(n, _)| had != Some(*n))
+            .cloned()
+    }
+
+    pub(super) fn set_preview(&self, slot: usize, latest: Option<&(u64, Preview)>) {
+        let mut preview = self.preview.lock().unwrap_or_else(|p| p.into_inner());
+        if preview[slot].as_ref().map(|p| p.0) != latest.map(|p| p.0) {
+            preview[slot] = latest.cloned();
+        }
+    }
+
+    /// Of our track `slot`; `sound` counts for the screen, whose sound it is.
+    pub(super) fn set(&self, slot: usize, serving: Option<(Layer, bool)>, sound: bool) {
+        self.serving.lock().unwrap_or_else(|p| p.into_inner())[slot] = serving;
+        if slot == SCREEN {
+            self.sound.store(sound, Ordering::Relaxed);
+        }
+    }
+
+    /// The leg is over.
+    pub(super) fn clear(&self) {
+        self.set(CAMERA, None, false);
+        self.set(SCREEN, None, false);
+        self.set_preview(CAMERA, None);
+        self.set_preview(SCREEN, None);
     }
 }
 
@@ -59,12 +101,15 @@ pub(in crate::media::group) struct Link {
     pub(in crate::media::group) cells: mpsc::Sender<Outbound>,
     pub(in crate::media::group) released: mpsc::UnboundedReceiver<Released>,
     pub(in crate::media::group) feedback: Arc<Mutex<Feedback>>,
-    /// The pair's screen track: the full stream and thumbnails both, one at a time.
-    pub(in crate::media::group) seal: TrackSeal,
+    /// The pair's camera and screen tracks: each the full stream and thumbnails both, one at
+    /// a time.
+    pub(super) seals: [TrackSeal; 2],
     pub(in crate::media::group) shared: Arc<LinkShared>,
-    /// What its viewer asked for, as last applied.
-    pub(in crate::media::group) asked: Layer,
-    /// Its `Path` while no share runs (a share's Fan holds it meanwhile).
+    /// What its viewer is granted of our camera and our screen, and whether it has shown
+    /// `gcam1`, as last applied.
+    pub(super) asked: [Layer; 2],
+    pub(super) gcam: bool,
+    /// Its `Path` while it is in neither Fan (the one it is in holds it meanwhile).
     pub(super) path: Option<Path>,
     /// Each frame handed to its pacer and not yet out: its last cell, and when.
     pub(super) waiting: VecDeque<(u64, Instant)>,
@@ -97,9 +142,9 @@ impl Link {
         cells: mpsc::Sender<Outbound>,
         released: mpsc::UnboundedReceiver<Released>,
         feedback: Arc<Mutex<Feedback>>,
-        seal: TrackSeal,
+        seals: [TrackSeal; 2],
         shared: Arc<LinkShared>,
-        asked: Layer,
+        (asked, gcam): ([Layer; 2], bool),
     ) -> Link {
         Link {
             leg,
@@ -109,9 +154,10 @@ impl Link {
             cells,
             released,
             feedback,
-            seal,
+            seals,
             shared,
             asked,
+            gcam,
             path: Some(Path::new()),
             waiting: VecDeque::new(),
             tally: Tally::default(),
@@ -120,23 +166,24 @@ impl Link {
         }
     }
 
-    /// Bytes waiting in its pacer.
-    pub(super) fn backlog(&self) -> usize {
-        self.pacing.backlog.load(Ordering::Relaxed)
+    /// Could its viewer be shown our track `slot` at all?
+    pub(super) fn can(&self, slot: usize) -> bool {
+        slot == SCREEN || self.gcam
     }
 
-    /// The share of the last half second its pacer waited on the transport (0 with
-    /// nothing waiting: a figure from the last busy stretch says nothing now).
-    pub(super) fn blocked(&self) -> f32 {
-        match self.backlog() {
-            0 => 0.0,
-            _ => self.pacing.blocked.load(Ordering::Relaxed) as f32 / 1000.0,
+    /// Is its viewer in the Fan of our track `slot` while that is on? One that has shown
+    /// `gcam1`, while it watches it; one from before, in the screen's whatever it asks.
+    pub(super) fn watches(&self, slot: usize) -> bool {
+        if self.gcam {
+            self.asked[slot] != Layer::None
+        } else {
+            slot == SCREEN
         }
     }
 
     /// When the oldest frame still waiting in its pacer was queued.
     pub(super) fn oldest(&mut self) -> Option<Instant> {
-        if self.backlog() == 0 {
+        if self.pacing.backlog() == 0 {
             // (Frames dropped by the pacer unsent — abandoned, or of a share that is over —
             // are never released: nothing waits once the backlog is empty.)
             self.waiting.clear();
@@ -152,12 +199,20 @@ impl Link {
         self.tally.abandoned += 1;
     }
 
+    /// Its viewer let our track `slot` go: what waits of it is not sent (its pacer drops it
+    /// as it reaches it, `Pacing::shares`), and is not what the other track waits behind.
+    pub(super) fn drop_waiting(&mut self, slot: usize) {
+        self.pacing.shares[slot].fetch_add(1, Ordering::Relaxed);
+        self.waiting.clear();
+        self.held = false;
+    }
+
     /// It was thrown away and its pacer has not got that far yet: it is still writing
     /// what came before (a transport that holds little unsent makes a write wait on the
     /// link), and what was thrown away is still in its backlog. Throwing it away again
     /// would be the same event, once a tick until the pacer is through it.
     pub(super) fn abandon_pending(&self) -> bool {
-        self.backlog() > 0
+        self.pacing.backlog() > 0
             && self.pacing.taken.load(Ordering::Relaxed)
                 != self.pacing.abandon.load(Ordering::Relaxed)
     }

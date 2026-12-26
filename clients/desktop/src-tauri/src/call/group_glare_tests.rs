@@ -745,6 +745,8 @@ async fn the_ring_after_one_answered_over_the_lock_screen_is_a_new_one() {
             ring_handle: handle.clone(),
             group: true,
             needs_presence: false,
+            press: 0,
+            vouched: false,
             wants_credential: false,
             expires_at: now_secs() + 30,
         });

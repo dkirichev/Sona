@@ -12,8 +12,8 @@ pub(crate) async fn mark_seen_inner(
     username: String,
     peer: String,
 ) -> Result<(), String> {
-    match mark_seen_here(inner, &peer).await? {
-        Some((snap, ids)) => send_seen(inner, username, peer, snap, ids).await,
+    match mark_seen_here(inner, &username, &peer).await? {
+        Some(read) => send_seen(inner, read).await,
         None => Ok(()),
     }
 }
@@ -25,10 +25,10 @@ pub(crate) async fn mark_seen_first(
     username: String,
     peer: String,
 ) -> Result<(), String> {
-    if let Some((snap, ids)) = mark_seen_here(inner, &peer).await? {
+    if let Some(read) = mark_seen_here(inner, &username, &peer).await? {
         let inner = inner.clone();
         eng().spawn(async move {
-            if let Err(e) = send_seen(&inner, username, peer, snap, ids).await {
+            if let Err(e) = send_seen(&inner, read).await {
                 crate::diag!("[receipts] a read receipt did not go out: {e}");
             }
         });
@@ -36,91 +36,177 @@ pub(crate) async fn mark_seen_first(
     Ok(())
 }
 
-/// Clear this device's unread state of a conversation. What is left to tell others: the ids,
-/// if there are any and the user lets receipts out.
-async fn mark_seen_here(
-    inner: &Arc<Mutex<Session>>,
-    peer: &str,
-) -> Result<Option<(cmd::off_lock::Snapshot, Vec<String>)>, String> {
-    {
-        let mut s = inner.lock().await;
-        if s.client.is_none() {
-            return Err("not configured".into());
-        }
-        let ids = s.history.unseen_incoming_ids(peer.trim());
-        if ids.is_empty() {
-            return Ok(None);
-        }
-        // Clear THIS device's unread state first. The receipt to the sender is
-        // best-effort (reaching every one of their devices may need the network); the local
-        // badge must clear whether or not that send succeeds.
-        s.history.mark_seen_receipted(peer.trim(), &ids);
-        s.change_for_later().soon(inner, SEEN_SAVED_WITHIN);
-        // Privacy: read receipts off ⇒ send NOTHING over the wire (no send-then-hide).
-        if !s.prefs.send_receipts {
-            return Ok(None);
-        }
-        Ok(Some((cmd::off_lock::Snapshot::take(&s)?, ids)))
-    }
+/// A conversation that was read here just now.
+struct Read {
+    snap: cmd::off_lock::Snapshot,
+    contact: Contact,
+    ids: Vec<String>,
+    /// The receipts for the devices known here (`told`), sealed in the hold that marked it read.
+    placed: client_core::Placed,
+    told: Vec<(String, String)>,
+    change: crate::saving::Change,
 }
 
-async fn send_seen(
+/// Clear this device's unread state of a conversation, and seal what the sender's devices and our
+/// own others are to be told of that, if there is anything and the user lets receipts out. In one
+/// hold and one write, with nothing asked of the relay: whatever becomes of it, of the vault and
+/// of the process from here on, it is on record who is still to hear of it.
+async fn mark_seen_here(
     inner: &Arc<Mutex<Session>>,
-    username: String,
-    peer: String,
-    snap: cmd::off_lock::Snapshot,
-    ids: Vec<String>,
-) -> Result<(), String> {
+    username: &str,
+    peer: &str,
+) -> Result<Option<Read>, String> {
     let contact = contact_for(username.trim(), peer.trim());
-    // Fan the "seen" receipt to EVERY one of the SENDER's devices (roster-resolved),
-    // plus a self-sync to our own devices. The old gate keyed this on OUR account being
-    // multi-device — so a single-device reader sent a lone receipt to just the one
-    // sender device it happened to hear from, and the sender's OTHER devices (e.g. a
-    // phone that only self-synced the outgoing copy) sat on one tick forever. What
-    // actually decides fan-out is whether the SENDER is multi-device, which the fan-out
-    // resolves. If that resolve fails (offline / stale roster) fall back to a single
-    // receipt over the live session, so it still reaches the device we have a session
-    // with instead of failing the whole call. The rosters are asked of the relay with the
-    // session lock released (`off_lock`).
-    let reuse = client_core::Reuse::IfRecent;
-    let (routes, mut s) =
-        match cmd::off_lock::fan_routes(inner, &snap, &contact.username, reuse).await {
-            Ok((routes, s)) => (Ok(routes), s),
-            Err(e) => (Err(e), inner.lock().await),
-        };
+    let mut s = inner.lock().await;
+    let client = s.client.clone().ok_or("not configured")?;
+    let ids = s.history.unseen_incoming_ids(peer.trim());
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    // Clear THIS device's unread state first: the local badge must clear whether or not the
+    // receipt gets anywhere.
+    s.history.mark_seen_receipted(peer.trim(), &ids);
+    // Privacy: read receipts off ⇒ who wrote it is sent NOTHING (no send-then-hide).
+    if !s.prefs.send_receipts || s.account.is_none() {
+        s.change_for_later().soon(inner, SEEN_SAVED_WITHIN);
+        // Our own other devices show it as read all the same.
+        only_our_others(inner, &mut s, peer.trim(), &ids);
+        return Ok(None);
+    }
+    let snap = cmd::off_lock::Snapshot::take(&s)?;
+    let sess = &mut *s;
+    let account = sess.account.as_mut().ok_or("locked")?;
+    // In the order sealed: behind anything the outbox still holds for the same devices (a
+    // sent message on its way to theirs, its copy waiting out its jitter to ours), never
+    // around it — see `Client::own_copies_in_order`.
+    let placed = client.place_seen(account, &mut sess.history, &contact, &ids);
+    let (placed, told) = placed.unwrap_or_else(|e| {
+        crate::diag!("[receipts] a read receipt could not be sealed: {e}");
+        Default::default()
+    });
+    Ok(Some(Read {
+        snap,
+        contact,
+        ids,
+        placed,
+        told,
+        // The ratchet advanced while encrypting — on the disk before hitting the network.
+        change: s.change(),
+    }))
+}
+
+/// Tell EVERY one of the sender's devices, and our own others: a phone of theirs that has only a
+/// copy of what the laptop sent would sit on one tick for ever. Those known here at once; then
+/// the relay is asked, with the session lock released (`off_lock`), for any that are not. (If it
+/// cannot be, a device they have linked since they were last asked about misses this one.)
+async fn send_seen(inner: &Arc<Mutex<Session>>, read: Read) -> Result<(), String> {
+    let Read {
+        snap,
+        contact,
+        ids,
+        placed,
+        told,
+        change,
+    } = read;
     let client = snap.client.clone();
-    let (placed, sealed) = {
-        snap.holds(&s)?;
+    change.on_disk(inner).await?;
+    if placed.queued {
+        spawn_outbox_drain(inner.clone(), client.clone(), 0);
+    }
+    let rest = async {
+        let reuse = client_core::Reuse::IfRecent;
+        let found = cmd::off_lock::fan_routes(inner, &snap, &contact.username, reuse).await;
+        let (routes, mut s) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                crate::diag!("[receipts] whether there are other devices to tell: {e}");
+                return Ok(());
+            }
+        };
         if !s.prefs.send_receipts {
             return Ok(()); // turned off meanwhile: nothing goes out
         }
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
-        // In the order sealed: behind anything the outbox still holds for the same devices (a
-        // sent message on its way to theirs, its copy waiting out its jitter to ours), never
-        // around it — see `Client::own_copies_in_order`.
-        let placed = routes
-            .and_then(|routes| {
-                let (history, ids) = (&mut sess.history, ids.clone());
-                let placed = client.place_seen(&routes, account, history, &contact, ids);
-                placed.map_err(|e| e.to_string())
-            })
-            .or_else(|_| client.place_seen_alone(account, &mut sess.history, &contact, ids))
-            .map_err(|e| e.to_string())?;
-        // The ratchet advanced while encrypting — on the disk before hitting the network.
-        (placed, sess.change())
+        let history = &mut sess.history;
+        let placed = client.place_seen_rest(&routes, account, history, &contact, &ids, &told);
+        let (placed, told) = placed.map_err(|e| e.to_string())?;
+        if told.is_empty() {
+            return Ok(());
+        }
+        let sealed = s.change();
+        drop(s);
+        sealed.on_disk(inner).await?;
+        if placed.queued {
+            spawn_outbox_drain(inner.clone(), client.clone(), 0);
+        }
+        post(inner, &client, placed).await;
+        Ok(())
     };
-    drop(s);
-    sealed.on_disk(inner).await?;
-    if placed.queued {
-        spawn_outbox_drain(inner.clone(), client.clone(), 0);
-    }
-    let posted = client.post_placed(placed).await;
-    posted.map_err(|e| e.to_string())
+    let (_, rest) = tokio::join!(post(inner, &client, placed), rest);
+    rest
 }
 
-/// Mark a group's messages as read, here (no receipts for groups). The page says so each time it
-/// has drawn an open group: mostly there is nothing new in it, and nothing to write down.
+/// Post receipts that were placed to go now, and are on the disk. One that does not get in goes by
+/// the outbox, for as long as it takes; if the session is over by then, at the next unlock.
+pub(crate) async fn post(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    placed: client_core::Placed,
+) {
+    if placed.is_empty() {
+        return;
+    }
+    let (mut got_in, mut lost) = (Vec::new(), Vec::new());
+    for (id, went) in client.post_each(placed).await {
+        match went {
+            Ok(()) => got_in.push(id),
+            Err(e) => {
+                crate::diag!("[receipts] a post did not get through, it goes by the outbox: {e}");
+                lost.push(id);
+            }
+        }
+    }
+    let mut s = inner.lock().await;
+    s.history.receipts_in(&got_in);
+    if !s.history.receipts_lost(&lost) {
+        return;
+    }
+    if let Some(client) = s.client.clone().filter(|_| s.account.is_some()) {
+        drop(s);
+        spawn_outbox_drain(inner.clone(), client, 0);
+    }
+}
+
+/// Our own other devices, and nobody else, are told that `ids` of `convo` were read, once that is
+/// on the disk. An account with no other device is written no sooner for it.
+fn only_our_others(inner: &Arc<Mutex<Session>>, s: &mut Session, convo: &str, ids: &[String]) {
+    let (Some(client), true) = (s.client.clone(), s.history.has_other_devices()) else {
+        return;
+    };
+    let Some(account) = s.account.as_mut() else {
+        return;
+    };
+    let placed = match client.place_for_our_others(account, &mut s.history, convo, ids, true) {
+        Ok(placed) => placed,
+        Err(e) => return crate::diag!("[receipts] our other devices could not be told: {e}"),
+    };
+    let sealed = s.change();
+    let inner = inner.clone();
+    eng().spawn(async move {
+        if sealed.on_disk(&inner).await.is_err() {
+            return;
+        }
+        if placed.queued {
+            spawn_outbox_drain(inner.clone(), client.clone(), 0);
+        }
+        post(&inner, &client, placed).await;
+    });
+}
+
+/// Mark a group's messages as read, here and on our own other devices (no receipts for groups).
+/// The page says so each time it has drawn an open group: mostly there is nothing new in it, and
+/// nothing to write down.
 #[tauri::command]
 pub async fn mark_group_seen(
     state: tauri::State<'_, AppState>,
@@ -132,8 +218,15 @@ pub async fn mark_group_seen(
 
 pub(crate) async fn mark_group_seen_inner(inner: &Arc<Mutex<Session>>, group_id: &str) {
     let mut s = inner.lock().await;
+    group_is_read(inner, &mut s, group_id);
+}
+
+/// Whoever opens a group, or writes in it, has read what is there.
+pub(super) fn group_is_read(inner: &Arc<Mutex<Session>>, s: &mut Session, group_id: &str) {
+    let ids = s.history.unseen_group_ids(group_id);
     if s.history.mark_group_seen(group_id) {
         s.change_for_later().soon(inner, SEEN_SAVED_WITHIN);
+        only_our_others(inner, s, group_id, &ids);
     }
 }
 

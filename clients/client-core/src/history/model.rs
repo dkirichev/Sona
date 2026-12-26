@@ -31,6 +31,27 @@ pub fn valid_avatar(s: &str) -> bool {
         && data
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        && crate::picture::can_be_a_face(&decoded(data))
+}
+
+/// (Read as whatever shows it reads it: with or without the padding, to where it breaks off.)
+fn decoded(data: &str) -> Vec<u8> {
+    use base64::{alphabet, engine, Engine as _};
+    let lenient = engine::GeneralPurposeConfig::new()
+        .with_decode_padding_mode(engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true);
+    let data = data.trim_end_matches('=');
+    let data = &data[..data.len() - usize::from(data.len() % 4 == 1)];
+    engine::GeneralPurpose::new(&alphabet::STANDARD, lenient)
+        .decode(data)
+        .unwrap_or_else(|_| vec![0; 64]) // (of no kind that is shown)
+}
+
+/// Is `id` one that a group can have? It is chosen by whoever makes the group (the app takes 32
+/// hex digits), and stands beside the keys of people, which are 43 characters long, and the notes:
+/// a chat is found by it alone.
+pub(crate) fn is_group_id(id: &str) -> bool {
+    (1..=40).contains(&id.len()) && id != crate::NOTE_TO_SELF_PEER
 }
 
 /// Normalize an incoming avatar choice: an empty/whitespace or invalid value becomes `None`
@@ -230,6 +251,18 @@ pub struct StoredMessage {
     /// a build that does not know this field ([`crate::sticker`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker: Option<StickerRef>,
+    /// Our own message to a group: the number of the list of members it was written under (see
+    /// `had`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+}
+
+impl super::Unsent {
+    /// As [`StoredMessage::answers`].
+    pub fn answers(&self) -> Option<&crate::ReplyRef> {
+        let files = || self.attachment.as_ref()?.reply.as_ref();
+        self.reply.as_ref().or_else(files)
+    }
 }
 
 impl StoredMessage {
@@ -239,6 +272,12 @@ impl StoredMessage {
             Some(_) => crate::sticker::LABEL,
             None => &self.body,
         }
+    }
+
+    /// The message this one quotes: a text's own, or the one that came with a file.
+    pub fn answers(&self) -> Option<&crate::ReplyRef> {
+        let files = || self.attachment.as_ref()?.reply.as_ref();
+        self.reply.as_ref().or_else(files)
     }
 
     /// The time to print for this message: the sender's own time, but never later than it
@@ -290,6 +329,9 @@ pub struct HeldInvite {
     /// [`History::adopt_group_epoch`](crate::History::adopt_group_epoch) on accept, so the
     /// chain is validated even for an invite that waited on a pending request.
     pub epoch: kt_log::GroupEpoch,
+    /// What came beside that, from the device that signed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<Beside>,
 }
 
 /// Cap on invites held inside one pending request — a stranger must not be able to
@@ -321,6 +363,12 @@ pub struct HeldGroupEvent {
         deserialize_with = "if_known"
     )]
     pub change: Option<HeldGroupChange>,
+    /// When that change was made, if it says so…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    /// …or with which list its sender left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
     /// How much room it takes in the history, once that was asked for. (It does not change.)
     #[serde(skip)]
     pub(super) room: std::sync::OnceLock<usize>,
@@ -338,7 +386,7 @@ where
 }
 
 /// [`if_known`] for each of a list.
-pub(super) fn those_known<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn those_known<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
@@ -667,6 +715,19 @@ pub struct GroupRecord {
         deserialize_with = "those_known"
     )]
     pub replaced: Vec<Replaced>,
+    /// When its name, timer, picture and pins were set (see `history::settings`).
+    #[serde(default, skip_serializing_if = "SetTimes::is_empty")]
+    pub set: SetTimes,
+    /// Members let in after the group was made, by the key it lists them by: the number of the
+    /// list that did it, where that is known (see `history::leaves`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub let_in: std::collections::BTreeMap<String, u64>,
+    /// Whoever has left the group and is still on its signed list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaves: Vec<KnownLeave>,
+    /// When whom of the members, now or before, was not in the group (see `history::had`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<Absent>,
 }
 
 /// Pinned admin/epoch state for one admin-model group. Mirrors the anti-rollback pin in
@@ -702,6 +763,9 @@ pub struct OutboxItem {
     /// It is a receipt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receipt: bool,
+    /// It says how this stands in the contact's conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<Setting>,
 }
 
 /// One short-lived call-control delivery attempt. Unlike the general history outbox,

@@ -271,6 +271,7 @@ pub(crate) fn a_group_call(
         connected: Default::default(),
         clock: Default::default(),
         leg_tx: tokio::sync::mpsc::unbounded_channel().0,
+        leg_ends: Default::default(),
         stop: tokio::sync::watch::channel(false).0,
         rejoin: None,
         takeover: Default::default(),
@@ -405,6 +406,7 @@ fn a_won_group_claim(ring_handle: &str, mute: crate::call::switches::Mute) -> Pe
         won: Some(mute),
         offers_out: false,
         carried: Default::default(),
+        warming: Default::default(),
     }
 }
 

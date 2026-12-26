@@ -190,6 +190,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
         active: s.call.as_ref().map(|c| {
             let (encode, encode_why) = hw_encode_status(&c.media.toggles);
             let share_audio = share_audio_status();
+            let (watching, watched, previews) = c.media.watch.status();
             serde_json::json!({
                 "username": c.peer_username,
                 "call_id": c.call_id,
@@ -206,6 +207,11 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                 "screen_audio_on": c.media.toggles.screen_audio_on.load(Relaxed),
                 "peer_camera": c.peer_camera.load(Relaxed),
                 "peer_screen": c.peer_screen.load(Relaxed),
+                // Which of theirs is watched here, which of ours there, and the latest
+                // preview of each of theirs (`call::watch`).
+                "watching": watching,
+                "watched": watched,
+                "previews": previews,
                 // The peer's own mute: `null` = not known (`call::peer_mic`).
                 "peer_muted": c.media.mics.one(),
                 "screen_audio_available": media_shell::screen_audio_available(),
@@ -242,6 +248,7 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
                     "camera_on": r.media.toggles.camera_on.load(Relaxed),
                     "screen_on": r.media.toggles.screen_on.load(Relaxed),
                     "screen_audio_on": r.media.toggles.screen_audio_on.load(Relaxed),
+                    "watching": r.media.watch.status().0,
                 })
             }),
         group_active: s.group_call.as_ref().map(|g| {
@@ -263,6 +270,10 @@ pub async fn call_status(state: tauri::State<'_, AppState>) -> Result<CallStatus
             // on a reloaded page, not "ringing…" (`group_rejoin`).
             if g.rejoin.is_some() && g.connected.lock().unwrap().is_empty() {
                 active["joining"] = true.into();
+            }
+            // Another call of the group that has people in it (`group_other`).
+            if let Some((_, people)) = crate::call::group_other::other(&s) {
+                active["other"] = people.into();
             }
             // Group sharing on: which of them can see a share, and the stage (absent off).
             if let Some(caps) = crate::call::group_share::member_caps_status(g) {
@@ -399,6 +410,7 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         // same terminal either way — before this, nothing cleared `claiming` and the call
         // slot stayed reserved until the vault locked; and a hang-up while joining found
         // nothing at all, and the call came up regardless.
+        let unnamed = s.claiming.is_some();
         if let Some(pending) = s.claiming.take().or_else(|| s.answering.take()) {
             eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
             let client = s.client.clone().ok_or("not configured")?;
@@ -417,6 +429,17 @@ pub(crate) async fn call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
                 &pending.offer.offer_id,
                 client_core::callstate::CallTerminalReason::DeclinedHere,
             );
+            // Until the caller has named who answered, our other devices ring on: only its
+            // word would stop them, and hung up here it may never give it.
+            if unnamed {
+                ring_terminal_selfsync(
+                    &client,
+                    &mut s,
+                    &pending.offer.call_instance_id,
+                    &pending.offer.offer_id,
+                    client_core::callstate::CallTerminalReason::DeclinedElsewhere,
+                );
+            }
             log_call_event(&mut s, &pending.offer.peer_key, "📞 Call ended");
             return s.persist();
         }
@@ -627,7 +650,6 @@ pub(crate) fn live_call(s: &Session) -> Option<(&str, &crate::call::switches::Ca
 #[tauri::command]
 pub async fn call_set_muted(state: tauri::State<'_, AppState>, muted: bool) -> Result<(), String> {
     let s = state.inner.lock().await;
-    live_media(&s)?.mute.set_user(muted);
-    crate::callwin::muted(muted); // the call's other window shows it too
+    super::sounds::press(&live_media(&s)?.mute, muted);
     Ok(())
 }

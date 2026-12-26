@@ -191,7 +191,7 @@ pub(crate) async fn push_register(
     State(state): State<AppState>,
     Json(req): Json<PushRegisterRequest>,
 ) -> Response {
-    if IdentityHash::from_hex(&req.hash).is_none() {
+    if !well_spelled(&req.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     if !acceptable_push_endpoint(&req.endpoint, state.config.prod, state.fcm.is_some()) {
@@ -226,7 +226,7 @@ pub(crate) async fn push_unregister(
     State(state): State<AppState>,
     Json(req): Json<PushUnregisterRequest>,
 ) -> Response {
-    if IdentityHash::from_hex(&req.hash).is_none() {
+    if !well_spelled(&req.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
     }
     let msg = protocol_types::push_unregister_signing_message(&req.hash, &req.nonce);
@@ -275,8 +275,11 @@ pub(crate) async fn publish_call_key(
     State(state): State<AppState>,
     Json(req): Json<CallKeyPublishRequest>,
 ) -> Response {
-    if IdentityHash::from_hex(&req.hash).is_none() {
+    if !well_spelled(&req.hash) {
         return (StatusCode::BAD_REQUEST, "malformed hash").into_response();
+    }
+    if !well_spelled(&req.account_hash) {
+        return (StatusCode::BAD_REQUEST, "malformed account hash").into_response();
     }
     if !req.binding.well_formed() {
         return (StatusCode::BAD_REQUEST, "malformed binding").into_response();
@@ -322,6 +325,12 @@ pub(crate) async fn publish_call_key(
     {
         return (StatusCode::CONFLICT, "a newer call key is published").into_response();
     }
+    crate::mailbox::give(
+        &mut inner,
+        &call_mailbox,
+        &req.binding.call_signing_key,
+        None,
+    );
     // Give the device's call-control mailbox a directory record of its own, keyed by the
     // published Ed25519 half. That is what lets a **locked** device authenticate a
     // subscription to it: its account signing key is sealed in the vault, and the whole

@@ -178,7 +178,8 @@ pub(crate) async fn accept_inner(inner: &Arc<Mutex<Session>>, key: &str) -> Resu
         // A contact already, under another name: their conversation has it now.
         None => account,
     };
-    s.persist()?;
+    s.history.contact_added_here(&username, &peer);
+    cmd::own::save_and_tell(inner, &mut s)?;
     // An accepted requester may now ring this device while it is locked.
     refresh_call_screen(&mut s);
     drop(s);
@@ -197,10 +198,10 @@ pub async fn decline_msg_request(
     block: bool,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    if !s.history.decline_request(key.trim(), block) {
+    if !cmd::own::decline_request(&mut s, key.trim(), block) {
         return Err("no such request".into());
     }
-    s.persist()?;
+    cmd::own::save_and_tell(&state.inner, &mut s)?;
     refresh_call_screen(&mut s);
     Ok(())
 }
@@ -212,8 +213,8 @@ pub async fn mark_requests_seen(state: tauri::State<'_, AppState>) -> Result<(),
     if s.history.requests_unseen() == 0 {
         return Ok(());
     }
-    s.history.mark_requests_seen();
-    s.persist()
+    s.history.requests_seen_here();
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 #[tauri::command]
@@ -238,7 +239,12 @@ pub async fn set_msg_request_prefs(
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
     s.history.set_request_prefs(enabled, allow_text);
-    s.persist()
+    s.history
+        .set_here(client_core::history::OwnSetting::Requests {
+            on: enabled,
+            text: allow_text,
+        });
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 /// Send an explicit chat request ("knock") to `username`: their request gate surfaces a
@@ -276,10 +282,19 @@ pub async fn send_chat_request(
             .map_err(|e| e.to_string())?;
     }
     let verified = s.history.contact_verified(&contact.username);
+    let new = !known(&s);
     s.history
         .pin_contact(&contact.username, &contact.identity_key, verified);
-    s.history
-        .record_system(&contact.identity_key, "You sent a chat request", now_secs());
+    if new {
+        s.history
+            .contact_added_here(&contact.username, &contact.identity_key);
+        cmd::own::tell(&state.inner);
+    }
+    s.history.record_system(
+        &contact.identity_key,
+        "You sent a message request",
+        now_secs(),
+    );
     s.persist()?;
     drop(s);
     if multi {

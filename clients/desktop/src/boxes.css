@@ -1,0 +1,113 @@
+/* Sona — calls: a camera or a screen nobody here watches yet (93-boxes.js). A tile that is a
+   box — a member's in a group (`.pt.veiled`), the stage's own in a 1:1 call (`.vt-ask`) — has a
+   veil over it: a very blurry preview, or the person's colour and a sign of what it is, and
+   "Watch" in the middle. The whole box is the button. The same veil waits, without the button,
+   until the first picture of what is watched is there (`.vt-nopic`), and fades off it. */
+.veil {
+  position: absolute; inset: 0; z-index: 0; overflow: hidden; border-radius: inherit;
+  container-type: size; display: grid; place-items: center; pointer-events: none;
+  opacity: 0; visibility: hidden; transition: opacity .32s ease, visibility 0s linear .32s;
+  background: radial-gradient(130% 110% at 50% 20%, hsl(var(--av-h, 160) 34% 27%), hsl(var(--av-h, 160) 32% 11%));
+}
+.veiled > .veil, .vt-ask > .veil, .vt-nopic > .veil { opacity: 1; visibility: visible; transition-delay: 0s; }
+.veil-pic {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0;
+  transform: scale(1.02); transition: opacity .5s ease, transform .4s cubic-bezier(.2, .8, .25, 1);
+}
+.has-pic > .veil-pic { opacity: 1; }
+/* Dark enough for the name and the button whatever the picture is. */
+.veil::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to top, rgba(4, 8, 10, .5), rgba(4, 8, 10, .08) 48%, rgba(4, 8, 10, .18));
+}
+.veil-none { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; opacity: .1; transition: opacity .3s ease; }
+.veil-none svg { width: min(58cqw, 58cqh); height: min(58cqw, 58cqh); stroke-width: 1.2; }
+.has-pic > .veil-none { opacity: 0; }
+
+.veil-go {
+  position: relative; z-index: 1; display: none; align-items: center; justify-content: center; gap: 8px;
+  height: 40px; padding: 0 18px 0 15px; border-radius: 20px; white-space: nowrap;
+  font-size: 14.5px; font-weight: 700; color: #fff; background: rgba(8, 12, 15, .74);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .13), 0 6px 22px rgba(0, 0, 0, .4);
+  transition: background .16s ease, color .16s ease, transform .22s cubic-bezier(.2, .9, .3, 1.25);
+}
+.veiled > .veil > .veil-go, .vt-ask > .veil > .veil-go { display: inline-flex; }
+.veil-go svg { flex: none; width: 19px; height: 19px; }
+/* A smaller box: a smaller button, then its eye alone; in a low one, clear of the name. */
+@container (max-width: 210px) { .veil-go { height: 30px; padding: 0 12px 0 10px; gap: 6px; font-size: 12.5px; } .veil-go svg { width: 15px; height: 15px; } }
+@container (max-height: 130px) { .veil-go { height: 30px; padding: 0 12px 0 10px; gap: 6px; font-size: 12.5px; } .veil-go svg { width: 15px; height: 15px; } }
+@container (min-width: 105px) and (min-height: 75px) and (max-height: 92px) { .veil-go { margin-bottom: 8px; } } /* (clear of the name) */
+@container (max-width: 104px) { .veil-go { width: 30px; padding: 0; } .veil-go > span { display: none; } }
+@container (max-height: 74px) { .veil-go { width: 30px; padding: 0; justify-self: end; margin-right: 9px; } .veil-go > span { display: none; } }
+@container (max-width: 62px) { .veil-go { width: 26px; height: 26px; justify-self: center; margin: 0; } }
+
+@media (hover: hover) {
+  .veiled:hover > .veil > .veil-go, .vt-ask:hover > .veil > .veil-go { color: #04231a; background: var(--brand-2); transform: scale(1.05); }
+  .veiled:hover > .veil > .veil-pic, .vt-ask:hover > .veil > .veil-pic { transform: scale(1.07); }
+}
+.veiled:active > .veil > .veil-go, .vt-ask:active > .veil > .veil-go { transform: scale(.96); }
+
+/* ── Among the people of a group ──────────────────────────────────────────────────── */
+.pt[hidden] { display: none; }
+.pt.veiled .pt-face { display: none; }
+.pt.veiled .pt-menu, .pt.veiled .pt-vol { z-index: 2; }
+/* The ring of somebody speaking, and the edge, are over the picture. */
+.pt.veiled::after {
+  content: ""; position: absolute; inset: 0; z-index: 1; border-radius: inherit; box-shadow: inherit; pointer-events: none;
+}
+/* Whose it is: in the corner, with what it is; and that they are muted. */
+.pt-what, .pt-moff { display: none; flex: none; }
+.pt.veiled .pt-what { display: block; }
+.pt-what svg, .pt-moff svg { display: block; width: 14px; height: 14px; }
+.pt.veiled.pt-muted .pt-moff { display: block; color: #ff9a9a; }
+.pt.veiled:not(.pt-mini) .pt-words {
+  position: absolute; left: 10px; bottom: 10px; z-index: 2; flex: none; flex-direction: row; align-items: center; gap: 6px;
+  min-height: 0; max-width: calc(100% - 20px); padding: 3px 9px; border-radius: 8px; color: #fff; background: rgba(8, 11, 14, .62);
+}
+.pt.veiled:not(.pt-mini) .pt-name {
+  position: static; max-width: none; padding: 0; background: none; font-size: 13px; line-height: 18px; color: #fff;
+}
+.pt.veiled .pt-mark { display: none; }
+.pt.veiled:is(.pt-snug, .pt-row, .pt-col) .pt-words { left: 6px; bottom: 6px; gap: 5px; max-width: calc(100% - 12px); padding: 2px 7px; border-radius: 7px; }
+.pt.veiled:is(.pt-snug, .pt-row, .pt-col) .pt-name { font-size: 11.5px; line-height: 15px; }
+.pt.veiled:is(.pt-snug, .pt-row, .pt-col) :is(.pt-what, .pt-moff) svg { width: 12px; height: 12px; }
+.pt.veiled.pt-card:has(.pt-vol:not([hidden])) .pt-words { max-width: calc(100% - 96px); }
+.pt.veiled.pt-card:has(.pt-vol.off:not([hidden])) .pt-words { max-width: calc(100% - 156px); }
+.pt.veiled.pt-row { padding: 0; }
+.pt.veiled.pt-row .pt-vol { position: absolute; right: 6px; top: 6px; }
+.pt.veiled.pt-row .pt-menu, .pt.veiled.pt-snug .pt-menu { left: auto; right: 6px; top: 6px; margin: 0; }
+.pt.veiled.pt-col :is(.pt-what, .vt-live) { display: none; }
+.pt.veiled:is(.pt-snug, .pt-row) .vt-live { padding: 0 4px; font-size: 8.5px; line-height: 13px; }
+/* (Faces over a picture that is the whole window: nothing is a box there.) */
+.call-people[data-as="pill"] .pt.veiled > .veil { display: none; }
+.call-people[data-as="pill"] .pt.veiled .pt-face { display: inline-flex; }
+.call-people[data-as="pill"] .pt.veiled::after { display: none; }
+
+/* ── On the stage of a 1:1 call ───────────────────────────────────────────────────── */
+.callui.boxes .call-idle { display: none; }
+.vt-box { border-radius: 16px; box-shadow: 0 0 0 1px hsl(var(--av-h, 160) 26% 34% / .6), 0 8px 34px rgba(0, 0, 0, .4); }
+.vt-box:hover { box-shadow: 0 0 0 2px hsl(var(--av-h, 160) 40% 56% / .8), 0 8px 34px rgba(0, 0, 0, .4); }
+.vt-box:focus-visible { border-radius: 16px; box-shadow: 0 0 0 2px var(--text), 0 8px 34px rgba(0, 0, 0, .4); }
+.vt-box .vt-tag { padding: 4px 10px; font-size: 13.5px; line-height: 18px; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.vt-ask .vt-ctls > :not(.vt-menu) { display: none; }
+.vt-what { display: none; flex: none; }
+.vt-ask .vt-what { display: block; }
+.vt-what svg { display: block; width: 14px; height: 14px; }
+.vt > :is(.vt-tag, .vt-note, .vt-reach, .vt-flag, .vt-muted) { z-index: 1; }
+.call-video.peer-speaking .vt-ask.vt-camera::after {
+  content: ""; position: absolute; inset: 0; z-index: 2; border-radius: inherit; pointer-events: none; box-shadow: inset 0 0 0 3px var(--brand-2);
+}
+/* Their picture beside the box of their screen. */
+.vt-avatar.vt-box { background: radial-gradient(130% 100% at 50% 30%, hsl(var(--av-h, 160) 32% 25%), hsl(var(--av-h, 160) 30% 12%)); }
+.vt-avatar.vt-box .avatar { width: 96px; height: 96px; font-size: 40px; }
+.call-video.peer-speaking .vt-avatar.vt-box .avatar { box-shadow: 0 0 0 4px rgba(52, 211, 153, .5); }
+.call-video.peer-speaking .vt-avatar.vt-box { box-shadow: 0 0 0 3px var(--brand-2), 0 0 26px rgba(52, 211, 153, .3); }
+.vt-bubble > .veil { border-radius: 0; }
+/* Our own: they are watching it. */
+.vt-eye.vt-reach .vt-reach-long, .vt-eye.vt-reach .vt-reach-short { display: none; }
+.vt-eye.vt-reach .vt-reach-slim { display: flex; align-items: center; gap: 5px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .veil, .veil-pic, .veil-go, .veil-none { transition: none; }
+  .veiled:hover > .veil > .veil-pic, .vt-ask:hover > .veil > .veil-pic { transform: none; }
+}

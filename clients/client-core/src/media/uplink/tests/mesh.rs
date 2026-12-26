@@ -82,6 +82,10 @@ pub(super) struct Pair {
     /// one that did (the sharer's record of it outlives a leg).
     wants: VecDeque<(u64, Layer)>,
     pub(super) asked: Option<Layer>,
+    /// It watches the sharer's camera, not its screen (`twin`).
+    pub(super) cam: bool,
+    /// Its `Path` while it watches neither.
+    idle: Option<Path>,
     /// The pair's leg is down, since then.
     pub(super) down_at: Option<u64>,
     // ── the far end ──
@@ -124,6 +128,8 @@ impl Pair {
             focus: Focus::new(),
             wants: VecDeque::new(),
             asked: None,
+            cam: false,
+            idle: None,
             down_at: None,
             voice_count: 0,
             voice_lo: None,
@@ -173,6 +179,8 @@ pub(super) struct Mesh {
     t0: Instant,
     pub(super) ms: u64,
     pub(super) fan: Fan,
+    /// The sharer's camera, when it has one on beside its screen (`twin`).
+    pub(super) cam: Option<twin::Cam>,
     pub(super) pairs: Vec<Pair>,
     rng: u32,
     loss_rng: u32,
@@ -243,6 +251,7 @@ impl Mesh {
             t0,
             ms: 0,
             fan: Fan::new(rules),
+            cam: None,
             pairs: Vec::new(),
             rng: 0x2545_f491,
             loss_rng: 0x6b43_a9b5,
@@ -338,6 +347,7 @@ impl Mesh {
         let now = self.now();
         let viewers = (0..self.pairs.len())
             .filter(|i| self.pairs[*i].down_at.is_none() && !self.pairs[*i].gone)
+            .filter(|i| self.pairs[*i].idle.is_none() && !self.pairs[*i].cam)
             .map(|i| (i as u32, self.open_path(i), self.opening_want(i)))
             .collect();
         self.fan.open(viewers, now);
@@ -482,7 +492,7 @@ impl Mesh {
             }
             while pair.back.front().is_some_and(|(at, _)| *at <= self.ms) {
                 let (_, report) = pair.back.pop_front().expect("checked");
-                if let Some(path) = self.fan.path_mut(pair.id) {
+                if let Some(path) = twin::path_mut(&mut self.fan, &mut self.cam, pair) {
                     path.report(&report, now);
                 }
             }
@@ -533,7 +543,9 @@ impl Mesh {
         if self.on && self.ms.is_multiple_of(10) {
             self.wants(now);
             let backlogs: Vec<usize> = self.pairs.iter().map(|p| p.backlog).collect();
-            self.fan.tick(|id| backlogs[id as usize], |_| 0.0, now);
+            let beside = self.cam.as_ref().filter(|c| c.beside).map(|c| &c.fan);
+            self.fan
+                .tick_beside(beside, |id| backlogs[id as usize], |_| 0.0, now);
             if self.ms >= self.next_frame {
                 if self.fan.may_encode(|id| backlogs[id as usize], now) {
                     self.encode(now);
@@ -543,6 +555,7 @@ impl Mesh {
             }
             self.thumbs(now);
         }
+        self.camera(now);
         // ── a pacer per pair ──
         for i in 0..self.pairs.len() {
             self.pace(i, now);
@@ -655,22 +668,21 @@ impl Mesh {
         if self.pairs[i].gone {
             return;
         }
+        let slot = self.slot_of(i);
         let oldest = self.pairs[i]
             .queue
             .front()
             .map(|(.., at)| self.t0 + Duration::from_millis(*at));
-        if self
-            .fan
-            .should_abandon(id, self.pairs[i].backlog, oldest, now)
-        {
+        let backlog = self.pairs[i].backlog;
+        if self.fan_of(i).should_abandon(id, backlog, oldest, now) {
             let pair = &mut self.pairs[i];
             pair.queue.clear();
             pair.backlog = 0;
             pair.head_due = None;
-            self.fan.abandoned(id, now);
+            self.fan_of(i).abandoned(id, now);
             self.log.push((self.ms, format!("{i} abandons")));
         }
-        let Some(viewer) = self.fan.viewer(id) else {
+        let Some(viewer) = self.fan_of(i).viewer(id) else {
             return;
         };
         let (holding, pace) = (viewer.path.holding(), viewer.path.pace(now));
@@ -689,8 +701,8 @@ impl Mesh {
             pair.queue.pop_front();
             pair.backlog -= bytes;
             if let Packet::Cell { seq, .. } = packet {
-                if let Some(path) = self.fan.path_mut(id) {
-                    path.released(SCREEN, seq, now);
+                if let Some(path) = twin::path_mut(&mut self.fan, &mut self.cam, pair) {
+                    path.released(slot, seq, now);
                 }
             }
             self.wire.push_back((i, packet, bytes));
@@ -747,6 +759,7 @@ impl Mesh {
     /// A viewer's far end: reads what has arrived, and reports — `world`'s.
     fn far_end(&mut self, i: usize) {
         let ms = self.ms;
+        let watching = self.watching(i);
         let pair = &mut self.pairs[i];
         if pair.gone || pair.down_at.is_some() {
             return;
@@ -780,7 +793,7 @@ impl Mesh {
             pair.report_due = true;
         }
         let since = ms - pair.last_report;
-        let watching = self.on && self.fan.viewer(pair.id).is_some();
+
         if watching && (since >= 100 || (pair.report_due && since >= 40)) {
             pair.last_report = ms;
             pair.report_due = false;
@@ -789,7 +802,7 @@ impl Mesh {
                 None => 0,
             };
             let report = Report {
-                slot: SCREEN,
+                slot: if pair.cam { CAMERA } else { SCREEN },
                 seq: pair.opened,
                 held_ms: held as u32,
                 voice: pair.voice_count,
@@ -804,4 +817,5 @@ impl Mesh {
 }
 
 mod measure;
+pub(super) mod twin;
 pub(super) use measure::settled_changes;

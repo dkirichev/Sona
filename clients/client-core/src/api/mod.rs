@@ -1,4 +1,4 @@
-mod account;
+pub(crate) mod account;
 pub(crate) mod callkey;
 mod callsig;
 mod chat;

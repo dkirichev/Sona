@@ -23,6 +23,12 @@
 //! down first. This device cannot answer it any more, but its caller goes on calling, sees a call
 //! that crosses its own, and holds it, waiting for a word that nobody here would say
 //! (`glare`): for as long as a ring lasts.
+//!
+//! A **group's** call is not turned down but gone into: who started it is kept with the ring, and
+//! that device lets one of the group in who has no room of the ring any more, as it does one who
+//! left ("Join call": `group_seen::rang_before`, `group_rejoin`). A second call of the group beside
+//! it would leave both ringing for as long as a ring lasts: its starter waits for the other of two
+//! crossing calls to be given up (`group_glare`), by a device that knows of only one.
 
 use std::time::Duration;
 
@@ -66,6 +72,7 @@ pub(crate) fn up(s: &Session) -> Option<KeptRing> {
             name: o.username.clone(),
             rang_at: 0,
             ring_expires_at: 0,
+            starter: None,
         }
     } else {
         of_group(s.group_incoming.as_ref()?)
@@ -98,6 +105,7 @@ fn of_busy(ring: &BusyRing) -> KeptRing {
         name: ring.username.clone(),
         rang_at: 0,
         ring_expires_at: 0,
+        starter: None,
     }
 }
 
@@ -117,6 +125,12 @@ fn of_group(o: &PendingGroupOffer) -> KeptRing {
         name,
         rang_at: 0,
         ring_expires_at: 0,
+        starter: Some(client_core::history::RunningCallStarter {
+            username: o.coordinator.username.clone(),
+            identity_key: o.coordinator.identity_key.clone(),
+            device_id: o.coordinator.device_id.clone(),
+            reply_to_mailbox: o.coordinator.reply_to_mailbox.clone(),
+        }),
     }
 }
 
@@ -215,6 +229,8 @@ pub(crate) fn started(s: &mut Session) {
     }
     s.mark_calls_dirty(); // whatever the ring's record has been saved as before
     save_call_store(s);
+    // Its end comes over the delivery socket, wherever the ring itself came from.
+    s.word.awaited();
 }
 
 /// The offer of this call has come to this process too, which writes its end down: once.
@@ -237,6 +253,54 @@ pub(crate) fn read_back(s: &mut Session) {
                     CallRecordState::Terminal { reason, .. } => nobody_took_it(reason),
                 }
         })
+    });
+    let still = |ring: &&KeptRing| {
+        let reason = registry.terminal_reason(&ring.call_instance_id);
+        ring.group && reason.is_none() && now_secs() < ring.ring_expires_at
+    };
+    let ringing: Vec<KeptRing> = store.kept.iter().filter(still).cloned().collect();
+    for ring in ringing {
+        super::group_seen::rang_before(s, &ring);
+    }
+}
+
+/// How long the offer of the call a group's ring was given up for may take to come here.
+#[cfg(not(test))]
+const FOLLOWS: Duration = Duration::from_secs(6);
+#[cfg(test)]
+const FOLLOWS: Duration = Duration::from_millis(400);
+
+/// The group's call `call_instance` was given up by its starter for another of the group,
+/// `moved_to` (`group_glare`): that is the one that rings now, and the only one that can be missed
+/// — if it rings here. One that does not (its offers went to the process that ended, too) is not
+/// known to anybody on this device, and somebody did call.
+pub(super) fn moved(
+    inner: &Arc<Mutex<Session>>,
+    s: &mut Session,
+    call_instance: &str,
+    moved_to: &str,
+) {
+    let known = |s: &Session, call: &str| {
+        let mut records = s.call_store.registry.records().iter();
+        records.any(|r| r.call_instance_id == call)
+    };
+    let mut kept = s.call_store.kept.iter();
+    let Some(ring) = kept.find(|r| r.group && r.call_instance_id == call_instance) else {
+        return;
+    };
+    let ring = ring.clone();
+    known_here(s, call_instance);
+    s.mark_calls_dirty();
+    if known(s, moved_to) {
+        return;
+    }
+    let (inner, moved_to) = (inner.clone(), moved_to.to_string());
+    eng().spawn(async move {
+        tokio::time::sleep(FOLLOWS).await;
+        let mut s = inner.lock().await;
+        if s.account.is_some() && !known(&s, &moved_to) {
+            write_down(&mut s, &ring, Outcome::Missed);
+        }
     });
 }
 

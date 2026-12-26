@@ -170,14 +170,26 @@ pub(crate) async fn join_leg(
         .await
         .unwrap_or_else(|_| Err(client_core::ClientError::Ws("join: timed out".into())))
     {
-        Ok(media) => leg_tx
-            .send(client_core::groupcall::GroupLeg {
-                peer_key,
-                media,
-                key_b64,
-                caller,
-            })
-            .is_ok(),
+        Ok(mut media) => {
+            let mut s = inner.lock().await;
+            if super::outcall::gone(&s, &peer_key) {
+                return false; // taken out of the group while we got here
+            }
+            let gc = s.group_call.as_mut();
+            if let Some(gc) = gc.filter(|g| g.is(&call_instance, install)) {
+                let (end, ended) = tokio::sync::watch::channel(false);
+                media.end_when(ended);
+                gc.leg_ends.insert(peer_key.clone(), end);
+            }
+            leg_tx
+                .send(client_core::groupcall::GroupLeg {
+                    peer_key,
+                    media,
+                    key_b64,
+                    caller,
+                })
+                .is_ok()
+        }
         Err(_) => {
             // Network blip: un-mark the pair so a later offer retries the leg. The room id
             // is released too — its key was never derived, so a retry is its first (and

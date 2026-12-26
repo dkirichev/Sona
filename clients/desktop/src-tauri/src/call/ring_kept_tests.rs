@@ -338,7 +338,7 @@ async fn a_ring_given_up_while_locked_is_missed_at_the_unlock() {
 #[tokio::test]
 async fn a_ring_whose_outcome_cannot_be_known_is_not_called_missed() {
     let _device = crate::test_device::share().await;
-    let r = rung(1, true).await;
+    let r = rung(4, true).await;
     restart(&r.pair.peer).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     while r.missed().await.is_empty() {

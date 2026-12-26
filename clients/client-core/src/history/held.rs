@@ -42,7 +42,7 @@ type Resolved = (
 
 /// A setting of a group's that a waiting change may be older than by now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Setting {
+pub(super) enum AnySetting {
     Name,
     Timer,
     Avatar,
@@ -124,6 +124,14 @@ impl HeldGroupEvent {
     /// `event` as it is kept. `None` if it is not one that waits.
     fn keep(event: &InboundEvent, sender: &str, now: u64) -> Option<Self> {
         let mut change = None;
+        let (at, epoch) = match event {
+            InboundEvent::GroupRenamed { at, .. }
+            | InboundEvent::GroupTimerUpdate { at, .. }
+            | InboundEvent::GroupAvatarUpdate { at, .. }
+            | InboundEvent::GroupMessagePinned { at, .. } => (*at, None),
+            InboundEvent::GroupMemberLeft { epoch, .. } => (None, *epoch),
+            _ => (None, None),
+        };
         let content = match event.clone() {
             InboundEvent::GroupMessage {
                 msg_id,
@@ -197,6 +205,8 @@ impl HeldGroupEvent {
             content,
             device: Some(event.sender_identity_key().to_string()),
             change,
+            at,
+            epoch,
             room: Default::default(),
         })
     }
@@ -206,32 +216,38 @@ impl HeldGroupEvent {
     fn event(&self, group_id: &str) -> InboundEvent {
         let sender_identity_key = self.device.clone().unwrap_or_else(|| self.sender.clone());
         let group_id = group_id.to_string();
+        let (at, epoch) = (self.at, self.epoch);
         if let Some(change) = self.change.clone() {
             return match change {
                 HeldGroupChange::Renamed { name } => InboundEvent::GroupRenamed {
                     sender_identity_key,
                     group_id,
                     name,
+                    at,
                 },
                 HeldGroupChange::Left => InboundEvent::GroupMemberLeft {
                     sender_identity_key,
                     group_id,
+                    epoch,
                 },
                 HeldGroupChange::Timer { secs } => InboundEvent::GroupTimerUpdate {
                     sender_identity_key,
                     group_id,
                     disappearing_secs: secs,
+                    at,
                 },
                 HeldGroupChange::Avatar { avatar } => InboundEvent::GroupAvatarUpdate {
                     sender_identity_key,
                     group_id,
                     avatar,
+                    at,
                 },
                 HeldGroupChange::Pinned { msg_id, pin } => InboundEvent::GroupMessagePinned {
                     sender_identity_key,
                     group_id,
                     msg_id,
                     pin,
+                    at,
                 },
             };
         }
@@ -255,6 +271,7 @@ impl HeldGroupEvent {
                 forwarded,
                 sticker: None,
                 after: None,
+                epoch: None,
             },
             HeldGroupContent::Attachment {
                 msg_id,
@@ -271,6 +288,7 @@ impl HeldGroupEvent {
                 expire_secs,
                 forwarded,
                 after: None,
+                epoch: None,
             },
             HeldGroupContent::Reaction {
                 target_msg_id,
@@ -317,12 +335,12 @@ impl HeldGroupEvent {
     }
 
     /// The setting this changes.
-    fn setting(&self) -> Option<Setting> {
+    fn setting(&self) -> Option<AnySetting> {
         Some(match self.change.as_ref()? {
-            HeldGroupChange::Renamed { .. } => Setting::Name,
-            HeldGroupChange::Timer { .. } => Setting::Timer,
-            HeldGroupChange::Avatar { .. } => Setting::Avatar,
-            HeldGroupChange::Pinned { msg_id, .. } => Setting::Pin(msg_id.clone()),
+            HeldGroupChange::Renamed { .. } => AnySetting::Name,
+            HeldGroupChange::Timer { .. } => AnySetting::Timer,
+            HeldGroupChange::Avatar { .. } => AnySetting::Avatar,
+            HeldGroupChange::Pinned { msg_id, .. } => AnySetting::Pin(msg_id.clone()),
             HeldGroupChange::Left => return None,
         })
     }
@@ -432,9 +450,10 @@ impl History {
     ) {
         self.looks.nobodys.retain(|(gid, ..)| gid != group_id);
         if before.is_some() {
-            // The epoch says who is in the group; a departure from before it does not count.
+            // The epoch says who is in the group; a departure from before it does not count. (One
+            // that names its list is judged by that, once it is known whose it is.)
             if let Some(held) = self.held_group_content.get_mut(group_id) {
-                held.retain(|h| h.change != Some(HeldGroupChange::Left));
+                held.retain(|h| h.change != Some(HeldGroupChange::Left) || h.epoch.is_some());
             }
         }
         self.release_held(group_id, before, now);
@@ -604,9 +623,10 @@ impl History {
             if (let_in && late) || self.peer_blocked(&sender) {
                 continue;
             }
-            // One from before, of a device still nobody's, is older than this one.
+            // One from before, of a device still nobody's, is older than this one, if it does not
+            // say when it was made.
             if let Some(setting) = h.setting() {
-                keep.retain(|k| k.setting().as_ref() != Some(&setting));
+                keep.retain(|k| k.at.is_some() || k.setting().as_ref() != Some(&setting));
             }
             // (An id that is there already is another message's: it stays what it is.)
             let sticker = match h.content {
@@ -631,10 +651,10 @@ impl History {
     }
 
     /// A setting of `group_id` is being changed: a change to it that waits is older, and comes
-    /// to nothing.
-    pub(super) fn note_setting(&mut self, group_id: &str, setting: Setting) {
+    /// to nothing, unless it says when it was made.
+    pub(super) fn note_setting(&mut self, group_id: &str, setting: AnySetting) {
         if let Some(held) = self.held_group_content.get_mut(group_id) {
-            held.retain(|h| h.setting().as_ref() != Some(&setting));
+            held.retain(|h| h.at.is_some() || h.setting().as_ref() != Some(&setting));
             if held.is_empty() {
                 self.held_group_content.remove(group_id);
             }

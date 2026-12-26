@@ -250,9 +250,10 @@ async fn group_fan_out_reaches_every_member() {
             .unwrap_or_else(|| panic!("{hist_owner} missing group"));
         assert_eq!(g.name, "trip");
         assert_eq!(g.members.len(), 3);
-        assert_eq!(g.messages.len(), 1, "{hist_owner} missing group message");
-        assert_eq!(g.messages[0].body, "we leave at 8");
-        assert_eq!(g.messages[0].sender.as_deref(), Some(alice_id.as_str()));
+        let written: Vec<_> = g.messages.iter().filter(|m| !m.system).collect();
+        assert_eq!(written.len(), 1, "{hist_owner} missing group message");
+        assert_eq!(written[0].body, "we leave at 8");
+        assert_eq!(written[0].sender.as_deref(), Some(alice_id.as_str()));
     }
 }
 

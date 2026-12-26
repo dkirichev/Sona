@@ -1,17 +1,19 @@
 //! A capable leg's control: what arrives on the peer's control track, and what this end
 //! says on its own every voice tick — the 1:1 socket loop's (track on/off edges, probes and
-//! their answers, reports), and a group leg's own (`want` for the peer's share as our page
-//! shows it, `serving` of ours as the Fan decides it).
+//! their answers, reports), and a group leg's own (`want` for what we watch of the peer's
+//! camera and screen, `serving` of ours as its Fan decides it).
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{Ctx, Leg, LinkHandle};
-use crate::groupshare::api::GroupMediaEvent;
+use super::{Ctx, Leg, LinkHandle, VIDEO};
+use crate::groupshare::api::{GroupMediaEvent, Layer, Viewing};
+use crate::groupshare::{GROUP_CAMERA_CAP, GROUP_SHARE_CAP};
 use crate::media::decode::DecodeMsg;
 use crate::media::group::share::{Link, LinkMsg, LinkShared};
-use crate::media::group::want::Asked;
+use crate::media::group::want::{granted, previewed};
+use crate::media::preview::Preview;
 use crate::media::send::{self, Outbound, Pacing, Released};
 use crate::media::{
     peer_slot, uplink, ControlMsg, Track, PEER_OFF_GUARD, PEER_TRACK_TIMEOUT, PROBE_ANSWER_EVERY,
@@ -36,6 +38,8 @@ impl Leg {
             self.caps_in = super::CAPS_EVERY;
             self.caps
                 .offered(cx.shared.caps.group_share(&self.peer_key));
+            self.caps
+                .camera_offered(cx.shared.caps.group_camera(&self.peer_key));
         }
         self.caps_in -= 1;
         let v2 = self.v2();
@@ -51,15 +55,16 @@ impl Leg {
         let Some(shared) = self.link.as_ref().map(|l| l.shared.clone()) else {
             return; // a voice leg: nothing to say
         };
+        self.grant(cx);
         let toggles = cx.toggles();
         let feedback_on = toggles.video_feedback.load(Ordering::Relaxed)
             && toggles.video_adaptive.load(Ordering::Relaxed);
         let now = Instant::now();
-        // ── Our tracks, edge-triggered (camera: never, in a group call). The share's own
-        //    sound only to a viewer the Fan sends it to. ──
+        // ── Our tracks, edge-triggered. The camera: to a peer that has shown `gcam1`, and to
+        //    no other. The share's own sound only to a viewer the Fan sends it to. ──
         let sharing = toggles.screen_on.load(Ordering::Relaxed);
         let want = [
-            false,
+            toggles.camera_on.load(Ordering::Relaxed) && self.caps.camera(),
             sharing,
             sharing
                 && toggles.screen_audio_on.load(Ordering::Relaxed)
@@ -67,7 +72,7 @@ impl Leg {
         ];
         if feedback_on != self.steering_was {
             self.steering_was = feedback_on;
-            if feedback_on && self.sent_on[1] {
+            if feedback_on && (self.sent_on[0] || self.sent_on[1]) {
                 self.probe.left = PROBE_ATTEMPTS;
                 self.probe.due = Some(now);
             } else if !feedback_on {
@@ -89,20 +94,20 @@ impl Leg {
                 ControlMsg::TrackOff { track: track as u8 }
             };
             self.control(&msg);
-            if track == Track::Screen {
+            if track != Track::ScreenAudio {
                 // A new share says what it serves afresh.
-                self.served.restarted();
+                self.served[i].restarted();
                 if !want[i] {
                     // (And is opened on what is asked of it, not of the last one: a viewer
                     // that had the last on its stage was told `serving: full` at the next
                     // share's start, then thumbnail, then full — its page's focus starts
                     // again at our track-on, and asks the thumbnail first.)
                     if let Some(asked) = cx.peers.asked.get_mut(&self.peer_key) {
-                        asked.share_over();
+                        asked[i].share_over();
                     }
                 }
-                // Asked at every start of our share: the round trip in the answer is only
-                // as fresh as the question.
+                // Asked at every start of our camera or share: the round trip in the answer
+                // is only as fresh as the question.
                 if want[i] && feedback_on {
                     self.probe.left = PROBE_ATTEMPTS;
                     self.probe.due = Some(now);
@@ -110,56 +115,128 @@ impl Leg {
             }
         }
         self.probes();
+        self.want(cx, now);
         self.report();
-        // ── The peer's share, as our page shows it: `want`. ──
-        let declared = self.peer_declared[peer_slot(Track::Screen)];
-        if declared {
-            let page = cx.shared.focus.get(&self.peer_key);
-            let asked = cx
-                .peers
-                .focus
-                .get_mut(&self.peer_key)
-                .and_then(|f| f.poll(page, now));
-            if let Some(layer) = asked {
-                self.control(&ControlMsg::Want {
-                    track: Track::Screen as u8,
+        // ── Ours, as their Fans serve them to the peer: `serving`. ──
+        for track in VIDEO {
+            let i = peer_slot(track);
+            let serving = shared.serving(i).filter(|_| self.sent_on[i]);
+            if let Some((layer, reduced)) = serving.and_then(|(l, r)| self.served[i].update(l, r)) {
+                self.control(&ControlMsg::Serving {
+                    track: track as u8,
                     layer,
+                    reduced,
                 });
             }
         }
-        // ── Ours, as the Fan serves it to the peer: `serving`. ──
-        if sharing {
-            if let Some((layer, reduced)) = shared.serving() {
-                if let Some((layer, reduced)) = self.served.update(layer, reduced) {
-                    self.control(&ControlMsg::Serving {
-                        track: Track::Screen as u8,
-                        layer,
-                        reduced,
-                    });
-                }
+        // ── Ours, for a peer that is not sent them: previews. ──
+        for track in VIDEO {
+            let i = peer_slot(track);
+            let due = self.granted.is_some_and(|granted| previewed(granted, i));
+            if !due || !self.sent_on[i] {
+                self.previewed[i] = None;
+                continue;
+            }
+            if let Some((n, Preview { aspect, data })) = shared.preview(i, self.previewed[i]) {
+                self.previewed[i] = Some(n);
+                self.control(&ControlMsg::Preview {
+                    track: track as u8,
+                    aspect,
+                    data,
+                });
             }
         }
         // ── A share of the peer's whose cells came without its `track_on`, and stopped:
         //    off. (A declared one ends with its `track_off`, or the leg.) ──
-        let i = peer_slot(Track::Screen);
-        let live = self.peer_declared[i]
-            || self.peer_seen[i].is_some_and(|t| t.elapsed() < PEER_TRACK_TIMEOUT);
-        if live != self.peer_on[i] {
-            self.peer_on[i] = live;
-            let _ = cx.events.send(GroupMediaEvent::PeerTrack {
-                peer_key: self.peer_key.clone(),
-                track: Track::Screen,
-                on: live,
-            });
-            if !live {
-                self.reset_screen(cx);
+        for track in VIDEO {
+            let i = peer_slot(track);
+            let live = self.peer_declared[i]
+                || self.peer_seen[i].is_some_and(|t| t.elapsed() < PEER_TRACK_TIMEOUT);
+            if live != self.peer_on[i] {
+                self.peer_on[i] = live;
+                let _ = cx.events.send(GroupMediaEvent::PeerTrack {
+                    peer_key: self.peer_key.clone(),
+                    track,
+                    on: live,
+                });
+                if !live {
+                    self.reset(track, cx);
+                }
             }
         }
     }
 
+    /// The peer's camera and screen, as this device watches them: `want`.
+    fn want(&mut self, cx: &mut Ctx, now: Instant) {
+        match &cx.shared.viewing {
+            Viewing::Watch(watch) => {
+                let watched = watch.of(&self.peer_key).map(peer_slot);
+                let on = self.peer_declared;
+                let mut watching = cx
+                    .peers
+                    .watching
+                    .get(&self.peer_key)
+                    .copied()
+                    .unwrap_or_default();
+                while let Some((i, layer)) = watching.poll(watched, on, now) {
+                    if layer == Layer::None {
+                        // (Asked for again, it is served afresh.)
+                        self.told[i].clear();
+                    }
+                    self.control(&ControlMsg::Want {
+                        track: VIDEO[i] as u8,
+                        layer,
+                    });
+                }
+                self.asks = [watching.asks(0), watching.asks(1)];
+                cx.peers.watching.insert(self.peer_key.clone(), watching);
+            }
+            Viewing::Stage(focus) => {
+                let i = peer_slot(Track::Screen);
+                self.asks[i] = self.peer_declared[i];
+                if !self.peer_declared[i] {
+                    return;
+                }
+                let page = focus.get(&self.peer_key);
+                let asked = cx
+                    .peers
+                    .focus
+                    .get_mut(&self.peer_key)
+                    .and_then(|f| f.poll(page, now));
+                if let Some(layer) = asked {
+                    self.control(&ControlMsg::Want {
+                        track: Track::Screen as u8,
+                        layer,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The encode task is told what the peer is granted of our camera and our screen, when
+    /// that changed: by what it asked (`want::granted`), or by what it has shown it can do.
+    fn grant(&mut self, cx: &mut Ctx) {
+        let now = self.grants(cx);
+        if self.granted != Some(now) {
+            self.granted = Some(now);
+            let (asked, gcam) = now;
+            let _ = cx.links.send(LinkMsg::Asked {
+                fan_id: self.fan_id,
+                asked,
+                gcam,
+            });
+        }
+    }
+
+    fn grants(&self, cx: &Ctx) -> ([Layer; 2], bool) {
+        let gcam = self.caps.camera();
+        let asked = cx.peers.asked.get(&self.peer_key).copied();
+        (granted(&asked.unwrap_or_default(), gcam), gcam)
+    }
+
     /// The leg can carry the share: its reliable-send task, and the encode task told.
     fn start_link(&mut self, cx: &mut Ctx) {
-        let Some(seal) = self.keys.scr_seal.take() else {
+        let Some(seals) = self.keys.video_seal.take() else {
             return;
         };
         self.link_spent = true;
@@ -178,11 +255,8 @@ impl Leg {
             out_tx,
         ));
         let shared = Arc::new(LinkShared::default());
-        let asked = cx
-            .peers
-            .asked
-            .get(&self.peer_key)
-            .map_or(Asked::new().layer(), Asked::layer);
+        let granted = self.grants(cx);
+        self.granted = Some(granted);
         let link = Link::new(
             self.id,
             self.fan_id,
@@ -191,9 +265,9 @@ impl Leg {
             cells_tx,
             out_rx,
             self.feedback.clone(),
-            seal,
+            seals,
             shared.clone(),
-            asked,
+            granted,
         );
         let _ = cx.links.send(LinkMsg::Add(Box::new(link)));
         self.link = Some(LinkHandle {
@@ -234,8 +308,8 @@ impl Leg {
         }
     }
 
-    /// Tell the peer what has arrived of its share and how its voice arrives, where due
-    /// (the 1:1 loop's `report!`).
+    /// Tell the peer what has arrived of the stream we ask it for and how its voice arrives,
+    /// where due (the 1:1 loop's `report!`).
     pub(super) fn report(&mut self) {
         let now = Instant::now();
         let overdue = self
@@ -245,7 +319,7 @@ impl Leg {
         let willing = self.peer_speaks_feedback && self.link.is_some();
         let mut sent = false;
         for (slot, track) in [Track::Camera, Track::Screen].into_iter().enumerate() {
-            let live = self.peer_declared[slot]
+            let live = self.asks[slot]
                 || self.peer_seen[slot]
                     .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
             let due = self.reported_at[slot].is_none_or(|at| {
@@ -300,14 +374,35 @@ impl Leg {
         self.control(&ControlMsg::KeyframeReq { track: track as u8 });
     }
 
-    /// The peer's share is over here: its decoder reset and its tile down.
-    fn reset_screen(&mut self, cx: &mut Ctx) {
+    /// The peer's `track`, decoded and not watched here.
+    pub(in crate::media::group) fn unwatched(&self, track: Track, preview: Preview, cx: &Ctx) {
+        let i = peer_slot(track);
+        if self.peer_declared[i] || self.peer_on[i] {
+            self.preview(track, preview, cx);
+        }
+    }
+
+    /// A preview of the peer's `track`, for the shell: of what is not watched here.
+    fn preview(&self, track: Track, preview: Preview, cx: &Ctx) {
+        if let Viewing::Watch(watch) = &cx.shared.viewing {
+            if watch.of(&self.peer_key) != Some(track) {
+                let _ = cx.events.send(GroupMediaEvent::Preview {
+                    peer_key: self.peer_key.clone(),
+                    track,
+                    preview,
+                });
+            }
+        }
+    }
+
+    /// The peer's `track` is over here: its decoder reset and its tile down.
+    fn reset(&mut self, track: Track, cx: &mut Ctx) {
         match self.dec.as_ref() {
             // (The decode task says `video_off` once what it holds is dropped.)
             Some(dec) => {
-                let _ = dec.tx.send(DecodeMsg::Reset(Track::Screen));
+                let _ = dec.tx.send(DecodeMsg::Reset(track));
             }
-            None => cx.video_off(&self.peer_key),
+            None => cx.video_off(&self.peer_key, track),
         }
     }
 
@@ -325,8 +420,22 @@ impl Leg {
         if self.caps.proved() {
             let _ = cx.events.send(GroupMediaEvent::Capable {
                 peer_key: self.peer_key.clone(),
+                cap: GROUP_SHARE_CAP,
             });
         }
+        // (No version without `gcam1` speaks of a camera's track to a group's member.)
+        let of_camera = matches!(
+            msg,
+            ControlMsg::TrackOn { track } | ControlMsg::Want { track, .. }
+                if track == Track::Camera as u8
+        );
+        if of_camera && self.caps.camera_proved() {
+            let _ = cx.events.send(GroupMediaEvent::Capable {
+                peer_key: self.peer_key.clone(),
+                cap: GROUP_CAMERA_CAP,
+            });
+        }
+        let staged = matches!(cx.shared.viewing, Viewing::Stage(_));
         let feedback_on = cx.toggles().video_feedback.load(Ordering::Relaxed);
         let now = Instant::now();
         let slot3 = |track: u8| match Track::from_byte(track) {
@@ -340,28 +449,35 @@ impl Leg {
                 if slot3(track).is_none_or(|s| !self.track_seq[s].take(cseq)) => {}
             ControlMsg::TrackOn { track } => match Track::from_byte(track) {
                 Some(Track::ScreenAudio) => self.sa_waiting.clear(), // a new share's sound
-                Some(Track::Screen) => {
-                    let i = peer_slot(Track::Screen);
-                    cx.peers.owes_no_off(&self.peer_key);
+                Some(track @ (Track::Camera | Track::Screen)) => {
+                    let i = peer_slot(track);
+                    cx.peers.owes_no_off(&self.peer_key, track);
                     self.peer_declared[i] = true;
                     self.peer_off_at[i] = None;
                     self.peer_on[i] = true;
-                    cx.peers.focus.entry(self.peer_key.clone()).or_default();
+                    if staged {
+                        cx.peers.focus.entry(self.peer_key.clone()).or_default();
+                    } else if let Some(w) = cx.peers.watching.get_mut(&self.peer_key) {
+                        w.track_changed(i);
+                    }
                     let _ = cx.events.send(GroupMediaEvent::PeerTrack {
                         peer_key: self.peer_key.clone(),
-                        track: Track::Screen,
+                        track,
                         on: true,
                     });
+                    if let Some(preview) = self.previews.on(i) {
+                        self.preview(track, preview, cx);
+                    }
                 }
                 _ => {}
             },
             ControlMsg::TrackOff { track } => match Track::from_byte(track) {
                 Some(Track::ScreenAudio) => self.sa_waiting.clear(), // that share's sound is over
-                Some(Track::Screen) => {
-                    let i = peer_slot(Track::Screen);
+                Some(track @ (Track::Camera | Track::Screen)) => {
+                    let i = peer_slot(track);
                     let _ = cx.events.send(GroupMediaEvent::PeerTrack {
                         peer_key: self.peer_key.clone(),
-                        track: Track::Screen,
+                        track,
                         on: false,
                     });
                     self.peer_declared[i] = false;
@@ -369,16 +485,22 @@ impl Leg {
                     self.peer_on[i] = false;
                     self.peer_seen[i] = None;
                     self.peer_off_at[i] = Some(now);
-                    self.told.clear();
-                    cx.peers.focus.remove(&self.peer_key);
-                    self.reset_screen(cx);
+                    self.told[i].clear();
+                    if let Some(w) = cx.peers.watching.get_mut(&self.peer_key) {
+                        w.track_changed(i);
+                    }
+                    if track == Track::Screen {
+                        cx.peers.focus.remove(&self.peer_key);
+                    }
+                    self.reset(track, cx);
                 }
                 _ => {}
             },
             ControlMsg::KeyframeReq { track } => {
-                if Track::from_byte(track) == Some(Track::Screen) {
+                if let Some(slot @ (0 | 1)) = slot3(track) {
                     let _ = cx.links.send(LinkMsg::KeyReq {
                         fan_id: self.fan_id,
+                        slot,
                     });
                 }
             }
@@ -447,13 +569,24 @@ impl Leg {
                 }
             }
             ControlMsg::Want { track, layer } => {
-                if Track::from_byte(track) == Some(Track::Screen) {
+                if let Some(slot @ (0 | 1)) = slot3(track) {
                     let asked = cx.peers.asked.entry(self.peer_key.clone()).or_default();
-                    if asked.apply(cseq, layer) {
-                        let _ = cx.links.send(LinkMsg::Asked {
-                            fan_id: self.fan_id,
-                            layer,
-                        });
+                    if asked[slot].apply(cseq, layer) && self.link.is_some() {
+                        self.grant(cx);
+                    }
+                }
+            }
+            ControlMsg::Preview {
+                track,
+                aspect,
+                data,
+            } => {
+                let preview = Preview::checked(aspect, data);
+                if let (Some(i @ (0 | 1)), Some(preview)) = (slot3(track), preview) {
+                    let current = self.track_seq[i].is_newer(cseq);
+                    let on = self.peer_declared[i];
+                    if let Some(preview) = self.previews.take(i, cseq, preview, current, on) {
+                        self.preview(VIDEO[i], preview, cx);
                     }
                 }
             }
@@ -462,11 +595,12 @@ impl Leg {
                 layer,
                 reduced,
             } => {
-                if Track::from_byte(track) == Some(Track::Screen) {
-                    if let Some((layer, reduced)) = self.told.apply(cseq, layer, reduced) {
+                if let Some(slot @ (0 | 1)) = slot3(track) {
+                    let news = self.told[slot].apply(cseq, layer, reduced);
+                    if let Some((layer, reduced)) = news {
                         let _ = cx.events.send(GroupMediaEvent::Serving {
                             peer_key: self.peer_key.clone(),
-                            track: Track::Screen,
+                            track: VIDEO[slot],
                             layer,
                             reduced,
                         });

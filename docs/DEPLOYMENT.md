@@ -147,7 +147,7 @@ calls use the WebSocket media path, which works but with Tor's latency. Push wak
 though a relay that hides its location should think about whether it wants to make
 them at all.
 
-**Clients.** Enter the address on the connect screen; `http://` is selected
+**Clients.** Enter the address on the first screen, under *I have an address*; `http://` is selected
 automatically, because the onion service is the encrypted channel and there is no
 certificate to check. Sona routes an onion relay through Tor and never tries it
 directly — Tor (desktop) or Orbot (Android) must be running, by default on
@@ -167,7 +167,7 @@ By default anyone who finds your relay can use it. If you run it for a closed ci
 * **`token`** — every request (REST *and* WebSocket upgrade) must carry a shared access
   token in the `x-sona-access` header; anything else gets `401`. Set the token(s) in
   `RELAY_ACCESS_TOKENS` and hand them to members with the relay URL — the client's
-  connect screen has an "Access token" field under **Advanced**.
+  first screen has an "Access token" field under **I have an address → Advanced**.
 * **`stealth`** — like `token`, but every rejected request is answered with a bare,
   empty `404`, byte-identical to the relay's answer for any unknown path. A scanner
   (or a scraper sweeping the internet for Sona's now-public endpoint shapes) cannot
@@ -187,10 +187,16 @@ that property. One shared token keeps members mutually indistinguishable. The tr
 evicting someone means rotating the token — `RELAY_ACCESS_TOKENS` takes a comma-separated
 list so the old and new token can overlap while members migrate.
 
-**Inviting members.** The desktop/mobile app generates an invite QR (Settings → the QR
-button next to the relay address — it appears only when the relay is private): one scan
-on the new member's connect screen fills the relay address, the access token, and the
-pinned KT key. The same invite works as pasteable text.
+**Inviting members.** *Settings → Invite someone* shows an invite as a QR code and copies it
+as text; it is what the first screen of a new installation asks for, scanned or pasted. It
+works for every relay. The text is one line of JSON:
+
+    {"sona":"invite","v":1,"url":"https://sona.example","kt":"<Key Transparency public key>","token":"<access token>","code":"<registration code>"}
+
+`token` is there when the relay is private: treat such an invite like a key to the door.
+`code` is optional and never written by the app — whoever runs a relay with
+`REGISTRATION_CODES` can add one by hand, and the new member does not have to type it
+(versions before 0.1.76 ignore it and ask).
 
 **Invite-gated registration (`REGISTRATION_CODES`).** Independent of the access mode:
 a comma-separated list of single-use codes, each admitting exactly one brand-new
@@ -241,14 +247,22 @@ running a bigger relay or a deliberately tiny one.
 | Variable | Default | Bounds |
 |---|---|---|
 | `MAX_WS_PER_IP` | 16 | Concurrent delivery sockets per client address. Generous — several devices and tabs share one NAT address — while stopping a socket hoard |
-| `MAX_CALL_WS_PER_IP` | 64 | Concurrent **call** sockets per address, counted separately. A group call is a mesh of 1:1 rooms capped at 8 members, so one device holds up to 7; sharing one budget with delivery would let a group call evict the socket that rings it |
+| `MAX_CALL_WS_PER_IP` | 64 | Concurrent **call** sockets per address, counted separately. A group call is a mesh of 1:1 rooms capped at 8 members, so one device holds up to 7. The same number again of QUIC connections, in a room or not; over it a client takes a WebSocket. Sharing one budget with delivery would let a group call evict the socket that rings it |
 | `MAX_ROOMS` | 1024 | Global concurrent call rooms |
-| `MAX_ROOMS_PER_IP` | 64 | Rooms one address may have **created**. `MAX_ROOMS` alone was a global counter one actor could exhaust (~2048 paired sockets, ≈35 IP-minutes), refusing every call on the relay for up to six hours. Charged on creation only — joining a room someone else opened is the second leg of a real call and is never refused for a quota the caller doesn't control |
+| `MAX_ROOMS_PER_IP` | 64 | Call rooms one address may have **created**, so that `MAX_ROOMS` is shared fairly. Charged on creation only — joining a room someone else opened is the second leg of a real call and is never refused for a quota the caller doesn't control |
 | `CALL_WAKES_PER_HOUR` | 120 | Ring wakes per recipient mailbox per hour. A ceiling, not a rate: the first offer still rings instantly through Doze, only a sustained flood is capped. Each wake costs the victim a foreground service, a TLS handshake and a mailbox drain — invisible to them except as a flat battery |
 | `CONTROL_WAKES_PER_HOUR` | 900 | Call-control wakes per recipient per hour. Deliberately far looser than the ring ceiling: dropping a ring costs a missed call, but dropping a control can leave a phone ringing with nothing to stop it |
 | `MAX_STORAGE_BYTES` | 10 GiB | Global attachment + sync-blob ceiling. Over it, uploads get `507`; the TTL reaper frees space. Sealed-sender uploads can't be attributed, so there is no per-user reclamation |
 | `MAX_QUEUE_BYTES` | half of the memory the relay may use, 256 MiB – 4 GiB | Global ceiling on the messages waiting in mailboxes, which are held in memory. Over it the oldest are shed, large ones (stickers) before any other; new ones are still taken. From half of it on, an address may post fewer large ones a minute. The relay prints the ceiling at start |
 | `BLOB_TTL_DAYS` | 30 | Hard attachment retention. Every upload is stamped `now + this` and deleted on schedule regardless of chat activity — deletion signals are end-to-end encrypted and uploads are sealed-sender, so the relay *cannot* tie a blob to a message. Scheduled deletion is the only one it can honestly perform |
+
+Two more are fixed. One client may have 128 requests with a body under way and 16 uploads (attachments, pieces
+of a history), and gets a `429` for more; and a small body (everything but uploads) has 30 seconds to arrive.
+
+**IPv6.** One home or one phone is given a whole /64 and takes new addresses in it as it likes. So what one
+client may ask for in a minute, and the call rooms it may have created, are counted for the /64, as they are
+for everybody behind one IPv4 address. Sockets are counted for each address (an office on one network would
+share a home's otherwise), and a /64 may hold sixteen addresses' worth of them. (QUIC connections and requests under way are counted for the /64.)
 
 ## Being auditable (do not skip)
 
@@ -320,6 +334,11 @@ The relay itself logs no usernames, no message content, and **no IP addresses** 
 only place a client identifier is even touched is the in-memory rate limiter, which
 keys on a salted hash and forgets everything on restart. Nothing IP-shaped is ever
 written to the database or to stdout.
+
+At its start it says how many messages wait and in how many mailboxes (`[queue]`). A `[drop]` line, at
+most one a minute, counts what it let go of to stay in its bounds (messages, and delivery sockets that
+did not read what they were sent or were too many for one address). Numbers only: no mailbox, no
+address, no message.
 
 Three debugging switches add lines to that output, each **off by default** and meant
 for a debugging window, not for good (set them in `/etc/sona/relay.env`, restart, and

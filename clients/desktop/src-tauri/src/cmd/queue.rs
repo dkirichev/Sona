@@ -113,6 +113,11 @@ pub(crate) fn prepare(s: &Session, draft: Draft) -> Result<Unsent, String> {
         .reply_to
         .as_deref()
         .and_then(|id| quote(s, &draft, id));
+    // A file has it with it (`AttachmentRef::reply`).
+    let (mut reply, mut attachment) = (reply, draft.attachment);
+    if let Some(file) = attachment.as_mut() {
+        file.reply = reply.take();
+    }
     let sticker = draft.sticker.as_deref();
     let sticker = sticker.map(|id| cmd::stickers::held(s, id)).transpose()?;
     Ok(Unsent {
@@ -122,13 +127,14 @@ pub(crate) fn prepare(s: &Session, draft: Draft) -> Result<Unsent, String> {
         group: draft.group,
         body: draft.body,
         reply,
-        attachment: draft.attachment,
+        attachment,
         forwarded: draft.forwarded,
         sticker,
         picture: None,
         typed_at: now_secs(),
         sealed: None,
         not_for: Vec::new(),
+        epoch: None,
         failed: None,
         posts: Default::default(),
     })
@@ -483,7 +489,8 @@ async fn round(
         let inner = inner.clone();
         let saved = eng().spawn(async move {
             if save_sealed(&inner, &snap, sealed).await {
-                spawn_outbox_drain(inner, snap.client, 0);
+                spawn_outbox_drain(inner.clone(), snap.client.clone(), 0);
+                chat_outbox::spawn_own_copies(inner, snap.client);
             }
         });
         let _ = saved.await;
@@ -586,7 +593,7 @@ fn seal(
         if !(copies.theirs.is_empty() && copies.ours.is_empty()) {
             newly.push(m.msg_id.clone());
         }
-        let own_at = now + client_core::multidevice::self_sync_jitter_secs();
+        let own_at = now + client_core::multidevice::SELF_SYNC_DUE_SECS;
         done.extend(history.recheck_unsent(&m.msg_id, &gone, copies, own_at, now));
         // The relay may have it from before, in its old words, and take this for a repeat: the
         // words it has now follow it.
@@ -618,7 +625,7 @@ fn seal(
                 let own_at = if m.group {
                     now + HOLD_OWN_SECS
                 } else {
-                    now + client_core::multidevice::self_sync_jitter_secs()
+                    now + client_core::multidevice::SELF_SYNC_DUE_SECS
                 };
                 done.extend(history.seal_unsent(&m.msg_id, &sender, new.copies, own_at));
                 newly.push(m.msg_id);

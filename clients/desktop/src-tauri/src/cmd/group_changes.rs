@@ -167,6 +167,8 @@ pub(crate) async fn leave_group_inner(
     inner: &Arc<Mutex<Session>>,
     group_id: &str,
 ) -> Result<(), String> {
+    // (While its members can still be told: every version takes that for a leave.)
+    crate::call::outcall::leave_call(&mut *inner.lock().await, group_id);
     change(inner, group_id, |s| {
         let g = s.history.group(group_id).ok_or("no such group")?;
         if !g.left {
@@ -177,8 +179,10 @@ pub(crate) async fn leave_group_inner(
             client.send_before_leaving(history, group_id, with_picture);
             tell(s, group_id, GroupNews::Left);
         }
-        s.history.delete_group(group_id);
+        s.history.delete_group_here(group_id);
         Ok(())
     })
-    .await
+    .await?;
+    super::own::tell(inner);
+    Ok(())
 }

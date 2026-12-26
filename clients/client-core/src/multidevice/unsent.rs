@@ -337,8 +337,8 @@ pub(super) fn payloads(
     after: &Option<String>,
 ) -> (ChatPayload, ChatPayload) {
     if m.group {
-        let of = |after| group_payload(m, ts, expire_secs, after);
-        return (of(None), of(after.clone()));
+        let of = |after, epoch| group_payload(m, ts, expire_secs, after, epoch);
+        return (of(None, None), of(after.clone(), m.epoch));
     }
     let expire_secs = Some(expire_secs);
     let fwd = m.forwarded;
@@ -398,12 +398,13 @@ fn carried(m: &Unsent, ts: u64) -> (Option<Sticker>, Option<AttachmentRef>) {
     (picture.cloned(), attachment)
 }
 
-/// The message `m` to a group. `after`: for our own other devices only.
+/// The message `m` to a group. `after` and `epoch`: for our own other devices only.
 pub(super) fn group_payload(
     m: &Unsent,
     ts: u64,
     expire_secs: u64,
     after: Option<String>,
+    epoch: Option<u64>,
 ) -> ChatPayload {
     let expire_secs = Some(expire_secs);
     let (sticker, attachment) = carried(m, ts);
@@ -415,6 +416,7 @@ pub(super) fn group_payload(
             expire_secs,
             fwd: m.forwarded,
             after,
+            epoch,
         },
         None => ChatPayload::GroupText {
             group_id: m.convo.clone(),
@@ -425,6 +427,7 @@ pub(super) fn group_payload(
             fwd: m.forwarded,
             sticker,
             after,
+            epoch,
         },
     }
 }

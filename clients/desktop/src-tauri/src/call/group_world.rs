@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+use client_core::call::CallWireEvent;
 use client_core::groupcall::GroupLeg;
 use client_core::groupglare::GROUP_GLARE_CAP;
 use client_core::groupshare::api::GroupMediaEvent;
@@ -66,6 +67,7 @@ pub(crate) async fn play(
 ) -> Result<super::group_join::Installed, String> {
     tokio::time::sleep(Duration::from_millis(seat.audio.load(SeqCst))).await;
     let platform = Platform {
+        camera: NoVideo,
         screen: NoVideo,
         screen_audio: NoScreenAudio,
         encoders: None,
@@ -115,12 +117,23 @@ async fn run(
             }
             Some(leg) = legs.recv() => leg,
         };
+        let (peer, room, mut media) = (leg.peer_key, leg.key_b64, leg.media);
         if let Some(running) = seat.running.lock().unwrap().as_mut().filter(|r| r.id == id) {
             // As the engine has it: a leg that is heard stays, else the newest is it.
-            if !running.heard.contains(&leg.peer_key) {
-                running.legs.insert(leg.peer_key, leg.key_b64);
+            if !running.heard.contains(&peer) {
+                running.legs.insert(peer.clone(), room.clone());
             }
         }
+        // … until its room closes, or the shell ends it.
+        let seat = seat.clone();
+        tokio::spawn(async move {
+            while !matches!(media.next_event().await, Ok(CallWireEvent::Closed) | Err(_)) {}
+            if let Some(running) = seat.running.lock().unwrap().as_mut().filter(|r| r.id == id) {
+                running
+                    .legs
+                    .retain(|k, held| (k, held) != (&peer, &mut room.clone()));
+            }
+        });
     }
 }
 
@@ -160,6 +173,8 @@ pub(crate) struct World {
     /// Devices of the version before the rule: they do not say that they keep it, and are told
     /// nothing that version does not read.
     old: Vec<AtomicBool>,
+    /// Devices whose queued controls go by their relay, as in the app: it may refuse them.
+    by_relay: Vec<AtomicBool>,
     _device: crate::test_device::Held,
 }
 
@@ -214,6 +229,7 @@ pub(crate) async fn world_on(
     }
     let world = Arc::new(World {
         old: mesh.nodes.iter().map(|_| AtomicBool::new(false)).collect(),
+        by_relay: mesh.nodes.iter().map(|_| AtomicBool::new(false)).collect(),
         mesh,
         mailboxes,
         seats,
@@ -274,6 +290,12 @@ impl World {
         self.net.lock().unwrap().held.retain(|h| *h != held);
     }
 
+    /// What waits of all that `from` sent to `to` never arrives.
+    pub(crate) fn lose(&self, from: usize, to: usize) {
+        let mut net = self.net.lock().unwrap();
+        net.on_the_way.retain(|&(_, f, t, _)| (f, t) != (from, to));
+    }
+
     /// Device `k` is cut off, both ways.
     pub(crate) fn cut_off(&self, k: usize) {
         self.hold(Some(k), None);
@@ -286,10 +308,19 @@ impl World {
         self.inner(k).lock().await.crossing.unaware = true;
     }
 
+    /// What `k` queues for its relay is taken to it (`drain_call_outbox`, by the test) from here on,
+    /// and not handed over by this world.
+    pub(crate) fn mails_by_relay(&self, k: usize) {
+        self.by_relay[k].store(true, SeqCst);
+    }
+
     async fn tick(&self) {
         for (from, node) in self.mesh.nodes.iter().enumerate() {
             let mut out = node.dev.take_posted();
-            let due = node.dev.controls().await;
+            let due = match self.by_relay[from].load(SeqCst) {
+                true => Vec::new(),
+                false => node.dev.controls().await,
+            };
             if !due.is_empty() {
                 let settled: Vec<_> = due.iter().map(|e| (e.clone(), true)).collect();
                 let mut s = node.dev.inner.lock().await;

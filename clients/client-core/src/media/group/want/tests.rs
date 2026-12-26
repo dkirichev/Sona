@@ -222,3 +222,165 @@ fn serving_is_said_on_change_and_on_every_new_leg_and_heard_in_order() {
         Some((Layer::Thumb, true))
     );
 }
+
+const CAM: usize = 0;
+const SCR: usize = 1;
+
+/// Everything it has to say now.
+fn says(
+    w: &mut Watching,
+    watched: Option<usize>,
+    on: [bool; 2],
+    at: Instant,
+) -> Vec<(usize, Layer)> {
+    std::iter::from_fn(|| w.poll(watched, on, at)).collect()
+}
+
+#[test]
+fn what_is_watched_is_asked_for_at_once_and_everything_else_is_not() {
+    let t0 = Instant::now();
+    let mut w = Watching::default();
+    assert_eq!(says(&mut w, None, [false; 2], t0), [], "nothing is on");
+    // Both go on, nothing is watched: neither is wanted, and a sharer of a version that
+    // sends a thumbnail unless told otherwise is told.
+    assert_eq!(
+        says(&mut w, None, [true; 2], t0),
+        [(CAM, Layer::None), (SCR, Layer::None)]
+    );
+    assert_eq!(
+        says(&mut w, None, [true; 2], ms(t0, 9_000)),
+        [],
+        "said once"
+    );
+    assert!(!w.asks(CAM) && !w.asks(SCR));
+    assert_eq!(
+        says(&mut w, Some(CAM), [true; 2], ms(t0, 9_010)),
+        [(CAM, Layer::Full)]
+    );
+    assert!(w.asks(CAM) && !w.asks(SCR));
+    // "Stop watching": at once.
+    assert_eq!(
+        says(&mut w, None, [true; 2], ms(t0, 9_020)),
+        [(CAM, Layer::None)]
+    );
+    assert!(!w.asks(CAM));
+}
+
+#[test]
+fn a_switch_between_one_members_streams_stops_the_first_before_it_starts_the_second() {
+    let t0 = Instant::now();
+    let mut w = Watching::default();
+    says(&mut w, Some(CAM), [true; 2], t0);
+    assert_eq!(
+        says(&mut w, Some(SCR), [true; 2], ms(t0, 3_000)),
+        [(CAM, Layer::None), (SCR, Layer::Full)]
+    );
+}
+
+#[test]
+fn clicks_in_a_row_stop_at_once_and_start_no_more_often_than_promised() {
+    let t0 = Instant::now();
+    let mut w = Watching::default();
+    let mut started = Vec::new();
+    let mut watching = false;
+    // Watch and stop, ten times a second, for ten seconds.
+    for step in 0..1_000u64 {
+        let at = ms(t0, step * 10);
+        let watched = (step / 5 % 2 == 0).then_some(SCR);
+        for (slot, layer) in says(&mut w, watched, [false, true], at) {
+            assert_eq!(slot, SCR);
+            if layer == Layer::Full {
+                started.push(at);
+            }
+            watching = layer == Layer::Full;
+        }
+        assert!(watched.is_some() || !watching, "a stop is never held back");
+    }
+    assert!(started.len() > 5, "{} starts", started.len());
+    for two in started.windows(2) {
+        assert!(two[1] - two[0] >= WANT_EVERY);
+    }
+}
+
+#[test]
+fn a_new_leg_and_a_track_that_goes_on_anew_hear_what_is_watched_at_once() {
+    let t0 = Instant::now();
+    let mut w = Watching::default();
+    says(&mut w, Some(CAM), [true; 2], t0);
+    w.restarted();
+    assert_eq!(
+        says(&mut w, Some(CAM), [true; 2], ms(t0, 10)),
+        [(SCR, Layer::None), (CAM, Layer::Full)]
+    );
+    // Its camera goes off and on again: asked for anew.
+    w.track_changed(CAM);
+    assert_eq!(says(&mut w, Some(CAM), [false, true], ms(t0, 4_000)), []);
+    w.track_changed(CAM);
+    assert_eq!(
+        says(&mut w, Some(CAM), [true; 2], ms(t0, 5_000)),
+        [(CAM, Layer::Full)]
+    );
+}
+
+/// A new leg is a pair that dropped, or a member who left the call and is back: only the
+/// second has let go of what it watched, and neither has said so yet.
+#[test]
+fn on_a_new_leg_a_viewer_with_cameras_is_granted_nothing_until_it_asks() {
+    let mut asked = [Asked::new(); 2];
+    assert!(asked[SCR].apply(1, Layer::Full));
+    assert!(asked[CAM].apply(2, Layer::Full));
+    assert_eq!(granted(&asked, true), [Layer::Full, Layer::None]);
+    for a in &mut asked {
+        a.restarted();
+    }
+    assert_eq!(granted(&asked, true), [Layer::None; 2]);
+    // One from before `gcam1` is granted what it was.
+    assert_eq!(granted(&asked, false), [Layer::None, Layer::Full]);
+    // What it says on this leg counts, and what it said on the last does not beside it.
+    assert!(asked[SCR].apply(1, Layer::Full));
+    assert_eq!(granted(&asked, true), [Layer::None, Layer::Full]);
+    assert!(asked[SCR].apply(2, Layer::None));
+    assert_eq!(granted(&asked, true), [Layer::None; 2]);
+}
+
+#[test]
+fn a_viewer_with_cameras_is_granted_one_stream_and_only_what_it_asked_for() {
+    let mut asked = [Asked::new(); 2];
+    assert_eq!(granted(&asked, true), [Layer::None; 2], "said nothing");
+    assert!(asked[SCR].apply(1, Layer::Full));
+    assert_eq!(granted(&asked, true), [Layer::None, Layer::Full]);
+    // Both: the one it asked for last, in the order it said it.
+    assert!(asked[CAM].apply(2, Layer::Full));
+    assert_eq!(granted(&asked, true), [Layer::Full, Layer::None]);
+    assert!(asked[SCR].apply(3, Layer::Full));
+    assert_eq!(granted(&asked, true), [Layer::None, Layer::Full]);
+    // Its stop of the one leaves the other.
+    assert!(asked[SCR].apply(4, Layer::None));
+    assert_eq!(granted(&asked, true), [Layer::Full, Layer::None]);
+}
+
+#[test]
+fn a_viewer_from_before_cameras_is_granted_what_it_always_was() {
+    let mut asked = [Asked::new(); 2];
+    assert_eq!(granted(&asked, false), [Layer::None, Layer::Thumb]);
+    asked[SCR].apply(1, Layer::Full);
+    assert_eq!(granted(&asked, false), [Layer::None, Layer::Full]);
+    asked[SCR].share_over();
+    assert_eq!(granted(&asked, false), [Layer::None, Layer::Thumb]);
+    // Whatever it says of a camera, it has not shown that it can take one.
+    asked[CAM].apply(2, Layer::Full);
+    assert_eq!(granted(&asked, false), [Layer::None, Layer::Thumb]);
+}
+
+#[test]
+fn a_preview_goes_to_who_can_watch_and_is_sent_nothing() {
+    for layer in [Layer::Thumb, Layer::Full] {
+        // One that watches the screen gets one of the camera, and of nothing it is sent.
+        assert!(previewed(([Layer::None, layer], true), 0));
+        assert!(!previewed(([Layer::None, layer], true), 1));
+    }
+    assert!(previewed(([Layer::None; 2], true), 1));
+    // A version from before cameras knows no previews.
+    assert!(!previewed(([Layer::None; 2], false), 0));
+    assert!(!previewed(([Layer::None; 2], false), 1));
+}

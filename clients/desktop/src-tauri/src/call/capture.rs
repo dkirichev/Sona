@@ -22,6 +22,38 @@ pub async fn call_set_camera(state: tauri::State<'_, AppState>, on: bool) -> Res
     Ok(())
 }
 
+/// Which camera a phone shows, and whether there is another to switch to: `{ both, back }`.
+/// Never two of them on the desktop, where the camera is chosen in the settings.
+#[tauri::command]
+pub async fn call_camera_facing() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    let (both, back) = android_media::camera_facing()?;
+    #[cfg(not(target_os = "android"))]
+    let (both, back) = (false, false);
+    Ok(serde_json::json!({ "both": both, "back": back }))
+}
+
+/// Switch the call's camera, while it is on, to the back one of a phone or the front one. The
+/// track stays on throughout: for the others the picture changes and nothing else does.
+/// `camera_facing` says when the pictures of the other one arrive, or that it did not open.
+#[tauri::command]
+pub async fn call_flip_camera(state: tauri::State<'_, AppState>, back: bool) -> Result<(), String> {
+    let s = state.inner.lock().await;
+    let media = super::group_share::camera_switches(&s)?;
+    if !media
+        .toggles
+        .camera_on
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err("your camera is off".into());
+    }
+    #[cfg(target_os = "android")]
+    android_media::flip_camera(back)?;
+    #[cfg(not(target_os = "android"))]
+    let _ = back; // one camera at a time there, and none to turn to
+    Ok(())
+}
+
 /// Start/stop the screen-share track.
 ///
 /// `source` names what to share — `{"kind": "screen"|"window", "id": <platform id>}`
@@ -93,10 +125,15 @@ pub fn screen_pick_cancel() {
 
 /// What the camera button does to a call's switches.
 pub(crate) fn switch_camera(media: &crate::call::switches::CallMedia, on: bool) {
-    media
+    let was_on = media
         .toggles
         .camera_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
+        .swap(on, std::sync::atomic::Ordering::Relaxed);
+    if on && !was_on {
+        let on = media.toggles.camera_on.clone();
+        let still = move || on.load(std::sync::atomic::Ordering::Relaxed);
+        super::sounds::ours_on(client_core::media::Track::Camera, still);
+    }
     #[cfg(target_os = "android")]
     android_media::set_camera_capture(on);
 }
@@ -104,10 +141,16 @@ pub(crate) fn switch_camera(media: &crate::call::switches::CallMedia, on: bool) 
 /// What the share button does to a call's switches (starting a share also points the
 /// capture at its source first; see [`call_set_screen`]).
 pub(crate) fn switch_screen(media: &crate::call::switches::CallMedia, on: bool) {
-    media
+    let was_on = media
         .toggles
         .screen_on
-        .store(on, std::sync::atomic::Ordering::Relaxed);
+        .swap(on, std::sync::atomic::Ordering::Relaxed);
+    // (Not when another screen or window is picked for a share that runs.)
+    if on && !was_on {
+        let on = media.toggles.screen_on.clone();
+        let still = move || on.load(std::sync::atomic::Ordering::Relaxed);
+        super::sounds::ours_on(client_core::media::Track::Screen, still);
+    }
     // The UI applies its share-system-audio preference via `call_set_screen_audio`
     // right after enabling the share; here only the stop side is owned — sharing
     // system audio without a screen share is not a thing.

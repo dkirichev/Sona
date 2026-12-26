@@ -134,6 +134,7 @@ const PROVE_FOR: Duration = Duration::from_secs(18);
 /// long after are not asked to. On a link slow enough for a large message to take longer than the
 /// proof allows, a request that got its second answer first would otherwise cost one socket after
 /// the other, and the message with them, which arrives if it is given the ordinary watchdog's time.
+/// (A call does not wait for that: `delivery_beside`.)
 const PROVED_ENOUGH: Duration = Duration::from_secs(90);
 
 /// The next frame from the delivery socket, proving the socket while a call is being
@@ -286,41 +287,15 @@ async fn open(
     client: &Arc<Client>,
     hash: Option<&str>,
 ) -> Option<client_core::Result<Subscription>> {
-    let hash = {
-        let s = inner.lock().await;
-        settle_unless_pending(&s);
-        let account = s.account.as_ref()?;
-        hash.map_or_else(
-            || account.identity_hash().as_str().to_string(),
-            str::to_string,
-        )
-    };
+    settle_unless_pending(&*inner.lock().await);
     let urgent_now = urgent();
     let limit = open_limit(urgent_now, client.proxy_active());
-    let timed_out = || ClientError::Ws("delivery socket: timed out".into());
-    let attempt = async {
-        let fresh_every = if urgent_now {
-            limit // the urgent loop starts a fresh open every two seconds itself
-        } else {
-            FRESH_CHALLENGE_EVERY
-        };
-        let challenge = match challenge(client, &hash, limit, fresh_every).await {
-            Ok(challenge) => challenge,
-            Err(e) => return Some(Err(e)),
-        };
-        let signature = {
-            let s = inner.lock().await;
-            s.account
-                .as_ref()?
-                .ratchet_ref()
-                .sign(&challenge.signing_message())
-        };
-        Some(
-            tokio::time::timeout(limit, client.subscribe_signed(challenge, signature))
-                .await
-                .unwrap_or_else(|_| Err(timed_out())),
-        )
+    let fresh_every = if urgent_now {
+        limit // the urgent loop starts a fresh open every two seconds itself
+    } else {
+        FRESH_CHALLENGE_EVERY
     };
+    let attempt = open_within(inner, client, hash, limit, fresh_every);
     if urgent_now {
         return attempt.await;
     }
@@ -346,6 +321,45 @@ async fn open(
             "delivery socket: the network changed — opening again".into(),
         ))),
     }
+}
+
+/// For somebody who waits for it, beside a socket that says nothing (`delivery_beside`).
+pub(crate) async fn open_soon(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    hash: Option<&str>,
+) -> Option<client_core::Result<Subscription>> {
+    let limit = open_limit(true, client.proxy_active());
+    open_within(inner, client, hash, limit, URGENT_RETRY).await
+}
+
+async fn open_within(
+    inner: &Arc<Mutex<Session>>,
+    client: &Arc<Client>,
+    hash: Option<&str>,
+    limit: Duration,
+    fresh_every: Duration,
+) -> Option<client_core::Result<Subscription>> {
+    let hash = match hash {
+        Some(hash) => hash.to_string(),
+        None => {
+            let s = inner.lock().await;
+            s.account.as_ref()?.identity_hash().as_str().to_string()
+        }
+    };
+    let challenge = match challenge(client, &hash, limit, fresh_every).await {
+        Ok(challenge) => challenge,
+        Err(e) => return Some(Err(e)),
+    };
+    let signature = {
+        let s = inner.lock().await;
+        s.account
+            .as_ref()?
+            .ratchet_ref()
+            .sign(&challenge.signing_message())
+    };
+    let opened = tokio::time::timeout(limit, client.subscribe_signed(challenge, signature)).await;
+    Some(opened.unwrap_or_else(|_| Err(ClientError::Ws("delivery socket: timed out".into()))))
 }
 
 /// The first half of opening the socket, bounded by `limit`: the challenge.

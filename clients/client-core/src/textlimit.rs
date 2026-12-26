@@ -42,12 +42,14 @@ pub(crate) fn padded(payload: &ChatPayload) -> Result<Vec<u8>, ClientError> {
                 name,
                 disappearing_secs,
                 avatar: Some(_),
+                beside,
             },
         ) => written(&ChatPayload::GroupRoster {
             epoch: epoch.clone(),
             name: name.clone(),
             disappearing_secs: *disappearing_secs,
             avatar: None,
+            beside: beside.clone().map(crate::history::Beside::without_picture),
         }),
         (written, _) => written,
     }
@@ -149,8 +151,41 @@ mod tests {
         assert!(matches!(longer, Err(ClientError::TooLong)));
     }
 
+    /// A picture with the longest text under it, in answer to a message.
+    #[test]
+    fn a_picture_with_the_longest_text_can_answer_a_message() {
+        let id = "f".repeat(64);
+        let ChatPayload::SelfText { reply, .. } = copy(String::new()) else {
+            unreachable!()
+        };
+        let attachment = crate::AttachmentRef {
+            blob_id: id.clone(),
+            key: "k".repeat(44),
+            filename: "\u{444}".repeat(127),
+            size: 10 * 1024 * 1024,
+            content_hash: "h".repeat(44),
+            ts: u64::MAX,
+            voice: false,
+            duration_secs: 0,
+            caption: Some("x".repeat(MAX_TEXT)),
+            peaks: Vec::new(),
+            px: Some((30_000, 30_000)),
+            reply,
+        };
+        let payload = ChatPayload::GroupFile {
+            group_id: id.clone(),
+            attachment,
+            ts: u64::MAX,
+            expire_secs: Some(u64::MAX),
+            fwd: true,
+            after: Some(id),
+            epoch: Some(u64::MAX),
+        };
+        assert!(posted(&payload).unwrap() <= RELAY_TAKES);
+    }
+
     fn picture(len: usize) -> String {
-        let head = "data:image/jpeg;base64,";
+        let head = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
         format!("{head}{}", "A".repeat(len - head.len()))
     }
 
@@ -171,10 +206,12 @@ mod tests {
             },
             ChatPayload::SelfProfile {
                 avatar: avatar.clone(),
+                set: Some((u64::MAX, "f".repeat(64))),
             },
             ChatPayload::GroupAvatar {
                 group_id: "f".repeat(64),
                 avatar,
+                at: Some(1 << 52),
             },
         ] {
             assert!(posted(&payload).unwrap() <= RELAY_TAKES);
@@ -204,6 +241,10 @@ mod tests {
                 name: "A group".into(),
                 disappearing_secs: Some(0),
                 avatar: Some(picture(avatar)),
+                beside: Some(crate::history::Beside {
+                    since: (0..members as u64).map(|n| 1_000_000 + n).collect(),
+                    ..Default::default()
+                }),
             }
         };
         let goes_with = |payload: &ChatPayload| {

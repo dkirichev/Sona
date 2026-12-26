@@ -1,4 +1,4 @@
-//! Screen sharing in group calls: the switch that gates all of it, the capability a device
+//! Cameras and screen sharing in group calls: the switch that gates all of it, the capability a device
 //! advertises for it, and what each member device of a call advertised.
 //!
 //! **Capabilities travel inside the ratchet, in the offer.** Every member that joins a group
@@ -37,6 +37,13 @@ pub mod run;
 /// The capability: this device can send and receive screen shares in a group call (the
 /// group media engine, its control messages, and its layers).
 pub const GROUP_SHARE_CAP: &str = "gshare1";
+
+/// The capability: this device can send and receive cameras in a group call, and watches one
+/// stream at a time — a member's camera or its screen — which it asks for: until it does, it
+/// is sent no picture of anybody's. A device that advertises only [`GROUP_SHARE_CAP`] is never
+/// told of a camera, and of a screen is sent what it always was: a thumbnail until it asks
+/// for more. Never without `gshare1`: the camera rides the same engine and control messages.
+pub const GROUP_CAMERA_CAP: &str = "gcam1";
 
 /// Whether group screen sharing is on in a process nobody set it for — the release's
 /// decision, and the one line that changes it. No test assumes what an unset switch means:
@@ -117,7 +124,7 @@ fn platform_setting() -> Option<bool> {
 /// The caps a device with the feature `on` (or off) puts in its group-call offers.
 pub fn caps_for(on: bool) -> Vec<String> {
     if on {
-        vec![GROUP_SHARE_CAP.to_string()]
+        vec![GROUP_SHARE_CAP.to_string(), GROUP_CAMERA_CAP.to_string()]
     } else {
         Vec::new()
     }
@@ -131,6 +138,11 @@ pub fn local_group_caps() -> Vec<String> {
 /// Did these caps advertise group screen sharing?
 pub fn supports_group_share(caps: &[String]) -> bool {
     caps.iter().any(|c| c == GROUP_SHARE_CAP)
+}
+
+/// Did these caps advertise cameras in group calls (and with them group screen sharing)?
+pub fn supports_group_camera(caps: &[String]) -> bool {
+    supports_group_share(caps) && caps.iter().any(|c| c == GROUP_CAMERA_CAP)
 }
 
 /// What each member device of one group call advertised in its offers, keyed by the
@@ -174,6 +186,23 @@ impl PeerCaps {
     pub fn group_share(&self, peer_key: &str) -> bool {
         self.get(peer_key)
             .is_some_and(|caps| supports_group_share(&caps))
+    }
+
+    /// Whether `peer_key` can take part in cameras in a group call. Unknown is "no".
+    pub fn group_camera(&self, peer_key: &str) -> bool {
+        self.get(peer_key)
+            .is_some_and(|caps| supports_group_camera(&caps))
+    }
+
+    /// `peer_key` showed on its leg that it has `cap`, though no offer of its said so: known
+    /// from now on as if one had. Returns whether that is news.
+    pub fn proved(&self, peer_key: &str, cap: &str) -> bool {
+        let mut caps = self.get(peer_key).unwrap_or_default();
+        if caps.iter().any(|c| c == cap) {
+            return false;
+        }
+        caps.push(cap.to_string());
+        self.learn(peer_key, &caps)
     }
 }
 
@@ -235,8 +264,17 @@ mod tests {
             caps_for(false).is_empty(),
             "off: nothing to put on the wire"
         );
-        assert_eq!(caps_for(true), vec![GROUP_SHARE_CAP.to_string()]);
+        assert_eq!(caps_for(true), ["gshare1", "gcam1"]);
         assert!(supports_group_share(&caps_for(true)));
+        assert!(supports_group_camera(&caps_for(true)));
+        assert!(
+            !supports_group_camera(&["gshare1".to_string()]),
+            "0.1.75 and older"
+        );
+        assert!(
+            !supports_group_camera(&["gcam1".to_string()]),
+            "nothing without the engine it rides on"
+        );
         assert!(!supports_group_share(&caps_for(false)));
         assert!(!supports_group_share(&["media2".to_string()]));
     }
@@ -262,6 +300,16 @@ mod tests {
         let engine = caps.clone();
         caps.learn("carol", &caps_for(true));
         assert!(engine.group_share("carol"));
+    }
+
+    #[test]
+    fn what_a_device_shows_on_its_leg_adds_to_what_it_advertised() {
+        let caps = PeerCaps::default();
+        assert!(caps.proved("bob", GROUP_SHARE_CAP), "never heard from");
+        assert!(caps.group_share("bob") && !caps.group_camera("bob"));
+        assert!(caps.proved("bob", GROUP_CAMERA_CAP));
+        assert!(caps.group_share("bob") && caps.group_camera("bob"));
+        assert!(!caps.proved("bob", GROUP_CAMERA_CAP), "known already");
     }
 
     #[test]

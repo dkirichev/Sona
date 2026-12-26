@@ -65,11 +65,11 @@ impl Fan {
             && self.rung > 0
             && self.viewers.iter().any(|o| {
                 counted.contains(&o.id)
-                    && o.path.padding(SCREEN) > 0
-                    && o.path.rung_index(SCREEN) < self.rung
+                    && o.path.padding(self.stream.slot) > 0
+                    && o.path.rung_index(self.stream.slot) < self.rung
             });
         let rung = if trial { self.rung - 1 } else { self.rung };
-        SCREEN_LADDER[rung].bitrate as f64
+        self.stream.ladder[rung].bitrate as f64
     }
 
     /// [`Fan::fair_rung`] where the drag rule is to be held to it ([`Rules::fair_cap`]).
@@ -101,10 +101,11 @@ impl Fan {
         }
         let each = (shown / copies as f64 - PAIR_FIXED) * USE;
         Some(
-            SCREEN_LADDER
+            self.stream
+                .ladder
                 .iter()
                 .position(|r| r.bitrate as f64 <= each)
-                .unwrap_or(SCREEN_LADDER.len() - 1),
+                .unwrap_or(self.stream.ladder.len() - 1),
         )
     }
 }

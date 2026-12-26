@@ -116,4 +116,29 @@ mod tests {
             assert!(row.get("avatar_tag").is_none());
         }
     }
+
+    /// After a night, everything that waited comes at once.
+    #[test]
+    fn chats_whose_messages_came_together_stand_as_they_were_written() {
+        let mut s = Session::default();
+        let names: Vec<String> = (0..12).map(|i| format!("name{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let key = format!("{name}-key");
+            s.history.pin_contact(name, &key, true);
+            s.history.apply(&InboundEvent::Message {
+                sender_identity_key: key,
+                sender_username: name.clone(),
+                msg_id: format!("m{i}"),
+                body: "good night".into(),
+                sent_at: now_secs() - 3600 + 60 * i as u64,
+                reply: None,
+                expire_secs: None,
+                forwarded: false,
+                sticker: None,
+            });
+        }
+        let list = cmd::chat::chat_list(&mut s, true).unwrap();
+        let shown: Vec<String> = list.into_iter().map(|c| c.username).rev().collect();
+        assert_eq!(shown, names);
+    }
 }

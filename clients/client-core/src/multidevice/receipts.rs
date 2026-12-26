@@ -1,19 +1,27 @@
 //! Receipts on their way: to the devices of whoever wrote what came in or was read, and to our own
 //! others, which show it as read too. One of a kind waits for a device at a time
-//! (`history::receipts`), and what one cannot carry goes with the next.
+//! (`history::receipts`), and what one cannot carry goes with the next. None of it is lost with a
+//! post that fails: one is put down until the relay has it.
 
 use super::*;
-use crate::history::{As, WaitingReceipt, IDS_AT_ONCE};
+use crate::history::{As, Delivered, OwnNews, WaitingReceipt, IDS_AT_ONCE};
 use crate::Placed;
 
 impl WaitingReceipt {
     fn payload(&self) -> ChatPayload {
         let ids = self.ids.clone();
         match &self.read_from {
-            Some(convo) => ChatPayload::SelfSeen {
+            Some(convo) if self.seen => ChatPayload::SelfSeen {
                 peer_key: convo.clone(),
                 ids,
             },
+            Some(convo) => ChatPayload::SelfNews(OwnNews {
+                delivered: vec![Delivered {
+                    convo: convo.clone(),
+                    ids,
+                }],
+                ..Default::default()
+            }),
             None => ChatPayload::Receipt {
                 ids,
                 seen: self.seen,
@@ -21,7 +29,7 @@ impl WaitingReceipt {
         }
     }
 
-    fn queued_as(&self) -> As<'_> {
+    pub(crate) fn queued_as(&self) -> As<'_> {
         As {
             peer: self.peer.as_deref(),
             receipt: true,
@@ -60,54 +68,99 @@ impl Client {
         Ok(placed)
     }
 
-    /// Tell every device of `contact`'s that their messages `ids` were read, and our own others
-    /// so that they show it: those in `routes` there is a session with. A contact who is blocked
-    /// is told nothing. As [`place_delivered`](Self::place_delivered).
+    /// Tell every device of `contact`'s known here that their messages `ids` were read, and our own
+    /// others so that they show it: those there is a session with. No network: it is said, and on
+    /// record, in the hold that has it read here, whatever becomes of the relay and this process
+    /// after that. A contact who is blocked is told nothing. As
+    /// [`place_delivered`](Self::place_delivered); also whom it was for.
+    /// ([`place_seen_rest`](Self::place_seen_rest) is for the devices not known here.)
     pub fn place_seen(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        contact: &Contact,
+        ids: &[String],
+    ) -> Result<(Placed, Vec<(String, String)>)> {
+        let ours = self.own_others(account, history)?;
+        let theirs = self.known_devices(history, &contact.username, &contact.identity_key)?;
+        self.place_seen_for(account, history, contact, ids, (ours, theirs))
+    }
+
+    /// The same for the devices in `routes`, but those that were `told` already; and whom it was
+    /// for.
+    pub fn place_seen_rest(
         &self,
         routes: &FanRoutes,
         account: &mut Account,
         history: &mut History,
         contact: &Contact,
-        ids: Vec<String>,
-    ) -> Result<Placed> {
+        ids: &[String],
+        told: &[(String, String)],
+    ) -> Result<(Placed, Vec<(String, String)>)> {
         let me = account.account_id().to_string();
         let (theirs, ours) = routes.apply(history, &contact.username, &me)?;
         history.adopt_self(&ours);
-        let mut to = Vec::new();
-        for (mailbox, key) in self.others_of(history, &me, &ours.devices)? {
-            to.push(WaitingReceipt {
-                mailbox,
-                key,
-                read_from: Some(contact.identity_key.clone()),
-                peer: None,
-                seen: true,
-                ids: ids.clone(),
-            });
-        }
-        for (mailbox, key) in self.mailboxes(&contact.username, &theirs.devices)? {
-            to.push(seen_by(contact, mailbox, key, &ids));
-        }
-        let mut placed = Placed::default();
-        for receipt in to {
-            self.place_receipt(account, history, receipt, &mut placed)?;
-        }
-        Ok(placed)
+        let mut ours = self.others_of(history, &me, &ours.devices)?;
+        let mut theirs = self.mailboxes(&contact.username, &theirs.devices)?;
+        ours.retain(|to| !told.contains(to));
+        theirs.retain(|to| !told.contains(to));
+        self.place_seen_for(account, history, contact, ids, (ours, theirs))
     }
 
-    /// [`place_seen`](Self::place_seen) for the one device a session with the contact is known to
-    /// lead to, when nobody can be asked for the others.
-    pub fn place_seen_alone(
+    #[allow(clippy::type_complexity)]
+    fn place_seen_for(
         &self,
         account: &mut Account,
         history: &mut History,
         contact: &Contact,
-        ids: Vec<String>,
+        ids: &[String],
+        (ours, theirs): (Vec<(String, String)>, Vec<(String, String)>),
+    ) -> Result<(Placed, Vec<(String, String)>)> {
+        let convo = &contact.identity_key;
+        let (mut placed, mut told) = (Placed::default(), Vec::new());
+        let ours = ours.into_iter().map(|to| (to, true));
+        for (to, is_ours) in ours.chain(theirs.into_iter().map(|to| (to, false))) {
+            if !account.ratchet_ref().has_session(&to.1) {
+                continue;
+            }
+            let receipt = WaitingReceipt {
+                mailbox: to.0.clone(),
+                key: to.1.clone(),
+                read_from: is_ours.then(|| convo.clone()),
+                peer: (!is_ours).then(|| convo.clone()),
+                seen: true,
+                ids: ids.to_vec(),
+            };
+            self.place_receipt(account, history, receipt, &mut placed)?;
+            told.push(to);
+        }
+        Ok((placed, told))
+    }
+
+    /// Tell our own other devices, and nobody else, that the messages `ids` of `convo`, a contact's
+    /// or a group's, were read here (`seen`) — or, sent from here, have arrived
+    /// ([`History::first_heard_arrived`]): those known here there is a session with. As
+    /// [`place_delivered`](Self::place_delivered), without a network.
+    pub fn place_for_our_others(
+        &self,
+        account: &mut Account,
+        history: &mut History,
+        convo: &str,
+        ids: &[String],
+        seen: bool,
     ) -> Result<Placed> {
-        let (mailbox, key) = (contact.identity_hash.clone(), contact.identity_key.clone());
-        let receipt = seen_by(contact, mailbox, key, &ids);
         let mut placed = Placed::default();
-        self.place_receipt(account, history, receipt, &mut placed)?;
+        for (mailbox, key) in self.own_others(account, history)? {
+            let receipt = WaitingReceipt {
+                mailbox,
+                key,
+                read_from: Some(convo.to_string()),
+                peer: None,
+                seen,
+                ids: ids.to_vec(),
+            };
+            self.place_receipt(account, history, receipt, &mut placed)?;
+        }
         Ok(placed)
     }
 
@@ -158,23 +211,14 @@ impl Client {
             placed.queued = true;
         }
         let env = seal(account, &receipt)?;
-        self.place(history, env, receipt.queued_as(), placed);
+        self.place(history, env.clone(), receipt.queued_as(), placed);
+        if self.goes_now(placed, &env.msg_id) {
+            history.receipt_goes(env, &receipt);
+        }
         Ok(())
     }
 }
 
 fn seal(account: &mut Account, r: &WaitingReceipt) -> Result<Envelope> {
     seal_payload_to(account, &r.mailbox, &r.key, &r.payload(), &random_msg_id())
-}
-
-/// That `contact`'s messages `ids` were read, for one of their devices.
-fn seen_by(contact: &Contact, mailbox: String, key: String, ids: &[String]) -> WaitingReceipt {
-    WaitingReceipt {
-        mailbox,
-        key,
-        read_from: None,
-        peer: Some(contact.identity_key.clone()),
-        seen: true,
-        ids: ids.to_vec(),
-    }
 }

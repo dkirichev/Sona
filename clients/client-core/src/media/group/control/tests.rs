@@ -229,3 +229,32 @@ fn nothing_goes_to_a_peer_that_has_not_shown_the_capability() {
     known.offered(true);
     assert!(!known.proved(), "no news: its offer said so");
 }
+
+/// Cameras are for peers that showed `gcam1`, in an offer or by speaking of one on the leg;
+/// `gshare1` alone — an offer of an older version, or its control cells — is never enough.
+#[test]
+fn a_camera_is_for_peers_that_have_shown_it() {
+    let mut older = LegCaps::default();
+    older.offered(true);
+    assert!(!older.proved(), "its offer had said so");
+    assert!(older.capable() && !older.camera(), "a screen, no camera");
+
+    let mut offered = LegCaps::default();
+    offered.camera_offered(true);
+    assert!(!offered.camera(), "nothing at all without `gshare1`");
+    offered.offered(true);
+    assert!(offered.camera());
+    offered.camera_offered(false);
+    assert!(
+        !offered.camera(),
+        "a later offer of the device says otherwise"
+    );
+
+    // Its offer not here yet: it speaks of a camera.
+    let mut spoke = LegCaps::default();
+    assert!(spoke.proved(), "news to the shell");
+    assert!(!spoke.camera());
+    assert!(spoke.camera_proved(), "news too");
+    assert!(spoke.camera());
+    assert!(!spoke.camera_proved(), "once");
+}

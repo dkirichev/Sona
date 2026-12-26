@@ -7,7 +7,7 @@
 //! (The byte-for-byte "off" case and the v0.1.68 reader are pinned in
 //! `client-core/src/wire/compat_tests.rs`.)
 
-use client_core::groupshare::{self, GROUP_SHARE_CAP};
+use client_core::groupshare::{self, GROUP_CAMERA_CAP, GROUP_SHARE_CAP};
 use client_core::{Client, History, InboundEvent};
 use crypto_core::create_account_with_username;
 
@@ -155,6 +155,7 @@ async fn caps_reach_every_device_and_come_back_from_the_one_that_joins() {
         .all(Result::is_ok));
     let want = vec![
         GROUP_SHARE_CAP.to_string(),
+        GROUP_CAMERA_CAP.to_string(),
         client_core::groupglare::GROUP_GLARE_CAP.to_string(),
     ];
     let on_primary = client.fetch_inbox(&mut alice).await.unwrap();

@@ -141,7 +141,7 @@ function openVolMenu(x, y, kind, items, anchor, above) {
 document.addEventListener('pointerdown', (e) => {
   if (!volState.open) return;
   if (e.target.closest('#volmenu')) return;
-  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .vt-more, .pt')) return;
+  if (e.target.closest('.vt-menu, #call-voicemenu, #call-barav, .pt')) return;
   closeVolMenu();
 }, true);
 document.addEventListener('keydown', (e) => {
@@ -179,7 +179,7 @@ function toggleFullscreen(key) {
 async function shareMenuItems() {
   let v = { gain: 50, muted: false, max: 100 };
   try { v = await invoke('call_share_volume'); } catch { /* defaults are fine */ }
-  const who = callUi.username || 'This stream';
+  const who = callWho() || 'This stream';
   return [
     { kind: 'title', label: `${who}'s screen` },
     {
@@ -203,6 +203,7 @@ async function shareMenuItems() {
       fn: (n) => invoke('call_set_share_gain', { percent: n }).catch(() => {}),
     },
     { kind: 'sep' },
+    ...peerWatchItems(),
     fullscreenItem('peer:screen'),
   ];
 }
@@ -240,6 +241,7 @@ function selfCameraMenuItems() {
   return [
     { kind: 'title', label: 'Your camera' },
     fullscreenItem('self:camera'),
+    ...flipItems(),
     { kind: 'sep' },
     { kind: 'item', label: 'Turn camera off', icon: 'camoff', danger: true, fn: () => $('#call-cam').click() },
   ];
@@ -251,7 +253,7 @@ async function voiceMenuItems() {
   let v = { gain: 100, muted: false, max: 200 };
   try { v = await invoke('call_voice_volume', { username: who }); } catch { /* defaults */ }
   return [
-    { kind: 'title', label: who },
+    { kind: 'title', label: callWho() },
     {
       kind: 'check',
       label: v.muted ? 'Unmute voice audio' : 'Mute voice audio',
@@ -281,15 +283,16 @@ async function voiceMenuItems() {
 // What a tile's menu holds. Their camera is them, so it carries their voice level; their
 // avatar tile is nothing but them.
 async function tileMenuItems(key) {
-  // A group call's tiles: its members' shares, ours with who can see it, the group's card.
+  // A group call's tiles: the watched stream, ours with who has it, the group's card.
   if (callUi.group) return groupTileMenuItems(key);
+  if (unwatched(key)) return peerBoxMenu(key);
   switch (key) {
     case 'peer:screen': return shareMenuItems();
     case 'self:screen': return selfShareMenuItems();
     case 'self:camera': return selfCameraMenuItems();
     case 'peer:camera': {
       const items = await voiceMenuItems();
-      return items && [...items, { kind: 'sep' }, fullscreenItem(key)];
+      return items && [...items, { kind: 'sep' }, ...peerWatchItems(), fullscreenItem(key)];
     }
     case 'peer:avatar': return voiceMenuItems();
     default: return null;
@@ -374,13 +377,11 @@ function syncCallMenus() {
   // A menu about a stream that stopped cannot stay open, and nothing stays open over the
   // app once the call is folded into the bubble — the voice menu included, which used to
   // be left floating over the chats. Fullscreen is the stage's to drop — see layoutStage.
-  // The "+N" chip's list goes with the chip.
   if (volState.open) {
     // (Somebody's own menu goes with their tile: 92's dropPerson.)
-    const solo = volState.open === 'voice' || volState.open === MORE_KEY || isPersonMenu(volState.open);
+    const solo = volState.open === 'voice' || isPersonMenu(volState.open);
     const t = solo ? null : vtiles.get(volState.open);
-    const chipGone = volState.open === MORE_KEY && $('#call-more').hidden;
-    if (callUi.collapsed || chipGone || (!solo && (!t || t.el.hidden))) closeVolMenu();
+    if (callUi.collapsed || (!solo && (!t || t.el.hidden))) closeVolMenu();
   }
 }
 

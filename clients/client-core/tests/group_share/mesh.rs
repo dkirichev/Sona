@@ -21,10 +21,10 @@
 //!         FrameLog::screen_audio(self, k)
 //!     }
 //! }
-//! struct GroupMedia { focus: ShareFocus }       // one per member, kept by the test
+//! struct GroupMedia { watches: Vec<Watch> }     // one per member, moved by the test
 //! impl Engine for GroupMedia {
 //!     fn label(&self) -> &'static str { "gshare" }
-//!     fn caps(&self) -> Vec<String> { vec![GROUP_SHARE_CAP.into()] }
+//!     fn caps(&self) -> Vec<String> { vec![GROUP_SHARE_CAP.into(), GROUP_CAMERA_CAP.into()] }
 //!     fn run(&self, m: MemberRun) -> EngineFuture {
 //!         let caps = PeerCaps::default();
 //!         let (leg_tx, leg_rx) = unbounded_channel();
@@ -33,18 +33,18 @@
 //!         // as `Note(format!("{e:?}"))`.
 //!         …
 //!         Box::pin(run_group_media(leg_rx,
-//!             GroupMediaIo { audio: m.audio, screen: m.screen, screen_audio: NoScreenAudio,
-//!                            sink: m.sink, encoders: None },
+//!             GroupMediaIo { audio: m.audio, camera: m.camera, screen: m.screen,
+//!                            screen_audio: NoScreenAudio, sink: m.sink, encoders: None },
 //!             GroupMediaShared { toggles: m.toggles, gains: m.gains, caps,
-//!                                focus: self.focus.clone() },
+//!                                viewing: Viewing::Watch(watch) },
 //!             m.stop, ev_tx))
 //!     }
 //! }
 //! ```
 //!
 //! A test then names an engine per member ([`MemberSpec::new`]), shares with
-//! [`Action::Share`], moves a viewer's focus with an [`Action::Call`] on its `ShareFocus`,
-//! and reads the timelines from [`MemberOutcome::frames`].
+//! [`Action::Share`] or [`Action::Camera`], has a viewer watch with an [`Action::Call`] on its
+//! `Watch` (a member as before `gcam1`: moves its focus, on its `ShareFocus`), and reads the timelines from [`MemberOutcome::frames`].
 
 // Harness surface for the group media engine's tests: not every test uses every part of it.
 #![allow(dead_code)]
@@ -99,7 +99,8 @@ pub struct MemberRun {
     pub legs: UnboundedReceiver<MeshLeg>,
     /// Microphone and speaker ([`SynthVoice`]).
     pub audio: SynthVoice,
-    /// The member's screen (painted only once asked for a frame).
+    /// The member's camera and screen (painted only once asked for a frame).
+    pub camera: ScreenFeed,
     pub screen: ScreenFeed,
     /// Where decoded video lands: per sender, per track, every frame and its age.
     pub sink: FrameLog,
@@ -183,6 +184,8 @@ pub struct MemberSpec {
     pub join_at_ms: Option<u64>,
     /// The member's screen, if it shares.
     pub screen: (usize, usize),
+    /// ... and its camera.
+    pub camera: (usize, usize),
     /// A microphone that keeps time ([`SynthVoice::real_mic`]).
     pub real_mic: bool,
 }
@@ -194,6 +197,7 @@ impl MemberSpec {
             link,
             join_at_ms: None,
             screen: (1280, 720),
+            camera: (640, 360),
             real_mic: false,
         }
     }
@@ -229,6 +233,8 @@ pub enum Action {
     Outage(usize, bool),
     /// A member's share on or off (`toggles.screen_on`).
     Share(usize, bool),
+    /// A member's camera on or off (`toggles.camera_on`).
+    Camera(usize, bool),
     /// Fresh pair rooms between the member and everyone in the call, handed to both ends'
     /// running engines: the shell's pair recovery after the old legs dropped (the engines
     /// keep running; a leg whose peer was heard on the old room is refused while it lives).
@@ -520,6 +526,8 @@ impl Mesh {
             } else {
                 SynthVoice::new(j, self.epoch, m.rec.clone())
             },
+            // (A camera is never told what to capture: `Default`, at its own rate.)
+            camera: ScreenFeed::new(self.epoch, m.spec.camera, Arc::default()),
             screen: ScreenFeed::new(self.epoch, m.spec.screen, m.toggles.screen_width.clone()),
             sink: m.frames.clone(),
             toggles: m.toggles.clone(),
@@ -649,6 +657,13 @@ impl Mesh {
                 self.members[j]
                     .toggles
                     .screen_on
+                    .store(on, Ordering::Relaxed);
+            }
+            Action::Camera(j, on) => {
+                self.say(&format!("m{j} camera {on}"));
+                self.members[j]
+                    .toggles
+                    .camera_on
                     .store(on, Ordering::Relaxed);
             }
             Action::Relink(j) => {

@@ -14,10 +14,11 @@
 //! a message that shows it, and deleted after the last one is gone from it. (The history written
 //! while the session is in use, `saving`, may be an older one than the session's by then.)
 //!
-//! The collection is one more sealed file, a list in the order it is shown. It is this
-//! device's alone: nothing sends it anywhere.
+//! The collection is one more sealed file, a list in the order it is shown. A device that is
+//! linked gets it with the chats, sealed like them (`cmd::handover`); from then on each device
+//! has its own.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 
@@ -110,6 +111,35 @@ impl Session {
     /// The user's own, in the order they are shown.
     pub(crate) fn my_stickers(&self) -> Result<Vec<StickerRef>, String> {
         self.with_stickers(|s| s.mine.clone())
+    }
+
+    /// Every picture that is needed here, to be read without the session.
+    pub(crate) fn sticker_files(&self) -> HashMap<String, Picture> {
+        let files = self.with_stickers(|s| {
+            let mine = s.mine.iter().map(|m| m.hash.as_str());
+            let needed = self.history.sticker_pictures().into_iter().chain(mine);
+            needed.map(|h| (h.to_string(), s.picture(h))).collect()
+        });
+        files.unwrap_or_default()
+    }
+
+    /// Another device of ours brought these along with its chats, and the user's own (the last
+    /// one first): the chats are in the history already. What is here stays as it is.
+    pub(crate) fn take_stickers(&self, stickers: &[Sticker], mine: Vec<StickerRef>) {
+        for sticker in stickers {
+            if let Err(e) = self.keep_sticker(&sticker.webp) {
+                crate::diag!("[stickers] one from another device {e}");
+            }
+        }
+        for sticker in mine {
+            let new = self.with_stickers(|s| {
+                let has = s.mine.iter().any(|m| m.hash == sticker.hash);
+                !has && s.picture(&sticker.hash).read().is_some()
+            });
+            if new == Ok(true) {
+                let _ = self.add_my_sticker(sticker);
+            }
+        }
     }
 
     /// Put `sticker`, whose picture is here, first in the collection.
@@ -340,6 +370,14 @@ pub(crate) fn wipe(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Whoever sent it, it must not end the delivery loop: that would be given it again.
+pub(crate) fn can_be_shown(sticker: &Sticker) -> bool {
+    let fine = std::panic::catch_unwind(|| {
+        crate::cutout::check_sticker(&sticker.webp, sticker.w, sticker.h)
+    });
+    fine.unwrap_or(false)
+}
+
 /// An inbound event, its sticker checked and kept. One that is not what a sticker may be is
 /// taken out of it: the message is then its words. Called with an event that is about to be
 /// applied, whoever sent it.
@@ -350,11 +388,7 @@ pub(crate) fn take_in(s: &Session, event: &mut InboundEvent) {
     let Some(sticker) = slot.as_ref() else {
         return;
     };
-    // Whoever sent it, it must not end the delivery loop: that would be given it again.
-    let fine = std::panic::catch_unwind(|| {
-        crate::cutout::check_sticker(&sticker.webp, sticker.w, sticker.h)
-    });
-    if !fine.unwrap_or(false) {
+    if !can_be_shown(sticker) {
         crate::diag!("[stickers] a received sticker is not a picture that can be shown");
         *slot = None;
     } else if let Err(e) = s.keep_sticker(&sticker.webp) {

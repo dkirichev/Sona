@@ -1,8 +1,9 @@
 //! One pair leg of a group call, on the session loop's side: its socket, its voice, and —
 //! once its peer has shown `gshare1` — everything a 1:1 call's socket loop does for its one
 //! peer beyond voice, for this pair: track on/off both ways, probes and their answers,
-//! reports on what arrives of the peer's share, keyframe requests, the peer's share audio,
-//! `want` (viewer) and `serving` (sharer), and the decode task for the peer's video.
+//! reports on what arrives of the peer's camera or screen, keyframe requests, the peer's
+//! share audio, `want` (viewer) and `serving` (sharer), and the decode task for the peer's
+//! video. Of our camera a peer is told only once it has shown `gcam1`.
 //!
 //! **A leg whose peer has not shown `gshare1` carries `run_group_call`'s bytes and nothing
 //! else.** Every control cell leaves through one method ([`Leg::control`]), which seals
@@ -13,8 +14,8 @@
 //! voice leg: one v1 frame per tick while its peer is in the room.
 //!
 //! What it learns of the peer it keeps per leg (the control sequences start again on a new
-//! leg); what the session keeps per member device across legs — the page's focus on its
-//! share, what it asked of ours, its id in our share's Fan — is in [`Peers`].
+//! leg); what the session keeps per member device across legs — what we ask of its streams,
+//! what it asked of ours, its id in our Fans — is in [`Peers`].
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -28,12 +29,13 @@ use super::control::LegCaps;
 use super::peer::{Decoding, SharedSink};
 use super::share::{LinkMsg, LinkShared};
 use super::voice::LegVoice;
-use super::want::{Asked, Focus, Newest, Served, Told};
+use super::want::{Asked, Focus, Newest, Served, Told, Watching};
 use crate::call::CallWireEvent;
 use crate::callmedia::{CellSender, LossySender};
 use crate::groupcall::GroupLeg;
 use crate::groupshare::api::{GroupMediaEvent, GroupMediaShared, Layer};
 use crate::media::decode::{self, DecodeMsg};
+use crate::media::preview::{Inbox, Preview};
 use crate::media::sharerx::{ShareAudioRx, Waiting};
 use crate::media::{
     classify, peer_slot, ControlMsg, Feedback, MediaToggles, Track, TrackOpen, TrackSeal, WireClass,
@@ -49,6 +51,8 @@ pub(crate) enum LegIn {
     Opened(decode::Opened),
     /// The decoder lost its place: ask the peer for a keyframe.
     KeyReq(Track),
+    /// A frame was decoded of a stream that is not watched here: its preview.
+    Unwatched(Track, Preview),
 }
 
 /// What the session keeps per member device, across its legs.
@@ -57,14 +61,20 @@ pub(super) struct Peers {
     /// Its id in our share's Fan: stable for the call, so a leg that comes back is the
     /// same viewer (`media::fan`, "a leg that drops and comes back").
     ids: HashMap<String, u32>,
-    /// What it asked of our share (`want`, in control-sequence order per leg).
-    asked: HashMap<String, Asked>,
-    /// How our page shows its share (one per sharer whose share is on).
+    /// What it asked of our camera and our screen (`want`, in control-sequence order per
+    /// leg).
+    asked: HashMap<String, [Asked; 2]>,
+    /// What we ask of its camera and its screen (`Viewing::Watch`).
+    watching: HashMap<String, Watching>,
+    /// How our page shows its share (one per sharer whose share is on; `Viewing::Stage`).
     focus: HashMap<String, Focus>,
-    /// Members whose share tile is owed a `video_off`: the sink was busy when their share
-    /// ended here (see [`Ctx::video_off`]).
-    offs: Vec<String>,
+    /// Members whose tile is owed a `video_off`: the sink was busy when their camera or
+    /// share ended here (see [`Ctx::video_off`]).
+    offs: Vec<(String, Track)>,
 }
+
+/// Our two video tracks, and the peer's, by their slot ([`peer_slot`]).
+const VIDEO: [Track; 2] = [Track::Camera, Track::Screen];
 
 impl Peers {
     pub(super) fn fan_id(&mut self, peer_key: &str) -> u32 {
@@ -79,8 +89,8 @@ impl Peers {
         }
         match sink.try_lock() {
             Ok(mut s) => {
-                for peer_key in self.offs.drain(..) {
-                    s.video_off(&peer_key, Track::Screen);
+                for (peer_key, track) in self.offs.drain(..) {
+                    s.video_off(&peer_key, track);
                 }
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
@@ -91,22 +101,25 @@ impl Peers {
     /// The call is over: every tile still owed one, waiting for the sink.
     pub(super) fn deliver_offs_now(&mut self, sink: &SharedSink) {
         if let Ok(mut s) = sink.lock() {
-            for peer_key in self.offs.drain(..) {
-                s.video_off(&peer_key, Track::Screen);
+            for (peer_key, track) in self.offs.drain(..) {
+                s.video_off(&peer_key, track);
             }
         }
     }
 
-    /// `peer_key` announced a new share: a `video_off` still owed for its last would take
-    /// the new one's tile down.
-    pub(super) fn owes_no_off(&mut self, peer_key: &str) {
-        self.offs.retain(|k| k != peer_key);
+    /// `peer_key` announced `track` anew: a `video_off` still owed for the last one would
+    /// take the new one's tile down.
+    pub(super) fn owes_no_off(&mut self, peer_key: &str, track: Track) {
+        self.offs.retain(|(k, t)| k != peer_key || *t != track);
     }
 
     /// A new leg to `peer_key`: what is said in sequence starts again on it.
     pub(super) fn restarted(&mut self, peer_key: &str) {
-        if let Some(asked) = self.asked.get_mut(peer_key) {
+        for asked in self.asked.get_mut(peer_key).into_iter().flatten() {
             asked.restarted();
+        }
+        if let Some(watching) = self.watching.get_mut(peer_key) {
+            watching.restarted();
         }
         if let Some(focus) = self.focus.get_mut(peer_key) {
             focus.restarted();
@@ -129,22 +142,22 @@ impl Ctx<'_> {
         &self.shared.toggles
     }
 
-    /// `peer_key`'s share is over here: its tile comes down (`video_off`) — now if the sink
+    /// `peer_key`'s `track` is over here: its tile comes down (`video_off`) — now if the sink
     /// is free, else at the next tick ([`Peers::deliver_offs`]). The session loop never
     /// waits on the sink: a decode task holds it while it scales a frame for the page, and
     /// a voice tick behind it would be late for every member.
-    fn video_off(&mut self, peer_key: &str) {
-        video_off(self.sink, self.peers, peer_key);
+    fn video_off(&mut self, peer_key: &str, track: Track) {
+        video_off(self.sink, self.peers, peer_key, track);
     }
 }
 
 /// See [`Ctx::video_off`].
-fn video_off(sink: &SharedSink, peers: &mut Peers, peer_key: &str) {
+fn video_off(sink: &SharedSink, peers: &mut Peers, peer_key: &str, track: Track) {
     match sink.try_lock() {
-        Ok(mut s) => s.video_off(peer_key, Track::Screen),
+        Ok(mut s) => s.video_off(peer_key, track),
         Err(std::sync::TryLockError::WouldBlock) => {
-            if !peers.offs.iter().any(|k| k == peer_key) {
-                peers.offs.push(peer_key.to_string());
+            if !peers.offs.iter().any(|(k, t)| k == peer_key && *t == track) {
+                peers.offs.push((peer_key.to_string(), track));
             }
         }
         Err(std::sync::TryLockError::Poisoned(_)) => {}
@@ -152,14 +165,15 @@ fn video_off(sink: &SharedSink, peers: &mut Peers, peer_key: &str) {
 }
 
 /// The track keys of a pair beyond voice, derived as the leg starts (as a 1:1 session
-/// derives them up front): ours to seal, the peer's to open. The screen track's seal goes
-/// to the encode task, and the peer's video opens to the decode task, when each starts.
+/// derives them up front): ours to seal, the peer's to open. The camera's and the screen's
+/// seals go to the encode task, and the peer's video opens to the decode task, when each
+/// starts.
 struct Keys {
     ctl_seal: TrackSeal,
     ctl_open: TrackOpen,
     sa_seal: TrackSeal,
     sa_open: TrackOpen,
-    scr_seal: Option<TrackSeal>,
+    video_seal: Option<[TrackSeal; 2]>,
     video_open: Option<(TrackOpen, TrackOpen)>,
 }
 
@@ -214,8 +228,8 @@ pub(super) struct Leg {
     caps_in: u32,
     keys: Keys,
     link: Option<LinkHandle>,
-    /// A link that was stopped is never started again on this leg: its screen track's
-    /// seal went with it, and a seal is never derived twice for one key.
+    /// A link that was stopped is never started again on this leg: its video tracks'
+    /// seals went with it, and a seal is never derived twice for one key.
     link_spent: bool,
     dec: Option<Decoding>,
     sa_rx: Option<ShareAudioRx>,
@@ -236,10 +250,20 @@ pub(super) struct Leg {
     peer_seen: [Option<Instant>; 2],
     peer_on: [bool; 2],
     peer_off_at: [Option<Instant>; 2],
+    /// Which of the peer's video tracks we ask it for: those are reported on. (One it only
+    /// said is on sends nothing there is to report.)
+    asks: [bool; 2],
+    /// The viewer on this leg as the encode task was last told of it: what it is granted of
+    /// our camera and our screen, and whether it has shown `gcam1`.
+    granted: Option<([Layer; 2], bool)>,
     /// The control sequence of the last track on/off applied: camera, screen, screen audio.
     track_seq: [Newest; 3],
-    told: Told,
-    served: Served,
+    told: [Told; 2],
+    served: [Served; 2],
+    /// The number of the last preview of our camera and our screen that went to the peer
+    /// since it last watched it; and the peer's, as they come.
+    previewed: [Option<u64>; 2],
+    previews: Inbox,
     pub(super) sent: Sent,
 }
 
@@ -268,7 +292,10 @@ impl Leg {
             ctl_open: TrackOpen::derive_unordered(&key_b64, caller, Track::Control)?,
             sa_seal: TrackSeal::derive(&key_b64, caller, Track::ScreenAudio)?,
             sa_open: TrackOpen::derive(&key_b64, caller, Track::ScreenAudio)?,
-            scr_seal: Some(TrackSeal::derive(&key_b64, caller, Track::Screen)?),
+            video_seal: Some([
+                TrackSeal::derive(&key_b64, caller, Track::Camera)?,
+                TrackSeal::derive(&key_b64, caller, Track::Screen)?,
+            ]),
             video_open: Some((
                 TrackOpen::derive(&key_b64, caller, Track::Camera)?,
                 TrackOpen::derive(&key_b64, caller, Track::Screen)?,
@@ -324,9 +351,13 @@ impl Leg {
             peer_seen: [None; 2],
             peer_on: [false; 2],
             peer_off_at: [None; 2],
+            asks: [false; 2],
+            granted: None,
             track_seq: [Newest::default(); 3],
-            told: Told::default(),
-            served: Served::default(),
+            told: [Told::default(); 2],
+            served: [Served::default(); 2],
+            previewed: [None; 2],
+            previews: Inbox::default(),
             sent: Sent::default(),
         })
     }
@@ -442,15 +473,16 @@ impl Leg {
                 &self.peer_key,
                 cx.sink,
                 opens,
+                &cx.shared.viewing,
                 cx.back,
             ));
         }
         self.dec.as_ref()
     }
 
-    /// A cell of the peer's share audio. Played only while the peer serves us its full
-    /// stream (it sends the sound with nothing else; one arriving otherwise is from a
-    /// moment ago).
+    /// A cell of the peer's share audio. Played only while we ask for its share and it serves
+    /// us the full stream (it sends the sound with nothing else; one arriving otherwise is
+    /// from a moment ago).
     fn sound_in(&mut self, wire: &[u8], cx: &mut Ctx) {
         // The cell's own sequence, trusted only once it has opened (the AEAD binds it).
         let seq = wire
@@ -467,7 +499,11 @@ impl Leg {
         let Some(rx) = self.sa_rx.as_mut() else {
             return;
         };
-        let full = self.told.now().is_some_and(|(l, _)| l == Layer::Full);
+        let screen = peer_slot(Track::Screen);
+        let full = self.asks[screen]
+            && self.told[screen]
+                .now()
+                .is_some_and(|(l, _)| l == Layer::Full);
         let now = Instant::now();
         let waiting = &mut self.sa_waiting;
         rx.accept(seq, &opus, |pcm| {
@@ -483,14 +519,17 @@ impl Leg {
         }
     }
 
-    /// The leg ends: the encode task lets its pair go, the peer's share comes down
+    /// The leg ends: the encode task lets its pair go, the peer's camera and share come down
     /// (`GroupMediaSink::video_off`), and what it sent is noted.
     pub(super) fn end(mut self, cx: &mut Ctx) {
         if self.link.take().is_some() {
             let _ = cx.links.send(LinkMsg::Remove { leg: self.id });
         }
-        if self.peer_on[peer_slot(Track::Screen)] || self.peer_declared[peer_slot(Track::Screen)] {
-            cx.video_off(&self.peer_key);
+        for track in VIDEO {
+            let i = peer_slot(track);
+            if self.peer_on[i] || self.peer_declared[i] {
+                cx.video_off(&self.peer_key, track);
+            }
         }
         let s = self.sent;
         let q = &self.voice.queue;
@@ -502,7 +541,7 @@ impl Leg {
             s.control,
             s.sound,
             if self.link_spent {
-                "; carried the share's video path"
+                "; carried a video path"
             } else {
                 "; voice only (no video path)"
             },

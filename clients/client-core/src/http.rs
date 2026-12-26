@@ -180,13 +180,28 @@ impl Http {
     /// The same, seen by something that got through and was begun at `begun`: that, and what was
     /// made since, is not suspect.
     pub(crate) fn network_back(&self, begun: Option<tokio::time::Instant>) {
-        {
-            let mut pool = self.pool.lock().unwrap();
-            self.renew(&mut pool);
-            self.doubt_before(begun.unwrap_or(pool.made));
-        }
+        self.start_over(begun);
         self.again.store(self.again_base(), Relaxed);
         self.network.send_modify(|n| *n += 1);
+    }
+
+    /// A connection as old as those here says nothing when it is asked to: the same again, but this
+    /// is no other link, and what is known of how slow it is stays.
+    pub(crate) fn gone_silent(&self) {
+        self.start_over(None);
+        self.network.send_modify(|n| *n += 1);
+    }
+
+    fn start_over(&self, begun: Option<tokio::time::Instant>) {
+        let mut pool = self.pool.lock().unwrap();
+        self.renew(&mut pool);
+        self.doubt_before(begun.unwrap_or(pool.made));
+    }
+
+    /// An answer that is not here after this long is late, as this link is: as long as the slowest
+    /// one took lately, and half of [`AGAIN`] at least.
+    pub(crate) fn late_after(&self) -> Duration {
+        Duration::from_millis(self.again.load(Relaxed) / 2)
     }
 
     /// Hears when a connection from before was found dead: a fresh one answered what it did not,

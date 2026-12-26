@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::call::AudioIo;
 use crate::groupcall::PeerGains;
+use crate::media::preview::Preview;
 use crate::media::{
     video, EncoderFactory, MediaToggles, ScreenAudioSource, Track, VideoSource,
     SCREEN_AUDIO_SAMPLES,
@@ -40,15 +41,60 @@ pub enum Layer {
     Full,
 }
 
-/// Shell → engine: how the page is showing each member's share right now, keyed by the
-/// sharer's member device key — `Full` on the stage, `Thumb` anywhere else (the strip, the
-/// "+N" picker, parked, the corner bubble).
+/// Shell → engine: the one stream this device watches — a member's camera or its screen — or
+/// none. The person's click sets it (`group_call_watch`), and nothing else does: a stream
+/// that comes on is announced and sends no picture until it is chosen; choosing one ends the
+/// last. The engine asks its owner for it at once, and tells the last one's to stop.
 ///
-/// Written by the shell from the `thumb` flag of `call_tile_room` / `call_frame_ack` for a
-/// group stream id, as the page says it, with no smoothing. The engine turns it into `Want`
-/// with the hysteresis (ask for H after ≥0.5 s on stage, let it go ≥20 s after), so the
-/// page and the shell never have to. Unlike a 1:1 call, where `thumb` only sizes what the
-/// webview is sent, in a group call it decides what the sharer sends.
+/// Kept while the owner's leg is down (it is asked again on the next one): the shell decides
+/// when a stream that does not come back is let go.
+#[derive(Clone, Default, Debug)]
+pub struct Watch(Arc<Mutex<Option<(String, Track)>>>);
+
+impl Watch {
+    /// Watch `owner`'s `track` ([`Track::Camera`] or [`Track::Screen`]), and nothing else.
+    pub fn set(&self, owner: &str, track: Track) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((owner.to_string(), track));
+    }
+
+    /// Watch nothing.
+    pub fn stop(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub fn get(&self) -> Option<(String, Track)> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Which of `owner`'s streams is watched, if one is.
+    pub fn of(&self, owner: &str) -> Option<Track> {
+        let watch = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        watch.as_ref().filter(|(o, _)| o == owner).map(|(_, t)| *t)
+    }
+}
+
+/// How this device asks for what the others send.
+#[derive(Clone, Debug)]
+pub enum Viewing {
+    /// One stream at a time, by the person's choice.
+    Watch(Watch),
+    /// As versions before cameras in group calls do (`gshare1` without `gcam1`): a thumbnail
+    /// of every share, the full stream of the one the page has on its stage, no cameras. No
+    /// shell uses it any more; the tests put such a member into a call with it, because those
+    /// versions stay in use.
+    Stage(ShareFocus),
+}
+
+impl Default for Viewing {
+    fn default() -> Viewing {
+        Viewing::Watch(Watch::default())
+    }
+}
+
+/// How a page of a version before `gcam1` shows each member's share, keyed by the sharer's
+/// member device key — `Full` on the stage, `Thumb` anywhere else ([`Viewing::Stage`]). The
+/// engine turns it into `Want` with a hysteresis (ask for H after ≥0.5 s on stage, let it go
+/// ≥20 s after).
 #[derive(Clone, Default, Debug)]
 pub struct ShareFocus(Arc<Mutex<HashMap<String, Layer>>>);
 
@@ -76,23 +122,24 @@ impl ShareFocus {
 /// Where decoded media from the other members lands. Must not block: it is called from
 /// engine tasks, one per pair leg.
 pub trait GroupMediaSink: Send + 'static {
-    /// A decoded video frame of `peer_key`'s `track` (`Track::Screen` in group calls).
-    /// Thumbnail-layer frames come through here too, at their own size.
+    /// A decoded video frame of `peer_key`'s `track`, its camera or its screen.
+    /// Thumbnail-layer frames come through here too, at their own size. A frame of a stream
+    /// just let go may still arrive for a moment.
     fn video(&mut self, peer_key: &str, track: Track, frame: video::Frame);
     /// `peer_key` stopped `track`, or its leg ended: the stream's tile comes down.
     fn video_off(&mut self, peer_key: &str, track: Track);
     /// 20 ms of `peer_key`'s share audio (48 kHz stereo, interleaved). Only a share this
-    /// device receives at full quality carries its audio, so normally one member's — two
-    /// while the stage changes hands. The shell plays the one on stage, at that owner's gain.
+    /// device watches, and receives at full quality, carries its audio. The shell plays it at
+    /// that owner's gain.
     fn screen_audio(&mut self, peer_key: &str, pcm: &[i16; SCREEN_AUDIO_SAMPLES]);
 }
 
 /// Everything the platform shell plugs into the group media engine: the 1:1 engine's
-/// `MediaIo` without a camera (out of scope in group calls) and with a sink that names the
-/// member every frame came from.
-pub struct GroupMediaIo<A, S, SA, K>
+/// `MediaIo` with a sink that names the member every frame came from.
+pub struct GroupMediaIo<A, C, S, SA, K>
 where
     A: AudioIo,
+    C: VideoSource,
     S: VideoSource,
     SA: ScreenAudioSource,
     K: GroupMediaSink,
@@ -100,7 +147,10 @@ where
     /// The microphone and the speaker, mixed: one capture and one encode per tick for
     /// every leg, every member's voice into one playout.
     pub audio: A,
-    /// Our own screen, encoded once for every member who receives it.
+    /// Our own camera, encoded once for every member who watches it — and not at all while
+    /// nobody does. Asked for frames all the while it is on: its own preview hangs on that.
+    pub camera: C,
+    /// Our own screen, likewise.
     pub screen: S,
     /// Our share's audio, encoded once.
     pub screen_audio: SA,
@@ -113,15 +163,15 @@ where
 #[derive(Clone)]
 pub struct GroupMediaShared {
     /// The call's switches (`GroupCallCtl::media.toggles` in the shell): the microphone
-    /// mute, our share and its audio, and the capture size the encoder asks for.
+    /// mute, our camera, our share and its audio, and the capture size the encoder asks for.
     pub toggles: MediaToggles,
     /// How loud this device plays each member's voice.
     pub gains: PeerGains,
-    /// What each member device advertised (`gshare1`): only a leg whose peer did may carry
-    /// anything beyond v1 voice frames.
+    /// What each member device advertised (`gshare1`, `gcam1`): only a leg whose peer did may
+    /// carry anything beyond v1 voice frames, or anything of a camera.
     pub caps: PeerCaps,
-    /// How the page shows each member's share — the source of every `Want`.
-    pub focus: ShareFocus,
+    /// What this device watches — the source of every `Want`.
+    pub viewing: Viewing,
 }
 
 /// Engine → shell, per member device. The first six are `GroupCallEvent`'s, with its
@@ -147,9 +197,9 @@ pub enum GroupMediaEvent {
     Speaking { peer_key: String, on: bool },
     /// We started or stopped speaking (never while muted, or with nobody to hear it).
     SelfSpeaking { on: bool },
-    /// `peer_key` proved `gshare1` on its leg with an authenticated control cell, though no
-    /// offer of its said so (the shell learns it into [`PeerCaps`] as if one had).
-    Capable { peer_key: String },
+    /// `peer_key` proved `cap` (`gshare1`, `gcam1`) on its leg with an authenticated control
+    /// cell, though no offer of its said so ([`PeerCaps::proved`]).
+    Capable { peer_key: String, cap: &'static str },
     /// `peer_key` announced (`on`) or withdrew one of its tracks (`TrackOn`/`TrackOff`,
     /// applied in control-sequence order). The shell binds a stream id on the first `on`.
     PeerTrack {
@@ -166,10 +216,19 @@ pub enum GroupMediaEvent {
         layer: Layer,
         reduced: bool,
     },
-    /// Who receives our own share now, by member device: at full quality, as a thumbnail,
-    /// and those our uplink holds on the thumbnail although they asked for full. Sent when
-    /// our share starts and whenever one of the lists changes; empty when it stops.
+    /// A preview of `peer_key`'s `track`, which is on and not watched here
+    /// (`media::preview`).
+    Preview {
+        peer_key: String,
+        track: Track,
+        preview: Preview,
+    },
+    /// Who receives our own `track` (camera or screen) now, by member device: at full
+    /// quality, as a thumbnail, and those our uplink holds on the thumbnail although they
+    /// asked for full. Sent when the track goes on and whenever one of the lists changes;
+    /// empty when it goes off.
     Viewers {
+        track: Track,
         full: Vec<String>,
         thumb: Vec<String>,
         limited: Vec<String>,
@@ -179,6 +238,22 @@ pub enum GroupMediaEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_stream_is_watched_at_a_time() {
+        let watch = Watch::default();
+        let engine = watch.clone();
+        assert_eq!(engine.get(), None, "nothing until the person chooses");
+        watch.set("bob", Track::Camera);
+        assert_eq!(engine.of("bob"), Some(Track::Camera));
+        watch.set("bob", Track::Screen);
+        assert_eq!(engine.of("bob"), Some(Track::Screen), "not both");
+        watch.set("carol", Track::Camera);
+        assert_eq!(engine.of("bob"), None);
+        assert_eq!(engine.get(), Some(("carol".into(), Track::Camera)));
+        watch.stop();
+        assert_eq!(engine.get(), None);
+    }
 
     #[test]
     fn a_page_that_says_nothing_gets_full_quality() {

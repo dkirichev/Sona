@@ -82,7 +82,7 @@ pub(crate) const SAME_MOMENT: u64 = 2;
 /// round trip of the message, and a member announces a drop after half a second.
 pub(crate) const HANDOVER: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// How long a share being shown when the call moves is given to be switched off on its
+/// How long a camera or a share that is on when the call moves is given to be switched off on its
 /// viewers' screens (the engine says `track_off` on its next tick of each leg) before the
 /// legs close.
 const SHARE_OFF: std::time::Duration = std::time::Duration::from_millis(400);
@@ -335,19 +335,17 @@ fn hand_over(s: &mut Session) {
     // Not heard twice meanwhile.
     gc.media.mute.set_held(true);
     let toggles = &gc.media.toggles;
-    let sharing = toggles
-        .screen_on
-        .swap(false, std::sync::atomic::Ordering::Relaxed);
-    toggles
-        .screen_audio_on
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let off =
+        |on: &std::sync::atomic::AtomicBool| on.swap(false, std::sync::atomic::Ordering::Relaxed);
+    off(&toggles.screen_audio_on);
+    let shown = [off(&toggles.camera_on), off(&toggles.screen_on)].contains(&true);
     let close = move || {
         let _ = gc.stop.send(true);
         gc.media.end_capture(); // before the platform hears the call is over
         eng().end_system_call(&gc.ring_handle, telecom::cause::REMOTE);
     };
-    if sharing {
-        // The viewers see the share end ("stopped"), not a member drop out mid-share.
+    if shown {
+        // The viewers see it end ("stopped"), not a member drop out in the middle of it.
         eng().spawn(async move {
             tokio::time::sleep(SHARE_OFF).await;
             close();

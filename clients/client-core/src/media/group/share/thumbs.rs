@@ -14,7 +14,6 @@ use super::link::Link;
 use crate::media::encode::Leg;
 use crate::media::fan::Fan;
 use crate::media::group::thumb::ThumbMaker;
-use crate::media::uplink::SCREEN;
 use crate::media::{video, VideoSource};
 
 /// Is any viewer due a thumbnail now? Then `Some`, with the picture a new T frame would be
@@ -29,7 +28,7 @@ pub(super) fn due<S: VideoSource>(
 ) -> Option<Option<video::Frame>> {
     links
         .iter()
-        .any(|l| l.cells.capacity() > 0 && fan.thumb_due(l.fan_id, l.backlog(), now))
+        .any(|l| l.cells.capacity() > 0 && fan.thumb_due(l.fan_id, l.pacing.backlog(), now))
         .then(|| maker.stale(now).then(|| hleg.newest().cloned()).flatten())
 }
 
@@ -41,9 +40,10 @@ pub(super) async fn send(
     mut newest: Option<video::Frame>,
     now: Instant,
 ) {
+    let slot = fan.stream().slot;
     for link in links.iter_mut() {
         let id = link.fan_id;
-        if link.cells.capacity() == 0 || !fan.thumb_due(id, link.backlog(), now) {
+        if link.cells.capacity() == 0 || !fan.thumb_due(id, link.pacing.backlog(), now) {
             continue;
         }
         if maker.stale(now) {
@@ -56,13 +56,13 @@ pub(super) async fn send(
         };
         let au = thumb.au.clone();
         let pace = fan.viewer(id).map_or(0, |v| v.path.pace(now));
-        let Some((seqs, bytes)) = fanout::queue(link, &au, pace) else {
+        let Some((seqs, bytes)) = fanout::queue(link, slot, &au, pace) else {
             continue;
         };
         if let Some(path) = fan.path_mut(id) {
             // (No size: a T frame says nothing about what a keyframe of the full stream
             // costs.)
-            path.queued(SCREEN, seqs, bytes as u32, None, Instant::now());
+            path.queued(slot, seqs, bytes as u32, None, Instant::now());
         }
         fan.thumb_sent(id, now);
         link.tally.thumbs += 1;

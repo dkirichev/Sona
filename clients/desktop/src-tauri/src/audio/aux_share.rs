@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use client_core::call::{SAMPLES_PER_FRAME, SAMPLE_RATE};
 use client_core::media::SCREEN_AUDIO_SAMPLES;
 
+use super::cue::Player;
 use super::{probe, FrameRing, Jitter};
 
 pub(crate) type AuxFrame = [i16; SCREEN_AUDIO_SAMPLES];
@@ -333,10 +334,29 @@ fn crossfade(out: &mut AuxFrame, next: &AuxFrame) {
 }
 
 /// One 20 ms step of the playout mix: the peer's voice and the peer's shared audio,
-/// each from its own queue under its own rules.
+/// each from its own queue under its own rules, and the call's own short sounds.
 pub(crate) struct Mixed {
     pub voice: Option<VoiceFrame>,
     pub aux: Option<AuxFrame>,
+    pub cue: Option<VoiceFrame>,
+}
+
+impl Mixed {
+    /// The step's samples at 48 kHz, mono (stereo shared audio is mixed down: the voice path
+    /// is mono end to end), in i16's range and not held to it. `share` is the listener's
+    /// factor for the shared audio, on that alone: turning a screen share down must not move
+    /// the voice.
+    pub(crate) fn samples(&self, share: f32) -> impl Iterator<Item = f32> + '_ {
+        (0..SAMPLES_PER_FRAME).map(move |i| {
+            let v = self.voice.as_ref().map_or(0.0, |f| f[i] as f32);
+            let a = self
+                .aux
+                .as_ref()
+                .map_or(0.0, |f| (f[2 * i] as f32 + f[2 * i + 1] as f32) / 2.0);
+            let c = self.cue.as_ref().map_or(0.0, |f| f[i] as f32);
+            v + a * share + c
+        })
+    }
 }
 
 /// Both playout queues' consumers, stepped together and deciding separately.
@@ -350,14 +370,17 @@ pub(crate) struct Mixed {
 pub(crate) struct Mixdown {
     pub(crate) jit: Jitter,
     pub(crate) aux: AuxPlayout,
+    cues: &'static Player,
     armed: bool,
 }
 
 impl Mixdown {
-    pub(crate) fn new() -> Mixdown {
+    /// With the call's short sounds of `cues`: the app's are [`super::cue::CUES`].
+    pub(crate) fn new(cues: &'static Player) -> Mixdown {
         Mixdown {
             jit: Jitter::new(),
             aux: AuxPlayout::new(),
+            cues,
             armed: false,
         }
     }
@@ -393,7 +416,7 @@ impl Mixdown {
         self.aux.publish(aux);
     }
 
-    /// The next 20 ms, or `None` when neither queue has anything to play.
+    /// The next 20 ms, or `None` when there is nothing to play.
     ///
     /// `dry_is_underrun`: an armed voice queue found empty means the device is about
     /// to play silence where a frame belonged (true on the desktop, where this runs
@@ -429,7 +452,12 @@ impl Mixdown {
         if shared.is_some() {
             probe::AUX_POP.bump();
         }
-        (voice.is_some() || shared.is_some()).then_some(Mixed { voice, aux: shared })
+        let cue = self.cues.step();
+        (voice.is_some() || shared.is_some() || cue.is_some()).then_some(Mixed {
+            voice,
+            aux: shared,
+            cue,
+        })
     }
 
     /// Is the voice queue being played from (rather than rebuilding its cushion)?

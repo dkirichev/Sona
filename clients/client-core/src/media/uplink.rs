@@ -576,6 +576,8 @@ pub struct Path {
     waiting_at: Option<Instant>,
     /// When a hold last ended with nothing cut and the voice back on time.
     passed_at: Option<Instant>,
+    /// When our other stream last had a trial on ([`Path::tried_beside`]).
+    beside_trial: Option<Instant>,
     /// Trials passed in a row.
     streak: u32,
     /// No video before this: the link was cut at its floor, where even the least this
@@ -702,6 +704,7 @@ impl Path {
             audio_rest_until: None,
             audio_rest: REST,
             sound_passed_at: None,
+            beside_trial: None,
         }
     }
 

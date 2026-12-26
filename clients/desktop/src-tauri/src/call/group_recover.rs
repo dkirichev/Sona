@@ -855,5 +855,9 @@ pub(crate) fn seal_offer(
             offers.append(&mut extras);
         }
     }
+    // (Noted here, for every caller: [`post_offers`] waits for what it knows of. An offer that
+    // got out of a state that is not on the disk ends the session with that member if the app
+    // is killed now: neither can read the other any more.)
+    let _ = s.change();
     Some(offers)
 }

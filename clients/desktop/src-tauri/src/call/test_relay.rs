@@ -72,6 +72,12 @@ pub(crate) struct Asked {
     /// The account whose KT reads are held (see [`Asked::hold_kt_reads`]), and how many are.
     hold_kt: Arc<StdMutex<Option<String>>>,
     pub(crate) kt_holding: Arc<std::sync::atomic::AtomicUsize>,
+    /// Sealed pieces by their id (`/v1/sync/{id}`).
+    pub(crate) pieces: crate::cmd::handover_tests::Pieces,
+    /// Lists of an account's devices that were handed in, and what the next ones are answered
+    /// with (after those: taken).
+    lists: Arc<StdMutex<Vec<String>>>,
+    list_answers: Arc<StdMutex<Vec<u16>>>,
     /// The device's own mailbox, handed out over its delivery socket.
     pub(crate) mail: super::test_mail::Mail,
 }
@@ -159,9 +165,23 @@ impl Asked {
         *self.hold_kt.lock().unwrap() = Some("/v1/kt/sth".into());
     }
 
+    /// Hold every KT read, whoever it is about.
+    pub(crate) fn hold_all_kt_reads(&self) {
+        *self.hold_kt.lock().unwrap() = Some("/v1/kt/".into());
+    }
+
     /// Refuse the next `n` KT reads for rate, the same way.
     pub(crate) fn refuse_kt_reads(&self, n: usize) {
         self.refuse_kt.store(n, Ordering::SeqCst);
+    }
+
+    /// Answer the next lists of devices with these.
+    pub(crate) fn answer_lists(&self, status: &[u16]) {
+        *self.list_answers.lock().unwrap() = status.iter().rev().copied().collect();
+    }
+
+    pub(crate) fn lists(&self) -> Vec<String> {
+        self.lists.lock().unwrap().clone()
     }
 
     pub(crate) fn let_posts_in(&self) {
@@ -323,6 +343,20 @@ fn serve(mut conn: std::net::TcpStream, seen: &Asked) {
             );
             return;
         }
+    }
+    if let Some(id) = path.strip_prefix("/v1/sync/") {
+        let body = &raw[head_end..(head_end + length).min(raw.len())];
+        let _ = conn.write_all(&seen.pieces.answer(method, id, body));
+        return;
+    }
+    if method == "POST" && path == "/v1/kt/roster" {
+        let body = &raw[head_end..(head_end + length).min(raw.len())];
+        let body = String::from_utf8_lossy(body).to_string();
+        seen.lists.lock().unwrap().push(body);
+        let status = seen.list_answers.lock().unwrap().pop().unwrap_or(200);
+        let head = format!("HTTP/1.1 {status} So\r\nContent-Length: 2\r\nConnection: close");
+        let _ = conn.write_all(format!("{head}\r\n\r\n{{}}").as_bytes());
+        return;
     }
     // The delivery socket's challenge, as the relay issues it.
     if method == "GET" && path.starts_with("/v1/challenge") {

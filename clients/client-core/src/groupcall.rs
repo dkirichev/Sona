@@ -22,7 +22,8 @@
 //!   it on their stage and as a ~1 fps thumbnail to the rest. No camera: a camera mesh
 //!   would multiply megabit streams by every member.
 //! * **Membership changes are free.** A joiner mints/receives fresh pair tickets; a
-//!   leaver's legs simply die. No shared group key to rotate, so there is nothing a
+//!   leaver's legs simply die, and somebody taken out of the group has theirs ended by each
+//!   member's shell. No shared group key to rotate, so there is nothing a
 //!   removed member can keep decrypting.
 //!
 //! Mixing: each leg gets its own Opus decoder and a short jitter queue; every tick the

@@ -65,7 +65,15 @@ pub(crate) enum ChatPayload {
     },
     /// A disappearing-messages timer change for this conversation. `None` = off.
     /// Applying it on both sides keeps the timer synchronized end-to-end.
-    Timer { secs: Option<u64> },
+    Timer {
+        secs: Option<u64>,
+        /// When it was set (milliseconds since 1970): of two that cross, the later one stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+        /// The sender's username: the recipient may not know this device of theirs yet.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        from: String,
+    },
     /// An attachment reference (the ciphertext lives in a relay blob). `from` is the
     /// sender's username, carried inside the ciphertext (same rules as `Text::from`).
     File {
@@ -107,7 +115,7 @@ pub(crate) enum ChatPayload {
     /// recipient validates the epoch against its pinned chain before adopting any member
     /// change (see [`History::adopt_group_epoch`]). `name`/`disappearing_secs`/`avatar`
     /// carry the (egalitarian) group meta so a newcomer sees the group fully on first sight;
-    /// they are adopted only when the epoch CREATES the group, never on a later advance.
+    /// whoever is in the group already takes only what was set later than what they have.
     GroupRoster {
         epoch: GroupEpoch,
         name: String,
@@ -115,6 +123,9 @@ pub(crate) enum ChatPayload {
         disappearing_secs: Option<u64>,
         #[serde(default)]
         avatar: Option<String>,
+        /// See [`InboundEvent::GroupRosterUpdate::beside`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        beside: Option<crate::history::Beside>,
     },
     /// A message to a group (fanned out pairwise to every member).
     GroupText {
@@ -143,6 +154,10 @@ pub(crate) enum ChatPayload {
         /// sent to other members.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        /// Only in those copies as well: the number of the list of members it was written
+        /// under (`history::had`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
     },
     /// Replace the body of a group message this sender previously sent (same
     /// client-enforced send window as [`ChatPayload::Edit`]; recipients apply it only
@@ -159,9 +174,20 @@ pub(crate) enum ChatPayload {
     /// only honor it for messages stored under this sender.
     GroupDeleteMsg { group_id: String, msg_id: String },
     /// Rename a group. Any member may rename — same trust model as the roster/timer.
-    GroupRename { group_id: String, name: String },
+    GroupRename {
+        group_id: String,
+        name: String,
+        /// When: of two, the later one stands (`history::settings`). `None` before v0.1.76.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     /// The sender left the group. Recipients drop the sender from their roster.
-    GroupLeave { group_id: String },
+    GroupLeave {
+        group_id: String,
+        /// The number of the last list of members they had (`history::leaves`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
     /// An attachment to a group (fanned out pairwise like [`ChatPayload::GroupText`];
     /// every member gets the same [`AttachmentRef`] — one shared ciphertext blob whose
     /// key travels only inside each pair's ratchet).
@@ -180,11 +206,20 @@ pub(crate) enum ChatPayload {
         /// sent to other members.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        /// Only in those copies as well: the number of the list of members it was written
+        /// under (`history::had`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
     },
     /// A disappearing-messages timer change for a group thread (fanned out pairwise to
     /// every member, and to the sender's own other devices). `None` = off. Any member
     /// may change it — same trust model as membership itself.
-    GroupTimer { group_id: String, secs: Option<u64> },
+    GroupTimer {
+        group_id: String,
+        secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
     /// The sender changed their username. The ratchet authenticates *who* sent this; the
     /// claimed name is applied only under the recipient's shadowing guard
     /// ([`History::rename_contact`]) and is re-proven against Key Transparency on the
@@ -202,6 +237,8 @@ pub(crate) enum ChatPayload {
     GroupAvatar {
         group_id: String,
         avatar: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// Protocol-v2 voice-call offer. `call_instance_id` is stable for the logical call;
     /// `offer_id` identifies this offer; `call_id` remains a separate, secret media-room
@@ -405,9 +442,17 @@ pub(crate) enum ChatPayload {
     /// asks its primary to re-seal + re-upload history. Carries a fresh capability id and a
     /// fresh link secret (E2E-encrypted, so the relay never sees the link secret). Honored
     /// only from our own verified device.
+    ///
+    /// `shown`: the device takes its chats in parts (`multidevice::handover`), and this shows
+    /// that it has the key it got when it was linked (empty if it got none). `since`: only what
+    /// is new since then.
     SyncRequest {
         provisioning_id: String,
         link_secret_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
     },
     /// **Primary-ownership transfer offer**, sent by the current primary to ONE of its
     /// linked devices. Carries a KT **rotation entry** (binding the account to the
@@ -467,10 +512,19 @@ pub(crate) enum ChatPayload {
         emoji: String,
         add: bool,
     },
+    /// The sender's list of devices is another one now, and has this number: a device was taken off
+    /// it. Nothing is believed by this; whoever has an older list looks the new one up.
+    DevicesChanged { seq: u64 },
     /// Multi-device self-sync of a disappearing-timer change WE made for the `peer_key`
     /// conversation (mirrors it to our own other devices so every device stamps the same
     /// `delete_at` on subsequent messages). Honored only from a verified own device.
-    SelfTimer { peer_key: String, secs: Option<u64> },
+    SelfTimer {
+        peer_key: String,
+        secs: Option<u64>,
+        /// When, and on which of our devices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<(u64, String)>,
+    },
     /// Multi-device self-sync of an edit or a deletion in the `peer_key` conversation: one WE
     /// made, of a message of ours — or (`theirs`) one the peer made of theirs, which only the
     /// device passing it on was sent. Honored only from a verified own device.
@@ -484,7 +538,15 @@ pub(crate) enum ChatPayload {
     /// devices to all the others so every device shows the same picture in its own settings).
     /// Bounded + format-checked, and applied only from a verified own device — a peer forging
     /// this could otherwise overwrite the picture we show for ourselves. `None` clears it.
-    SelfProfile { avatar: Option<String> },
+    SelfProfile {
+        avatar: Option<String>,
+        /// When it was set (milliseconds) and on which device: the later one stays. `None` from
+        /// v0.1.75 and before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<(u64, String)>,
+    },
+    /// What one of our devices tells the others beside messages: see [`crate::history::OwnNews`].
+    SelfNews(crate::history::OwnNews),
     /// Toggle an emoji reaction on a message in a group thread (fanned out pairwise like a
     /// group message).
     GroupReaction {
@@ -511,6 +573,8 @@ pub(crate) enum ChatPayload {
         group_id: String,
         msg_id: String,
         pin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
     },
     /// Ephemeral "I am typing" signal for this 1:1 conversation. **Never** persisted to
     /// history — it exists only to drive the transient indicator and expires on a timer at
@@ -650,220 +714,25 @@ pub(crate) fn envelope_expiry_for(payload: &ChatPayload) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod clock_tests {
-    use super::*;
-    use crate::callstate::CallTerminalReason;
-
-    fn id(byte: u8) -> String {
-        format!("{byte:02x}").repeat(16)
-    }
-
-    /// One of every payload that carries a call deadline, all stamped at `t`.
-    fn call_payloads(t: u64) -> Vec<ChatPayload> {
-        let reason = CallTerminalReason::CallerCancelled;
-        vec![
-            ChatPayload::CallOfferV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                call_id: id(3),
-                key_b64: "k".into(),
-                created_at: t,
-                ring_expires_at: t + 45,
-                expires_at: t + 60,
-                from: "alice".into(),
-                caller_device_id: "0".into(),
-                reply_to_mailbox: "a".repeat(64),
-                caps: Vec::new(),
-                resume_of: String::new(),
-            },
-            ChatPayload::CallAnswerClaimV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                claim_nonce: id(4),
-                answering_device_id: "0".into(),
-                reply_to_mailbox: "a".repeat(64),
-                caps: Vec::new(),
-                expires_at: t + 60,
-            },
-            ChatPayload::CallWinnerV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                claim_nonce: id(4),
-                winner_device_id: "0".into(),
-                expires_at: t + 60,
-            },
-            ChatPayload::CallBusyV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                device_id: "0".into(),
-                expires_at: t + 60,
-            },
-            ChatPayload::CallTerminalV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                reason,
-                from: "alice".into(),
-                actor_device_id: "0".into(),
-                expires_at: t + 60,
-            },
-            ChatPayload::GroupCallOfferV2 {
-                group_id: "g".into(),
-                call_instance_id: id(1),
-                ring_id: id(5),
-                offer_id: id(2),
-                call_id: id(3),
-                key_b64: "k".into(),
-                created_at: t,
-                ring_expires_at: t + 45,
-                expires_at: t + 60,
-                from: "alice".into(),
-                caller_device_id: "0".into(),
-                coordinator_username: "alice".into(),
-                coordinator_identity_key: "key".into(),
-                coordinator_device_id: "0".into(),
-                coordinator_reply_to_mailbox: "a".repeat(64),
-                resume: false,
-                caps: crate::groupshare::caps_for(true),
-            },
-            ChatPayload::GroupCallAnswerClaimV2 {
-                group_id: "g".into(),
-                call_instance_id: id(1),
-                ring_id: id(5),
-                claim_nonce: id(4),
-                answering_device_id: "0".into(),
-                reply_to_mailbox: "a".repeat(64),
-                expires_at: t + 60,
-            },
-            ChatPayload::GroupCallWinnerV2 {
-                group_id: "g".into(),
-                call_instance_id: id(1),
-                ring_id: id(5),
-                claim_nonce: id(4),
-                winner_device_id: "0".into(),
-                expires_at: t + 60,
-            },
-            ChatPayload::GroupCallTerminalV2 {
-                group_id: "g".into(),
-                call_instance_id: id(1),
-                ring_id: id(5),
-                reason,
-                actor_device_id: "0".into(),
-                coordinator_username: "alice".into(),
-                coordinator_identity_key: "key".into(),
-                coordinator_device_id: "0".into(),
-                expires_at: t + 60,
-                moved_to: String::new(),
-            },
-            ChatPayload::SelfCallTerminalV2 {
-                call_instance_id: id(1),
-                offer_id: id(2),
-                reason,
-                actor_device_id: "0".into(),
-                expires_at: t + 60,
-            },
-        ]
-    }
-
-    /// Every call signal the relay may expire is one whose deadlines get converted, and
-    /// the other way round. The relay's expiry is read off the payload *after* the
-    /// conversion, so a variant missing from either list would be a signal the relay
-    /// judges on the sender's clock again — the fault this exists to remove.
-    #[test]
-    fn every_call_signal_is_converted_and_nothing_else_is() {
-        const T: u64 = 1_800_000_000;
-        for payload in call_payloads(T) {
-            assert_eq!(
-                envelope_expiry_for(&payload),
-                Some(T + 60),
-                "a call signal names its own relay expiry: {payload:?}"
-            );
-            // A device 25 s behind the relay.
-            let sealed = payload
-                .in_relay_time(25)
-                .expect("a call signal is converted");
-            assert_eq!(
-                envelope_expiry_for(&sealed),
-                Some(T + 85),
-                "the relay is given a deadline on its own clock: {payload:?}"
-            );
-            // …and a device 25 s behind reading it back gets its own deadlines again.
-            let mut opened = sealed.clone();
-            assert!(opened.rebase_call_times(-25));
-            assert_eq!(
-                serde_json::to_value(&opened).unwrap(),
-                serde_json::to_value(&payload).unwrap(),
-                "there and back is the identity"
-            );
-            // A device whose clock agrees with the relay puts the same bytes on the wire
-            // it always did: nothing is even cloned.
-            assert!(payload.in_relay_time(0).is_none());
-        }
-    }
-
-    /// Whole offers move together, so the ring window and the signal lifetime a sender
-    /// chose are exactly what the receiver sees — only *when* they sit changes.
-    #[test]
-    fn an_offers_windows_survive_the_conversion() {
-        const T: u64 = 1_800_000_000;
-        for delta in [-7_200, -31, 31, 7_200] {
-            let mut offer = call_payloads(T).remove(0);
-            offer.rebase_call_times(delta);
-            let ChatPayload::CallOfferV2 {
-                created_at,
-                ring_expires_at,
-                expires_at,
-                ..
-            } = offer
-            else {
-                unreachable!()
-            };
-            assert_eq!(created_at as i64, T as i64 + delta);
-            assert_eq!(ring_expires_at - created_at, 45);
-            assert_eq!(expires_at - created_at, 60);
-        }
-    }
-
-    /// Message timestamps are what the user reads in the transcript, and timers are
-    /// durations. Neither is a call deadline and neither may move.
-    #[test]
-    fn messages_keep_their_own_timestamps() {
-        const T: u64 = 1_800_000_000;
-        let mut text = ChatPayload::Text {
-            body: "hi".into(),
-            ts: T,
-            from: "alice".into(),
-            reply: None,
-            expire_secs: Some(3_600),
-            fwd: false,
-            sticker: None,
-        };
-        assert!(text.in_relay_time(90).is_none());
-        assert!(!text.rebase_call_times(90));
-        let ChatPayload::Text {
-            ts, expire_secs, ..
-        } = text
-        else {
-            unreachable!()
-        };
-        assert_eq!(ts, T);
-        assert_eq!(expire_secs, Some(3_600));
-
-        let mut timer = ChatPayload::Timer { secs: Some(60) };
-        assert!(!timer.rebase_call_times(90));
-        assert!(timer.in_relay_time(90).is_none());
-    }
-}
-
+mod answer_compat_tests;
 #[cfg(test)]
 mod change_compat_tests;
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod compat_tests;
 mod decode;
 mod dropped;
 mod event;
+#[cfg(test)]
+mod group_compat_tests;
 mod kept;
 #[cfg(test)]
+mod link_compat_tests;
+#[cfg(test)]
 mod order_compat_tests;
+#[cfg(test)]
+mod own_compat_tests;
 pub(crate) use decode::ack_frame;
 pub use decode::{decode_frame, Decoded};
 pub use dropped::{DropReason, Dropped};

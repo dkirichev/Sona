@@ -42,6 +42,7 @@ fn in_group(id: &str, sticker: Sticker) -> InboundEvent {
         forwarded: false,
         sticker: Some(sticker),
         after: None,
+        epoch: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn waiting(id: &str, group: bool, seed: u8) -> Unsent {
         typed_at: 100,
         sealed: None,
         not_for: Vec::new(),
+        epoch: None,
         failed: None,
         posts: Posts::default(),
     }

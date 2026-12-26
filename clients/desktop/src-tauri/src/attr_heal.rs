@@ -296,7 +296,7 @@ pub(crate) fn names_due(s: &Session, all: bool) -> Vec<String> {
 pub(crate) struct Replay {
     pub(crate) plans: Vec<NotifPlan>,
     pub(crate) call_signals: Vec<InboundEvent>,
-    applied: bool,
+    pub(crate) applied: bool,
 }
 
 /// Replay `username`'s quarantined `events` after a KT-verified resolve found `resolved`
@@ -436,7 +436,15 @@ pub(crate) async fn finish_replay(
     for plan in &replay.plans {
         notify_now(plan);
     }
-    let names = inner.lock().await.history.names_to_remember();
+    let (names, groups) = {
+        let mut s = inner.lock().await;
+        // (What another device of ours has set, or asks, may have waited too.)
+        cmd::own::follow(inner, &mut s, false);
+        (s.history.names_to_remember(), s.history.groups_with_news())
+    };
+    for group in groups {
+        cmd::queue::kick(inner, &group, true);
+    }
     file_renamed(inner, client, names);
     for event in replay.call_signals {
         handle_call_signal(inner, client, event).await;

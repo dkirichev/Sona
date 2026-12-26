@@ -87,11 +87,10 @@ async function bindMediaChannel() {
 
 function setCallButtons() {
   const inCall = callUi.mode === 'connected';
-  // A group call offers sharing only once its own `video_ready` has come (89-groupstage.js):
-  // without it the shell answers every share command "no active call".
+  // A group call offers either only once its own `video_ready` has come (89-groupstage.js):
+  // without it the shell answers every such command "no active call".
   const vid = inCall && callUi.videoReady && (!callUi.group || groupShareReady());
-  // A group call shares screens only (its camera is not built yet).
-  $('#call-cam').hidden = !vid || callUi.group;
+  $('#call-cam').hidden = !vid;
   $('#call-share').hidden = !vid;
   $('#call-cam').innerHTML = icon(callUi.cameraOn ? 'cam' : 'camoff');
   $('#call-cam').classList.toggle('on', callUi.cameraOn);
@@ -111,6 +110,7 @@ function paintMuted(on) {
   for (const id of ['#call-mute', '#cm-mute']) {
     $(id).innerHTML = icon(on ? 'micoff' : 'mic');
     $(id).classList.toggle('on', on);
+    $(id).setAttribute('aria-pressed', String(on));
   }
   if (callUi.group) paintMembers(); // our own tile says it too
 }
@@ -118,15 +118,11 @@ function paintMuted(on) {
 // Identity and status live in two slots at once (top bar on a phone, control pill on
 // a desktop window — see the CSS), plus the bubble; every writer goes through these.
 function paintCallId() {
-  const name = callUi.username || '—';
+  const name = callWho() || '—';
   $('#call-topname').textContent = name;
   $('#call-barname').textContent = name;
   $('#cm-awayname').textContent = name;
-  for (const id of ['#call-avatar', '#cm-avatar', '#call-baravatar', '#cm-awayav']) {
-    const av = $(id);
-    av.textContent = initial(name);
-    av.style.setProperty('--av-h', hue(name));
-  }
+  paintCallFace(name); // their picture, and the name under it (94-callface.js)
 }
 // `html` sticks until the next call; omit it to just repaint the current text (used
 // when the layout changes, e.g. on collapse/expand).
@@ -248,14 +244,15 @@ function hideCall() {
   // after a hang-up would leave the app looking wedged.
   if (typeof resetCallMenus === 'function') resetCallMenus();
   closeSharePick(); // the call ended while the picker was up
+  if (typeof dropAnswerQuestion === 'function') dropAnswerQuestion();
   if (typeof resetShareApps === 'function') resetShareApps();
   callUi.videoReady = false; callUi.cameraOn = false; callUi.screenOn = false;
   callUi.screenAudioOn = false; callUi.peerCam = false; callUi.peerScr = false;
-  $('#call-mute').innerHTML = icon('mic');
-  $('#cm-mute').innerHTML = icon('mic');
-  $('#cm-mute').classList.remove('on');
+  paintMuted(false); // the next call begins with the microphone on, and must look it
   $('#cm-time').textContent = '0:00';
   resetPeerMuted();
+  $('#call-other').hidden = true;
+  resetCallFace();
   resetStage(); // every tile down and every picture dropped, ours and theirs
   $('#callui').classList.remove('incoming');
   // Order matters: setCollapsed(false) puts the peer-video element back on the stage
@@ -272,7 +269,7 @@ $('#th-call').onclick = async () => {
   // minimising it), not a second dial.
   if (callUi.mode) {
     if (callUi.away) showCallWindow(); // in its own window: that window, in front
-    else setCollapsed(false);
+    else foldCall(false);
     return;
   }
   if (cur.keyChanged || !cur.peer) return;
@@ -288,7 +285,8 @@ $('#th-call').onclick = async () => {
     return;
   }
   if (cur.kind !== 'chat') return;
-  showCall('connecting', cur.display || cur.username);
+  callFaceKnown(cur); // as the chat shows them, before anything is asked
+  showCall('connecting', cur.username);
   const { username, peer, display } = cur;
   try { await invoke('call_start', { username }); }
   catch (e) {
@@ -514,6 +512,7 @@ $('#call-mute').onclick = async () => {
 $('#call-cam').onclick = async () => {
   const next = !callUi.cameraOn;
   try {
+    if (next) forgetReach('camera');
     await invoke('call_set_camera', { on: next });
     callUi.cameraOn = next;
     setCallButtons();
@@ -524,6 +523,7 @@ $('#call-cam').onclick = async () => {
 // Android and as the fallback everywhere, meaning the primary monitor.
 async function setScreenShare(on, source) {
   try {
+    if (on && !callUi.screenOn) forgetReach('screen');
     await invoke('call_set_screen', { on, source: source || null });
     callUi.screenOn = on;
     if (typeof shareAppsUnsent === 'function') shareAppsUnsent();
@@ -574,6 +574,8 @@ function onGroupCallEvent(ev) {
     case 'waiting': callWaiting(p); break;
     case 'coming': pullPeopleSoon(); break; // a member on their way in: a tile (92-people.js)
     case 'running': groupRunning(p); break;
+    case 'another': if (p.group_id === folk.groupId) paintOtherCall(p.people); break; // 94-othercall.js
+    case 'moving': groupMoving(p); break;
     case 'peer_connected':
       callUi.peers.add(p.username);
       callUi.everPeers.add(p.username);
@@ -587,11 +589,13 @@ function onGroupCallEvent(ev) {
       sayLeftOrDeclined(p);
       groupPeerChanged(p);
       break;
-    // Screen sharing in a group call (89-groupstage.js). A shell that never says
-    // `video_ready` leaves the call voice-only, exactly as before.
+    // Cameras and screens in a group call (89-groupstage.js, 94-watch.js). A shell that
+    // never says `video_ready` leaves the call voice-only, exactly as before.
     case 'video_ready':
     case 'member_stream':
     case 'share_reach':
+    case 'watching':
+    case 'preview':
     case 'media_rebind':
       if (callUi.group && callUi.mode) onGroupStageEvent(p);
       break;
@@ -633,6 +637,7 @@ function onCallEvent(ev) {
     // running timer) — only the status line changes until 'connected' lands again.
     case 'reconnecting':
       callUi.reconnecting = true;
+      peerSpeaking(false);
       // The peer's tiles go down with the leg; what the user was watching (and whether
       // fullscreen) is remembered so the resumed stream comes back where they had it.
       stageReconnecting();
@@ -643,7 +648,11 @@ function onCallEvent(ev) {
     // frame lost in delivery holds every later one back). A fresh channel clears it.
     case 'media_rebind': if (callUi.mode) bindMediaChannel(); break;
     case 'peer_muted': peerMuted(p); break;
+    case 'speaking': if (!callUi.group) peerSpeaking(!!p.on); break; // 94-callface.js
     case 'video_ready': callUi.videoReady = !!p.ready; refreshScreenAudioAvail(); break;
+    case 'watching': if (!callUi.group && callUi.mode) watchSaid(p); break; // 94-watch.js
+    case 'preview': if (!callUi.group && callUi.mode) previewSaid(`peer:${p.stream}`, p); break; // 93-boxes.js
+    case 'watched': if (!callUi.group && callUi.mode) peerSees(p.stream, !!p.on); break;
     case 'peer_track': {
       if (p.track === 'camera') callUi.peerCam = !!p.on;
       if (p.track === 'screen') callUi.peerScr = !!p.on;
@@ -654,6 +663,7 @@ function onCallEvent(ev) {
       if (id) {
         if (p.on) trackCameOn(id);
         else trackWentOff(id);
+        peerTrack(p.track, !!p.on); // its box (93-boxes.js)
       }
       break;
     }
@@ -667,6 +677,8 @@ function onCallEvent(ev) {
         toast(p.reason === 'declined' ? 'Camera access was not allowed' : 'Camera stopped');
       }
       break;
+    // A phone's front or back camera is the one that is shown now (94-camflip.js).
+    case 'camera_facing': cameraFaces(p); break;
     // Answered via the headset button while the incoming overlay was up.
     case 'claiming':
     case 'accepted': if (callUi.mode === 'incoming') showCall('connecting'); break;
@@ -709,6 +721,7 @@ async function resyncCall() {
         st.active.username);
       applyCallSwitches(st.active);
       bindMediaChannel(); // frames resume painting after a reload
+      peerFromStatus(st.active);
       // A resume in its room, waiting for the other end to come back: still reconnecting.
       if (st.active.reconnecting) {
         callUi.reconnecting = true;
@@ -723,7 +736,8 @@ async function resyncCall() {
       callUi.reconnecting = true;
       showCall('connecting', st.reconnecting.username);
       paintCallState('<span class="spinner-sm"></span> reconnecting…');
-      // The dropped call keeps what it was sending, and resumes sending it.
+      // The dropped call keeps what it was sending, and resumes sending it; what is watched too.
+      setWatch(watchKeyOf(st.reconnecting.watching && { stream: st.reconnecting.watching.stream || st.reconnecting.watching }));
       applyCallSwitches(st.reconnecting);
       resyncPeerMuted(st.reconnecting, mics);
     } else if (st.group_active) {
@@ -768,7 +782,7 @@ function applyCallSwitches(sw) {
 async function resyncSwitches() {
   try {
     const st = await invoke('call_status');
-    if (st.active && !callUi.group) applyCallSwitches(st.active);
+    if (st.active && !callUi.group) { applyCallSwitches(st.active); peerFromStatus(st.active); }
   } catch (_) {}
 }
 

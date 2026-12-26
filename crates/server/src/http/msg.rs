@@ -127,11 +127,18 @@ pub(crate) async fn send_message(
             return super::too_many(wait, "message byte budget exceeded");
         }
         let to = env.to.clone();
-        let (gone, durable) = match inner.store.enqueue(env.clone(), t) {
-            Ok(s) if s.stored => {
-                let here = s.evicted.into_iter().map(|id| (to.as_str().to_owned(), id));
-                let gone: Vec<_> = here.chain(s.shed).collect();
-                (gone, s.durable.expect("a stored message's durability"))
+        let Inner {
+            store,
+            directory,
+            dropped,
+            ..
+        } = &mut *inner;
+        let claimed = |hash: &str| directory.contains_key(hash);
+        let (gone, copy, durable) = match store.enqueue_for(env.clone(), t, &claimed) {
+            Ok(mut s) if s.stored => {
+                dropped.note(crate::droplog::What::of(&s), t);
+                let durable = s.durable.take().expect("a stored message's durability");
+                (s.gone(to.as_str()), s.copy, durable)
             }
             // Idempotent: the relay already holds this exact message (an at-least-once
             // retry after a lost ACK) or it arrived already-expired. Success, but there
@@ -151,9 +158,9 @@ pub(crate) async fn send_message(
             Ok(_) => {
                 let held = inner
                     .store
-                    .held(&to, &env.msg_id)
-                    .map(|(held, durable)| (held.clone(), durable.clone()));
-                let Some((held, durable)) = held else {
+                    .held(&env)
+                    .map(|(held, copy, durable)| (held.clone(), copy, durable.clone()));
+                let Some((held, copy, durable)) = held else {
                     let committed = inner.queue(Vec::new(), None, true);
                     break 'locked (committed, None, None);
                 };
@@ -162,6 +169,7 @@ pub(crate) async fn send_message(
                 let op = Op::Insert {
                     expires_at: held.expires_at,
                     env: held.clone(),
+                    copy,
                 };
                 let after = deliver(held, durable.clone(), live);
                 let committed = inner.queue(vec![op], Some(after), true);
@@ -193,10 +201,11 @@ pub(crate) async fn send_message(
         let mut ops = Vec::with_capacity(1 + gone.len());
         ops.extend(
             gone.into_iter()
-                .map(|(target, msg_id)| Op::Delete { target, msg_id }),
+                .map(|(target, row)| Op::Delete { target, row }),
         );
         ops.push(Op::Insert {
             env: env.clone(),
+            copy,
             expires_at: env.expires_at,
         });
         // Best-effort live push, once the message is committed (as before: a recipient

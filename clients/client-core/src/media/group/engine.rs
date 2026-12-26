@@ -1,5 +1,5 @@
 //! The group media engine: voice among every member, as `groupcall::run_group_call` has it,
-//! and screen shares both ways (`run_group_media`).
+//! and cameras and screens both ways (`run_group_media`).
 //!
 //! One session loop, as the voice-only engine's: legs arrive on `legs` (members join
 //! mid-call; the channel closing does not end the call, only `stop` does), each leg's socket
@@ -9,7 +9,7 @@
 //! and plays it, and does each capable leg's control duties ([`super::leg`]). Biased, as the
 //! 1:1 loop is: the tick is served the moment it is due, and inbound cells use what is left.
 //!
-//! Beside it, our share's encode task ([`super::share`]), told which legs can carry it; and
+//! Beside it, the encode task of our camera and screen ([`super::share`]), told which legs can carry it; and
 //! per leg that carries video, its reliable-send task (`media::send`, the 1:1 one) and its
 //! decode task (`media::decode`, the 1:1 one, through [`super::peer::PeerSink`]).
 //!
@@ -37,21 +37,23 @@ use crate::speaking::SpeakingMeter;
 use crate::{ClientError, Result};
 
 /// The engine for one call, until `stop`. See the module docs.
-pub(crate) async fn run<A, S, SA, K>(
+pub(crate) async fn run<A, C, S, SA, K>(
     mut legs_rx: UnboundedReceiver<GroupLeg>,
-    io: GroupMediaIo<A, S, SA, K>,
+    io: GroupMediaIo<A, C, S, SA, K>,
     shared: GroupMediaShared,
     mut stop: watch::Receiver<bool>,
     events: UnboundedSender<GroupMediaEvent>,
 ) -> Result<()>
 where
     A: AudioIo,
+    C: VideoSource,
     S: VideoSource,
     SA: ScreenAudioSource,
     K: GroupMediaSink,
 {
     let GroupMediaIo {
         audio,
+        camera,
         screen,
         screen_audio,
         sink,
@@ -61,6 +63,7 @@ where
     let (back_tx, mut back_rx) = unbounded_channel::<(u64, LegIn)>();
     let (links, links_rx) = unbounded_channel::<LinkMsg>();
     let encode = tokio::spawn(share::run(
+        camera,
         screen,
         encoders,
         shared.toggles.clone(),
@@ -221,6 +224,7 @@ impl<A: AudioIo, SA: ScreenAudioSource> Session<A, SA> {
             }
             LegIn::Opened(opened) => leg.opened(opened),
             LegIn::KeyReq(track) => leg.key_req(track),
+            LegIn::Unwatched(track, preview) => leg.unwatched(track, preview, &cx),
         }
     }
 

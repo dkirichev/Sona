@@ -9,7 +9,9 @@
 // the fullscreen with it — switching streams there should not drop you out of it — except
 // onto the avatar card (or a group's card), which has no fullscreen.
 function pickTile(key) {
-  stageFocus.pick = key;
+  if (unwatched(key)) { watchKey(key); return; } // a box: that one, instead of the one before
+  // (Beside their boxes their picture is a tile of the grid: back to it.)
+  stageFocus.pick = key === 'peer:avatar' && PEER_KEYS.some(unwatched) ? null : key;
   stageResume = null; // a choice made now outranks one remembered from before a reconnect
   if (volState.fullscreen) volState.fullscreen = isCardKey(key) ? null : key;
   layoutStage(true);
@@ -45,6 +47,8 @@ function tileOf(e) {
       e.stopPropagation();
       const key = b.closest('.vt').dataset.key;
       if (b.classList.contains('vt-full')) toggleFullscreen(key);
+      else if (b.classList.contains('vt-stop')) watchKey(null);
+      else if (b.classList.contains('vt-flip')) flipCamera();
       // The one place the menu toggles: a second press of the same button closes it.
       else openTileMenu(key, ...underButton(b), b, { toggle: true });
       return;
@@ -53,6 +57,8 @@ function tileOf(e) {
     // The second click of a double-click lands on whatever slid under the pointer after
     // the first one's swap — usually the tile that just left the stage. It is not a pick.
     if (!key || key === stageFocus.key || !first) return;
+    // Their picture in the grid is nothing but them: what it opens is their voice.
+    if (key === 'peer:avatar' && vtiles.get(key).role === 'box') { openTileMenu(key, e.clientX, e.clientY, undefined, { toggle: true }); return; }
     tileGesturePick = key;
     pickTile(key);
   });

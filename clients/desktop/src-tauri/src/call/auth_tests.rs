@@ -79,7 +79,7 @@ async fn a_group_call_started_after_our_primary_role_moved_is_still_ours() {
                 reply_to_mailbox: client.device_mailbox("bob", id).unwrap(),
             };
             assert!(verified_group_member(&h, &group, key), "{key} {id}");
-            let known = verified_group_coordinator(&client, &h, &group, &claimed);
+            let known = verified_group_coordinator(&client, &h, "g", &group, &claimed);
             assert_eq!(known.as_ref(), Some(&claimed), "{key} {id}");
         }
     }

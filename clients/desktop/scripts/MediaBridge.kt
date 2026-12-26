@@ -93,17 +93,20 @@ object MediaBridge {
   // on "starting…". `track`: TRACK_CAMERA or TRACK_SCREEN; `declined`: the user said no
   // (rather than it failing). Rust: `android_media.rs`, `..._nativeCaptureLost`.
   @JvmStatic external fun nativeCaptureLost(track: Int, declined: Boolean)
+  // The first picture of a camera that was opened is there: the front one or the `back` one.
+  // `both`: this phone has the two to switch between. `failed`: the one that was asked for did
+  // not open, and it is the one from before again. Rust: `android_media.rs`, `..._nativeCameraFacing`.
+  @JvmStatic external fun nativeCameraFacing(back: Boolean, both: Boolean, failed: Boolean)
 
   /** Call-audio route changed (device plugged/unplugged, auto-switch): JSON of
    *  audioRoutesJson, pushed so the in-call UI adapts live. */
   @JvmStatic external fun nativeAudioRoute(json: String)
-  // Hands the JavaVM + activity to Rust's ndk-context (tao/wry no longer do this;
-  // the Keystore device-key binding and the biometric gate depend on it). Called
+  // Hands the activity to Rust (the biometric gate and the consent dialogs need one). Called
   // from MainActivity.onCreate right after the native library is loaded.
   @JvmStatic external fun nativeInitAndroidContext(activity: Activity)
 
   // SONA-CONTEXT-SPLIT — the live-activity slot (docs/NOTIFICATIONS.md §4.3): onCreate/onResume pass
-  // the activity, onDestroy passes null. ndk-context itself holds the APPLICATION
+  // the activity, onDestroy passes null. Rust's `android_context` holds the APPLICATION
   // context (installed by SonaApp) so headless flows keep working.
   @JvmStatic external fun nativeSetActivity(activity: Activity?)
 
@@ -127,16 +130,56 @@ object MediaBridge {
     }
   }
 
-  // ── Camera (Camera2, front lens, ~VGA YUV) ────────────────────────────────────
+  // ── Camera (Camera2, front or back lens, ~VGA YUV) ────────────────────────────
+  // Opened, switched and closed on one thread of its own (`camLoop`), where Android's own words
+  // about it arrive too: a camera takes its time to open, and the call's screen must not stand
+  // still for it. The pictures are read on another, which each opened camera has for itself.
 
-  private var camDevice: CameraDevice? = null
+  @Volatile private var camDevice: CameraDevice? = null
   private var camSession: CameraCaptureSession? = null
-  private var camReader: ImageReader? = null
+  @Volatile private var camReader: ImageReader? = null
   private var camThread: HandlerThread? = null
   @Volatile private var camWanted = false
-  private var camRetries = 0
+  @Volatile private var camRetries = 0
+  private val camLoop: Looper by lazy { HandlerThread("sona-cam-switch").apply { start() }.looper }
+  private val camLater by lazy { Handler(camLoop) } // the one retry that may be waiting
   private const val CAM_RETRIES = 8
   private const val CAM_RETRY_MS = 500L
+  private const val CAM_AWAY_MS = 1000L
+  /// The camera that is wanted: the front one until the user switches, and then the other for the
+  /// rest of the call (`frontCamera` ends that).
+  @Volatile private var camBack = false
+  private var camOpenBack = false // which one is open, or being opened
+  private var camGood: Boolean? = null // which one gave pictures last: `true`, the back one
+  private var camFailed = false // the switch did not work, and the one from before is coming back
+  private val camSays by lazy { Handler(camLoop) } // all the rest, which is never thrown away
+  private const val CAM_FLIP_RETRIES = 3
+  private const val CAM_DARK_MS = 4000L // a camera switched to that opens and shows nothing
+
+  private fun inFront(): Boolean {
+    val me = android.app.ActivityManager.RunningAppProcessInfo()
+    android.app.ActivityManager.getMyMemoryState(me)
+    return me.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+  }
+
+  /**
+   * What an opened camera leaves behind: each opening makes a thread and a reader of its own.
+   * The reader is closed on that thread: closed from another one, a picture that is being read
+   * there is gone under it, and the app with it.
+   */
+  private fun dropCamera() {
+    val reader = camReader; val thread = camThread
+    camSession = null; camDevice = null; camReader = null; camThread = null
+    if (thread == null) { reader?.close(); return }
+    Handler(thread.looper).post { reader?.close() }
+    thread.quitSafely()
+  }
+
+  private fun closeCamera() {
+    camSession?.close()
+    camDevice?.close()
+    dropCamera()
+  }
 
   @JvmStatic
   fun startCamera(activity: Activity) {
@@ -151,14 +194,61 @@ object MediaBridge {
         activity.requestPermissions(arrayOf(android.Manifest.permission.CAMERA), REQ_CAMERA_PERM)
         return@ui
       }
-      if (camDevice != null || !camWanted) return@ui
-      try {
-        openCamera(activity)
-      } catch (e: Exception) {
-        android.util.Log.w("SonaMedia", "camera start failed: $e")
-        retryCamera(activity)
-      }
+      camSays.post { if (camReader == null && camWanted) tryCamera(activity) }
     }
+  }
+
+  private fun tryCamera(activity: Activity) {
+    try {
+      openCamera(activity)
+    } catch (e: Exception) {
+      android.util.Log.w("SonaMedia", "camera start failed (retry $camRetries): $e")
+      dropCamera()
+      retryCamera(activity)
+    }
+  }
+
+  /** The other camera, in the middle of a call. The last word counts, however fast they come. */
+  @JvmStatic
+  fun flipCamera(activity: Activity, back: Boolean) {
+    camSays.post {
+      if (camBack == back || cameraFacing(activity) and 1 == 0) return@post
+      camBack = back
+      camFailed = false
+      camRetries = 0
+      followFlip(activity)
+    }
+  }
+
+  /** The call is over: the next one begins with the front camera. */
+  @JvmStatic
+  fun frontCamera() {
+    camSays.post { camBack = false; camGood = null; camFailed = false }
+  }
+
+  /** Bit 0: there is a front and a back camera to switch between; bit 1: the back one is wanted. */
+  @JvmStatic
+  fun cameraFacing(ctx: Context): Int = try {
+    val mgr = ctx.getSystemService(CameraManager::class.java)
+    val both = mgr != null && cameraAt(mgr, true) != null && cameraAt(mgr, false) != null
+    (if (both) 1 else 0) or (if (camBack) 2 else 0)
+  } catch (e: Exception) { 0 }
+
+  private fun cameraAt(mgr: CameraManager, back: Boolean): String? {
+    val facing = if (back) CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
+    return mgr.cameraIdList.firstOrNull { mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == facing }
+  }
+
+  /**
+   * The open camera gives way to the one that is wanted. One that is still being opened is waited
+   * for (it calls this when it is up): many phones cannot have two open, and only one that is
+   * open can be closed. With none open, the next try takes the right one by itself.
+   */
+  private fun followFlip(activity: Activity) {
+    if (!camWanted || camSession == null || camOpenBack == camBack) return
+    closeCamera()
+    camRetries = 0
+    tryCamera(activity)
   }
 
   /**
@@ -168,6 +258,23 @@ object MediaBridge {
    */
   private fun retryCamera(activity: Activity) {
     if (!camWanted) return
+    if (!inFront()) {
+      // Android takes the camera from an app that is not in front, lets it open again and takes it
+      // at once, for as long as one tries. So wait, without touching it, until the call is looked at.
+      camRetries = 0
+      camLater.removeCallbacksAndMessages(null)
+      camLater.postDelayed({ if (camReader == null) retryCamera(activity) }, CAM_AWAY_MS)
+      return
+    }
+    val good = camGood
+    if (good != null && good != camBack && camRetries >= CAM_FLIP_RETRIES) {
+      // The camera that was switched to is not coming: back to the one that worked.
+      camBack = good
+      camFailed = true
+      camRetries = 0
+      tryCamera(activity)
+      return
+    }
     if (camRetries >= CAM_RETRIES) {
       // Out of retries: the camera is not coming. Said, so the switch goes off.
       camWanted = false
@@ -175,35 +282,25 @@ object MediaBridge {
       return
     }
     camRetries++
-    Handler(Looper.getMainLooper()).postDelayed({
-      if (camWanted && camDevice == null) {
-        try {
-          openCamera(activity)
-        } catch (e: Exception) {
-          android.util.Log.w("SonaMedia", "camera retry $camRetries failed: $e")
-          retryCamera(activity)
-        }
-      }
+    camLater.removeCallbacksAndMessages(null)
+    camLater.postDelayed({
+      if (camWanted && camReader == null) tryCamera(activity)
     }, CAM_RETRY_MS)
   }
 
   @JvmStatic
   fun stopCamera() {
     camWanted = false
-    ui {
-      camSession?.close(); camSession = null
-      camDevice?.close(); camDevice = null
-      camReader?.close(); camReader = null
-      camThread?.quitSafely(); camThread = null
+    camSays.post {
+      camLater.removeCallbacksAndMessages(null)
+      closeCamera()
+      camFailed = false
     }
   }
 
   private fun openCamera(activity: Activity) {
     val mgr = activity.getSystemService(CameraManager::class.java) ?: return
-    val id = mgr.cameraIdList.firstOrNull { cid ->
-      mgr.getCameraCharacteristics(cid)
-        .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-    } ?: mgr.cameraIdList.firstOrNull() ?: run {
+    val id = cameraAt(mgr, camBack) ?: mgr.cameraIdList.firstOrNull() ?: run {
       // No camera on this device at all.
       camWanted = false
       nativeCaptureLost(TRACK_CAMERA, false)
@@ -212,70 +309,95 @@ object MediaBridge {
 
     // Camera sensors are landscape-mounted: compute the clockwise rotation that makes
     // the frame upright for the current display orientation (Camera2's JPEG-orientation
-    // formula, which applies to the raw buffer). Do NOT use the preview-transform
+    // formula, which applies to the raw buffer; the front lens looks the other way, so the
+    // display's turn counts the other way round). Do NOT use the preview-transform
     // variant that inverts for front lenses — that compensates for a mirroring the
     // display pipeline adds, which raw frames don't get (found on-device: front camera
-    // came out 180° off). Front video stays mirrored, the selfie convention.
-    // Rust rotates the I420 planes.
+    // came out 180° off). Nothing is mirrored here: the others see either camera as it is,
+    // and the page mirrors the user's own front picture for them (94-camflip.js).
+    // Rust rotates the I420 planes. Asked for with every picture: a phone is turned in a call.
     val chars = mgr.getCameraCharacteristics(id)
     val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
     val front =
       chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
     @Suppress("DEPRECATION")
-    val dispRot = when (activity.windowManager.defaultDisplay.rotation) {
-      android.view.Surface.ROTATION_90 -> 90
-      android.view.Surface.ROTATION_180 -> 180
-      android.view.Surface.ROTATION_270 -> 270
-      else -> 0
+    val display = activity.windowManager.defaultDisplay
+    val upright = {
+      val dispRot = when (display.rotation) {
+        android.view.Surface.ROTATION_90 -> 90
+        android.view.Surface.ROTATION_180 -> 180
+        android.view.Surface.ROTATION_270 -> 270
+        else -> 0
+      }
+      if (front) (sensor + dispRot) % 360 else (sensor - dispRot + 360) % 360
     }
-    val rot = if (front) (sensor + dispRot) % 360
-              else (sensor - dispRot + 360) % 360
 
+    dropCamera()
+    val back = camBack
+    camOpenBack = back
     val thread = HandlerThread("sona-camera").apply { start() }
     camThread = thread
     val handler = Handler(thread.looper)
     // 640x480 YUV_420_888 is universally supported; the engine's encoder target.
     val reader = ImageReader.newInstance(640, 480, android.graphics.ImageFormat.YUV_420_888, 3)
     camReader = reader
+    // An opening that came to nothing (the camera taken away meanwhile, or refused): once more.
+    val again: (CameraDevice) -> Unit = { device ->
+      device.close()
+      if (camReader === reader) { dropCamera(); retryCamera(activity) }
+    }
+    var seen = false // (the camera's thread)
+    var shows = false // (the one that opened it)
+    val first = Runnable {
+      if (camReader !== reader) return@Runnable
+      shows = true
+      camRetries = 0
+      camGood = back
+      nativeCameraFacing(back, cameraFacing(activity) and 1 != 0, camFailed)
+      camFailed = false
+    }
     reader.setOnImageAvailableListener({ r ->
+      if (r !== camReader) return@setOnImageAvailableListener
       val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
       try {
-        if (camWanted) nativeVideoFrame(TRACK_CAMERA, img.width, img.height, false, rot, yuv420ToI420(img))
+        if (!seen) { seen = true; camSays.post(first) }
+        if (camWanted) nativeVideoFrame(TRACK_CAMERA, img.width, img.height, false, upright(), yuv420ToI420(img))
       } finally {
         img.close()
       }
     }, handler)
+    if (camGood.let { it != null && it != back }) camSays.postDelayed({
+      if (camReader === reader && !shows && camWanted && inFront()) {
+        closeCamera()
+        camRetries = CAM_FLIP_RETRIES
+        retryCamera(activity)
+      }
+    }, CAM_DARK_MS)
 
     @Suppress("MissingPermission")
     mgr.openCamera(id, object : CameraDevice.StateCallback() {
       override fun onOpened(device: CameraDevice) {
-        if (!camWanted) { device.close(); return }
-        camRetries = 0
+        if (!camWanted || camReader !== reader) { device.close(); return }
         camDevice = device
-        val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-        req.addTarget(reader.surface)
-        @Suppress("DEPRECATION")
-        device.createCaptureSession(listOf(reader.surface),
-          object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(session: CameraCaptureSession) {
-              if (!camWanted) { session.close(); return }
-              camSession = session
-              session.setRepeatingRequest(req.build(), null, handler)
-            }
-            override fun onConfigureFailed(session: CameraCaptureSession) {
-              ui { retryCamera(activity) }
-            }
-          }, handler)
+        try {
+          val req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+          req.addTarget(reader.surface)
+          @Suppress("DEPRECATION")
+          device.createCaptureSession(listOf(reader.surface),
+            object : CameraCaptureSession.StateCallback() {
+              override fun onConfigured(session: CameraCaptureSession) {
+                if (!camWanted || camReader !== reader) { session.close(); return }
+                camSession = session
+                try { session.setRepeatingRequest(req.build(), null, handler) } catch (e: Exception) { return again(device) }
+                followFlip(activity) // switched again while this one was opening
+              }
+              override fun onConfigureFailed(session: CameraCaptureSession) = again(device)
+            }, camSays)
+        } catch (e: Exception) { again(device) } // taken away between two calls
       }
-      override fun onDisconnected(device: CameraDevice) {
-        device.close()
-        ui { if (camDevice === device) camDevice = null; retryCamera(activity) }
-      }
-      override fun onError(device: CameraDevice, error: Int) {
-        device.close()
-        ui { if (camDevice === device) camDevice = null; retryCamera(activity) }
-      }
-    }, handler)
+      override fun onDisconnected(device: CameraDevice) = again(device)
+      override fun onError(device: CameraDevice, error: Int) = again(device)
+    }, camSays)
   }
 
   /** Repack YUV_420_888 (any row/pixel stride, planar or semi-planar) to tight I420. */
@@ -338,7 +460,9 @@ object MediaBridge {
       stopAudioCapture()
       displayListener?.let { (dm, l) -> dm.unregisterDisplayListener(l) }; displayListener = null
       vDisplay?.release(); vDisplay = null
-      screenReader?.close(); screenReader = null
+      // Closed on its own thread, as in `resizeShare`: a frame may be read there right now.
+      val reader = screenReader; screenReader = null
+      screenHandler?.post { reader?.close() }
       projection?.stop(); projection = null
       screenThread?.quitSafely(); screenThread = null; screenHandler = null
       ctx.stopService(Intent(ctx, MediaProjectionService::class.java))

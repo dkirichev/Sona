@@ -29,11 +29,11 @@ async fn disappearing_messages_sync_and_delete_on_both_sides() {
     bob_hist.pin_contact("alice", &alice_key, false);
 
     // Alice enables a 100-second disappearing timer for the conversation and messages Bob.
+    alice_hist.set_timer_here(&bob_key, Some(100));
     client
-        .set_disappearing(&mut alice, &bob_contact, Some(100))
+        .set_disappearing(&mut alice, &alice_hist, &bob_contact)
         .await
         .unwrap();
-    alice_hist.set_timer(&bob_key, Some(100)); // Alice applies it locally too
     let sent = client
         .send(&mut alice, &bob_contact, "self-destructs")
         .await

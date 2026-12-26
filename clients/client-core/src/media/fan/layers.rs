@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 /// How late a `Path`'s voice is now, ms (0 with no recent report).
-fn late_ms(path: &Path, now: Instant) -> u64 {
+pub(super) fn late_ms(path: &Path, now: Instant) -> u64 {
     path.late(now).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -71,6 +71,7 @@ impl Fan {
             .iter()
             .filter(|v| v.layer == Layer::Full && v.opening.is_none())
             .map(|v| (v.id, v.held_at))
+            .chain(self.beside.held.iter().copied())
             .collect();
         let (rung, open_max) = (self.rung, rules.open_max);
         let anyone_settled = self
@@ -95,7 +96,7 @@ impl Fan {
             };
             let opened = opened(v);
             let caught_up = opened
-                && v.path.rung_index(SCREEN) <= rung
+                && v.path.rung_index(self.stream.slot) <= rung
                 && now.saturating_duration_since(since) >= OPEN_MIN;
             // (Within a rung by the end: counted, and holding the others a rung down,
             // which is tolerated of any counted viewer — see [`Rules::drag_rungs`].)
@@ -107,7 +108,7 @@ impl Fan {
             // instances.)
             let quiet_opening = rules.own_pace && !v.open_held && !v.path.holding();
             let near = opened
-                && v.path.rung_index(SCREEN) <= rung + 1
+                && v.path.rung_index(self.stream.slot) <= rung + 1
                 && (v.demoted == 0 || quiet_opening);
             let open_for = now.saturating_duration_since(since);
             // (A share that has just begun: everyone opened together and the rung is
@@ -149,7 +150,7 @@ impl Fan {
             .all(|(_, at)| at.is_none_or(|at| now.saturating_duration_since(at) >= CALM));
         for v in self.viewers.iter_mut().filter(|v| v.reopen) {
             if calm && v.layer == Layer::Full {
-                v.path = cold(&v.path, now);
+                v.path = cold(&v.path, self.stream.slot, now);
                 v.reopen = false;
                 v.begin_opening(now);
                 self.key_owed = true;
@@ -228,6 +229,7 @@ impl Fan {
             .iter()
             .filter(|v| counted.contains(&v.id))
             .map(|v| (v.id, v.held_at))
+            .chain(self.beside.held.iter().copied())
             .collect();
         // How late each counted viewer's voice is now, ms: what the others' is beside a
         // viewer's own, through its holds and its opening ([`Rules::evidence_late`]).
@@ -236,6 +238,7 @@ impl Fan {
             .iter()
             .filter(|v| counted.contains(&v.id))
             .map(|v| (v.id, late_ms(&v.path, now)))
+            .chain(self.beside.late.iter().copied())
             .collect();
         for v in self.viewers.iter_mut().filter(|v| v.layer == Layer::Full) {
             let own = late_ms(&v.path, now);
@@ -328,8 +331,8 @@ impl Fan {
             .iter()
             .filter(|v| counted.contains(&v.id))
             .map(|v| {
-                let under = v.path.steered() && v.path.verified() < floor_rate();
-                (v.id, v.path.rung_index(SCREEN), under)
+                let under = v.path.steered() && v.path.verified() < self.stream.floor_rate();
+                (v.id, v.path.rung_index(self.stream.slot), under)
             })
             .collect();
         // Counted viewers holding now ([`Rules::alone_often`]).
@@ -338,6 +341,7 @@ impl Fan {
             .iter()
             .filter(|v| counted.contains(&v.id) && v.path.holding())
             .map(|v| v.id)
+            .chain(self.beside.holding.iter().copied())
             .collect();
         // Every counted viewer under the floor together: not any one viewer's link — and,
         // with [`Rules::starve_evidence`], the uplink shown not to carry the bottom rung for
@@ -434,7 +438,7 @@ impl Fan {
                         v.alone_at = None;
                         continue;
                     }
-                    let own = v.path.rung_index(SCREEN);
+                    let own = v.path.rung_index(self.stream.slot);
                     // The rung the others would be at without this one — no better than
                     // the uplink has been shown to carry for as many copies (see `fair`).
                     let others = rungs
@@ -452,7 +456,7 @@ impl Fan {
                         v.dragging_since = None;
                     }
                     let under = v.path.steered()
-                        && v.path.verified() < floor_rate()
+                        && v.path.verified() < self.stream.floor_rate()
                         && (!rules.evidence || (lone && !all_under));
                     if !under {
                         v.floor_since = None;
@@ -505,17 +509,17 @@ impl Fan {
                         // to carry to it if that was less (with a step's room) — not from
                         // what thumbnails, timed alone on the uplink, made its link look
                         // like: its opening keyframe is paced at that.
-                        let needs = SCREEN_LADDER[rung].bitrate as f64 / USE * 1.02;
+                        let needs = self.stream.ladder[rung].bitrate as f64 / USE * 1.02;
                         let start = v
                             .before
-                            .map_or(needs, |b| needs.min(b.max(floor_rate()) * 1.4));
+                            .map_or(needs, |b| needs.min(b.max(self.stream.floor_rate()) * 1.4));
                         if rules.switch_cold {
                             // (And not with what else its thumbnail-era `Path` learned:
                             // listening while the full stream's copies crossed the uplink,
                             // it took their queue for its own path's lateness, `quiet`, and
                             // let its voice run that much later before it held.)
                             let known = v.path.verified().min(start);
-                            v.path = cold_known(&v.path, now);
+                            v.path = cold_known(&v.path, self.stream.slot, now);
                             // (With [`Rules::retry_cold`], nothing more: it opens as a
                             // joiner does, finding its link from the first frames.)
                             if !rules.retry_cold {

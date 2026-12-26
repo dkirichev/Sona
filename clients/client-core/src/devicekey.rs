@@ -498,8 +498,7 @@ mod android {
 
     impl DeviceKeyProvider for AndroidKeystore {
         fn get(&self) -> Result<Option<[u8; DEVICE_KEY_LEN]>, DeviceKeyError> {
-            // Tauri initializes ndk-context with the app's JavaVM + Activity context.
-            let ctx = ndk_context::android_context();
+            let ctx = crate::android_context::android_context();
             let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
                 .map_err(|e| DeviceKeyError::Unavailable(format!("JavaVM: {e}")))?;
             let mut env = vm
@@ -523,7 +522,7 @@ mod android {
             if let Some(existing) = self.get()? {
                 return Ok(existing);
             }
-            let ctx = ndk_context::android_context();
+            let ctx = crate::android_context::android_context();
             let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
                 .map_err(|e| DeviceKeyError::Unavailable(format!("JavaVM: {e}")))?;
             let mut env = vm

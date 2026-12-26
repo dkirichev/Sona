@@ -161,14 +161,17 @@ impl Client {
     /// Set (or clear, with `None`) the disappearing-messages timer for a conversation.
     /// Sends an end-to-end control message so the peer's client adopts the same timer —
     /// the setting is shared, and the server never learns it's on or what it is. The
-    /// caller should also apply it to its own local history.
+    /// caller has applied it to its own history before ([`History::set_timer_here`]).
     pub async fn set_disappearing(
         &self,
         account: &mut Account,
+        history: &History,
         contact: &Contact,
-        secs: Option<u64>,
     ) -> Result<()> {
-        self.send_payload(account, contact, &ChatPayload::Timer { secs })
+        let secs = history.timer(&contact.identity_key);
+        let at = history.timer_set(&contact.identity_key).map(|(at, _)| at);
+        let from = account.account_id().to_string();
+        self.send_payload(account, contact, &ChatPayload::Timer { secs, at, from })
             .await
             .map(|_| ())
     }

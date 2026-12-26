@@ -10,8 +10,8 @@ let updateBusy = false;
 function updateProgressModal(version) {
   openModal(
     `<h3>Updating to ${escapeHtml(version)}</h3>
-     <div class="spinner" style="margin:14px auto"></div>
-     <p id="up-stage" style="text-align:center">starting…</p>`);
+     <div class="spinner up-spin"></div>
+     <p id="up-stage">starting…</p>`);
 }
 listen('update_state', (ev) => {
   const el = $('#up-stage');

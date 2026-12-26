@@ -2,13 +2,14 @@
 async function renderAppLock() {
   await refreshSec();
   if (!sec) return;
-  $('#se-pin-state').textContent = sec.pin_set ? 'on' : 'off';
+  setSwitch('#se-pin', sec.pin_set);
+  $('#se-pinchange').hidden = !sec.pin_set;
   const bioRow = $('#se-bio');
   bioRow.hidden = !(sec.bio_available || sec.bio_enabled);
-  $('#se-bio-state').textContent = sec.bio_enabled ? 'on' : 'off';
-  $('#se-auto-state').textContent = sec.auto_unlock ? 'on' : 'off';
-  $('#se-locktimer-state').textContent = sec.lock_after_secs ? tlabel(sec.lock_after_secs) : 'off';
-  $('#se-reminder-state').textContent = sec.pin_reminder_every ? `every ${sec.pin_reminder_every} opens` : 'off';
+  setSwitch('#se-bio', sec.bio_enabled);
+  setSwitch('#se-auto', sec.auto_unlock);
+  $('#se-locktimer-state').textContent = sec.lock_after_secs ? tlabel(sec.lock_after_secs) : 'Off';
+  $('#se-reminder-state').textContent = sec.pin_reminder_every ? `every ${sec.pin_reminder_every} opens` : 'Off';
 }
 
 // Ask for the vault password (gates every quick-unlock enable). Resolves the string or
@@ -84,28 +85,19 @@ $('#se-pin').onclick = async () => {
     return toast('No OS key store on this device — PIN unlock unavailable', 'err');
   }
   if (!sec.pin_set) return setPinModal();
-  const card = openModal(
-    `<h3>Unlock PIN</h3>
-     <div class="modal-list">
-       <button id="mo-change">${icon('edit')}Change PIN</button>
-       <button id="mo-remove">${icon('trash')}Remove PIN</button>
-     </div>
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  card.querySelector('#mo-change').onclick = () => { closeModal(); setPinModal(); };
-  card.querySelector('#mo-remove').onclick = async () => {
-    closeModal();
-    try { await invoke('disable_pin'); toast('PIN removed', 'ok'); renderAppLock(); }
-    catch (e) { toast(say(e), 'err'); }
-  };
-  card.querySelector('#mo-no').onclick = closeModal;
+  if (!(await confirmModal('Turn the PIN off?',
+    'Sona then asks for your password. Changing your username or password, or deleting the account, needs a PIN.',
+    'Turn off'))) return;
+  try { await invoke('disable_pin'); toast('PIN off', 'ok'); } catch (e) { toast(say(e), 'err'); }
+  renderAppLock();
 };
+$('#se-pinchange').onclick = () => setPinModal();
 
 function setPinModal() {
   const card = openModal(
     `<h3>Set unlock PIN</h3>
-     <p>4–8 characters — digits or anything you can type. ${sec.ceremony_min_pin_len}+
-        needed to authorize username/password changes. Your password is required to
-        set it.</p>
+     <p>4 to 8 digits, or anything you can type. To change your username or password later, it
+        has to be ${sec.ceremony_min_pin_len} or longer.</p>
      <input id="mo-pw" type="password" autocomplete="current-password" placeholder="current password" />
      <input id="mo-pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="new PIN" />
      <input id="mo-pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="repeat PIN" />
@@ -113,13 +105,14 @@ function setPinModal() {
      <button class="btn" id="mo-ok">Set PIN</button>
      <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
   const hint = card.querySelector('#mo-pin-hint');
+  enterPresses(['#mo-pw', '#mo-pin1', '#mo-pin2'], '#mo-ok');
   card.querySelector('#mo-pin1').addEventListener('input', async (e) => {
     const pin = e.target.value;
     if (!pin) { hint.textContent = ''; return; }
     try {
       const r = await invoke('pin_strength', { pin });
       hint.textContent = r.acceptable
-        ? (r.ceremony_grade ? 'Good — long enough for account changes too.' : 'OK for unlock; 6+ characters to authorize account changes.')
+        ? (r.ceremony_grade ? 'Good, long enough for everything.' : 'Good for unlocking. To change your username or password, 6 or more.')
         : 'Needs: ' + r.problems.join(', ');
     } catch (_) {}
   });
@@ -149,7 +142,7 @@ $('#se-bio').onclick = async () => {
     return renderAppLock();
   }
   // Mutually exclusive with auto-unlock (the backend enforces it too).
-  if (sec.auto_unlock) return toast('Turn off auto-unlock first — only one of the two can be on', 'err');
+  if (sec.auto_unlock) return toast('Turn off automatic unlock first: only one of the two can be on', 'err');
   const auth = await unlockAuthPrompt('Enable fingerprint unlock',
     'Your vault key gets wrapped by a key inside the Android Keystore that only a fingerprint can use. A new enrolled fingerprint voids it.');
   if (!auth) return;
@@ -165,21 +158,21 @@ $('#se-auto').onclick = async () => {
   await refreshSec();
   if (!sec) return;
   if (sec.auto_unlock) {
-    try { await invoke('set_auto_unlock', { password: null, pin: null, enable: false }); toast('Auto-unlock off', 'ok'); }
+    try { await invoke('set_auto_unlock', { password: null, pin: null, enable: false }); toast('Automatic unlock off', 'ok'); }
     catch (e) { toast(say(e), 'err'); }
     return renderAppLock();
   }
   if (!sec.device_key_available) {
-    return toast('No OS key store on this device — auto-unlock unavailable', 'err');
+    return toast('This device has no key store, so automatic unlock is not available', 'err');
   }
   // Mutually exclusive with fingerprint unlock (the backend enforces it too).
-  if (sec.bio_enabled) return toast('Turn off fingerprint unlock first — only one of the two can be on', 'err');
-  const auth = await unlockAuthPrompt('Enable auto-unlock',
+  if (sec.bio_enabled) return toast('Turn off fingerprint unlock first: only one of the two can be on', 'err');
+  const auth = await unlockAuthPrompt('Turn on automatic unlock',
     'Sona opens without any prompt on this device. Anyone who can use your unlocked device/session can read your chats — the sealed vault still protects a stolen disk or backup.');
   if (!auth) return;
   try {
     await invoke('set_auto_unlock', { password: auth.password || null, pin: auth.pin || null, enable: true });
-    toast('Auto-unlock on', 'ok');
+    toast('Automatic unlock on', 'ok');
   } catch (e) { toast(say(e), 'err'); }
   renderAppLock();
 };
@@ -229,11 +222,17 @@ $('#se-chuser').onclick = () => ceremonyWizard('username');
 $('#se-chpass').onclick = () => ceremonyWizard('password');
 $('#se-delacct').onclick = () => ceremonyWizard('delete');
 
+// `result`: the new name, and what did not go right behind it, in parentheses.
+function renamedTo(result) {
+  toast('Username changed: ' + result, 'ok');
+  myName = result.split(' (')[0];
+  openSettings();
+}
 async function ceremonyWizard(kind) {
   await refreshSec();
   if (!sec) return toast('Security status unavailable', 'err');
   if (!sec.pin_set) {
-    return toast(`Set an unlock PIN (${sec.ceremony_min_pin_len}+ characters) first — Settings → App lock`, 'err');
+    return toast(`Set a PIN of ${sec.ceremony_min_pin_len} or more first, in Settings → App lock`, 'err');
   }
   const what = kind === 'username' ? 'username' : 'password';
   const title = kind === 'delete' ? 'Delete account' : `Change ${escapeHtml(what)}`;
@@ -249,14 +248,13 @@ async function ceremonyWizard(kind) {
            <li>The relay forgets you: your mailboxes, queued messages, and push
                registrations are erased.</li>
            <li>Your other devices are unlinked and stop working immediately.</li>
-           <li>Your username is released — after the 7-day grace period anyone can
-               claim it.</li>
-           <li>This device is wiped: keys, chats, and settings. There is no recovery —
-               nobody, including the relay, can restore any of it.</li>
+           <li>Your username is free again after 7 days: anyone can claim it then.</li>
+           <li>This device is wiped: keys, chats, and settings. Nobody, not even
+               the relay, can bring any of it back.</li>
            <li>Your contacts are <em>not</em> notified; your messages on
                <em>their</em> devices stay with them.</li>
          </ul>
-         <button class="btn btn-danger" id="mo-ok">Continue — start the ceremony</button>
+         <button class="btn btn-danger" id="mo-ok">Continue</button>
          <button class="btn btn-ghost btn-sm" id="mo-no">Keep my account</button>`);
       card.querySelector('#mo-ok').onclick = () => { closeModal(); resolve(true); };
       card.querySelector('#mo-no').onclick = () => { closeModal(); resolve(false); };
@@ -265,7 +263,7 @@ async function ceremonyWizard(kind) {
   }
 
   // Step 1 — current password.
-  state.password = await passwordPrompt(`${title} — step 1`,
+  state.password = await passwordPrompt(`${title}: step 1`,
     'First, your current password.');
   if (!state.password) return;
   try { await invoke('verify_password', { password: state.password }); }
@@ -276,7 +274,7 @@ async function ceremonyWizard(kind) {
   if (sec.os_auth !== 'none') {
     const ok = await new Promise((resolve) => {
       const card = openModal(
-        `<h3>${title} — step 2</h3>
+        `<h3>${title}: step 2</h3>
          <p>${sec.os_auth === 'biometric'
             ? 'Confirm with your fingerprint.'
             : 'Confirm with your device PIN/pattern/password.'}</p>
@@ -297,7 +295,7 @@ async function ceremonyWizard(kind) {
   // Step 3 — the app PIN.
   state.pin = await new Promise((resolve) => {
     const card = openModal(
-      `<h3>${title} — step 3</h3>
+      `<h3>${title}: step ${sec.os_auth === 'none' ? 2 : 3}</h3>
        <p>Your Sona PIN (${sec.ceremony_min_pin_len}+ characters).</p>
        <input id="mo-pin" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="PIN" />
        <button class="btn" id="mo-ok">Continue</button>
@@ -317,7 +315,7 @@ async function ceremonyWizard(kind) {
     let me = '';
     try { me = (await invoke('app_status')).account_id || ''; } catch (_) {}
     const card = openModal(
-      `<h3>Delete account — final step</h3>
+      `<h3>Delete account: final step</h3>
        <p>Type your username <b class="mono">${escapeHtml(me)}</b> to confirm. This is
           the point of no return.</p>
        <input id="mo-confirm" type="text" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="your username" />
@@ -338,6 +336,7 @@ async function ceremonyWizard(kind) {
         // Everything account-shaped on this device is gone — reset the UI to a
         // fresh start on the same relay.
         myName = '';
+        quickUnlockDue(false);
         lastConvs = [];
         convPictures.clear();
         cur.peer = null;
@@ -352,12 +351,13 @@ async function ceremonyWizard(kind) {
   if (kind === 'username') {
     const card = openModal(
       `<h3>New username</h3>
-       <p>Your keys and safety numbers stay the same. Contacts are told over the
-          encrypted session; the old name's mailbox keeps being drained so nothing in
-          flight is lost. The old name stays visible in the public transparency log.</p>
+       <p>Your keys and safety numbers stay the same, and your contacts are told the new
+          name. What is still on its way to the old one arrives too. The old name stays visible
+          in the relay's public log.</p>
        <input id="mo-new" type="text" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="new username" />
        <button class="btn" id="mo-ok">Change username</button>
        <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
+    enterPresses(['#mo-new'], '#mo-ok');
     card.querySelector('#mo-no').onclick = closeModal;
     card.querySelector('#mo-ok').onclick = async () => {
       const newUsername = card.querySelector('#mo-new').value.trim();
@@ -370,9 +370,7 @@ async function ceremonyWizard(kind) {
       try {
         const result = await run(false);
         closeModal();
-        toast('Username changed: ' + result, 'ok');
-        myName = result;
-        openSettings();
+        renamedTo(result);
       } catch (e) {
         const m = /^confirm_unlink:(\d+)(?::([^]*))?$/.exec(String(e));
         if (!m) { busy(btn, false); return toast(say(e), 'err'); }
@@ -383,9 +381,8 @@ async function ceremonyWizard(kind) {
         const card2 = openModal(
           `<h3>Unlink ${n} device${n === 1 ? '' : 's'}?</h3>
            <p>Changing your username unlinks your other ${n === 1 ? 'device' : `${n} devices`} first.
-              ${n === 1 ? 'It' : 'They'} will show the unlinked screen and must be relinked by QR
-              afterwards — chat history transfers again at relink. If claiming the new name then
-              fails, the ${n === 1 ? 'device stays' : 'devices stay'} unlinked.</p>
+              Link ${n === 1 ? 'it' : 'them'} again afterwards, and your chats come over once more. If the
+              new name then turns out to be taken, the ${n === 1 ? 'device stays' : 'devices stay'} unlinked.</p>
            ${m[2] ? `<p>${escapeHtml(onlyThere(m[2]))}</p>` : ''}
            <button class="btn btn-danger" id="mo-ok">Unlink and change username</button>
            <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
@@ -396,9 +393,7 @@ async function ceremonyWizard(kind) {
           try {
             const result = await run(true);
             closeModal();
-            toast('Username changed: ' + result, 'ok');
-        myName = result;
-            openSettings();
+            renamedTo(result);
           } catch (e2) { busy(btn2, false); toast(say(e2), 'err'); }
         };
       }
@@ -406,14 +401,26 @@ async function ceremonyWizard(kind) {
   } else {
     const card = openModal(
       `<h3>New password</h3>
-       <p>The vault is re-sealed under the new password. PIN and auto-unlock follow it
-          automatically; fingerprint unlock must be re-enabled afterwards.</p>
-       <input id="mo-new" type="password" autocomplete="new-password" placeholder="new password (12+ chars, mixed)" />
+       <p>From now on your chats and keys on this device are locked with the new password.
+          PIN and automatic unlock go on working. Fingerprint unlock has to be turned on again.</p>
+       <input id="mo-new" type="password" autocomplete="new-password" placeholder="new password, at least 12 characters" />
        <p class="hint" id="mo-new-hint"></p>
+       <input id="mo-new2" type="password" autocomplete="new-password" placeholder="same password again" />
+       <p class="hint" id="mo-new2-hint"></p>
        <button class="btn" id="mo-ok">Change password</button>
        <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
     const hint = card.querySelector('#mo-new-hint');
-    card.querySelector('#mo-new').addEventListener('input', async (e) => {
+    enterPresses(['#mo-new', '#mo-new2'], '#mo-ok');
+    // Typed twice, as at sign-up: a slip here would lock its owner out for good.
+    const first = card.querySelector('#mo-new'), again = card.querySelector('#mo-new2');
+    const same = () => {
+      card.querySelector('#mo-new2-hint').textContent = !again.value ? ''
+        : again.value === first.value ? 'Passwords match.' : 'Passwords do not match.';
+      return again.value === first.value;
+    };
+    again.addEventListener('input', same);
+    first.addEventListener('input', async (e) => {
+      same();
       if (!e.target.value) { hint.textContent = ''; return; }
       try {
         const r = await invoke('password_strength', { password: e.target.value });
@@ -422,17 +429,18 @@ async function ceremonyWizard(kind) {
     });
     card.querySelector('#mo-no').onclick = closeModal;
     card.querySelector('#mo-ok').onclick = async () => {
-      const newPassword = card.querySelector('#mo-new').value;
+      const newPassword = first.value;
       if (!newPassword) return;
+      if (!same()) { toast(again.value ? 'Passwords do not match' : 'Type the new password once more', 'err'); return again.focus(); }
       const btn = card.querySelector('#mo-ok');
-      busy(btn, true, 'Re-sealing…');
+      busy(btn, true, 'Changing…');
       try {
         const bioDropped = await invoke('change_password', {
           currentPassword: state.password, pin: state.pin, newPassword,
         });
         closeModal();
         toast(bioDropped
-          ? 'Password changed — re-enable fingerprint unlock in Settings'
+          ? 'Password changed. Turn fingerprint unlock on again in Settings'
           : 'Password changed', 'ok');
         renderAppLock();
       } catch (e) { busy(btn, false); toast(say(e), 'err'); }
@@ -479,8 +487,8 @@ function suggestPinStep(password) {
     const card = openModal(
       `<h3>Set a PIN</h3>
        <p>Unlock Sona with a short PIN instead of typing your full password every time.
-          4–8 characters; ${sec.ceremony_min_pin_len}+ also lets it authorize account
-          changes. Five wrong tries and it falls back to the password.</p>
+          4 to 8 digits, or anything you can type; ${sec.ceremony_min_pin_len} or more if you want to
+          change your username or password later. After five wrong tries it asks for the password.</p>
        <input id="mo-pin1" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="new PIN" />
        <input id="mo-pin2" type="password" inputmode="numeric" maxlength="8" autocomplete="off" placeholder="repeat PIN" />
        <p class="hint" id="mo-pin-hint"></p>
@@ -493,7 +501,7 @@ function suggestPinStep(password) {
       try {
         const r = await invoke('pin_strength', { pin: p1.value });
         hint.textContent = r.acceptable
-          ? (r.ceremony_grade ? 'Good — long enough for account changes too.' : 'OK for unlock; 6+ characters to authorize account changes.')
+          ? (r.ceremony_grade ? 'Good, long enough for everything.' : 'Good for unlocking. To change your username or password, 6 or more.')
           : 'Needs: ' + r.problems.join(', ');
       } catch (_) {}
     });
@@ -510,7 +518,7 @@ function suggestPinStep(password) {
       } catch (e) { busy(btn, false); toast(say(e), 'err'); }
     };
     card.querySelector('#mo-ok').onclick = go;
-    p2.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    enterPresses(['#mo-pin1', '#mo-pin2'], '#mo-ok');
     card.querySelector('#mo-no').onclick = done;
   });
 }
@@ -523,7 +531,7 @@ function suggestAutoUnlockStep(password) {
           key store — no password or PIN to type. Anyone who can use your unlocked
           computer session can then open your chats; the sealed vault still protects a
           stolen disk or backup.</p>
-       <button class="btn" id="mo-ok">Turn on auto-unlock</button>
+       <button class="btn" id="mo-ok">Turn on automatic unlock</button>
        <button class="btn btn-ghost btn-sm" id="mo-no">Not now</button>`);
     const done = () => { closeModal(); resolve(); };
     card.querySelector('#mo-ok').onclick = async () => {
@@ -531,7 +539,7 @@ function suggestAutoUnlockStep(password) {
       busy(btn, true, 'Turning on…');
       try {
         await invoke('set_auto_unlock', { password, pin: null, enable: true });
-        toast('Auto-unlock on', 'ok');
+        toast('Automatic unlock on', 'ok');
       } catch (e) { toast(say(e), 'err'); }
       done();
     };

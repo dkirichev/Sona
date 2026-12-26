@@ -24,6 +24,8 @@ const KEYS_KEPT: usize = 1024;
 /// What a group's thread says when we go, or come back.
 pub(super) const REMOVED: &str = "You were removed from the group";
 pub(super) const LEFT: &str = "You left the group";
+pub(super) const CREATED: &str = "You created the group";
+pub(super) const ADDED: &str = "You were added to the group";
 pub(super) const ADDED_BACK: &str = "You were added back to the group";
 
 /// How long after an admin was told of our username they are told again.

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use client_core::call::{run_call, AudioIo, CallTicket, SAMPLES_PER_FRAME};
 use client_core::groupcall::{run_group_call, GroupCallEvent, GroupLeg};
 use client_core::groupshare::api::{
-    GroupMediaEvent, GroupMediaIo, GroupMediaShared, GroupMediaSink, ShareFocus,
+    GroupMediaEvent, GroupMediaIo, GroupMediaShared, GroupMediaSink, Viewing,
 };
 use client_core::groupshare::run::run_group_media;
 use client_core::groupshare::PeerCaps;
@@ -288,6 +288,7 @@ fn member(kind: Kind, muted: bool) -> Member {
                 legs_rx,
                 GroupMediaIo {
                     audio: audio.clone(),
+                    camera: NoVideo,
                     screen: NoVideo,
                     screen_audio: NoScreenAudio,
                     sink: NoSink,
@@ -297,7 +298,7 @@ fn member(kind: Kind, muted: bool) -> Member {
                     toggles: toggles.clone(),
                     gains: Default::default(),
                     caps: PeerCaps::default(),
-                    focus: ShareFocus::default(),
+                    viewing: Viewing::default(),
                 },
                 stop_rx,
                 events,

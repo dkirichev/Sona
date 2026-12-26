@@ -2,56 +2,6 @@ use super::*;
 use crate::api::keyproof::own_key_proof;
 
 impl Client {
-    /// Remove a device from our account: publish a roster epoch without it (revocation).
-    /// The relay drops the device's mailbox directory record on publish, so its socket
-    /// auth and any *new* inbound sessions stop at once; peers drop its session when they
-    /// next resolve our roster. Only the primary can do this.
-    pub async fn revoke_device(
-        &self,
-        account: &Account,
-        history: &mut History,
-        device_id: &str,
-    ) -> Result<u64> {
-        if device_id == PRIMARY_DEVICE_ID {
-            return Err(ClientError::Protocol(
-                "cannot revoke the primary device".into(),
-            ));
-        }
-        let username = account.account_id().to_string();
-        let username_hash = account.identity_hash().as_str().to_string();
-        let prev = self
-            .fetch_own_roster(&username_hash)
-            .await?
-            .ok_or_else(|| ClientError::Protocol("no roster to revoke from".into()))?;
-        if !prev.devices.iter().any(|d| d.device_id == device_id) {
-            return Err(ClientError::Protocol("no such device".into()));
-        }
-        let records: Vec<DeviceRecord> = prev
-            .devices
-            .into_iter()
-            .filter(|d| d.device_id != device_id)
-            .collect();
-        let next_seq = prev.seq + 1;
-        let roster = account.kt_roster_entry(next_seq, records.clone(), now());
-        self.publish_own_roster(account, &roster).await?;
-
-        let primary_key = account.ratchet_ref().identity_key();
-        history.set_self_roster_seq(next_seq);
-        let rdevices: Vec<RosterDevice> = records
-            .iter()
-            .map(|d| RosterDevice {
-                device_id: d.device_id.clone(),
-                identity_key: d.identity_key.clone(),
-                signing_key: d.signing_key.clone(),
-            })
-            .collect();
-        let bseq = history
-            .pinned_roster(&username)
-            .map(|p| p.binding_seq)
-            .unwrap_or(0);
-        let _ = history.pin_roster(&username, bseq, next_seq, &primary_key, rdevices);
-        Ok(next_seq)
-    }
     /// (Current primary) Offer to make `target_device_id` the account's primary. Sends
     /// the signed rotation + our demoted record E2E to that device and records the
     /// pending demotion; the caller should poll

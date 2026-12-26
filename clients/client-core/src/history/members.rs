@@ -199,6 +199,7 @@ impl History {
         if from == to || !self.same_account(from, to) {
             return;
         }
+        self.settings_move(from, to);
         let Some(before) = self.conversations.remove(from) else {
             return;
         };

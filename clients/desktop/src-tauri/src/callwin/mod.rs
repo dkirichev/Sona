@@ -13,8 +13,8 @@
 //!   fullscreen (no title bar, no panel), and every way out — the page leaving it, the
 //!   window hidden to the tray, the call over — takes the window out of it again.
 //!
-//! Desktop only; on Android the commands answer without doing anything and the main
-//! window is the stage's only home.
+//! On Android the main window is the stage's only home: fullscreen takes the system's bars away
+//! from over it, and the other commands answer without doing anything.
 
 pub(crate) mod plan;
 #[cfg(test)]
@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use serde::Serialize;
 
+#[cfg(target_os = "linux")]
+pub(crate) use window::learn_display;
 #[cfg(desktop)]
 pub(crate) use window::{on_window_event, show_main};
 
@@ -202,7 +204,15 @@ pub fn call_window_fullscreen(window: tauri::Window, on: bool) -> Result<(), Str
         window::set_fullscreen(&window, on);
         Ok(())
     }
-    #[cfg(not(desktop))]
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager as _;
+        if let Some(window) = window.get_webview_window(window.label()) {
+            crate::notifier::fullscreen(&window, on);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
     {
         let _ = (window, on);
         Ok(())

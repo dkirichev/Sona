@@ -26,7 +26,8 @@ function openQuickSwitcher() {
       b.type = 'button';
       b.className = 'qs-item' + (i === 0 ? ' active' : '');
       const display = c.nickname || c.username;
-      b.innerHTML = `<div class="avatar" style="--av-h:${hue(c.kind === 'group' ? c.peer : c.username)};width:26px;height:26px;font-size:12px">${c.kind === 'group' ? icon('users') : escapeHtml(initial(display))}</div><span>${escapeHtml(display)}</span>`;
+      b.innerHTML = `<div class="avatar av-sm" data-hue="${escapeHtml(c.kind === 'group' ? c.peer : c.username)}">${c.kind === 'group' ? icon('users') : escapeHtml(initial(display))}</div><span>${escapeHtml(display)}</span>`;
+      paintHues(b);
       b.onclick = () => { closeModal(); openConv(c); };
       list.appendChild(b);
     });
@@ -45,13 +46,14 @@ function openQuickSwitcher() {
 
 // Edit our last own text message when ArrowUp is pressed in an empty composer.
 async function editLastOwnMessage() {
-  if (cur.kind !== 'chat' || !cur.peer) return;
+  const { kind, peer } = cur;
+  if (kind !== 'chat' || !peer) return;
   try {
     // Editable = own message ≤5 min old — the newest few dozen more than cover it.
-    const t = await invoke('thread', { peer: cur.peer, limit: 50 });
+    const t = await invoke('thread', { peer, limit: 50 });
     const now = Math.floor(Date.now() / 1000);
     const m = [...t.messages].reverse().find((x) => x.direction === 'outgoing' && !x.attachment && !x.sticker && !x.system && now - x.sent_at <= 300);
-    if (m) editModal(m);
+    if (m && cur.peer === peer && !$('#th-input').value) startEdit(m);
   } catch (_) {}
 }
 
@@ -73,14 +75,22 @@ document.addEventListener('keydown', (e) => {
   if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); stepChat(1); return; }
   // Esc: close whatever overlay is on top, else step back — reuse the popstate router.
   if (e.key === 'Escape') {
+    if (e.defaultPrevented) return; // a menu or a list had it, and is shut: that was all it was for
     const epk = $('#emojipk');
     if (!$('#modal').hidden || !$('#ctxmenu').hidden || !$('#lightbox').hidden ||
         !$('#vidbox').hidden || (epk && !epk.hidden) ||
         !$('#camui').hidden || !$('#msel').hidden || cmpPanelOpen() ||
-        (current === 'thread' && !$('#th-searchbar').hidden) || MAIN_SCREENS.has(current)) {
+        editing || (current === 'thread' && !$('#th-searchbar').hidden) || MAIN_SCREENS.has(current)) {
       history.back();
     }
     return;
+  }
+  // A menu or a dialog that shuts can leave the keyboard nowhere: what is typed then is for the
+  // open chat, unless something lies over that.
+  if (e.key.length === 1 && e.key !== ' ' && !mod && !e.altKey && current === 'thread' && !IS_ANDROID
+      && document.activeElement === document.body && !picked
+      && ['modal', 'callui', 'lightbox', 'vidbox', 'camui', 'msel', 'scanui'].every((id) => $('#' + id).hidden)) {
+    $('#th-input').focus();
   }
   // ArrowUp in an empty composer edits our last message.
   if (e.key === 'ArrowUp' && e.target === $('#th-input') && !$('#th-input').value.trim() && !attachQueue.length) {

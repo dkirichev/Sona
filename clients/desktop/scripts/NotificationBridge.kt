@@ -65,6 +65,8 @@ object NotificationBridge {
   @JvmStatic external fun nativeSetPushToken(token: String)
   @JvmStatic external fun nativeSetUpEndpoint(endpoint: String)
   @JvmStatic external fun nativeOpenIntent(json: String)
+  /// What the lock screen did for the answer given as `press` (`CallActivity.askToGo`).
+  @JvmStatic external fun nativeKeyguard(press: Long, outcome: Int)
 
   private fun app(): Context = SonaApp.instance
   private fun nm(ctx: Context): NotificationManager =
@@ -177,15 +179,21 @@ object NotificationBridge {
   ///
   /// The *tap* still goes to `MainActivity`, because a tap happens on a screen that is
   /// already unlocked and going straight there is right.
+  ///
+  /// Returns the number under which that window will tell what the lock screen did
+  /// (`CallActivity.expectUnlock`), 0 if the ring's own window is telling it already.
   @JvmStatic
-  fun openAppForUnlock() {
+  fun openAppForUnlock(): Long {
     val ctx = app()
+    // One of ours is asking the lock screen to go already.
+    val asking = CallActivity.isHandlingUnlock()
+    val press = if (asking) 0L else CallActivity.expectUnlock()
     val i = Intent(ctx, MainActivity::class.java).apply {
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
     try {
       // Not in front of a window of ours that is asking the keyguard to go: it opens the app.
-      if (!CallActivity.isHandlingUnlock()) ctx.startActivity(i)
+      if (!asking) ctx.startActivity(i)
     } catch (_: Throwable) {
       // Refused outright (rare — the usual failure is silent); the full-screen intent
       // below is the path that does not depend on a grant.
@@ -231,7 +239,7 @@ object NotificationBridge {
       // visible, so its request is the one that can succeed, and firing a full-screen
       // intent at the same `singleInstance` activity would replace it mid-flight and
       // cancel exactly that request.
-      .apply { if (!CallActivity.isHandlingUnlock()) setFullScreenIntent(fsi, true) }
+      .apply { if (!asking) setFullScreenIntent(fsi, true) }
       .setContentIntent(pi)
       // UNLOCK_TO_ANSWER_SECS — the engine's own deadline clears it too; this is the
       // backstop for a process that dies holding it. A notification-level timeout, so the
@@ -239,6 +247,7 @@ object NotificationBridge {
       .setTimeoutAfter(45_000)
       .build()
     nm(ctx).notify(UNLOCK_ID, n)
+    return press
   }
 
   /// The unlock attempt resolved (answered, expired, or the call ended): take its prompt
@@ -708,6 +717,30 @@ object NotificationBridge {
     } catch (_: Throwable) {
       // Play Services absent or Firebase not initialized — reported via healthJson.
     }
+  }
+
+  /** A web address from a message (cmd/links.rs has looked at it) into the browser. */
+  @JvmStatic
+  fun openLink(url: String): Boolean =
+    try {
+      app().startActivity(
+        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
+          .addCategory(Intent.CATEGORY_BROWSABLE)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      )
+      true
+    } catch (_: Exception) {
+      false // no browser on this phone
+    }
+
+  /** A call's picture over the whole screen: the clock and the buttons away (a swipe from the edge has them
+   *  back for a moment), or here again. On the main thread (callwin, `call_window_fullscreen`). */
+  @JvmStatic
+  fun fullscreen(activity: android.app.Activity, on: Boolean) {
+    val bars = androidx.core.view.WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+    bars.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    val all = androidx.core.view.WindowInsetsCompat.Type.systemBars()
+    if (on) bars.hide(all) else bars.show(all)
   }
 
   // ── Native clipboard image (paste fallback) ──

@@ -4,6 +4,7 @@
 
 use super::queue::{Hook, Lost, Op, Stage};
 use super::*;
+use crate::store::RowId;
 use protocol_types::{IdentityHash, PayloadKind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -42,8 +43,14 @@ fn env(to: &str, id: &str) -> Envelope {
 fn insert(to: &str, id: &str) -> Op {
     Op::Insert {
         env: env(to, id),
+        copy: None,
         expires_at: Some(u64::MAX / 4),
     }
+}
+
+fn delete(target: String, msg_id: String) -> Op {
+    let row = RowId { msg_id, copy: None };
+    Op::Delete { target, row }
 }
 
 fn writer(path: &str, hook: Option<Hook>) -> Db {
@@ -250,7 +257,7 @@ fn many_writers_and_acks_interleaved_leave_exactly_the_queue_in_its_order() {
                             let id = queues[m].remove(k);
                             let target = IdentityHash::from_identifier(mailboxes[m]);
                             let target = target.as_str().to_owned();
-                            (Op::Delete { target, msg_id: id }, false)
+                            (delete(target, id), false)
                         } else {
                             let id = format!("t{t}-m{i}");
                             queues[m].push(id.clone());

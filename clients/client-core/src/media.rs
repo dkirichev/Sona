@@ -28,6 +28,9 @@
 //!   advertised the `media2` capability inside the ratchet-encrypted offer/answer,
 //!   and (b) the relay's `joined` message reports `media >= 2` (an old relay closes
 //!   connections on video-sized frames — better to degrade to voice than drop calls).
+//! * **Sent to who watches.** The peer says which one of our camera and our screen it watches;
+//!   that is encoded and sent, and of the other it gets a very blurry preview ([`watch`],
+//!   [`preview`]). A peer from before that says nothing and is sent both.
 //! * **Latency discipline.** Encoding is skipped — never queued — when the socket is
 //!   backlogged (drop-before-encode keeps the H.264 reference chain intact), capture
 //!   sources hand over only their freshest frame, and decode runs off the socket task
@@ -57,12 +60,14 @@ pub mod group;
 mod offload;
 pub(crate) mod pad;
 pub(crate) mod playout;
+pub mod preview;
 pub mod qp;
 pub mod scale;
 mod send;
 pub mod sharerx;
 pub(crate) mod stamp;
 pub mod uplink;
+pub mod watch;
 
 use decode::DecodeMsg;
 use send::{Outbound, Pacing};
@@ -559,15 +564,15 @@ pub enum ControlMsg {
         #[serde(rename = "q", default, skip_serializing_if = "is_zero")]
         decode_queue: u32,
     },
-    /// Group calls only: what this viewer asks the sharer to send it of `track` — `l` is
-    /// [`Layer`](crate::groupshare::api::Layer) numbered 0 nothing, 1 the thumbnail, 2
-    /// the full stream (`group::control`). The sharer applies one only if its control
-    /// sequence is above the last `want` it applied for that track on this leg.
+    /// What this viewer asks the sender to send it of `track` — `l` is
+    /// [`Layer`](crate::groupshare::api::Layer) numbered 0 nothing, 1 the thumbnail (group
+    /// calls only), 2 the full stream (`group::control`). The sender applies one only if its
+    /// control sequence is above the last `want` it applied for that track on this leg.
     ///
-    /// Sent only through `group::control`, which refuses any peer that has not shown
-    /// `gshare1`: a 1:1 call and a group leg to an older member never carry one. An
-    /// older client cannot read it and drops it, as it drops any control message it
-    /// does not know; a 1:1 session ignores one.
+    /// In a group call it goes only through `group::control`, which refuses any peer that
+    /// has not shown `gshare1`. In a 1:1 call ([`watch`]) it is said of every track of the
+    /// peer's that is on; a client from before that drops it, read or unread, and sends its
+    /// video as it always did.
     Want {
         #[serde(rename = "k")]
         track: u8,
@@ -585,6 +590,18 @@ pub enum ControlMsg {
         layer: crate::groupshare::api::Layer,
         #[serde(rename = "r", default, skip_serializing_if = "is_false")]
         reduced: bool,
+    },
+    /// A very blurry preview of `track`, for a peer that does not watch it ([`preview`]):
+    /// `a` is 100 times its width over its height, `d` 64 bytes in base64 without padding.
+    /// It fits a control cell exactly like any other. An older client drops it.
+    #[serde(rename = "pv")]
+    Preview {
+        #[serde(rename = "k")]
+        track: u8,
+        #[serde(rename = "a")]
+        aspect: u16,
+        #[serde(rename = "d")]
+        data: String,
     },
 }
 
@@ -1037,6 +1054,10 @@ pub struct MediaToggles {
     /// and answering when asked, so the *peer's* video is steered as before — one end
     /// turning this off must not be the other's picture freezing.
     pub video_adaptive: Arc<AtomicBool>,
+    /// Which of the peer's streams is watched here, in a 1:1 call: that one is asked for and
+    /// shown, and of the others there are previews ([`watch`]). A group call's is its own
+    /// (`groupshare::api::Watch`).
+    pub watch: watch::OneWatch,
     /// Where this session's account of its outbound video goes: the process-wide record
     /// [`take_video_stats`] reads, unless it is given one of its own. Read once, as the
     /// session starts.
@@ -1064,6 +1085,7 @@ impl Default for MediaToggles {
             voice_gain: Arc::new(AtomicU32::new(crate::call::GAIN_UNITY)),
             video_feedback: Arc::new(AtomicBool::new(video_feedback_enabled())),
             video_adaptive: Arc::new(AtomicBool::new(true)),
+            watch: Default::default(),
             video_stats: VideoStats::default(),
         }
     }
@@ -1135,6 +1157,17 @@ pub enum MediaEvent {
     /// session's first voice frame, whatever it says (a session that resumes a call must
     /// not leave the last one's word standing), and at every change.
     PeerMic { muted: Option<bool> },
+    /// The peer started or stopped speaking ([`crate::speaking`]), as heard here — before the
+    /// listener's own volume. A session starts with nobody speaking and says nothing at its end.
+    PeerSpeaking { on: bool },
+    /// A preview of a track of the peer's that is on and not watched here ([`preview`]).
+    Preview {
+        track: Track,
+        preview: preview::Preview,
+    },
+    /// The peer watches this track of ours, or not any more. Only a peer that says so
+    /// (`want`) is heard of here: an older version is sent everything and says nothing.
+    PeerWatching { track: Track, on: bool },
     /// The peer hung up (or its connection died).
     PeerLeft,
     /// The session ended (stop signal, socket close, or fatal error).
@@ -1218,6 +1251,9 @@ const REPORT_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 const REPORT_SPACING: std::time::Duration = std::time::Duration::from_millis(40);
 /// A voice frame is due every 20 ms; this long without one is news.
 const VOICE_OVERDUE: std::time::Duration = std::time::Duration::from_millis(60);
+/// Nothing of the peer's voice for this long: whatever they were saying, it is not heard.
+/// As long as [`crate::speaking`] takes a pause to be.
+const SPEAKING_UNHEARD: std::time::Duration = std::time::Duration::from_millis(360);
 /// Probes sent, a second apart, each time one of our video tracks starts, before
 /// concluding the peer is a client that does not answer them.
 const PROBE_ATTEMPTS: u8 = 3;
@@ -1247,15 +1283,19 @@ struct Accounts {
     /// Things said once rather than every second (how a share's size is being chosen).
     notes: Vec<String>,
     /// The latest one-line account of each outbound video track, by [`peer_slot`];
-    /// overwritten about once a second while the track is on.
-    latest: [Option<String>; 2],
+    /// overwritten about once a second while the track is on — and of a group call's pairs
+    /// ([`PAIRS_LINE`]).
+    latest: [Option<String>; 3],
 }
+
+/// Where in a session's account a group call says what each of its pairs did.
+const PAIRS_LINE: usize = 2;
 
 /// The process-wide record: where every session's account goes unless it was given one
 /// of its own, and what [`take_video_stats`] reads. The shell runs one call at a time.
 static VIDEO_STATS: std::sync::Mutex<Accounts> = std::sync::Mutex::new(Accounts {
     notes: Vec::new(),
-    latest: [None, None],
+    latest: [None, None, None],
 });
 
 /// Where a session keeps the account of its outbound video ([`MediaToggles::video_stats`]).
@@ -1272,7 +1312,7 @@ impl VideoStats {
     pub fn own() -> VideoStats {
         VideoStats(Some(Arc::new(std::sync::Mutex::new(Accounts {
             notes: Vec::new(),
-            latest: [None, None],
+            latest: [None, None, None],
         }))))
     }
 
@@ -1397,6 +1437,16 @@ where
     let video_active = Arc::new(AtomicBool::new(false));
     let kf_camera = Arc::new(AtomicBool::new(false));
     let kf_screen = Arc::new(AtomicBool::new(false));
+    // What the peer wants of our two video tracks, what we ask of its (see [`watch`]), and
+    // the previews of whatever is not watched: ours from the encode task, the peer's as they
+    // arrive, and those made here of an older peer's frames.
+    let mut wanted = watch::Wanted::new();
+    let mut watching = group::want::Watching::default();
+    let (pv_tx, mut pv_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut previews = preview::Inbox::default();
+    // The peer sends previews: it sends no video of what we do not ask for.
+    let mut peer_obeys = false;
 
     // ── Reliable-send task: everything that must arrive intact (video cells, control
     //    cells) goes out from there and nowhere else — see [`send`]. ──
@@ -1438,6 +1488,7 @@ where
         let pacing = pacing.clone();
         let audio_shed = audio_shed.clone();
         let mut stop = stop.clone();
+        let wanted = [Track::Camera, Track::Screen].map(|t| wanted.flag(peer_slot(t)));
         tokio::spawn(async move {
             let secs = |fps: f32| std::time::Duration::from_secs_f32(1.0 / fps);
             let mut cam = encode::Leg::new(
@@ -1464,6 +1515,8 @@ where
                 session_epoch,
                 toggles.video_stats.clone(),
             );
+            [cam.wanted, scr.wanted] = wanted;
+            let mut blurs = [preview::Maker::default(), preview::Maker::default()];
             // Where each track's frames go: sealed with its own key, onto the one send
             // queue.
             let mut cam_out = encode::one::OneQueue {
@@ -1567,6 +1620,8 @@ where
                 };
                 encode::pump(&mut cam, &mut link, &mut cam_out, undecided, &codec).await;
                 encode::pump(&mut scr, &mut link, &mut scr_out, undecided, &codec).await;
+                cam.blur(Track::Camera, &mut blurs[0], &pv_tx, now);
+                scr.blur(Track::Screen, &mut blurs[1], &pv_tx, now);
 
                 let since = now.duration_since(accounted);
                 if since >= std::time::Duration::from_secs(1) {
@@ -1580,9 +1635,9 @@ where
                         )
                     };
                     let lines = [
-                        cam.was_on
+                        cam.going
                             .then(|| cam.account(&link, waiting(), since.as_secs_f32())),
-                        scr.was_on
+                        scr.going
                             .then(|| scr.account(&link, waiting(), since.as_secs_f32())),
                     ];
                     for (slot, line) in lines.into_iter().enumerate() {
@@ -1612,6 +1667,15 @@ where
             open_cam,
             open_scr,
             sink.clone(),
+            Some(preview::Unwatched::new(
+                {
+                    let watch = toggles.watch.clone();
+                    move |track| watch.is(track)
+                },
+                move |track, preview| {
+                    let _ = seen_tx.send((track, preview));
+                },
+            )),
             ack_tx,
             kfreq_tx,
         ))
@@ -1629,6 +1693,7 @@ where
     // Has a single voice frame opened yet? (E-7)
     let mut voice_flowing_sent = false;
     let mut mic_news = crate::call::MicNews::default();
+    let mut speaking = crate::speaking::SpeakingMeter::default();
     // The last voice tick read the microphone (there was one, and we were not muted).
     let mut reading_mic = false;
     // When the peer joined the room, so a call that never produces audio can be given up on
@@ -1720,7 +1785,9 @@ where
             let willing = peer_speaks_feedback && toggles.video_feedback.load(Ordering::Relaxed);
             let mut sent = false;
             for (slot, track) in [Track::Camera, Track::Screen].into_iter().enumerate() {
-                let live = peer_declared[slot]
+                // (One it says is on and does not send, because we do not ask for it, has
+                // nothing to report. An older peer sends it all the same.)
+                let live = peer_declared[slot] && (watching.asks(slot) || !peer_obeys)
                     || peer_seen[slot]
                         .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2));
                 let due = reported_at[slot].is_none_or(|at| {
@@ -1751,6 +1818,31 @@ where
             if sent {
                 voice_lo = None;
                 report_now = false;
+            }
+        }};
+    }
+
+    // Ask the peer for what is watched, and for nothing else that is on.
+    macro_rules! ask {
+        () => {{
+            let now = std::time::Instant::now();
+            let on = [0, 1].map(|slot| peer_declared[slot] || peer_on[slot]);
+            // (Without feedback this end is one from before it: it says nothing.)
+            let speaks = toggles.video_feedback.load(Ordering::Relaxed);
+            while let Some((slot, layer)) = speaks
+                .then(|| watching.poll(toggles.watch.slot(), on, now))
+                .flatten()
+            {
+                if layer != crate::groupshare::api::Layer::None {
+                    // It has been silent for as long as we did not want it: its liveness,
+                    // and what is reported of it, start here.
+                    peer_seen[slot] = Some(now);
+                    opened[slot] = None;
+                }
+                let track = [Track::Camera, Track::Screen][slot] as u8;
+                if let Ok(cell) = (ControlMsg::Want { track, layer }).seal(&mut ctl_seal) {
+                    let _ = ctrl_tx.send(vec![cell]);
+                }
             }
         }};
     }
@@ -1879,19 +1971,40 @@ where
                         crate::call::apply_gain(&mut playout, voice_gain.load(Ordering::Relaxed));
                         audio.write_frame(&playout);
                     }
+                    // Their voice stopped coming mid-word: nobody is heard speaking.
+                    if voice_at.is_some_and(|at| at.elapsed() >= SPEAKING_UNHEARD) {
+                        if let Some(on) = speaking.off() {
+                            let _ = events.send(MediaEvent::PeerSpeaking { on });
+                        }
+                    }
 
                     // A peer track whose cells have stopped is off, whatever the control
-                    // path did or did not say.
+                    // path did or did not say — unless there is no reason to expect any: we
+                    // do not ask for it, or it has yet to begin. (A peer that sends previews
+                    // is one whose word on it does not go missing.)
                     for track in [Track::Camera, Track::Screen] {
                         let i = peer_slot(track);
-                        let live = peer_seen[i]
-                            .is_some_and(|t| t.elapsed() < PEER_TRACK_TIMEOUT);
+                        let live = peer_declared[i]
+                            && (peer_obeys || !watching.asks(i) || peer_seen[i].is_none())
+                            || peer_seen[i].is_some_and(|t| t.elapsed() < PEER_TRACK_TIMEOUT);
                         if live != peer_on[i] {
                             peer_on[i] = live;
                             let _ = events.send(MediaEvent::PeerTrack { track, on: live });
                             if !live {
+                                peer_declared[i] = false;
+                                watching.track_changed(i);
+                                toggles.watch.ended(track);
                                 let _ = dec_tx.send(DecodeMsg::Reset(track));
                             }
+                        }
+                    }
+
+                    ask!();
+                    // An older peer's video, seen here and not shown.
+                    while let Ok((track, preview)) = seen_rx.try_recv() {
+                        let i = peer_slot(track);
+                        if (peer_declared[i] || peer_on[i]) && !toggles.watch.is(track) {
+                            let _ = events.send(MediaEvent::Preview { track, preview });
                         }
                     }
 
@@ -1907,11 +2020,13 @@ where
                     let v2 = video_active.load(Ordering::Relaxed);
                     // Edge-triggered track state signaling. The share's own sound is
                     // given up while the link is too small for it: it costs as much as
-                    // the voice does, and the voice comes first.
+                    // the voice does, and the voice comes first. It goes with the screen, to
+                    // who watches that.
                     let want = [
                         v2 && toggles.camera_on.load(Ordering::Relaxed),
                         v2 && toggles.screen_on.load(Ordering::Relaxed),
                         v2 && toggles.screen_audio_on.load(Ordering::Relaxed)
+                            && wanted.is(peer_slot(Track::Screen))
                             && !audio_shed.load(Ordering::Relaxed),
                     ];
                     // Asking the peer whether it reports is for steering our own video:
@@ -1933,6 +2048,9 @@ where
                     for (i, track) in [Track::Camera, Track::Screen, Track::ScreenAudio].into_iter().enumerate() {
                         if want[i] != sent_on[i] {
                             sent_on[i] = want[i];
+                            if i < 2 && wanted.track_changed(i) {
+                                let _ = events.send(MediaEvent::PeerWatching { track, on: false });
+                            }
                             let msg = if want[i] {
                                 ControlMsg::TrackOn { track: track as u8 }
                             } else {
@@ -1955,6 +2073,18 @@ where
                                 probes_left = PROBE_ATTEMPTS;
                                 probe_due = Some(std::time::Instant::now());
                             }
+                        }
+                    }
+                    // Previews of ours, for a peer that does not watch them.
+                    while let Ok((track, p)) = pv_rx.try_recv() {
+                        let slot = peer_slot(track);
+                        if !sent_on[slot] || wanted.is(slot) {
+                            continue;
+                        }
+                        let preview::Preview { aspect, data } = p;
+                        let msg = ControlMsg::Preview { track: track as u8, aspect, data };
+                        if let Ok(cell) = msg.seal(&mut ctl_seal) {
+                            let _ = ctrl_tx.send(vec![cell]);
                         }
                     }
                     if v2 && probe_due.is_some_and(|at| at <= std::time::Instant::now()) {
@@ -2103,6 +2233,9 @@ where
                                 if voice_dec.decode(&opus_bytes, &mut playout).is_ok() {
                                     crate::call::note_decoded(false);
                                     conceal.on_frame();
+                                    if let Some(on) = speaking.frame(&playout) {
+                                        let _ = events.send(MediaEvent::PeerSpeaking { on });
+                                    }
                                     crate::call::apply_gain(
                                         &mut playout,
                                         voice_gain.load(Ordering::Relaxed),
@@ -2129,7 +2262,14 @@ where
                                 // Handed over without waiting for the sink: see
                                 // `sharerx::Waiting`.
                                 let now = std::time::Instant::now();
-                                sa_rx.accept(seq, &opus_bytes, |pcm| sa_waiting.push(pcm, now));
+                                // (An older peer sends it whether its screen is watched or
+                                // not.)
+                                let heard = toggles.watch.is(Track::Screen);
+                                sa_rx.accept(seq, &opus_bytes, |pcm| {
+                                    if heard {
+                                        sa_waiting.push(pcm, now);
+                                    }
+                                });
                                 match sink.try_lock() {
                                     Ok(mut s) => sa_waiting.drain(now, |pcm| s.screen_audio(pcm)),
                                     Err(std::sync::TryLockError::WouldBlock) => {}
@@ -2172,10 +2312,22 @@ where
                                                 sa_waiting.clear(); // a new share's sound
                                             }
                                             if matches!(t, Track::Camera | Track::Screen) {
-                                                peer_declared[peer_slot(t)] = true;
-                                                peer_off_at[peer_slot(t)] = None;
+                                                let slot = peer_slot(t);
+                                                peer_declared[slot] = true;
+                                                peer_on[slot] = true;
+                                                peer_off_at[slot] = None;
+                                                // Said at once: the peer waits for this
+                                                // before it sends the first frame of all.
+                                                watching.track_changed(slot);
+                                                ask!();
                                             }
                                             let _ = events.send(MediaEvent::PeerTrack { track: t, on: true });
+                                            if let Some(preview) = matches!(t, Track::Camera | Track::Screen)
+                                                .then(|| previews.on(peer_slot(t)))
+                                                .flatten()
+                                            {
+                                                let _ = events.send(MediaEvent::Preview { track: t, preview });
+                                            }
                                         }
                                     }
                                     ControlMsg::TrackOff { track } => {
@@ -2183,10 +2335,14 @@ where
                                             if t == Track::ScreenAudio {
                                                 sa_waiting.clear(); // that share's sound is over
                                             }
+                                            // (Before the shell hears of it: the track may
+                                            // be back at once, and is then not watched.)
+                                            toggles.watch.ended(t);
                                             let _ = events.send(MediaEvent::PeerTrack { track: t, on: false });
                                             if matches!(t, Track::Camera | Track::Screen) {
                                                 let slot = peer_slot(t);
                                                 peer_declared[slot] = false;
+                                                watching.track_changed(slot);
                                                 opened[slot] = None;
                                                 // Off, as far as the liveness check is
                                                 // concerned too — or forty seconds from
@@ -2270,9 +2426,43 @@ where
                                             }
                                         }
                                     }
+                                    ControlMsg::Want { .. } if !feedback_on => {}
+                                    ControlMsg::Want { track, layer } => {
+                                        if let Some(t @ (Track::Camera | Track::Screen)) =
+                                            Track::from_byte(track)
+                                        {
+                                            let slot = peer_slot(t);
+                                            let news = wanted.apply(slot, cseq, layer, sent_on[slot]);
+                                            if let Some(on) = news {
+                                                let _ = events.send(MediaEvent::PeerWatching { track: t, on });
+                                            }
+                                            if news == Some(true)
+                                                && toggles.video_adaptive.load(Ordering::Relaxed)
+                                            {
+                                                // It starts here: ask afresh how far away
+                                                // the peer is, as at the start of a track.
+                                                probes_left = PROBE_ATTEMPTS;
+                                                probe_due = Some(std::time::Instant::now());
+                                            }
+                                        }
+                                    }
+                                    ControlMsg::Preview { track, aspect, data } => {
+                                        if let (Some(t @ (Track::Camera | Track::Screen)), Some(p)) = (
+                                            Track::from_byte(track),
+                                            preview::Preview::checked(aspect, data),
+                                        ) {
+                                            peer_obeys = true;
+                                            let slot = peer_slot(t);
+                                            let current = track_state_seq[slot].is_none_or(|at| cseq > at);
+                                            let p = previews.take(slot, cseq, p, current, peer_declared[slot]);
+                                            if let Some(preview) = p.filter(|_| !toggles.watch.is(t)) {
+                                                let _ = events.send(MediaEvent::Preview { track: t, preview });
+                                            }
+                                        }
+                                    }
                                     // Group calls' (never sent to a 1:1 peer): ignored,
-                                    // as v0.1.69 ignored them unread.
-                                    ControlMsg::Want { .. } | ControlMsg::Serving { .. } => {}
+                                    // as v0.1.69 ignored it unread.
+                                    ControlMsg::Serving { .. } => {}
                                 }
                             }
                         }

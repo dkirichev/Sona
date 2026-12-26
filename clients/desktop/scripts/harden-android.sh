@@ -33,7 +33,8 @@
 #      is auto-denied with no dialog unless declared in the manifest.
 #   6. Microphone permissions (RECORD_AUDIO + MODIFY_AUDIO_SETTINGS) — wry's webview
 #      permission handler requests both; either missing from the manifest silently
-#      denies getUserMedia (voice messages).
+#      denies getUserMedia (voice messages). And VIBRATE: without it the page's
+#      `navigator.vibrate` does nothing, and says nothing.
 #   7. proguard-sona.pro — keep rules so R8 doesn't strip the JNI-reflection-only
 #      bridge classes (MediaBridge controls, BiometricGate) from release builds.
 #   8. TelecomBridge.kt + androidx.core:core-telecom — Core-Telecom owns the call
@@ -127,6 +128,7 @@ mic_permitted() {
   grep -q 'android.permission.RECORD_AUDIO' "$MANIFEST" \
     && grep -q 'android.permission.MODIFY_AUDIO_SETTINGS' "$MANIFEST"
 }
+vibrate_permitted() { grep -q 'android.permission.VIBRATE' "$MANIFEST"; }
 PRO_FILE="$GEN_DIR/app/proguard-sona.pro"
 proguard_kept() { [ -f "$PRO_FILE" ] && grep -q 'MediaBridge' "$PRO_FILE"; }
 NETSEC_XML="$MAIN_DIR/res/xml/network_security_config.xml"
@@ -171,6 +173,13 @@ attest_installed() { [ -f "$HWATTEST_DST" ] && cmp -s "$HWATTEST_SRC" "$HWATTEST
 attest_kept() { [ -f "$PRO_FILE" ] && grep -q 'HwAttest' "$PRO_FILE"; }
 lifecycle_wired() { grep -q "SONA-LIFECYCLE" "$ACTIVITY"; }
 back_wired() { grep -q "SONA-BACK" "$ACTIVITY"; }
+dark_wired() {
+  local t; for t in "$MAIN_DIR/res"/values*/themes.xml; do
+    grep -q 'name="android:windowSplashScreenBackground"' "$t" && ! grep -q 'DayNight' "$t" || return 1
+  done
+  grep -q "SONA-DARK" "$ACTIVITY"
+}
+insets_wired() { grep -q "SONA-INSETS" "$ACTIVITY"; }
 firebase_gradle_wired() { grep -q 'firebase-messaging' "$GRADLE" && grep -q 'FCM_PROJECT' "$GRADLE"; }
 stat_icon_present() { [ -f "$STAT_ICON" ]; }
 telecom_installed() { [ -f "$TELECOM_DST" ] && cmp -s "$TELECOM_SRC" "$TELECOM_DST"; }
@@ -212,6 +221,7 @@ if [ "$MODE" = "check" ]; then
   if gate_installed; then note "BiometricGate.kt: installed (current)"; else note "BiometricGate.kt: MISSING or stale"; ok=1; fi
   if biometric_permitted; then note "USE_BIOMETRIC permission: present"; else note "USE_BIOMETRIC permission: MISSING"; ok=1; fi
   if mic_permitted; then note "mic permissions (RECORD_AUDIO + MODIFY_AUDIO_SETTINGS): present"; else note "mic permissions: MISSING or incomplete"; ok=1; fi
+  if vibrate_permitted; then note "VIBRATE permission: present"; else note "VIBRATE permission: MISSING (the page cannot buzz)"; ok=1; fi
   if proguard_kept; then note "proguard keep rules (JNI bridges): present"; else note "proguard keep rules: MISSING (release builds strip the bridges)"; ok=1; fi
   if media_installed; then note "MediaBridge.kt: installed (current)"; else note "MediaBridge.kt: MISSING or stale"; ok=1; fi
   if media_activity_wired; then note "MainActivity: media consent forwarder wired"; else note "MainActivity: media forwarder NOT wired"; ok=1; fi
@@ -222,7 +232,7 @@ if [ "$MODE" = "check" ]; then
   if delivery_installed; then note "DeliveryService.kt: installed (current)"; else note "DeliveryService.kt: MISSING or stale"; ok=1; fi
   if delivery_permitted; then note "delivery permissions + service: present"; else note "delivery permissions + service: MISSING"; ok=1; fi
   if delivery_kept; then note "proguard keep rule (DeliveryService): present"; else note "proguard keep rule (DeliveryService): MISSING"; ok=1; fi
-  if context_wired; then note "MainActivity: ndk-context init wired"; else note "MainActivity: ndk-context init NOT wired"; ok=1; fi
+  if context_wired; then note "MainActivity: activity handed to Rust"; else note "MainActivity: activity NOT handed to Rust"; ok=1; fi
   if notify_installed; then note "notification pipeline (SonaApp/NotificationBridge/Boot/FCM): installed"; else note "notification pipeline: MISSING or stale"; ok=1; fi
   if notify_manifest_wired; then note "notification manifest wiring: present"; else note "notification manifest wiring: MISSING"; ok=1; fi
   if update_receiver_wired; then note "delivery after an app update (MY_PACKAGE_REPLACED): present"; else note "delivery after an app update (MY_PACKAGE_REPLACED): MISSING (nothing is received until Sona is opened)"; ok=1; fi
@@ -234,6 +244,8 @@ if [ "$MODE" = "check" ]; then
   if attest_kept; then note "proguard keep rule (HwAttest): present"; else note "proguard keep rule (HwAttest): MISSING"; ok=1; fi
   if lifecycle_wired; then note "MainActivity: engine lifecycle forwarders wired"; else note "MainActivity: engine lifecycle NOT wired"; ok=1; fi
   if back_wired; then note "MainActivity: JS-routed back navigation wired"; else note "MainActivity: back navigation NOT wired (WebView-history back races the JS router)"; ok=1; fi
+  if dark_wired; then note "dark window and system bars: present"; else note "dark window and system bars: MISSING (white at the start and a dark clock on dark, on a phone in light mode)"; ok=1; fi
+  if insets_wired; then note "MainActivity: bars and keyboard kept clear on an old WebView: present"; else note "MainActivity: bars and keyboard on an old WebView: NOT kept clear (the keyboard covers the message field)"; ok=1; fi
   if firebase_gradle_wired; then note "gradle: firebase-messaging + FCM build fields wired"; else note "gradle: firebase NOT wired"; ok=1; fi
   if stat_icon_present; then note "ic_stat_sona: present"; else note "ic_stat_sona: MISSING"; ok=1; fi
   if notify_kept; then note "proguard keep rules (notification pipeline): present"; else note "proguard keep rules (notification pipeline): MISSING"; ok=1; fi
@@ -486,6 +498,18 @@ else
   note "mic permissions added (RECORD_AUDIO + MODIFY_AUDIO_SETTINGS)"
 fi
 
+# --------------------------------------------- 7b. vibration
+# A swipe that answers a message, a long press, a call that is up: the page asks for a short
+# buzz with `navigator.vibrate`, and the webview passes it on only if the app may vibrate. A
+# normal permission: nobody is asked. (The ring's own vibration is the system's.)
+if vibrate_permitted; then
+  note "VIBRATE permission already present — skipping"
+else
+  sed -i \
+    's|<application|<uses-permission android:name="android.permission.VIBRATE" />\n    <application|' "$MANIFEST"
+  note "VIBRATE permission added"
+fi
+
 # --------------------------------------------- 8. MediaBridge.kt (video calls / share)
 if media_installed; then
   note "MediaBridge.kt already current — skipping"
@@ -577,23 +601,23 @@ else
   note "media permissions + MediaProjectionService declared"
 fi
 
-# ---------------------- 11. ndk-context initialization (Rust JNI plumbing)
-# tao/wry stopped initializing the ndk-context crate; Rust's Keystore + biometric
-# code reads it. Hand over the activity right after super.onCreate (the native
+# ---------------------- 11. the activity for Rust (JNI plumbing)
+# Rust's prompts (biometrics, screen-share consent) need the activity; the application
+# context it has from SonaApp. Hand over the activity right after super.onCreate (the native
 # library is loaded by then).
 if context_wired; then
-  note "ndk-context init already wired — skipping"
+  note "activity already handed to Rust — skipping"
 else
   awk '
     /super.onCreate\(savedInstanceState\)/ {
       print
-      print "    // SONA-CONTEXT — hand the JavaVM + activity to Rust ndk-context (Keystore/biometrics)."
+      print "    // SONA-CONTEXT — hand the activity to Rust (biometric prompt, consent dialogs)."
       print "    MediaBridge.nativeInitAndroidContext(this)"
       next
     }
     { print }
   ' "$ACTIVITY" > "$ACTIVITY.tmp" && mv "$ACTIVITY.tmp" "$ACTIVITY"
-  note "MainActivity.kt: ndk-context init wired"
+  note "MainActivity.kt: activity handed to Rust"
 fi
 
 # ---------------------- 11b. JS-routed system back navigation
@@ -637,6 +661,55 @@ else
     { print }
   ' "$ACTIVITY" > "$ACTIVITY.tmp" && mv "$ACTIVITY.tmp" "$ACTIVITY"
   note "MainActivity.kt: JS-routed back navigation wired"
+fi
+
+# ---------------------- 11c. the app is dark whatever the phone is set to
+# Tauri's template follows the phone's light/dark setting. On a phone in light mode that made the
+# window white until the page was drawn, and the clock and the battery dark on the app's dark header.
+if dark_wired; then
+  note "dark window and system bars already wired — skipping"
+else
+  for t in "$MAIN_DIR/res"/values*/themes.xml; do
+    sed -i 's/Theme\.MaterialComponents\.DayNight\.NoActionBar/Theme.MaterialComponents.NoActionBar/' "$t"
+    for item in windowBackground windowSplashScreenBackground; do
+      grep -q "name=\"android:$item\"" "$t" \
+        || sed -i "s|^\( *\)</style>|\1    <item name=\"android:$item\">#07090B</item>\n&|" "$t"
+    done
+  done
+  if ! grep -q "SONA-DARK" "$ACTIVITY"; then
+    grep -q '^    enableEdgeToEdge()$' "$ACTIVITY" \
+      || fail "MainActivity.kt has no enableEdgeToEdge() of the known form (patch the bars' style by hand)"
+    sed -i \
+      -e 's|^    enableEdgeToEdge()$|    // SONA-DARK — light clock and battery on our dark header, also on a phone in light mode.\n    val bar = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)\n    enableEdgeToEdge(bar, bar)|' \
+      -e 's|{ sonaWebView = webView }|{\n    sonaWebView = webView\n    webView.setBackgroundColor(0xFF07090B.toInt()) // SONA-DARK: not white until the page is drawn\n  }|' \
+      "$ACTIVITY"
+  fi
+  dark_wired || fail "the dark window could not be wired"
+  note "dark window and system bars wired"
+fi
+
+# ---------------------- 11d. an old WebView: bars and keyboard
+# The window is drawn edge to edge. The WebView tells the page about the bars from version 136 and
+# makes room for the keyboard from 139; before that the header lay under the clock and the keyboard
+# over the message field. For those the window itself keeps clear, and the page hears of no insets.
+if insets_wired; then
+  note "insets for an old WebView already wired — skipping"
+else
+  grep -q '^    sonaWebView = webView$' "$ACTIVITY" || fail "MainActivity.kt: no onWebViewCreate of the known form"
+  sed -i 's|^    sonaWebView = webView$|&\
+    // SONA-INSETS: before 139 the WebView leaves the page under the keyboard (before 136 under the bars too).\
+    val chromium = android.webkit.WebView.getCurrentWebViewPackage()?.versionName?.substringBefore(\x27.\x27)?.toIntOrNull()\
+    if (chromium != null \&\& chromium < 139) {\
+      androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { v, insets ->\
+        val t = androidx.core.view.WindowInsetsCompat.Type.systemBars() or\
+          androidx.core.view.WindowInsetsCompat.Type.displayCutout() or androidx.core.view.WindowInsetsCompat.Type.ime()\
+        val r = insets.getInsets(t)\
+        v.setPadding(r.left, r.top, r.right, r.bottom)\
+        androidx.core.view.WindowInsetsCompat.CONSUMED\
+      }\
+    }|' "$ACTIVITY"
+  insets_wired || fail "the insets could not be wired"
+  note "MainActivity.kt: bars and keyboard on an old WebView wired"
 fi
 
 # ---------------------- 12. release signing (reads keystore.properties)

@@ -13,9 +13,10 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use super::super::decode::{self, DecodeMsg};
+use super::super::preview::Unwatched;
 use super::super::{video, MediaSink, Track, TrackOpen, SCREEN_AUDIO_SAMPLES};
 use super::leg::LegIn;
-use crate::groupshare::api::GroupMediaSink;
+use crate::groupshare::api::{GroupMediaSink, Viewing};
 
 /// The call's sink, shared by every leg's decode task and the session loop.
 pub(crate) type SharedSink = Arc<Mutex<dyn GroupMediaSink>>;
@@ -57,12 +58,15 @@ pub(super) struct Decoding {
 
 impl Decoding {
     /// Start one for leg `leg` (whose events go back on `back`), opening with `opens`
-    /// (the peer's camera and screen tracks).
+    /// (the peer's camera and screen tracks). What `viewing` says is not watched goes no
+    /// further than a preview: a thumbnail an older member sends unasked, a frame of a stream
+    /// just let go.
     pub(super) fn start(
         leg: u64,
         peer_key: &str,
         sink: &SharedSink,
         opens: (TrackOpen, TrackOpen),
+        viewing: &Viewing,
         back: &UnboundedSender<(u64, LegIn)>,
     ) -> Decoding {
         let (tx, rx) = unbounded_channel::<DecodeMsg>();
@@ -73,12 +77,25 @@ impl Decoding {
             peer_key: peer_key.to_string(),
             sink: sink.clone(),
         }));
+        let unwatched = match viewing {
+            Viewing::Watch(watch) => {
+                let (watch, back, peer_key) = (watch.clone(), back.clone(), peer_key.to_string());
+                Some(Unwatched::new(
+                    move |track| watch.of(&peer_key) == Some(track),
+                    move |track, preview| {
+                        let _ = back.send((leg, LegIn::Unwatched(track, preview)));
+                    },
+                ))
+            }
+            Viewing::Stage(_) => None,
+        };
         let task = tokio::spawn(decode::run(
             rx,
             queued.clone(),
             opens.0,
             opens.1,
             peer,
+            unwatched,
             ack_tx,
             kf_tx,
         ));

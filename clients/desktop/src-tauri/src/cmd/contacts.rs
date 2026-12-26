@@ -6,10 +6,10 @@ pub(crate) async fn edit_contact(
     f: impl FnOnce(&mut client_core::ContactPin),
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    if !s.history.with_contact_mut(username.trim(), f) {
+    if !s.history.set_for_contact(username.trim(), f) {
         return Err("no such contact".into());
     }
-    s.persist()
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 #[tauri::command]
@@ -21,7 +21,7 @@ pub async fn set_pinned(
     edit_contact(&state, &username, |c| c.pinned = pinned).await
 }
 
-/// Archive/unarchive a chat (local-only). Archiving also clears any manual-unread mark.
+/// Archive/unarchive a chat. Archiving also clears any manual-unread mark.
 #[tauri::command]
 pub async fn set_archived(
     state: tauri::State<'_, AppState>,
@@ -37,7 +37,8 @@ pub async fn set_archived(
     .await
 }
 
-/// Manually mark a chat unread (or clear it). Local-only; the badge shows until opened.
+/// Manually mark a chat unread (or clear it). The badge shows until opened, here or on another
+/// of our devices.
 #[tauri::command]
 pub async fn set_unread(
     state: tauri::State<'_, AppState>,
@@ -62,12 +63,12 @@ pub async fn clear_unread_on_open(
     username: String,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    let changed = s.history.with_contact_mut(username.trim(), |c| {
+    let changed = s.history.set_for_contact(username.trim(), |c| {
         c.unread = false;
         c.archived = false;
     });
     if changed {
-        s.persist()
+        cmd::own::save_and_tell(&state.inner, &mut s)
     } else {
         Ok(())
     }
@@ -124,21 +125,7 @@ pub(crate) async fn set_my_avatar_inner(
     let mut s = inner.lock().await;
     let client = s.client.clone().ok_or("not configured")?;
     s.history.set_my_avatar(avatar);
-    // Re-read the sanitized value so recipients get exactly what we stored (never raw input).
-    let stored = s.history.my_avatar().map(str::to_string);
-    if s.multi_device {
-        // Durable self-sync to our own other devices (retried across restarts via the outbox).
-        let sess = &mut *s;
-        if let Some(account) = sess.account.as_mut() {
-            match client
-                .prepare_profile_selfsync(account, &mut sess.history, stored)
-                .await
-            {
-                Ok(envs) if !envs.is_empty() => sess.history.outbox_push(envs, 0),
-                _ => {}
-            }
-        }
-    }
+    s.history.picture_set_here();
     // Skip blocked contacts — we drop their traffic and refuse sends, so they get no
     // picture. Pending requests too: an unaccepted stranger is not someone to broadcast
     // a profile picture to, and their row is keyed by identity key, not a username the
@@ -147,9 +134,8 @@ pub(crate) async fn set_my_avatar_inner(
     let notify: Vec<String> = contacts
         .filter(|name| s.history.profile_send_needed(name))
         .collect();
-    s.persist()?;
+    cmd::own::save_and_tell(inner, &mut s)?;
     drop(s);
-    spawn_outbox_drain(inner.clone(), client.clone(), 0);
     eng().spawn(broadcast_picture(inner.clone(), client, notify));
     Ok(())
 }
@@ -239,49 +225,60 @@ pub(crate) async fn set_blocked_inner(
     blocked: bool,
 ) -> Result<(), String> {
     let mut s = inner.lock().await;
-    if !s
-        .history
-        .with_contact_mut(username, |c| c.blocked = blocked)
-    {
+    if !s.history.set_for_contact(username, |c| c.blocked = blocked) {
         return Err("no such contact".into());
     }
-    s.persist()?;
-    let peer = s.history.pinned_contact_key(username).map(str::to_string);
-    if let Some(peer) = peer.clone().filter(|_| blocked) {
-        // Nor does anything still on its way to them go: what waits to be sent fails, and what
-        // is sealed for them otherwise is taken back.
-        let why = cmd::checks::blocked(username);
-        cmd::queue::fail(inner, &mut s, &peer, false, &why);
-        if let Some(client) = s.client.clone() {
-            match client.stop_sending_to(&mut s.history, username, &peer) {
-                Ok(untold) => {
-                    // One word for all of them, and a deletion matters more.
-                    let deletion = untold.iter().find(|c| c.body.is_none());
-                    if let Some(change) = deletion.or(untold.first()) {
-                        cmd::changes::say_untold(&peer, change, &why);
-                    }
-                }
-                Err(e) => crate::diag!("[contacts] what waits for a blocked contact stays: {e}"),
-            }
-        }
+    cmd::own::save_and_tell(inner, &mut s)?;
+    if let Some(peer) = s.history.pinned_contact_key(username).map(str::to_string) {
+        after_block(inner, &mut s, username, &peer, blocked);
         s.persist()?;
-    } else if let Some(peer) = peer {
-        // What they were owed goes now, and what was changed meanwhile.
-        s.owed.changes = true;
-        s.owed.due.insert(peer.clone());
-        cmd::changes::kick(inner);
-        cmd::queue::kick(inner, &peer, false);
-        spawn_profile_reconcile(inner.clone(), username.to_string());
     }
     // A blocked caller must not be able to ring this device while it is locked either.
     refresh_call_screen(&mut s);
     Ok(())
 }
 
-/// Delete a conversation. `for_both` additionally sends an end-to-end delete request to every
+/// The contact with the key `peer` was blocked, or is no longer, here or on another device of
+/// ours: what follows for what is on its way to them. (The caller writes the history.)
+pub(super) fn after_block(
+    inner: &Arc<Mutex<Session>>,
+    s: &mut Session,
+    username: &str,
+    peer: &str,
+    blocked: bool,
+) {
+    if blocked {
+        // Nor does anything still on its way to them go: what waits to be sent fails, and what
+        // is sealed for them otherwise is taken back.
+        let why = cmd::checks::blocked(username);
+        cmd::queue::fail(inner, s, peer, false, &why);
+        if let Some(client) = s.client.clone() {
+            match client.stop_sending_to(&mut s.history, username, peer) {
+                Ok(untold) => {
+                    // One word for all of them, and a deletion matters more.
+                    let deletion = untold.iter().find(|c| c.body.is_none());
+                    if let Some(change) = deletion.or(untold.first()) {
+                        cmd::changes::say_untold(peer, change, &why);
+                    }
+                }
+                Err(e) => crate::diag!("[contacts] what waits for a blocked contact stays: {e}"),
+            }
+        }
+    } else if !s.history.unblocked(peer) {
+        // What they were owed goes now, what was changed meanwhile, and what the block took back.
+        s.owed.changes = true;
+        s.owed.due.insert(peer.to_string());
+        cmd::changes::kick(inner);
+        cmd::queue::kick(inner, peer, false);
+        spawn_profile_reconcile(inner.clone(), username.to_string());
+    }
+}
+
+/// Delete a conversation, here and on our own other devices: as far as it goes here, so that what
+/// is written meanwhile stays. `for_both` additionally sends an end-to-end delete request to every
 /// device of the peer's, whose clients honor it (both sides already hold the plaintext —
-/// cooperative hygiene, not a security boundary), and has our own other devices wipe it. Local
-/// deletion always succeeds; the request goes out when the network allows.
+/// cooperative hygiene, not a security boundary). Local deletion always succeeds; the rest goes
+/// out when the network allows.
 #[tauri::command]
 pub async fn delete_chat(
     state: tauri::State<'_, AppState>,
@@ -306,6 +303,12 @@ pub(crate) async fn delete_chat_inner(
     let upto = s.history.conversation_upto(peer, now_secs());
     // First: what still waits for them is part of what is deleted, and goes no more.
     s.history.delete_conversation(peer);
+    if peer == client_core::NOTE_TO_SELF_PEER {
+        let all = client_core::history::Change::delete_conversation(Some(upto));
+        s.history.tell_of_note_change(all);
+        return cmd::own::save_and_tell(inner, &mut s);
+    }
+    s.history.contact_deleted_here(username, peer, upto.clone());
     if for_both {
         let whole = client_core::history::Change::delete_conversation(Some(upto));
         if s.history.peer_blocked(peer) {
@@ -316,7 +319,7 @@ pub(crate) async fn delete_chat_inner(
         }
     }
     s.history.remove_contact(username);
-    s.persist()?;
+    cmd::own::save_and_tell(inner, &mut s)?;
     drop(s);
     if let Some(client) = client.filter(|_| for_both) {
         cmd::changes::kick(inner);

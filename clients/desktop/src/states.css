@@ -1,0 +1,149 @@
+/* What is chosen, open, being written, spoken or searched for. A neutral fill says where you
+   are, green says yours or act here, red says danger or recording — each with a shape or a word. */
+
+/* An avatar in a line of text. */
+.avatar.av-sm { width: 26px; height: 26px; font-size: 12px; }
+.spinner.up-spin { margin: 14px auto; }
+#up-stage { text-align: center; }
+
+/* ── Whose ──────────────────────────────────────────────────────── */
+.who, .rb-label b.who, .bubble .sender.who { color: hsl(var(--who, 160) 65% 74%); }
+/* In a group each has their face beside the last of a run. */
+.thread.group .bubble.in { margin-left: 34px; }
+.avatar.av-msg { position: absolute; left: -35px; bottom: -1px; width: 28px; height: 28px; font-size: 12px; line-height: normal; white-space: normal; }
+
+/* ── The header's second line ───────────────────────────────────── */
+.bar-peer-sub svg { width: 12px; height: 12px; vertical-align: -2px; margin-right: 3px; }
+.bar-peer-sub.verified, .bar-peer-sub.typing { color: var(--brand-2); }
+.bar-peer-sub.bad { color: var(--danger); }
+.bar-peer-sub .spinner-sm { width: 10px; height: 10px; }
+.offline-note {
+  padding: 7px 16px; text-align: center; font-size: 12.5px; color: #fbbf24;
+  background: rgba(245,158,11,.08); border-top: 1px solid rgba(245,158,11,.2);
+}
+
+/* ── The chat list ──────────────────────────────────────────────── */
+.conv { position: relative; }
+@media (min-width: 900px) {
+  .conv.open { background: var(--panel-2); }
+  .conv.open::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 3px; border-radius: 3px; background: var(--faint); }
+}
+.conv-last .draft { color: #fbbf24; }
+.conv-time { font-variant-numeric: tabular-nums; }
+/* Swiped (js/22-rowswipe.js): what letting go does. */
+#ch-list { overflow-x: hidden; --glide-bg: var(--bg); }
+.conv.swiping { background: var(--panel); cursor: default; }
+.row-does {
+  position: absolute; top: 0; bottom: 0; width: 100px; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 3px; font-size: 11px; color: var(--faint); pointer-events: none;
+}
+.row-does.right { right: 100%; }
+.row-does.left { left: 100%; }
+.row-does svg { width: 19px; height: 19px; }
+.conv.armed .row-does { color: var(--brand-2); }
+
+/* ── Marked in the thread ───────────────────────────────────────── */
+.bubble.menu-on, .bubble.is-editing { outline: 1.5px solid var(--faint); outline-offset: 2px; }
+.bubble.is-editing { outline-color: var(--brand-2); }
+::highlight(find) { background-color: rgba(251,191,36,.38); }
+::highlight(find-now) { background-color: #fbbf24; color: #1a1200; }
+.link { text-decoration: underline; text-underline-offset: 2px; cursor: pointer; overflow-wrap: anywhere; }
+.bubble.in .link { color: var(--brand-2); }
+.link:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 3px; }
+.modal-card .link-full {
+  font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; max-height: 34vh; overflow-y: auto; padding: 10px 12px;
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; user-select: text; -webkit-user-select: text;
+}
+.link-full b { color: var(--text); }
+.modal-card .link-warn { color: #fbbf24; }
+.react-picker button.mine { background: color-mix(in srgb, var(--brand) 24%, transparent); border-radius: 12px; box-shadow: inset 0 0 0 1px var(--brand-dim); }
+
+/* ── Editing ────────────────────────────────────────────────────── */
+.eb-ico { display: inline-flex; color: var(--brand-2); }
+.eb-ico svg { width: 17px; height: 17px; }
+.editbar .rb-label { color: var(--brand-2); font-weight: 650; }
+.composer.editing .cmp-side, .composer.editing .cmp-plusinline { display: none; }
+
+/* ── Picking several ────────────────────────────────────────────── */
+.pick-count { flex: 1; font-size: 16px; font-weight: 600; }
+.pickbar { min-height: 63px; }
+.icon-btn.danger { color: var(--danger); }
+.screen.picking > .bar:not(.pickbar), .screen.picking > :is(.replybar, .attach-queue, .composer, .cmp-panel, .voicebar) { display: none; }
+.picking .thread { isolation: isolate; }
+.picking .thread .bubble { cursor: pointer; user-select: none; -webkit-user-select: none; }
+.picking .thread .bubble > * { pointer-events: none; }
+.picking .msg-act { display: none; }
+/* The circle stands beside the message, on the side that has room; the whole row is tinted. */
+.picking .thread .bubble[role="checkbox"]::after {
+  content: ""; position: absolute; top: 50%; width: 20px; height: 20px; margin-top: -11px; border-radius: 50%;
+  border: 2px solid var(--faint); background: center / 13px no-repeat; box-sizing: border-box;
+}
+.picking .thread .bubble.out::after { right: calc(100% + 12px); }
+.picking .thread .bubble.in::after { left: calc(100% + 12px); }
+.picking .thread .bubble.picked::after {
+  border-color: var(--brand); background-color: var(--brand);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2304150e' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 13l4 4L19 6'/%3E%3C/svg%3E");
+}
+.picking .thread .bubble.picked::before { content: ""; position: absolute; inset: -2px -100vw; background: rgba(16,185,129,.12); z-index: -1; }
+.picking .thread .bubble[role="checkbox"]:focus-visible { border-radius: 16px; }
+
+/* ── Forwarding to several ──────────────────────────────────────── */
+.fw-chips { display: flex; gap: 6px; overflow-x: auto; margin: 4px 0 6px; }
+.fw-chip {
+  flex: none; display: inline-flex; align-items: center; gap: 5px; max-width: 150px; padding: 6px 9px; font-size: 12.5px;
+  border: 1px solid var(--brand-dim); border-radius: 999px; background: rgba(16,185,129,.12); color: var(--text); cursor: pointer;
+}
+.fw-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fw-chip svg { width: 12px; height: 12px; flex: none; color: var(--muted); }
+.fw-list { max-height: min(46vh, 380px); overflow-y: auto; margin: 6px -8px 0; }
+.fw-list .member-row { padding: 9px 10px; border: none; }
+
+/* ── The message field ──────────────────────────────────────────── */
+/* Quiet until there is something to send. */
+.composer:not(.composed) .cmp-main { background: var(--panel-2); color: var(--muted); box-shadow: inset 0 0 0 1px var(--line-2); }
+.mic-btn { touch-action: none; }
+.vb-level { flex: 1; min-width: 0; max-width: 220px; height: 26px; display: flex; align-items: center; gap: 2px; }
+.vb-level i { flex: 1; max-width: 4px; height: 100%; border-radius: 2px; background: var(--danger); transform: scaleY(.08); }
+/* While the button is held, the bar says where the finger may go. */
+.voicebar { position: relative; }
+.vb-slide, .vb-lock { display: none; }
+.voicebar.held .vb-slide { display: block; margin: 0 auto; color: var(--muted); font-size: 13px; white-space: nowrap; opacity: calc(1 - var(--slid, 0) * .7); transform: translateX(calc(var(--slid, 0) * -40px)); }
+.voicebar.held :is(#vb-stop, #vb-cancel, .vb-note, .bar-flex) { display: none; }
+.voicebar.held { min-height: 57px; }
+.voicebar.held .vb-lock {
+  position: absolute; right: 12px; bottom: calc(100% + 10px); display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 9px 8px;
+  border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--muted); box-shadow: var(--shadow);
+}
+.vb-lock i { display: inline-flex; }
+.vb-lock svg { width: 17px; height: 17px; }
+.att-sending { display: block; position: relative; }
+.att-sending .att-img { opacity: .75; cursor: default; }
+.vc-speed { position: relative; min-height: 22px; }
+
+/* ── A finger's worth ───────────────────────────────────────────── */
+@media (pointer: coarse) {
+  .bar .icon-btn, .chatsearch .icon-btn, .replybar .icon-btn, .voicebar .icon-btn { min-width: 44px; height: 44px; }
+  .bar { gap: 4px; }
+  .bar-peer { min-height: 44px; }
+  .cmp-ico { width: 44px; height: 44px; }
+  .composer.composed .cmp-plusinline { max-width: 44px; }
+  .cmp-side { max-width: 92px; }
+  .vc-btn { width: 40px; height: 40px; }
+  .vc-speed { min-width: 36px; font-size: 12px; }
+  .vc-speed::after { content: ""; position: absolute; inset: -11px -4px; }
+  .btn-sm, .disclosure > summary, #ch-search, .topt, .archived-head { min-height: 44px; }
+  .pinbar-list { padding: 13px; margin: -9px -13px -9px -4px; }
+  /* The folded call: it lies over the chats, and beside its red button is a message to press by mistake. */
+  .callmini { width: 168px; }
+  /* (With very large letters an hour's time has no room beside them: cut short, not under a button.) */
+  .cm-time { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .cm-btn { width: 40px; height: 40px; }
+  .cm-btn svg { width: 18px; height: 18px; }
+  .cm-expand::after { content: ""; position: absolute; inset: -6px -6px -10px -10px; }
+  /* The quick reactions with the phone's letters set large: a second row, never off the edge. */
+  .msheet-emoji { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 16px); }
+  .msheet-emoji button { min-height: 44px; }
+  html { -webkit-tap-highlight-color: rgba(16, 185, 129, .16); } /* (the webview's own is blue) */
+}
+@media (max-width: 380px) { .msheet-emoji { gap: 1px; } .msheet-emoji button { padding: 5px 1px; } }
+@media (max-width: 360px) { .voice-chip { min-width: 0; gap: 7px; } .vc-wave { min-width: 48px; } }

@@ -7,6 +7,10 @@ use std::time::Instant;
 
 use super::*;
 
+/// How long after our other stream's trial ended a hold is still put down to it: a report
+/// or two and a trip.
+const BESIDE_TRIAL: Duration = Duration::from_millis(1000);
+
 impl Path {
     /// Start from `verified` rather than from [`START`]. Told before the first frame,
     /// by a group share: a share opening on W pairs at once through one uplink starts
@@ -48,6 +52,40 @@ impl Path {
             .filter(|(at, ..)| *at >= from && *at <= to)
             .map(|(_, bytes, _)| *bytes as u64)
             .sum()
+    }
+
+    /// Our other stream, sent to other pairs through the same uplink, has a trial on. If the
+    /// voice comes late now, that trial is what it was too much for: as with one of this
+    /// `Path`'s own, everything holds, and the rate that had the voice on time until then is
+    /// not cut for it (`judge`).
+    pub fn tried_beside(&mut self, now: Instant) {
+        self.beside_trial = Some(now);
+    }
+
+    /// Is one on, or only just withdrawn? (The other stream's hold may come first and end it.)
+    pub(super) fn beside_trial(&self, now: Instant) -> bool {
+        self.beside_trial
+            .is_some_and(|at| now.saturating_duration_since(at) < BESIDE_TRIAL)
+    }
+
+    /// The step `of` was refused within the last `within` is refused to this pair as well: it
+    /// was tried on every copy at once, and both hold for it. Left alone for as long as
+    /// there, or this pair would ask the same uplink the same question a moment later.
+    pub fn refused_too(&mut self, of: &Path, within: Duration, now: Instant) {
+        let Some((rate, at)) = of
+            .refused
+            .filter(|(_, at)| now.saturating_duration_since(*at) < within)
+        else {
+            return;
+        };
+        let stands = self.refused.is_some_and(|(mine, since)| {
+            since >= at || (mine <= rate && now.saturating_duration_since(since) < self.refused_ttl)
+        });
+        if !stands {
+            self.refused = Some((rate, at));
+            self.refused_ttl = of.refused_ttl;
+            self.refused_extra = of.refused_extra;
+        }
     }
 
     /// When the far end's last report arrived. ([`Path::late`] stands for a while after

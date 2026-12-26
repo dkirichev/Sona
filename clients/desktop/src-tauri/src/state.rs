@@ -231,6 +231,8 @@ pub(crate) struct Session {
     /// store for nothing (A-24). `AtomicBool` rather than `RefCell` so `Session` stays
     /// `Send` and a double borrow cannot panic at runtime in a struct this widely borrowed.
     pub(crate) call_store_dirty: std::sync::atomic::AtomicBool,
+    /// Whether the call that is named in it as placed is one of this process, and still rings.
+    pub(crate) placed: crate::call::placed::Here,
     /// An answer this device accepted from the platform but may not act on yet, because
     /// the vault is locked. Correlated to the exact call and presentation handle — never
     /// a "answer whatever rings next" flag — and bounded, so the system call cannot sit
@@ -297,11 +299,15 @@ pub(crate) struct Session {
     pub(crate) unlock_seq: u64,
     /// A device-linking ceremony in progress on THIS (new) device: the freshly created
     /// account + the link request it generated, held until the user completes linking.
-    pub(crate) pending_link: Option<(Account, client_core::multidevice::LinkRequest)>,
+    pub(crate) pending_link: Option<crate::cmd::linking::SharedLink>,
+    /// The chats on their way to or from another device of ours (`cmd::handover`).
+    pub(crate) handover: crate::cmd::handover::Tasks,
     /// The unlock whose group look is running (`group_look`), if one is.
     pub(crate) group_look: Option<u64>,
     /// The unlock whose task is at the lists of our groups (`group_list`), if one is.
     pub(crate) group_list: Option<u64>,
+    /// A call waits for something that comes over the delivery socket.
+    pub(crate) word: delivery_beside::Word,
     /// Everything that had waited at the relay was read ([`delivery_link::caught_up`]).
     pub(crate) caught_up: Option<delivery_link::CaughtUp>,
     /// Usernames that events of the attribution quarantine wait for (`attr_heal`) with a roster
@@ -334,6 +340,13 @@ pub(crate) struct PendingUnlock {
     /// Cleared only by a presence check newer than the arming, or by Sona's own
     /// password/PIN where the OS has no factor to offer.
     pub(crate) needs_presence: bool,
+    /// The number of the press that gave this answer in front of a lock screen, under which the
+    /// window it was given on says what became of that (`call::keyguard`); `0` for any other.
+    pub(crate) press: i64,
+    /// The phone's own lock was opened for this answer: that is the human check. For this answer
+    /// only, and so kept here and not in [`Session::last_presence_ok`], which account changes
+    /// go by.
+    pub(crate) vouched: bool,
     /// Sona's own credential is the fallback when the OS has neither a biometric nor a
     /// device credential enrolled: the UI is asked for it, and until it arrives this stays
     /// set so a webview that appears late still knows to ask.
@@ -668,6 +681,8 @@ pub(crate) struct GroupCallCtl {
     pub(crate) clock: crate::call::clock::CallClock,
     /// Feed of new pair legs into the running engine.
     pub(crate) leg_tx: tokio::sync::mpsc::UnboundedSender<client_core::groupcall::GroupLeg>,
+    /// Ends the leg handed to the engine for each peer device (`call::outcall`).
+    pub(crate) leg_ends: std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
     pub(crate) stop: tokio::sync::watch::Sender<bool>,
     /// We came back to this call after it began without us (`call::group_rejoin`).
     pub(crate) rejoin: Option<crate::call::group_rejoin::Rejoin>,
@@ -752,6 +767,8 @@ pub(crate) struct PendingGroupClaim {
     pub(crate) offers_out: bool,
     /// What came along from another call of the group (`call::group_glare`).
     pub(crate) carried: crate::call::group_glare::Carried,
+    /// What our offers will need, being asked for while the coordinator names the winner.
+    pub(crate) warming: crate::call::warm::Warming,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,7 +1,7 @@
-//! Where a group call's decoded media lands: each member's share on its own channel id
-//! (3..=16, `call::group_streams`) through the same flow control and sizing as a 1:1
-//! peer's, and the share sound of the member on the stage — only theirs — into the mixer at
-//! that member's own level.
+//! Where a group call's decoded media lands: the one camera or screen watched here on its
+//! own channel id (3..=16, `call::group_streams`) through the same flow control and sizing as
+//! a 1:1 peer's, and the sound of the share watched — only its — into the mixer at that
+//! member's own level.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -46,9 +46,7 @@ impl GroupShellSink {
 
 impl GroupMediaSink for GroupShellSink {
     fn video(&mut self, peer_key: &str, track: Track, frame: video::Frame) {
-        // A frame for a stream not announced yet is bound here (the page holds it until the
-        // announcement); one from a member who has left, or of anything but a share, goes
-        // nowhere.
+        // One of a stream just let go may still be on its way: it goes nowhere.
         if let Some(id) = self.stage.frame_id(peer_key, track) {
             super::peer_frame(&self.ui, id, frame);
         }

@@ -5,7 +5,7 @@ use protocol_types::Envelope;
 
 const BOB: &str = "bob-key";
 
-fn env(mailbox: u8, id: &str) -> Envelope {
+pub(super) fn env(mailbox: u8, id: &str) -> Envelope {
     Envelope {
         to: protocol_types::IdentityHash::from_hex(&format!("{mailbox:02x}").repeat(32)).unwrap(),
         ciphertext: "sealed".into(),
@@ -36,6 +36,7 @@ fn typed(id: &str, convo: &str) -> Unsent {
         typed_at: 100,
         sealed: None,
         not_for: Vec::new(),
+        epoch: None,
         failed: None,
         posts: Posts::default(),
     }
@@ -461,6 +462,20 @@ fn a_group_messages_own_copies_go_once_its_members_have_theirs() {
         Some(Settled::Out(_))
     ));
     assert!(h.outbox_next(&mailbox(0xee), 210).is_some());
+}
+
+/// What came in a group while a message of ours waited there is new still once it went.
+#[test]
+fn what_came_in_a_group_while_we_waited_is_not_read() {
+    let mut h = History::new();
+    h.groups.insert("g".into(), GroupRecord::default());
+    let mut m = typed("a", "g");
+    m.group = true;
+    h.queue_unsent(m);
+    h.record_group_message("g", "bob", "b", "meanwhile", 150, None, None);
+    h.seal_unsent("a", "me", copies("a", 200, 0, &[1]), 380);
+    assert!(h.group_message("g", "a").is_some());
+    assert_eq!(h.unseen_group_ids("g"), ["b"]);
 }
 
 #[test]

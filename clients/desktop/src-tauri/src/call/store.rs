@@ -129,6 +129,7 @@ pub(crate) fn load_call_store(s: &mut Session) {
         eng().cancel_ring(ring_handle, "");
     }
     reconcile_system_calls(s, &reconciliation);
+    super::placed::call_off(s); // the ring the process before this one had out
     s.mark_calls_dirty();
     save_call_store(s);
 }
@@ -215,7 +216,8 @@ pub(crate) fn save_call_store(s: &Session) {
     use std::sync::atomic::Ordering::SeqCst;
     // No data dir means no session has been installed yet (tests, early startup): there is
     // nowhere to write, and writing relative to the process' cwd would be wrong.
-    if !s.call_store_dirty.load(SeqCst) || s.data_dir.as_os_str().is_empty() {
+    let changed = s.call_store_dirty.load(SeqCst) || super::placed::to_be_dropped(s);
+    if !changed || s.data_dir.as_os_str().is_empty() {
         return;
     }
     // Nor one of nobody's: it could not be read back, and would take the place of one that can.
@@ -226,13 +228,23 @@ pub(crate) fn save_call_store(s: &Session) {
         return;
     };
     let up = super::ring_kept::up(s);
-    let blob = s
-        .call_store
-        .seal_with(up, &callkey::call_store_key(&device_key));
+    let store_key = callkey::call_store_key(&device_key);
+    let settled = super::placed::settled(s);
+    let blob = match settled {
+        false => s.call_store.seal_with(up, &store_key),
+        true => {
+            let mut store = s.call_store.clone();
+            store.placed = None;
+            store.seal_with(up, &store_key)
+        }
+    };
     // Cleared only on a successful write. Clearing after a failure would silently drop a
     // tombstone — the one piece of call state that must outlive the process.
     if write_atomic(&s.call_store_path(), &blob).is_ok() {
         s.call_store_dirty.store(false, SeqCst);
+        if settled {
+            super::placed::dropped(s);
+        }
     }
 }
 

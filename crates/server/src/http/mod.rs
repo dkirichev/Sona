@@ -21,6 +21,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -30,13 +31,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::auth;
+use crate::mailbox::well_spelled;
 use crate::state::{now, AppState, Config, DirectoryEntry, Inner, PushSub};
 use kt_log::{KtEntry, KtRosterEntry, SignedTreeHead};
 use protocol_types::{Envelope, IdentityHash, PreKeyBundle, WakeClass};
 
 mod account;
 mod blobs;
+pub(crate) mod flight;
 mod gif;
+#[cfg(test)]
+mod holder_tests;
 mod keyproofs;
 mod keys;
 mod kt;
@@ -45,7 +50,7 @@ mod push;
 #[cfg(test)]
 mod queue_tests;
 mod sync;
-mod ws;
+pub(crate) mod ws;
 pub use account::{ChallengeQuery, RegisterRequest};
 pub use blobs::{MAX_BLOB_BYTES, STORAGE_RESERVE_PER_CLIENT};
 pub use gif::{warm_gif_trending, GifProxyParams, GifSearchParams};
@@ -98,13 +103,15 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/kt/roster/{hash}", get(kt::kt_roster))
         // Owner-gated per-user leaf enumeration (SP-13) — challenge-signed, not public.
         .route("/v1/kt/leaves", post(kt::kt_leaves))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(from_fn_with_state(state.clone(), flight::small));
 
     // Attachment blobs (opaque, already E2E-encrypted) get a larger cap.
     let blobs = Router::new()
         .route("/v1/blobs", post(blobs::upload_blob))
         .route("/v1/blobs/{id}", get(blobs::download_blob))
-        .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_BLOB_BYTES))
+        .layer(from_fn_with_state(state.clone(), flight::large));
 
     // History-sync + provisioning blobs (opaque; sealed client-side under a password/PIN
     // + link secret, or a link secret alone for provisioning).
@@ -114,17 +121,15 @@ pub fn app(state: AppState) -> Router {
             "/v1/sync/{id}",
             get(sync::download_sync_blob).put(sync::put_sync_blob),
         )
-        .layer(DefaultBodyLimit::max(MAX_SYNC_BLOB_BYTES));
+        .layer(DefaultBodyLimit::max(MAX_SYNC_BLOB_BYTES))
+        .layer(from_fn_with_state(state.clone(), flight::large));
 
     // The access gate is the OUTERMOST layer: in token/stealth mode (and for the IP
     // allowlist) a request is rejected before routing, body parsing, or any handler
     // logic — a bug anywhere below is unreachable without the token.
     core.merge(blobs)
         .merge(sync)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            crate::access::gate,
-        ))
+        .layer(from_fn_with_state(state.clone(), crate::access::gate))
         // Request timing (`REQ_LOG=1`, off by default): outside the gate so its time
         // counts too; a single flag read per request when off.
         .layer(axum::middleware::from_fn(crate::reqlog::layer))
@@ -140,17 +145,22 @@ pub fn app(state: AppState) -> Router {
 /// and let the caller fail closed, rather than dumping every such request into a single
 /// shared `"unknown"` bucket (a trivial all-users DoS). In dev (no proxy) fall back to a
 /// constant so local testing still works.
+///
+/// A home on IPv6 has one key, as one behind an IPv4 address has
+/// ([`crate::access::budget_of`]).
 fn client_key(headers: &HeaderMap, state: &AppState) -> Option<String> {
-    let raw = headers
+    let budget = crate::access::budget_of(client_address(headers, state)?);
+    Some(auth::pseudonymize(&budget, &state.config.rate_salt))
+}
+
+/// The caller's address as the proxy names it; see [`client_key`] for when there is none.
+fn client_address<'a>(headers: &'a HeaderMap, state: &AppState) -> Option<&'a str> {
+    let named = headers
         .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match raw {
-        Some(ip) => Some(auth::pseudonymize(ip, &state.config.rate_salt)),
-        None if state.config.prod => None,
-        None => Some(auth::pseudonymize("unknown", &state.config.rate_salt)),
-    }
+    named.or((!state.config.prod).then_some("unknown"))
 }
 
 /// A request refused by a per-client budget: `429` with `Retry-After` — the seconds until

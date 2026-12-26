@@ -214,6 +214,49 @@ async fn typing_waits_for_something_to_be_saved_with() {
     assert_eq!(t.shown().await, ["hello"]);
 }
 
+/// Somebody who only knocks sets no timer, and leaves no conversation behind with a line about one;
+/// a contact's change is told in the thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timer_of_somebody_who_only_knocks_leaves_nothing() {
+    for contact in [false, true] {
+        let mut t = two();
+        if !contact {
+            t.inner.lock().await.history.remove_contact("bob");
+        }
+        let to = t.alice();
+        for (name, key) in [("alice", &t.alice_key), ("bob", &t.bob_key)] {
+            let devices = vec![client_core::history::RosterDevice {
+                device_id: client_core::PRIMARY_DEVICE_ID.into(),
+                identity_key: key.clone(),
+                signing_key: String::new(),
+            }];
+            let found = client_core::multidevice::ResolvedDevices {
+                primary_key: key.clone(),
+                roster_seq: Some(1),
+                devices: devices.clone(),
+                proven: Vec::new(),
+            };
+            let update = client_core::multidevice::RosterUpdate::Verified {
+                binding_seq: 0,
+                seq: 1,
+                primary_key: key.clone(),
+                devices,
+            };
+            t.client.keep_resolve_for_tests(name, (found, update));
+        }
+        let mut bobs = History::new();
+        let timer = (t.client).prepare_timer_fanout(&mut t.bob, &mut bobs, &to, Some(60));
+        let timer = timer.await.unwrap().immediate.remove(0);
+        t.listen();
+        t.asked.mail.put(&timer);
+        t.acked(1).await;
+        let s = t.inner.lock().await;
+        assert_eq!(s.history.timer(&t.bob_key).is_some(), contact);
+        let lines = s.history.messages(&t.bob_key).len();
+        assert_eq!(lines, usize::from(contact));
+    }
+}
+
 /// The disk will not take it: nothing is acknowledged, nor said to have been delivered. Once it
 /// does, everything is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

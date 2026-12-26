@@ -63,6 +63,8 @@ mod echo_live_test;
 // voice without letting either see the other. (Not `aux.rs`: AUX is a reserved device
 // name on Windows, and a file called that cannot even be checked out there.)
 mod aux_share;
+// The short sounds of a call: a camera on, a screen shared, one's own mute.
+pub(crate) mod cue;
 mod jitter;
 // A device that stops calling back without an error, noticed and reopened.
 #[cfg(not(target_os = "android"))]
@@ -691,7 +693,7 @@ fn build_duplex(
         let mut rs = Resampler::new();
         // How deep to hold each queue, and whether it is deep enough to play from yet:
         // voice by [`Jitter`], shared audio by its own buffer, stepped together.
-        let mut mix = Mixdown::new();
+        let mut mix = Mixdown::new(&cue::CUES);
         // Echo reference (see `crate::aec`): this stream owns the published timeline
         // until a newer one claims it, and wipes it when its callback is dropped.
         let reference = crate::aec::reference();
@@ -720,31 +722,21 @@ fn build_duplex(
                         as usize;
                     mix.begin(&play, &aux, asked as u64, period, &starving);
                     while queue.len() < needed {
-                        // One 20 ms step: voice and/or screen audio, summed at 48 kHz
-                        // (stereo aux downmixed — the voice path is mono end-to-end).
-                        // Nothing from either queue: pad the rest of this callback
-                        // with silence.
+                        // One 20 ms step: voice, screen audio and the call's own sounds,
+                        // summed at 48 kHz. Nothing of any of them: pad the rest of this
+                        // callback with silence.
                         let Some(step) = mix.step(&play, &aux, &starving, true) else {
                             break;
                         };
-                        let (voice, aux_frame) = (step.voice, step.aux);
                         frame48.clear();
-                        // The listener's volume for the shared audio, applied to the aux
-                        // contribution only — the peer's voice is a separate control and
-                        // must not move when someone turns a screen share down.
+                        // The listener's volume for the shared audio.
                         //
                         // Read once per 20 ms frame rather than per sample: this runs in
                         // an audio callback, and it is the same value for the whole frame.
                         // The same curve the voice path uses, so a percentage means the
                         // same loudness change wherever it is shown.
                         let share = client_core::call::gain_factor(share_audio_gain());
-                        for i in 0..SAMPLES_PER_FRAME {
-                            let v = voice.map_or(0.0, |f| f[i] as f32 / 32768.0);
-                            let a = aux_frame.map_or(0.0, |f| {
-                                (f[2 * i] as f32 + f[2 * i + 1] as f32) / 2.0 / 32768.0
-                            });
-                            frame48.push((v + a * share).clamp(-1.0, 1.0));
-                        }
+                        frame48.extend(step.samples(share).map(|s| (s / 32768.0).clamp(-1.0, 1.0)));
                         // Publish before the device resampler: this is exactly what the
                         // machine is about to play, in the engine's own 48 kHz domain.
                         reference.publish(token, &frame48);

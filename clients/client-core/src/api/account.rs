@@ -47,31 +47,7 @@ impl Client {
             Err(ClientError::Status(409)) => {
                 let hash = account.identity_hash().as_str().to_string();
                 let current = self.fetch_verified_entry(&hash).await?;
-                let ours = current.identity_key == account.ratchet_ref().identity_key()
-                    && current.signing_key == account.ratchet_ref().signing_key();
-                let retry = if ours {
-                    kt_log::KtEntry::new_rotation(
-                        current.seq + 1,
-                        hash,
-                        account.ratchet_ref().identity_key(),
-                        account.ratchet_ref().signing_key(),
-                        current.signing_key,
-                        now(),
-                        false,
-                        |p| account.ratchet_ref().sign(p),
-                    )
-                } else if current.released {
-                    kt_log::KtEntry::new_reclaim(
-                        current.seq + 1,
-                        hash,
-                        account.ratchet_ref().identity_key(),
-                        account.ratchet_ref().signing_key(),
-                        now(),
-                        |p| account.ratchet_ref().sign(p),
-                    )
-                } else {
-                    return Err(ClientError::Status(409));
-                };
+                let retry = claim_behind(account, current)?;
                 // Chained entries (rotation/reclaim) are never invite-gated server-side.
                 self.post_register(&retry, proof.as_ref(), &one_time_keys, &fallback_key, None)
                     .await
@@ -126,26 +102,17 @@ impl Client {
     pub async fn release_username(&self, account: &Account, username: &str) -> Result<()> {
         let hash = IdentityHash::from_identifier(username).as_str().to_string();
         let current = self.fetch_verified_entry(&hash).await?;
-        if current.identity_key != account.ratchet_ref().identity_key()
-            || current.signing_key != account.ratchet_ref().signing_key()
-        {
-            return Err(ClientError::Protocol(
-                "cannot release a username bound to different keys".into(),
-            ));
+        match release_behind(account, current)? {
+            Some(release) => self.post_release(&release).await,
+            None => Ok(()), // already released (idempotent retry)
         }
-        if current.released {
-            return Ok(()); // already released (idempotent retry)
-        }
-        let release = kt_log::KtEntry::new_rotation(
-            current.seq + 1,
-            hash,
-            account.ratchet_ref().identity_key(),
-            account.ratchet_ref().signing_key(),
-            current.signing_key,
-            now(),
-            true,
-            |p| account.ratchet_ref().sign(p),
-        );
+    }
+
+    /// Post a release signed for a name of ours ([`release_behind`]).
+    pub(crate) async fn post_release(
+        &self,
+        (release, proof): &(KtEntry, Option<KeyProof>),
+    ) -> Result<()> {
         // No key material rides along: a release must not touch the mailbox's directory
         // record (the relay skips the directory for released entries anyway).
         let resp = self
@@ -154,7 +121,7 @@ impl Client {
             .json(&json!({
                 "entry": release,
                 "one_time_keys": [],
-                "key_proof": own_key_proof(account),
+                "key_proof": proof,
             }))
             .send()
             .await?;
@@ -225,14 +192,7 @@ impl Client {
     /// its account only for the part that needs it ([`sign_one_time_keys`]
     /// (Self::sign_one_time_keys)) and not across the network.
     pub async fn one_time_key_need(&self, mailbox: &str, target: usize) -> Result<usize> {
-        let status: Value = self
-            .http
-            .get(format!("{}/v1/keys/count/{mailbox}", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let status = self.one_time_keys_left(mailbox).await?;
         // The relay publishes a coarse bucket, never an exact count (SP-10): an exact
         // count is a first-contact activity oracle for anyone who can spell a username,
         // because each new inbound session consumes exactly one key. "plenty" is the only
@@ -246,6 +206,28 @@ impl Client {
         // Top up past the relay's watermark, not merely to `target` — a target at or
         // below the watermark would leave the level "low" and re-upload on every cycle.
         Ok(target.max(status["low_watermark"].as_u64().unwrap_or(0) as usize + 1))
+    }
+
+    /// Has the relay none of `mailbox`'s one-time keys (any more)?
+    pub(crate) async fn one_time_keys_gone(&self, mailbox: &str) -> Result<bool> {
+        let status = self.one_time_keys_left(mailbox).await?;
+        Ok(status["level"].as_str() == Some("none") || status["remaining"].as_u64() == Some(0))
+    }
+
+    /// Has our device `device_id` never brought its keys (or has run out of them)?
+    pub async fn has_no_keys(&self, username: &str, device_id: &str) -> Result<bool> {
+        let mailbox = self.device_mailbox(username, device_id)?;
+        self.one_time_keys_gone(&mailbox).await
+    }
+
+    async fn one_time_keys_left(&self, mailbox: &str) -> Result<Value> {
+        let status = self
+            .http
+            .get(format!("{}/v1/keys/count/{mailbox}", self.base_url))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(status.json().await?)
     }
 
     /// Mint `count` one-time keys and sign them for `mailbox` — no network. This advances
@@ -386,4 +368,68 @@ impl Client {
         let signature = Self::sign_push(account, hash, None, &nonce);
         self.post_push(hash, None, &nonce, &signature).await
     }
+}
+
+/// Is `entry` bound to the keys of `account`?
+fn is_bound_to(entry: &KtEntry, account: &Account) -> bool {
+    let ratchet = account.ratchet_ref();
+    entry.identity_key == ratchet.identity_key() && entry.signing_key == ratchet.signing_key()
+}
+
+/// The entry with which `account` takes a name that has a history already, of which `current` is the
+/// last: one that is ours, or one that was given up. Else it is somebody's: 409.
+pub(crate) fn claim_behind(account: &Account, current: KtEntry) -> Result<KtEntry> {
+    let ratchet = account.ratchet_ref();
+    let ours = is_bound_to(&current, account);
+    if ours {
+        return Ok(KtEntry::new_rotation(
+            current.seq + 1,
+            current.username_hash,
+            ratchet.identity_key(),
+            ratchet.signing_key(),
+            current.signing_key,
+            now(),
+            false,
+            |p| ratchet.sign(p),
+        ));
+    }
+    if !current.released {
+        return Err(ClientError::Status(409));
+    }
+    Ok(KtEntry::new_reclaim(
+        current.seq + 1,
+        current.username_hash,
+        ratchet.identity_key(),
+        ratchet.signing_key(),
+        now(),
+        |p| ratchet.sign(p),
+    ))
+}
+
+/// The entry with which `account` gives up the name `current` binds to it, and the proof of its key
+/// that goes along. `None`: it is given up already.
+pub(crate) fn release_behind(
+    account: &Account,
+    current: KtEntry,
+) -> Result<Option<(KtEntry, Option<KeyProof>)>> {
+    if !is_bound_to(&current, account) {
+        return Err(ClientError::Protocol(
+            "cannot release a username bound to different keys".into(),
+        ));
+    }
+    if current.released {
+        return Ok(None);
+    }
+    let ratchet = account.ratchet_ref();
+    let release = KtEntry::new_rotation(
+        current.seq + 1,
+        current.username_hash,
+        ratchet.identity_key(),
+        ratchet.signing_key(),
+        current.signing_key,
+        now(),
+        true,
+        |p| ratchet.sign(p),
+    );
+    Ok(Some((release, own_key_proof(account))))
 }

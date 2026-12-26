@@ -23,6 +23,8 @@ pub(crate) struct Linked {
     /// The linked device, to open what reaches it.
     pub(super) linked: Mutex<crypto_core::Account>,
     pub(super) linked_mailbox: String,
+    /// Bob's one device, to open what reaches him.
+    pub(super) bob: Mutex<crypto_core::Account>,
     pub(super) alice_key: String,
     pub(super) bob_key: String,
     pub(super) devices: Vec<RosterDevice>,
@@ -85,6 +87,7 @@ pub(super) fn linked() -> Linked {
         asked,
         linked: Mutex::new(linked),
         linked_mailbox,
+        bob: Mutex::new(bob),
         alice_key,
         bob_key,
         devices,
@@ -160,7 +163,7 @@ impl Linked {
             assert_eq!(sealed.len(), 1, "one copy, to the linked device");
             let copy = sealed.remove(0);
             assert_eq!(copy.to.as_str(), self.linked_mailbox);
-            let due = now_secs() + client_core::multidevice::self_sync_jitter_secs();
+            let due = now_secs() + client_core::multidevice::SELF_SYNC_DUE_SECS;
             sess.history.outbox_push(vec![copy.clone()], due);
             sess.persist().unwrap();
             copy
@@ -182,7 +185,7 @@ impl Linked {
             .collect()
     }
 
-    /// Wait (bounded: the queued copy's jitter is at most 8 s) until `n` envelopes reached
+    /// Wait (bounded: the queued copy is due after 2 s) until `n` envelopes reached
     /// the linked device; then open each as it would, in their order. Their ids.
     async fn linked_opens(&self, n: usize) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -422,10 +425,9 @@ async fn a_group_messages_held_copy_is_withdrawn_when_the_members_copies_fail() 
     assert!(matches!(out, cmd::queue::Outcome::Failed(_)), "{out:?}");
     drain_outbox(&t.inner, &t.client).await;
     assert_eq!(t.linked_opens(1).await, vec![ahead]);
-    assert!(
-        t.inner.lock().await.history.outbox_is_empty(),
-        "ours withdrawn"
-    );
+    // (What was taken is written off a moment after the relay has it.)
+    let none = async || t.inner.lock().await.history.outbox_is_empty();
+    cmd::queue::queue_tests::until("ours withdrawn", none).await;
 }
 
 /// A drain pass whose post of a copy fails on the way (the connection lost) posts nothing

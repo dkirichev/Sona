@@ -5,10 +5,11 @@
 //! track like `track_on` / `track_off`, sealed and padded the same way (a control cell's
 //! size never varies, so the relay cannot tell one from another):
 //!
-//! * `{"t":"want","k":2,"l":L}` — viewer → sharer: send me `L` of track `k`. Applied by
+//! * `{"t":"want","k":K,"l":L}` — viewer → sharer: send me `L` of track `k` (`1` the
+//!   camera, only between devices with `gcam1`; `2` the screen). Applied by
 //!   the sharer only if its control sequence is above the last `want` it applied for that
 //!   track on this leg (see `want::Asked`); the sequence starts again with a new leg.
-//! * `{"t":"serving","k":2,"l":L,"r":true?}` — sharer → viewer: this is what you get of
+//! * `{"t":"serving","k":K,"l":L,"r":true?}` — sharer → viewer: this is what you get of
 //!   `k`; `r` (left out when false): the thumbnail although you asked for the full stream.
 //!   Applied in control-sequence order too.
 //!
@@ -20,7 +21,9 @@
 //! **The gate** ([`seal_for`]): every control cell the group engine sends goes through it,
 //! and it refuses a peer that has not shown `gshare1` ([`LegCaps`]) — so a leg to a
 //! member on an older version carries v1 voice frames only, and a group leg nobody shares
-//! on carries nothing a voice leg does not (docs/PROTOCOL.md, group calls).
+//! on carries nothing a voice leg does not (docs/PROTOCOL.md, group calls). Nothing about a
+//! camera goes to a peer that has not shown `gcam1` ([`LegCaps::camera`]): it would ignore it,
+//! and is not told what it cannot show.
 
 use crate::groupshare::api::Layer;
 use crate::media::{ControlMsg, TrackSeal};
@@ -73,6 +76,8 @@ pub(crate) mod layer_wire {
 pub struct LegCaps {
     offered: bool,
     proved: bool,
+    camera_offered: bool,
+    camera_proved: bool,
 }
 
 impl LegCaps {
@@ -90,6 +95,25 @@ impl LegCaps {
         let news = !self.proved && !self.offered;
         self.proved = true;
         news
+    }
+
+    /// What its offers say of cameras (`PeerCaps::group_camera(peer_key)`), read as
+    /// [`LegCaps::offered`] is.
+    pub fn camera_offered(&mut self, group_camera: bool) {
+        self.camera_offered = group_camera;
+    }
+
+    /// The peer spoke of a camera on this leg (its own going on, or a `want` of ours): no
+    /// version without `gcam1` ever does. `true` the first time that is news.
+    pub fn camera_proved(&mut self) -> bool {
+        let news = !self.camera_proved && !self.camera_offered;
+        self.camera_proved = true;
+        news
+    }
+
+    /// May this peer be told of a camera, and does it ask for the one stream it watches?
+    pub fn camera(&self) -> bool {
+        self.capable() && (self.camera_offered || self.camera_proved)
     }
 
     /// May group-share control (and anything else beyond voice) go to this peer?

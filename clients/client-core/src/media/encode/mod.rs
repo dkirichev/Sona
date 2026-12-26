@@ -66,6 +66,12 @@ pub(crate) trait Steer {
     fn encoder_keeps_up(&mut self, slot: usize, keeps_up: bool);
     /// A screen frame was made and handed on: what its quantiser says.
     fn coded(&mut self, frame: uplink::Coded, now: std::time::Instant);
+    /// Is nobody sent anything of it? Its source is then asked for no more than our own
+    /// preview needs. (A group call's camera or screen while no one watches it; never a 1:1
+    /// call's.)
+    fn idle(&self) -> bool {
+        false
+    }
     /// How the share is being steered, for its account line.
     fn describe(&self, now: std::time::Instant) -> String;
 }
@@ -124,13 +130,22 @@ pub(crate) async fn pump<V: VideoSource, S: Steer, E: Emit<S>>(
 ) {
     let now = std::time::Instant::now();
     let on = leg.on.load(Ordering::Relaxed);
-    if on != leg.was_on {
-        leg.was_on = on;
-        leg.on_since = on.then_some(now);
+    let going = on && leg.wanted.load(Ordering::Relaxed);
+    if going != leg.going {
+        leg.going = going;
+        leg.on_since = going.then_some(now);
         // Off: whatever was in flight will never be shown, and whatever is
         // still waiting to leave is not sent. What was learned about the
         // link is kept, for the next share on this call. (See [`Steer::track`].)
-        steer.track(leg.slot, on, now);
+        // On and nobody wants it is off to the link, and wanted again a start like any
+        // other: a new encoder, so a keyframe first.
+        steer.track(leg.slot, going, now);
+        if on && !going {
+            leg.rest();
+        }
+    }
+    if on != leg.was_on {
+        leg.was_on = on;
         // On: nothing the source captured while the track was off is sent.
         if on {
             leg.source.begin();
@@ -146,12 +161,17 @@ pub(crate) async fn pump<V: VideoSource, S: Steer, E: Emit<S>>(
         leg.refined = 0;
         leg.refining = false;
         leg.tally.3 += 1;
-        steer.fresh(leg.slot, now);
+        if going {
+            steer.fresh(leg.slot, now);
+        }
     } else if leg.refine_due(steer, now) {
         leg.latest = leg.last_sent.take();
         leg.refining = true;
     }
     leg.follow(steer);
+    if !going {
+        return; // the source is asked for our own preview of it, and nothing is encoded
+    }
 
     // Whether the peer reports is still being asked: wait a moment for the
     // answer rather than open blind.
@@ -346,5 +366,7 @@ pub(crate) async fn pump<V: VideoSource, S: Steer, E: Emit<S>>(
         leg.refined += u32::from(std::mem::take(&mut leg.refining));
         leg.last_sent = Some(frame);
         leg.announce(steer);
+    } else if leg.keep_sent {
+        leg.last_sent = Some(frame);
     }
 }

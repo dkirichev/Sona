@@ -7,13 +7,13 @@ use crate::media::{video, SCREEN_AUDIO_SAMPLES};
 
 /// A sink that counts the tiles taken down.
 #[derive(Default)]
-struct Offs(Arc<Mutex<Vec<String>>>);
+struct Offs(Arc<Mutex<Vec<(String, Track)>>>);
 
 impl GroupMediaSink for Offs {
     fn video(&mut self, _: &str, _: Track, _: video::Frame) {}
 
-    fn video_off(&mut self, peer_key: &str, _: Track) {
-        self.0.lock().unwrap().push(peer_key.to_string());
+    fn video_off(&mut self, peer_key: &str, track: Track) {
+        self.0.lock().unwrap().push((peer_key.to_string(), track));
     }
 
     fn screen_audio(&mut self, _: &str, _: &[i16; SCREEN_AUDIO_SAMPLES]) {}
@@ -39,7 +39,7 @@ fn a_tile_comes_down_without_the_session_loop_waiting_on_the_sink() {
     };
     held_rx.recv().unwrap();
     let began = Instant::now();
-    video_off(&sink, &mut peers, "bob");
+    video_off(&sink, &mut peers, "bob", Track::Camera);
     let took = began.elapsed();
     assert!(
         took < Duration::from_millis(50),
@@ -48,11 +48,14 @@ fn a_tile_comes_down_without_the_session_loop_waiting_on_the_sink() {
     busy.join().unwrap();
     // The next tick, the sink free: down.
     peers.deliver_offs(&sink);
-    assert_eq!(*seen.lock().unwrap(), vec!["bob".to_string()]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![("bob".to_string(), Track::Camera)]
+    );
     // Owed once, delivered once.
     peers.deliver_offs(&sink);
     assert_eq!(seen.lock().unwrap().len(), 1);
     // The sink free: down at once.
-    video_off(&sink, &mut peers, "carol");
+    video_off(&sink, &mut peers, "carol", Track::Screen);
     assert_eq!(seen.lock().unwrap().len(), 2);
 }

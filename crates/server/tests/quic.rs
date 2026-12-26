@@ -72,7 +72,10 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
 
 /// Relay with both transports: returns (ws base url, quic addr, cert hash).
 async fn spawn_relay() -> (String, std::net::SocketAddr, Vec<u8>) {
-    let state = AppState::default();
+    spawn_relay_of(AppState::default()).await
+}
+
+async fn spawn_relay_of(state: AppState) -> (String, std::net::SocketAddr, Vec<u8>) {
     let info = server::quic::start(state.clone(), 0).expect("quic endpoint");
     *state.quic.lock().unwrap() = Some(info.clone());
 
@@ -96,7 +99,10 @@ struct QuicLeg {
     _ep: quinn::Endpoint,
 }
 
-async fn quic_join(addr: std::net::SocketAddr, cert_hash: &[u8], call_id: &str) -> QuicLeg {
+async fn quic_connect(
+    addr: std::net::SocketAddr,
+    cert_hash: &[u8],
+) -> (quinn::Endpoint, quinn::Connection) {
     let mut tls = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCert {
@@ -110,6 +116,11 @@ async fn quic_join(addr: std::net::SocketAddr, cert_hash: &[u8], call_id: &str) 
     let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     ep.set_default_client_config(cfg);
     let conn = ep.connect(addr, "sona-relay").unwrap().await.unwrap();
+    (ep, conn)
+}
+
+async fn quic_join(addr: std::net::SocketAddr, cert_hash: &[u8], call_id: &str) -> QuicLeg {
+    let (ep, conn) = quic_connect(addr, cert_hash).await;
     let (mut tx, ctrl) = conn.open_bi().await.unwrap();
     tx.write_all(call_id.as_bytes()).await.unwrap();
     QuicLeg {
@@ -476,4 +487,77 @@ async fn groups_reach_a_quic_member_in_the_order_they_were_sent() {
         last = Some(n);
     }
     assert_eq!(last, Some(GROUPS - 1));
+}
+
+/// What the relay has not read yet is bounded over all of a member's streams together, and what
+/// does not wait for a stream goes on meanwhile.
+#[tokio::test]
+async fn what_waits_unread_is_bounded_over_all_streams() {
+    let (_ws, addr, hash) = spawn_relay().await;
+    let mut a = quic_join(addr, &hash, CALL_ID).await;
+    next_line(&mut a.ctrl).await;
+    let mut b = quic_join(addr, &hash, CALL_ID).await;
+    next_line(&mut b.ctrl).await;
+
+    // The first is never finished, so none of the others is read.
+    let mut first = a.conn.open_uni().await.unwrap();
+    first.write_all(&[0]).await.unwrap();
+    let mut others = Vec::new();
+    for _ in 0..40 {
+        let mut stream = a.conn.open_uni().await.unwrap();
+        others.push(tokio::spawn(async move {
+            let _ = stream.write_all(&vec![0u8; 1_000_000]).await;
+            stream
+        }));
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let sent = a.conn.stats().udp_tx.bytes;
+    assert!(sent > 1_500_000, "a call's worth fits: {sent}");
+    assert!(sent < 4_000_000, "and no more: {sent}");
+    assert!(a.conn.close_reason().is_none());
+
+    a.conn.send_datagram(vec![0u8; 280].into()).unwrap();
+    let voice = tokio::time::timeout(std::time::Duration::from_secs(5), b.conn.read_datagram());
+    assert_eq!(voice.await.expect("voice goes on").unwrap().len(), 280);
+    for stream in others {
+        stream.abort();
+    }
+}
+
+/// A connection counts from its beginning, before it asks for a room, until it is gone.
+#[tokio::test]
+async fn an_address_has_so_many_connections_in_a_room_or_not() {
+    let state = AppState::new(server::Config {
+        max_call_ws_per_client: 3,
+        ..server::Config::default()
+    });
+    let (_ws, addr, hash) = spawn_relay_of(state.clone()).await;
+    let connections = |count: usize| {
+        let state = state.clone();
+        async move {
+            for _ in 0..300 {
+                if state.lock_inner().quic_count.values().sum::<usize>() == count {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("never {count} connections");
+        }
+    };
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(quic_connect(addr, &hash).await); // (these two ask for no room yet)
+    }
+    let mut joined = quic_join(addr, &hash, CALL_ID).await;
+    assert!(next_line(&mut joined.ctrl).await.contains("joined"));
+    connections(3).await;
+    let mut more = quic_join(addr, &hash, CALL_ID).await;
+    let refused = next_line(&mut more.ctrl).await;
+    assert!(refused.contains("too many connections"), "{refused}");
+    for (_ep, conn) in &held {
+        conn.close(0u32.into(), b"");
+    }
+    connections(1).await;
+    let mut more = quic_join(addr, &hash, CALL_ID).await;
+    assert!(next_line(&mut more.ctrl).await.contains("joined"));
 }

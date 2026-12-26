@@ -261,6 +261,7 @@ async function sendStickerMessage(st, rt) {
   const from = draftKey(); // it belongs to this chat, wherever the user is when it fails
   const box = $('#th-thread');
   const shown = bubble({ direction: 'outgoing', body: 'Sticker', sticker: st, sent_at: Math.floor(Date.now() / 1000) }, true);
+  rise(shown);
   box.appendChild(shown);
   box.scrollTop = box.scrollHeight;
   notePendingSend(from, shown);

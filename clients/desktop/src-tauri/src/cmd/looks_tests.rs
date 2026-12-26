@@ -268,6 +268,7 @@ fn done_on(device: &str) -> Vec<InboundEvent> {
             pin: true,
         },
         InboundEvent::SelfTimerUpdate {
+            set: None,
             sender_identity_key: key(),
             peer_key: peer(),
             disappearing_secs: Some(3600),

@@ -33,8 +33,14 @@ pub(crate) fn mentions_user(body: &str, me: &str) -> bool {
             .is_none_or(|c| !is_name_char(c) && c != '@');
         let after = &body[i + 1..];
         if before_ok && after.starts_with(me.as_str()) {
-            let tail = &after[me.len()..];
-            if tail.chars().next().is_none_or(|c| !is_name_char(c)) {
+            // (A full stop ends the sentence, or three do, unless the name goes on after it:
+            // `mentionRe` in the page's 28-text.js, which shows the same ones.)
+            let mut tail = after[me.len()..].chars();
+            let ends = match tail.next() {
+                Some('.') => tail.next().is_none_or(|c| !c.is_alphanumeric() && c != '_'),
+                next => next.is_none_or(|c| !is_name_char(c)),
+            };
+            if ends {
                 return true;
             }
         }
@@ -67,7 +73,10 @@ pub(crate) fn notif_for_event(
     my_username: &str,
 ) -> Option<NotifPlan> {
     let now = now_secs();
-    let peer_muted = |key: &str| {
+    // The conversation is the person's, whichever of their devices wrote.
+    let person = |device: &str| history.attribute_device(device);
+    let peer_muted = |device: &str| {
+        let key = person(device);
         history
             .contact_pins()
             .any(|(_, p)| p.identity_key == key && p.muted_until.is_some_and(|t| t > now))
@@ -76,6 +85,7 @@ pub(crate) fn notif_for_event(
     // A pending-request row is keyed by identity key, so its name comes off the request
     // via `display_name` — never from the map key (SP-02).
     let name_for = |key: &str, claimed: &str| -> String {
+        let key = person(key);
         for (u, p) in history.contact_pins() {
             if p.identity_key == key {
                 return p
@@ -122,7 +132,7 @@ pub(crate) fn notif_for_event(
             sticker,
             ..
         } if !peer_muted(sender_identity_key) && !already_expired(*sent_at, expire_secs) => (
-            sender_identity_key.clone(),
+            person(sender_identity_key),
             name_for(sender_identity_key, sender_username),
             preview(words(body, sticker)),
             msg_id.clone(),
@@ -136,7 +146,7 @@ pub(crate) fn notif_for_event(
             expire_secs,
             ..
         } if !peer_muted(sender_identity_key) && !already_expired(*sent_at, expire_secs) => (
-            sender_identity_key.clone(),
+            person(sender_identity_key),
             name_for(sender_identity_key, sender_username),
             if attachment.voice {
                 "Voice message".into()
@@ -266,6 +276,42 @@ mod tests {
     use super::{mentions_user, notif_for_event};
     use client_core::{AttachmentRef, History, InboundEvent};
 
+    /// Muted, and given a name by the user: the person is, whichever of their devices writes, and
+    /// the notification is the one of their chat.
+    #[test]
+    fn a_contacts_linked_device_is_the_contact() {
+        let mut history = History::new();
+        let device = |id: &str, key: &str| client_core::history::RosterDevice {
+            device_id: id.into(),
+            identity_key: key.into(),
+            signing_key: String::new(),
+        };
+        let devices = vec![device("0", "phone"), device("ab", "laptop")];
+        history.pin_contact("bob", "phone", false);
+        history.pin_roster("bob", 0, 1, "phone", devices).unwrap();
+        history.with_contact_mut("bob", |c| c.nickname = Some("Bobby".into()));
+        let from = |key: &str| InboundEvent::Message {
+            sender_identity_key: key.into(),
+            sender_username: "bob".into(),
+            msg_id: "m".into(),
+            body: "hi".into(),
+            sent_at: crate::now_secs(),
+            expire_secs: None,
+            reply: None,
+            forwarded: false,
+            sticker: None,
+        };
+        for key in ["phone", "laptop"] {
+            let plan = notif_for_event(&history, &from(key), "sender_message", "me").unwrap();
+            assert_eq!((&*plan.title, &*plan.chat_key), ("Bobby", "phone"));
+        }
+        history.with_contact_mut("bob", |c| c.muted_until = Some(u64::MAX));
+        for key in ["phone", "laptop"] {
+            let plan = notif_for_event(&history, &from(key), "sender_message", "me");
+            assert!(plan.is_none(), "{key}");
+        }
+    }
+
     /// Voice messages and file attachments must produce a notification plan at every
     /// privacy level, exactly like a text message — a push-only device that drained an
     /// attachment event shows something, not nothing.
@@ -287,6 +333,8 @@ mod tests {
                 duration_secs: if voice { 3 } else { 0 },
                 caption: None,
                 peaks: Vec::new(),
+                px: None,
+                reply: None,
             },
             sent_at: crate::now_secs(),
             expire_secs: None,
@@ -320,6 +368,10 @@ mod tests {
     fn mention_detection_respects_token_boundaries() {
         assert!(mentions_user("hey @lincoln look at this", "lincoln"));
         assert!(mentions_user("@Lincoln!", "lincoln"));
+        assert!(mentions_user("ask @lincoln.", "lincoln"));
+        assert!(!mentions_user("ask @lincoln.b", "lincoln"));
+        assert!(mentions_user("well, @lincoln...are you there?", "lincoln"));
+        assert!(mentions_user("well, @lincoln... are you there?", "lincoln"));
         assert!(mentions_user("@lincoln", "LINCOLN"));
         assert!(mentions_user("(@lincoln)", "lincoln"));
         assert!(!mentions_user("@lincolnburrows escaped", "lincoln")); // longer name

@@ -31,6 +31,7 @@ fn left(h: &mut History, device: &str) {
     h.apply(&InboundEvent::GroupMemberLeft {
         sender_identity_key: device.into(),
         group_id: G.into(),
+        epoch: None,
     });
 }
 
@@ -77,22 +78,26 @@ fn set(h: &mut History, which: &str, device: Option<&str>) {
                     sender_identity_key,
                     group_id,
                     name: "swims".into(),
+                    at: None,
                 },
                 "timer" => InboundEvent::GroupTimerUpdate {
                     sender_identity_key,
                     group_id,
                     disappearing_secs: Some(3600),
+                    at: None,
                 },
                 "picture" => InboundEvent::GroupAvatarUpdate {
                     sender_identity_key,
                     group_id,
                     avatar: Some(OTHER.into()),
+                    at: None,
                 },
                 _ => InboundEvent::GroupMessagePinned {
                     sender_identity_key,
                     group_id,
                     msg_id: "m".into(),
                     pin: false,
+                    at: None,
                 },
             });
             return;
@@ -286,13 +291,19 @@ fn who_is_let_in_gets_the_group_as_it_is_when_the_list_goes_out() {
 
     // A picture there is no room for goes right behind the list, to who is in it, and is no change
     // of ours: another one takes its place.
-    let large = |c: char| format!("data:image/png;base64,{}", c.to_string().repeat(33_000));
+    let large = |c: char| {
+        format!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB{}",
+            c.to_string().repeat(33_000)
+        )
+    };
     h.tell_group(G, GroupNews::Left, 2);
     for c in ['A', 'B'] {
         h.apply(&InboundEvent::GroupAvatarUpdate {
             sender_identity_key: "bob".into(),
             group_id: G.into(),
             avatar: Some(large(c)),
+            at: None,
         });
         h.lists_as_of_now(G, 2);
         let apart = ("picture".to_string(), None, Some(large(c)));
@@ -329,6 +340,7 @@ fn who_is_let_in_again_has_the_group_as_it_is_now() {
             name: name.into(),
             disappearing_secs: Some(secs),
             avatar: picture.map(str::to_string),
+            beside: None,
         });
         let (name, secs, picture, _) = settings(&h);
         (name, secs, picture, h.group(G).unwrap().left)

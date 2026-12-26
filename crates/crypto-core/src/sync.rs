@@ -64,6 +64,9 @@ const ARGON_LANES: u32 = 1;
 /// not the exact history length.
 const PAD_BUCKET: usize = 64 * 1024;
 
+/// The largest history that, sealed and padded, the relay takes in one piece (32 MiB).
+pub const MOST_IN_ONE_PIECE: usize = 32 * 1024 * 1024 - 2 * PAD_BUCKET;
+
 /// Generate a fresh link secret (256 bits from the OS RNG). Display/transfer it only
 /// over the device-linking channel — never send it to the relay.
 pub fn generate_link_secret() -> [u8; LINK_SECRET_LEN] {

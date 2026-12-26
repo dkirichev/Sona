@@ -163,9 +163,8 @@ html.callwin #call-hangup::after { content: "End"; font-size: 14px; font-weight:
 }
 /* When the controls fade, so do the thumbnails over the picture (they come back with the
    controls): the window is for watching. */
-html.callwin .call-video .vt-thumb, html.callwin .call-video .vt-more { transition: opacity .28s ease, box-shadow .16s ease; }
-html.callwin .callui.ui-idle .call-video .vt-thumb,
-html.callwin .callui.ui-idle .call-video .vt-more { opacity: 0; pointer-events: none; }
+html.callwin .call-video .vt-thumb { transition: opacity .28s ease, box-shadow .16s ease; }
+html.callwin .callui.ui-idle .call-video .vt-thumb { opacity: 0; pointer-events: none; }
 /* A short window: the header on one line, its buttons smaller. */
 @media (max-height: 420px) {
   html.callwin .call-top { padding-top: calc(8px + env(safe-area-inset-top, 0px)); padding-bottom: 32px; }

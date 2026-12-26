@@ -295,6 +295,105 @@ async fn a_return_to_a_call_that_ended_unseen_gives_up_fast() {
     nothing_rang();
 }
 
+/// The others' apps were ended, and we hung up before our side had noticed: they were in the
+/// call a moment ago as far as we know, and not one of them answers our return. That word buys
+/// time and no more: the call is over, and the caller rings the group (it ended "Couldn't get
+/// into the call", and rang nobody).
+#[tokio::test]
+async fn a_return_to_members_whose_apps_were_ended_rings_the_group() {
+    let k = 1;
+    let mesh = mesh_for(
+        k,
+        CADENCE,
+        false,
+        client_core::callstate::CALL_RING_TIMEOUT_SECS,
+    )
+    .await;
+    mesh.leave(k, false).await;
+    for j in (0..3).filter(|&j| j != k) {
+        let gc = mesh.nodes[j].dev.inner.lock().await.group_call.take();
+        drop(gc);
+    }
+    observed::take();
+    let began = tokio::time::Instant::now();
+    let watch = mesh
+        .rejoin(k, CADENCE, |seen, r| {
+            assert!(now_secs() - seen.heard_at < 30, "not believed a moment ago");
+            r.probe = Duration::from_secs(1);
+            r.hearsay = Duration::from_secs(3);
+            r.give_up = Duration::from_secs(6);
+        })
+        .await;
+    assert!(watch.await.unwrap(), "nobody is there, and nobody is rung");
+    let took = began.elapsed();
+    assert!(took >= Duration::from_secs(3), "no time given: {took:?}");
+    assert!(took < Duration::from_secs(5), "gave up after {took:?}");
+    assert!(mesh.seen(k).await.is_none(), "still offered to join");
+    let said = observed::take();
+    let told = |word: &str| said.iter().any(|e| e.contains(word));
+    assert!(told(r#""kind":"rejoin_over""#), "{said:?}");
+    assert!(!told("Couldn't get into the call"), "{said:?}");
+}
+
+/// The answer to our return comes after we took the call to be over (a slow line): the call is
+/// offered again. What a member said before we came back is no such answer. And if we do not get
+/// in then either, nobody is rung a second time by itself.
+#[tokio::test]
+async fn an_answer_that_comes_late_brings_the_call_back() {
+    let k = 1;
+    let mesh = mesh_for(
+        k,
+        CADENCE,
+        false,
+        client_core::callstate::CALL_RING_TIMEOUT_SECS,
+    )
+    .await;
+    mesh.leave(k, false).await;
+    for j in (0..3).filter(|&j| j != k) {
+        let gc = mesh.nodes[j].dev.inner.lock().await.group_call.take();
+        drop(gc);
+    }
+    let short = |seen: &mut super::group_seen::SeenCall, r: &mut super::group_rejoin::Rejoin| {
+        seen.heard_at = 0;
+        r.probe = Duration::from_secs(1);
+        r.hearsay = Duration::from_secs(1);
+        r.give_up = Duration::from_secs(2);
+    };
+    let before = now_secs() - 5;
+    let watch = mesh.rejoin(k, CADENCE, short).await;
+    assert!(watch.await.unwrap(), "nobody answered: over");
+    let from = &mesh.nodes[2];
+    let speaks = |at: u64| {
+        let (g, dev) = (&mesh.g, &from.dev);
+        offer_at(
+            &g.group_id,
+            &g.ring,
+            &from.name,
+            &dev.key,
+            &ticket(),
+            at,
+            true,
+        )
+    };
+    mesh.nodes[k].dev.deliver(speaks(before)).await;
+    assert!(mesh.seen(k).await.is_none(), "an old word brought it back");
+    mesh.nodes[k].dev.deliver(speaks(now_secs())).await;
+    assert!(
+        mesh.seen(k).await.is_some(),
+        "a member in it is not believed"
+    );
+    observed::take();
+    let watch = mesh.rejoin(k, CADENCE, short).await;
+    assert!(!watch.await.unwrap(), "the group would be rung again");
+    let said = observed::take();
+    let told = |word: &str| said.iter().any(|e| e.contains(word));
+    assert!(told("Couldn't get into the call"), "{said:?}");
+    // The user asks once more, and there is still nobody: over, and the group is rung.
+    assert!(mesh.seen(k).await.is_some(), "not offered any more");
+    let watch = mesh.rejoin(k, CADENCE, short).await;
+    assert!(watch.await.unwrap(), "never rung again");
+}
+
 /// Two members who left press the button at the same moment. Each knows the other left;
 /// neither knows which of them sits in their pair's room — the pair comes back anyway, by
 /// the owner's word and the other's ask back.
@@ -338,14 +437,16 @@ async fn a_member_back_from_a_restart_gets_in_while_its_pairs_are_recovered() {
         // The app goes: our side of the call with it, without a word.
         let gc = mesh.nodes[k].dev.inner.lock().await.group_call.take();
         drop(gc);
-        // The owners' first rooms, and their offers, wait for us in the mailbox.
+        // The owners' first rooms, and their offers, wait for us in the mailbox: from each member
+        // before us one, out 2 s on and as soon as its sender has saved what it sealed. (That
+        // takes what the disk takes, which was more than the second a fixed wait allowed.)
         tokio::time::sleep(Duration::from_secs(3)).await;
+        mesh.queued(k, k).await;
         mesh.online(k).await;
-        let seen = mesh.seen(k).await;
         // A member owning no pair of ours (k == 0) says nothing before it asks, 10 s on.
         if k == 0 {
-            assert!(seen.is_none());
-            tokio::time::sleep(Duration::from_secs(9)).await;
+            assert!(mesh.seen(k).await.is_none());
+            mesh.told(k).await;
         }
         assert!(
             mesh.seen(k).await.is_some(),
@@ -569,11 +670,12 @@ async fn another_device(b_owns: bool) {
     let _b_legs = feed(&mut call);
     {
         let mut s = b.inner.lock().await;
+        let reserved = s.call_setup_seq;
         super::group_join::install_group_call(
             &mut s,
             &b.client,
             call,
-            &super::group_join::GroupSetup::Rejoin,
+            &super::group_join::GroupSetup::Rejoin { reserved },
         )
         .unwrap();
     }

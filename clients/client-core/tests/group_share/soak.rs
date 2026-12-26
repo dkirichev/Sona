@@ -11,12 +11,15 @@
 //! SOAK_SECS=120   (shorter)
 //! ```
 
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+
+use client_core::media::Track;
 
 use super::engine::GroupMedia;
 use super::gates::{members, stage};
 use super::look::{fps, full, shown, thumbs};
-use super::mesh::{run_mesh, Action, MeshSpec, Via};
+use super::mesh::{run_mesh, Action, MeshCtl, MeshSpec, Via};
 use super::riglock;
 
 /// `(VmRSS kB, threads)` of this process.
@@ -164,4 +167,81 @@ async fn soak() {
         ));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// What this process holds: tasks of the runtime, open files and sockets, threads (the last two
+/// on Linux, elsewhere 0). Without what the members' networks keep to the end of the run: a task
+/// and a socket for every UDP flow there was (`shaper`).
+fn held(call: &MeshCtl) -> (usize, usize, usize) {
+    let flows = call.members.iter().flat_map(|m| m.shaper.flows());
+    let flows = flows.filter(|f| f.udp).count();
+    let count = |dir: &str| std::fs::read_dir(dir).map_or(0, |entries| entries.count());
+    let tasks = tokio::runtime::Handle::current().metrics();
+    (
+        tasks.num_alive_tasks() - flows,
+        count("/proc/self/fd").saturating_sub(flows),
+        count("/proc/self/task"),
+    )
+}
+
+/// A member goes into the call and out of it again, over and over, its camera on and watching
+/// one: what the process holds afterwards is what it held after the first few times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "minutes: -- --ignored --nocapture soak_many_calls"]
+async fn soak_many_calls_leave_nothing_behind() {
+    many_calls(Via::WebSocket).await;
+    many_calls(Via::Quic).await;
+}
+
+async fn many_calls(via: Via) {
+    const TIMES: u64 = 30;
+    // (The relay lets one address into 60 rooms a minute.)
+    const EACH: u64 = 5_500;
+    let _rig = riglock::take("group_share many calls").await;
+    let engine = GroupMedia::watching();
+    let members = members(2, 10_000_000, &engine);
+    let after = Arc::new(Mutex::new(Vec::new()));
+    let mut spec =
+        MeshSpec::new(via, members, 4 + TIMES * EACH / 1000 + 4).at(500, Action::Camera(0, true));
+    for k in 0..TIMES {
+        let at = 2_000 + k * EACH;
+        let (watcher, stopper) = (engine.clone(), engine.clone());
+        let after = after.clone();
+        spec = spec
+            .at(
+                at,
+                Action::Call(Arc::new(move |call| {
+                    watcher.watch(1, Some((0, Track::Camera)));
+                    call.members[1].toggles.camera_on.store(true, Relaxed);
+                })),
+            )
+            .at(at + 3_300, Action::Leave(1))
+            .at(
+                at + 4_700,
+                Action::Call(Arc::new(move |call| {
+                    stopper.watch(1, None);
+                    after.lock().unwrap().push(held(call));
+                })),
+            )
+            .at(at + 4_800, Action::Join(1));
+    }
+    let out = run_mesh(spec).await;
+    let after = after.lock().unwrap().clone();
+    for (k, held) in after.iter().enumerate() {
+        eprintln!("after {:>2}: {held:?} (tasks, files, threads)", k + 1);
+    }
+    let seen = out.members[1]
+        .frames
+        .between("m0", Track::Camera, 0, u32::MAX);
+    eprintln!("{via:?}: m1 was shown {} pictures", seen.len());
+    assert!(seen.len() >= TIMES as usize / 2, "it watched nothing");
+    let most = |of: &[(usize, usize, usize)]| {
+        let max = |f: fn(&(usize, usize, usize)) -> usize| of.iter().map(f).max().unwrap();
+        (max(|h| h.0), max(|h| h.1), max(|h| h.2))
+    };
+    let (early, late) = (most(&after[3..13]), most(&after[TIMES as usize - 10..]));
+    assert!(
+        late.0 <= early.0 + 5 && late.1 <= early.1 + 5 && late.2 <= early.2 + 5,
+        "{via:?}: held after the first times {early:?}, after the last {late:?}"
+    );
 }

@@ -332,6 +332,13 @@ const BESIDE_GAP: f64 = 12.0;
 /// logical: the narrowest it can be (at the default's 16:10).
 const BESIDE_MIN_W: f64 = MIN_SIZE.0;
 
+/// The main window's frame for [`place`]. `None` where the desktop does not say where windows
+/// are (`known`): what is reported there is always the corner of the screen, and room
+/// reckoned beside that corner is not beside the window.
+pub(crate) fn main_frame(known: bool, frame: Rect) -> Option<Rect> {
+    (known && frame.w > 0 && frame.h > 0).then_some(frame)
+}
+
 /// Where the pop-out opens: where it last was if that is still on a screen that exists
 /// (made to fit it); else on the main window's screen (`anchor`, an index into `screens`),
 /// beside the main window (`main`, its frame) when that screen has room for it there, so

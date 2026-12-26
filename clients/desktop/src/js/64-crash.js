@@ -47,7 +47,7 @@ $('#se-crash').onclick = openCrashReports;
 
 // A toast that holds a button: the ordinary toast, made clickable and given longer to
 // be read. The next ordinary toast replaces it like any other.
-function actionToast(msg, label, onAct) {
+function actionToast(msg, label, onAct, ms = 12000) {
   const t = $('#toast');
   const text = document.createElement('span');
   text.textContent = msg;
@@ -58,7 +58,7 @@ function actionToast(msg, label, onAct) {
   t.replaceChildren(text, b);
   t.className = 'toast show act';
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = 'toast'), 12000);
+  toastTimer = setTimeout(() => (t.className = 'toast'), ms);
 }
 
 // Once per crash with a cause on record (the backend decides, and hands the notice over

@@ -93,7 +93,14 @@ of them the relay takes from one address in a minute is in `limits`; it is less 
 waiting at the relay, and of it at most 3.75 MiB go to one mailbox. A client that finds no such
 limit assumes one measure for everything, 3.75 MiB a minute.
 Every rate refusal is `429` with `Retry-After` (seconds until the window opens); a client
-posts the same envelope again then — the relay treats a repeated `msg_id` as delivered.
+posts the same envelope again then — the relay knows a repeat and answers it as delivered.
+
+**A repeat is the same `msg_id` with the same ciphertext.** Another ciphertext under an id (a
+message sealed again after a failure) is held and delivered like any other message, behind the
+first. The relay cannot tell which of the two opens at the recipient; the client can, and shows a
+message whose id it has opened once.
+
+The answer to a post does not say whether the hash has a directory record.
 
 Every route sits behind the **access gate** (`ACCESS_MODE`: `open` / `token` / `stealth`,
 plus an optional IP allowlist) as the *outermost* layer — in token/stealth mode a request
@@ -131,8 +138,9 @@ sealed sender by re-identifying senders). See `DEPLOYMENT.md`.
    > signs with the device's call-control key.
 3. On success the server flushes queued messages as `{ "type":"message", "envelope": … }`,
    then `{ "type":"ready" }`, then streams live messages as they arrive.
-4. Client acks delivery with `{ "type":"ack", "msg_id": … }`; the server then drops it.
-   It keeps the **id** (never the message) in memory for up to an hour (at most the
+4. Client acks delivery with `{ "type":"ack", "msg_id": … }`; the server then drops it: of
+   several messages under one id the one delivered first, so each is acked by itself.
+   It keeps the **id** and a digest of the ciphertext (never the message) in memory for up to an hour (at most the
    message's own expiry, at most 512 per mailbox): a copy of the same message posted again
    meanwhile — a sender's attempt on a connection that died, transmitted when the network
    came back — is answered as the duplicate it is (success, nothing stored), instead of
@@ -161,7 +169,8 @@ captured frame cannot be replayed.
 // A conversation carries messages and control messages over the same E2E channel.
 { "t": "text",  "body": "hello", "ts": 1735689600, "from": "alice",
   "reply": null, "expire_secs": null, "fwd": false }     // a chat message
-{ "t": "timer", "secs": 3600 }                          // disappearing-msgs timer (null = off)
+{ "t": "timer", "secs": 3600, "at": 1735689600123, "from": "alice" } // disappearing-msgs timer (null = off);
+                                                        // of two that cross the later `at` stands
 { "t": "file",  "attachment": { "blob_id": "...", "key": "<b64>", "filename": "cat.png",
                                 "size": 1234, "content_hash": "<b64 sha256(ciphertext)>",
                                 "ts": 1735689600 },
@@ -177,6 +186,8 @@ captured frame cannot be replayed.
 { "t": "pin_msg", "msg_id": "...", "pin": true }          // pin/unpin
 { "t": "typing", "typing": true }                         // typing indicator (E2E)
 { "t": "rename", "new_username": "..." }                  // sender changed username
+{ "t": "devices_changed", "seq": 7 }                      // a device was unlinked: whoever has an older
+                                                          // list than this one looks it up (KT proofs)
 { "t": "profile", "avatar": "data:image/..." }            // E2E profile picture (null clears)
 { "t": "gossip", "head": { ...SignedTreeHead... } }      // KT head shared for gossip
 // Groups — membership travels as a SIGNED epoch (see GROUPS.md); content is fanned out
@@ -184,15 +195,33 @@ captured frame cannot be replayed.
 // group_delete_msg / group_timer / group_reaction / group_pin_msg / group_typing /
 // group_rename / group_avatar / group_leave.
 { "t": "group_roster", "epoch": { ...GroupEpoch... }, "name": "trip",
-  "disappearing_secs": null, "avatar": null }             // signed membership epoch
+  "disappearing_secs": null, "avatar": null,              // signed membership epoch, and beside
+  "beside": { "since": [0, 3], "set": { ... } } }         // it: see below
 { "t": "group_text", "group_id": "...", "body": "hi all", "ts": 1735689600 }  // group msg
 // Multi-device self-sync (a copy sent to the sender's OWN other devices; honored only from
 // a verified own device — see MULTI_DEVICE.md). msg_id is shared with the recipient copies.
 // The family mirrors the content arms: self_text / self_file / self_seen / self_reaction /
 // self_timer / self_profile / self_pin_msg / self_call_handled.
+// `peer_key` is the group's id in the self_seen, or self_change (a deletion), of a group.
 { "t": "self_text", "peer_key": "<b64>", "peer_username": "bob", "msg_id": "...",
   "body": "hi", "ts": 1735689600 }                        // record as outgoing on my other device
 { "t": "self_seen", "peer_key": "<b64>", "ids": ["..."] } // read marker self-sync
+// What the user set on one device, for their others (each part optional; the later `at` stands,
+// then the greater `by`; a `what` that is not known is passed over; `ask`: say what you have).
+{ "t": "self_news",
+  "set": [{ "what": "muted", "of": "<key or group id>", "until": 1735689600,
+            "at": 1735689600123, "by": "<device id>" }],
+  "ask": true,                  // …and the last message of what is said to that has "answer": true
+  "calls": [{ "convo": "<key or group id>", "text": "📞 Call · 0:42", "at": 1735689600 }],
+  "delivered": [{ "convo": "<b64>", "ids": ["..."] }],
+  "unlinked": { "seq": 7, "devices": ["<identity key b64>"] } }
+// (`what`: nickname, muted, pinned, archived, unread, blocked, verified, contact, group_gone,
+// request_seen, receipts, typing, requests, timer, notes_timer. A self_timer has the same time and
+// device as `set`: [1735689600123, "<device id>"].)
+// (group_gone has `list` as well, the number of the last list of members that was there, and `left`:
+// the group was left, not only deleted. It does not count for who was let in again since.)
+// (unlinked: devices the primary took off the list, `seq` the first list without them. From the
+// primary only, and it only takes devices away.)
 // Primary→linked forwarding of a legacy sender's message (recorded as incoming from from_key)
 { "t": "forward_incoming", "from_key": "<b64>", "from_username": "bob", "msg_id": "...",
   "body": "hi", "ts": 1735689600, "attachment": null }
@@ -201,7 +230,11 @@ captured frame cannot be replayed.
 // History re-export request: a linked device whose synced blob expired asks its primary to
 // re-seal history. Carries a fresh capability id + link secret (E2E, so the relay never
 // sees the link secret). Honored only from a verified own device.
-{ "t": "sync_request", "provisioning_id": "<32hex>", "link_secret_b64": "<b64>" }
+// shown (optional): the device takes the history in parts, and shows that it has the key it
+// was given when it was linked ("" if it has none: a password decides, as without the field).
+// since (optional, unix seconds): only the last messages, and what is newer than that.
+{ "t": "sync_request", "provisioning_id": "<32hex>", "link_secret_b64": "<b64>",
+  "shown": "<64hex>", "since": 1700000000 }
 
 // KtEntry — one signed username→key binding (see KEY_TRANSPARENCY.md).
 { "seq": 0, "username_hash": "<hex>", "identity_key": "<b64>", "signing_key": "<b64>",
@@ -274,8 +307,9 @@ the picture before it keeps it, and takes anything else in the field for no stic
 message is then its `body`. The history names the picture by its SHA-256; the pictures, and
 the user's own collection, are files of their own beside it, sealed under the same
 `data_key` (XChaCha20-Poly1305) and deleted once no message and no collection entry needs
-them. The collection never leaves the device; a chat handed to a linked device names its
-stickers without bringing them. A client spends at most 3.2 MB a minute on envelopes this
+them. A device that is being linked gets the collection and the pictures its chats show with
+the chats, sealed as they are (`MULTI_DEVICE.md` §6; from a device older than 0.1.76 it gets
+only their names); after that each device has a collection of its own. A client spends at most 3.2 MB a minute on envelopes this
 large, so that a burst of them to a large group does not use up what the relay allows an
 address, and with it the room for everybody else's messages and for calls.
 
@@ -288,7 +322,8 @@ moment the one from the device with the greater identity key. A device that edit
 message says a time later than that edit's, whatever its own clock says. An edit without `at`
 replaces what is there. A deletion counts before any edit. `text` may carry `reply: {msg_id, preview}` for
 quoted replies (the preview travels along so the quote renders even if the original is
-gone). All cooperative: both ends hold plaintext, so deletion is hygiene, not security.
+gone). A file that is the answer carries the same `reply` inside its attachment reference;
+clients before 0.1.76 show the file without the quote. All cooperative: both ends hold plaintext, so deletion is hygiene, not security.
 
 **Sender naming (`from`):** `text` and `file` carry the sender's username *inside* the
 ciphertext (sealed sender keeps it from the server). The ratchet authenticates the sending
@@ -311,8 +346,19 @@ over the existing KT-verified 1:1 Double Ratchet sessions and sent as N envelope
 shared group key. Membership is an **admin-signed, append-only epoch chain** carried in
 `group_roster` payloads; recipients validate every epoch against their pinned chain
 before adopting a change, and content from non-members is quarantined (held, never
-rendered) until an epoch admits the sender. The server sees only individual opaque
+rendered) until an epoch admits the sender. A group's id is random (32 hex digits); one longer
+than 40 characters, as a person's key is, is refused. The server sees only individual opaque
 envelopes. Full design: [`GROUPS.md`](GROUPS.md).
+
+`group_rename`, `group_timer`, `group_avatar` and `group_pin_msg` carry `at`, when the change
+was made (milliseconds since 1970, at least one more than the change it replaces); of two the
+later stands, and the greater identity key of the device if they are equal. `group_leave`
+carries `epoch`, the `seq` of the last member list the leaver had. A `group_roster`'s `beside`
+is honored only from the device that signs the group's epochs: `since` has, for each member in
+the list's order, the `seq` of the epoch that let them in (0: from the start, or not known), and
+`set` when the name, the timer and the picture were set, and by which device. Whoever left with
+epoch `e` is in the group again by a list that has them since a later one than `e`, and only by
+such a list. All of these are optional: without them a change counts when it arrives.
 
 **Message requests:** a first message (or an explicit `knock`) from a stranger lands as a
 pending request on the recipient — content is held behind the gate until the user
@@ -614,8 +660,8 @@ sleeping phone can ring, stop ringing, and decline.
 
 A group call is a **full mesh of the 1:1 rooms above** — nothing new exists on the
 relay, which cannot distinguish a group-call leg from an ordinary voice call while
-nobody on it shares a screen. Voice, plus screen shares between members whose clients
-support them ("Screen sharing in group calls" below); no camera. A mesh participant
+nobody on it watches a camera or a screen. Voice, plus cameras and screen shares between
+members whose clients support them ("Cameras and screen sharing in group calls" below). A mesh participant
 uploads one constant-rate voice stream per other member; clients cap groups at 8 for
 calls.
 
@@ -629,7 +675,8 @@ Signaling, inside each pair's ratchet session:
   `call_id`/`key_b64` are a fresh 1:1-style room capability + key for this pair only.
   Receiving any offer for an instance also means *the sender is in that call*.
   `caps` is what the sending device can do in the call: `gshare1` = screen sharing in
-  group calls, `gglare1` = it keeps the rule for calls started at the same moment (below;
+  group calls, `gcam1` = cameras in group calls, and one stream watched at a time (below;
+  v0.1.76 and later; only ever beside `gshare1`), `gglare1` = it keeps the rule for calls started at the same moment (below;
   v0.1.75 and later). Absent or empty means voice only, and is left off the wire (clients
   through v0.1.69 ignore the field and send none).
 * `GroupCallAnswerClaimV2` / `GroupCallWinnerV2` — the same arbitration as 1:1, with the
@@ -732,8 +779,12 @@ one name for as long as the call runs.
 
 Security is the 1:1 call's, inherited per pair: per-direction HKDF keys, AEAD-bound
 per-leg replay windows, constant-size CBR frames. There is **no shared
-group key** — a member removed from (or declining) a call simply never receives new pair
-tickets, and each leg's keys die with the call. Recipients honor a `GroupCallOfferV2` only
+group key** — a member declining a call simply never receives new pair tickets, and each leg's
+keys die with the call. Whoever a list signed by the group's admin takes out of the group, or who
+left it, has their legs ended by every member's device as it takes that in (from v0.1.76); no
+message of its own says so. The starter's device tells whoever it still rings with a
+`GroupCallTerminalV2` (`Expired`) and its capsule. A call goes on naming a starter who was taken
+out: that names the call and lets them say nothing in it. Recipients honor a `GroupCallOfferV2` only
 from a ratchet-authenticated sender on the (locally stored) group roster; anyone else's
 offer is discarded unanswered. Latency is one relay hop, identical to a 1:1 call; audio
 is Opus-encoded once per 20 ms and sealed per leg; inbound legs are decoded per sender
@@ -812,6 +863,16 @@ stays. Members on v0.1.70 or
 older answer `busy` only; a ringer on v0.1.70 does not move, but is left knowing the call
 runs ("Join call" once its own ring is over).
 
+**Two calls of one group with people in both** (one half could not hear the other when they
+began, say) both go on: nobody is taken out of a call they talk in. From v0.1.76 their members
+know of each other. A member with a pair heard keeps what the offers and leaves of the other call
+say of who is in it, as a device outside a call does, and answers the offer of a member who has
+*answered* into the other call, besides `busy`, with an "I am here" `resume` offer of its own
+call; the other call's starter gets the one described above. The app then says that the other call
+runs and who is in it, once there are two in it who are not in this one, and offers to join it: a
+leave here, and "Join call" there. A `resume` offer is never answered `busy`, so that is one
+message each way. Members on v0.1.75 or older say nothing of their call to one who has answered.
+
 **One account on two devices in a call.** The device that gets in last has the call. Each
 device of an account that gets into a group call — by starting it (from v0.1.75), by answering
 its ring, or by "Join call" — sends the account's other devices the self-sync terminal a ring's winner already sends,
@@ -843,9 +904,9 @@ A device does not ring for a call another device of its own account started when
 of it arrives; it offers to join. And another device's `declined_elsewhere` ends a ring, never a
 call this device is in or has started.
 
-**Screen sharing in group calls (`gshare1`).**
+**Cameras and screen sharing in group calls (`gshare1`, `gcam1`).**
 Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). A device with
-it off does not advertise `gshare1` and runs the voice-only engine; its legs carry exactly
+it off advertises neither and runs the voice-only engine; its legs carry exactly
 v0.1.69's bytes.
 
 *Capabilities are per device* — only the device that won its account's answer joins
@@ -858,35 +919,49 @@ said; a member who leaves starts afresh. A control cell from the peer that authe
 on the leg proves the capability too (a client without it has no control track in a
 group call). Unknown is voice only.
 
-*A leg carries nothing new until somebody on it shares.* A leg whose peer has not shown
+*A leg carries nothing new until somebody on it has something to show.* A leg whose peer has not shown
 `gshare1` carries v1 voice frames only — what the voice-only engine sends, so it is
 indistinguishable from a voice leg; no control, video or screen-audio cell is ever sealed
 for it, and an older member's other pairs are untouched. A leg to a capable peer is the
-same while neither side shares: the capability is never announced on the media path.
+same while neither side has a camera or a share on: the capability is never announced on
+the media path. Of a camera — its `track_on`, its cells, a `serving` — nothing goes to a
+peer that has not shown `gcam1`: in its offer, or by speaking of track `1` on the leg.
 Anything beyond voice also needs the relay's media level ≥ 2, as in a 1:1 call.
 
-*Two layers on one track.* Each share is encoded once and a copy is sealed per pair with
-that pair's own Screen-track key, on track `2`, at one of two layers per pair, switching
-at a keyframe: the **full stream** (the 1:1 ladder) to members who ask for it, and a
-**thumbnail** to every other capable member — 480 px on its longer side, about one frame
-a second, every frame a keyframe that decodes alone (a slow viewer simply gets fewer; a
-new one has a picture from its first), without the capture-time SEI. Which layer a viewer
-gets is `want`/`serving` (below). The share's sound (track `3`) goes only with the full
-stream: the sharer turns it on and off per pair with `track_on`/`track_off` as the layer
-changes, and sheds it per pair by the 1:1 rule. Each pair's link is measured, paced and
-gated exactly as a 1:1 call's ("Keeping video inside the link" below); one encoder means
-one size for all, so the full stream runs at the least of what its viewers' links carry,
-a trial of the next step pads every copy together, and a viewer whose own link holds the
-rest down is moved to the thumbnail (its `serving` says so) and retried later; when the
-sharer's own uplink cannot carry the smallest step to all of them, every one is held on
-the thumbnail until a viewer leaves, or for up to eight minutes. Several
-members may share at once; each share is a Screen track in its own direction of each
-pair, as with two shares in a 1:1 call.
+*Sent to who asks.* A camera is track `1`, a screen track `2`, each encoded once, and only
+while a viewer is sent it; a copy is sealed per pair with that pair's own key for the track.
+A device with `gcam1` watches at most one stream in the call — one member's camera or
+screen, by the person's choice — and is sent a stream only while it asks for it (`want`,
+below); of every other that is on it gets a blurry preview now and then (`pv`,
+below). Asking for one member's camera and screen both gets it the one asked for last: a
+pair carries one full stream at a time. A device with `gshare1` alone (v0.1.70 to v0.1.75)
+is told of screens only and is sent what it always was: a thumbnail of every one from its
+start, and the full stream when it asks.
+
+*Two layers on one track.* A viewer gets a stream at one of two layers, switching at a
+keyframe: the **full stream** (the 1:1 ladder of a camera or of a screen), or a
+**thumbnail** — 480 px on its longer side, about one frame a second, every frame a keyframe
+that decodes alone (a slow viewer simply gets fewer; a new one has a picture from its
+first), without the capture-time SEI. The thumbnail is what a viewer is held on whose link
+cannot carry the full stream now, and what `gshare1` alone gets unasked. The share's sound
+(track `3`) goes only with a screen's full stream: the sharer turns it on and off per pair
+with `track_on`/`track_off` as the layer changes, and sheds it per pair by the 1:1 rule.
+Each pair's link is measured, paced and gated exactly as a 1:1 call's ("Keeping video
+inside the link" below); one encoder for a stream means one size for all its viewers, so
+its full stream runs at the least of what their links carry, a trial of the next step pads
+every copy together, and a viewer whose own link holds the rest down is moved to the
+thumbnail (its `serving` says so) and retried later; when the sender's own uplink cannot
+carry the smallest step to all of them, every one is held on the thumbnail until a viewer
+leaves, or for up to eight minutes. A member's camera and screen, watched at the same time
+by different viewers, are steered each by its own ladder and beside the other: what their
+copies queue together on the one uplink is read as the uplink's, not as a viewer's own
+link. Several members may have cameras and shares on at once, each in its own direction of
+each pair.
 
 *On every leg (re)start* — a first leg, or one recovered after a drop — the per-leg
 control sequences start again and each side says its state again, edge-triggered as a
-1:1 call does: the sharer its `track_on` (screen, and screen audio if that viewer is
-sent it) and its `serving`; the viewer, once it sees the `track_on`, its current `want`.
+1:1 call does: the sender its `track_on` (camera, screen, and screen audio if that viewer
+is sent it) and its `serving`; the viewer, once it sees the `track_on`, its current `want`.
 What the sharer decided about a viewer's link (moved to the thumbnail, a retry pending)
 is kept 30 s across a drop; the link itself is learned afresh, as a resumed 1:1 call's
 is.
@@ -939,8 +1014,8 @@ decoder. The one-share-at-a-time rule clients through v0.1.66 enforced was a cli
 rule, never a wire one, and it is gone. Each end steers only its own uplink, from the
 reports the other end sends about what it receives (below); with both sharing, those
 reports travel the reverse direction beside the other share, and take their bytes out
-of that link like anything else on it. Group calls carry screen shares (never a
-camera) on the same tracks, per pair: "Screen sharing in group calls" above.
+of that link like anything else on it. Group calls carry cameras and screen shares on the
+same tracks, per pair: "Cameras and screen sharing in group calls" above.
 
 **Codecs.** Video is H.264 (OpenH264, built from source) in realtime mode, zero frame
 lag, no B-frames, ordinary bitrate rate control for the screen as for the camera — every
@@ -952,12 +1027,39 @@ reliable, the receiver asks when its decoder needs one, and a track whose peer d
 report (below) is sent one every 15 s by the session. Screen audio is Opus stereo
 64 kb/s CBR at the same 20 ms cadence as voice. Control cells carry `track_on` /
 `track_off` / `keyframe_req` (a decoder that lost sync asks the sender to force an IDR,
-rate-limited to 1/s/track), plus the three below. A client drops any control message it
+rate-limited to 1/s/track), `want` and `pv` (next), plus the three below. A client drops any control message it
 does not recognise, which is what lets new ones be added without a version handshake.
 
-Group calls add two (capability `gshare1`, "Screen sharing in group calls" above), sent
-only on a leg whose peer has shown `gshare1` — in its group-call offer, or by a control
-cell of its own on the leg — so 1:1 calls and legs to older members never carry them:
+**Watching (v0.1.76).** In a 1:1 call, as in a group call, a camera or a screen is sent to
+who watches it, one at a time by the person's choice. The viewer says `want {k, l}` of each of
+the peer's video tracks that is on: `l` = `0` at its `track_on` if it is not the one watched
+(before it answers the sender's first `probe`, which the first video frame of a call waits
+for), and `2` / `0` as that changes. The sender applies it in control-sequence order, encodes
+and sends nothing of a track that is not wanted, and begins with a keyframe when it is; the
+share's sound (track `3`) goes only with a wanted screen, turned on and off by its own
+`track_on` / `track_off`. A peer that has said `want` once in the session is sent nothing of a
+track it has yet to ask for; one that never does (v0.1.75 and older) is sent everything that is
+on, as before. Those versions also drop `want` and send all the same: a viewer decodes that,
+shows it only while it is watched, and makes the previews below itself. A track that is on and
+not wanted is silent for as long as it stays so, and is not taken for gone.
+
+`pv {k, a, d}` is a **preview**, for a peer that does not watch track `k`: at once when there is
+a picture, again after 3 s, then every 2 minutes if the picture has changed, never of what the
+peer watches. In a group
+call it goes to who has shown `gcam1` and wants nothing of the track, never to who is sent the
+thumbnail. `a` is 100 times the picture's width over its height, 20 to 500; `d` is 64 bytes in
+base64 without padding: the lowest cosine coefficients of the picture, luma 8 x 5, then Cb and
+Cr 4 x 3 each (`a` below 100: 5 x 8 and 3 x 4), row by row, the frequency in x running fastest.
+Of a plane's samples `p` (0 to 1; BT.601, limited range, as decoded), averaged to a grid of
+W x H, `c[v][u] = n(u) n(v) / (W H) * sum p[y][x] cos(pi u (x + 0.5) / W) cos(pi v (y + 0.5) / H)`
+with n(0) = 1 and n(>0) = 2; the byte is `round(127 * clamp(c * S, -1, 1)) + 128`, with S = 1
+for luma's first, 2 for the first of Cb and Cr (taken of `p - 0.5`), and 3 for every other. It is
+at most 117 bytes of JSON, and padded like any control cell.
+
+Group calls add the thumbnail to `want`, and `serving` (capability `gshare1`, "Cameras and screen
+sharing in group calls" above); there both go only on a leg whose peer has shown `gshare1` — in
+its group-call offer, or by a control cell of its own on the leg — so legs to older members never
+carry them:
 `want {k, l}` (viewer → sharer: send me layer `l` of track `k`) and
 `serving {k, l, r?}` (sharer → viewer: this is what you get; `r: true`, left out when
 false: the thumbnail although you asked for the full stream — the sharer's uplink or your
@@ -965,11 +1067,14 @@ link cannot carry it now). `l`: `0` nothing, `1` the thumbnail, `2` the full str
 number a client does not know makes the message unreadable to it and it is dropped, as an
 older client drops `want` itself. Each is applied only if its control sequence is above
 the last one of its kind applied for that track on the leg; the sequences start again on
-a new leg. A viewer that has said nothing is sent the thumbnail. A viewer asks for the
-full stream once the share has been on its stage 0.5 s without a break and lets it go
-20 s after it left the stage (back within that, nothing is sent); at most one `want` per
-share every 0.5 s, and the current one again on every new leg. The sharer sends `serving`
-on every change and on every new leg. Like every control cell, both are padded to the
+a new leg. A viewer that has said nothing is sent the thumbnail of a screen if it has
+shown `gshare1` alone, and nothing if it has shown `gcam1`. A viewer with `gcam1` asks for
+the full stream of what the person chose at once, and says `0` at once of what they let go
+and, at its `track_on`, of every stream they have not chosen (so an older sharer sends it no
+thumbnails either); it asks one member for a full stream at most once every 0.5 s, and says
+all of it again on every new leg. (v0.1.70 to v0.1.75 ask for the full stream once a share
+has been on their stage 0.5 s and let it go 20 s after it left it.) The sender sends
+`serving` on every change and on every new leg. Like every control cell, both are padded to the
 same 128 bytes.
 
 **Keeping video inside the link (`probe` / `probe_ack` / `va`).** Video rides a reliable
@@ -1093,9 +1198,9 @@ are Screen tracks: that both are sharing, and when each started and stopped — 
 what. Two cameras at once already showed it that shape; what is new is only that both
 directions can say "screen". Hiding it would take the cover traffic the threat model
 already declines ([THREAT_MODEL.md](THREAT_MODEL.md), "Video calls & screen share").
-In a group call it sees the same per pair room, and from the two layers' bandwidth also
-whether the receiving member has that share on their stage ([THREAT_MODEL.md](THREAT_MODEL.md),
-"Group calls & group screen share").
+In a group call it sees the same per pair room: a stream is sent only to a member who
+watches it, so also who does ([THREAT_MODEL.md](THREAT_MODEL.md), "Group calls, cameras &
+screen share").
 
 **Capture time, in-band.** Each encoded access unit is prefixed with an H.264 SEI
 (user-data-unregistered) carrying the capture time in milliseconds since the sender's
@@ -1159,7 +1264,9 @@ QUIC caller and a WS callee interoperate).
 **Discovery.** `GET /v1/call/quic` → `{"enabled":bool,"port":u16,"cert_sha256":b64}`.
 The relay mints a fresh self-signed certificate at every boot; the client pins the
 exact DER hash it fetched over the HTTPS channel it already trusts (no certificate
-management for operators, no CA involved). ALPN `sona-media-v1`. The QUIC TLS layer
+management for operators, no CA involved). A client keeps the answer for ten minutes at the
+most — the legs of a group call come up together, and each would ask — and asks again when the
+endpoint is not there or shows another certificate. ALPN `sona-media-v1`. The QUIC TLS layer
 is transport armor only — media above it is end-to-end encrypted regardless.
 
 **Mapping.**
@@ -1195,6 +1302,10 @@ is transport armor only — media above it is end-to-end encrypted regardless.
   251 frames of 251. quinn had transmitted every datagram — the network ate them. A
   transport whose only advantage is latency is worth nothing on a link that is not
   delivering, so the always-works path takes over.
+* *A network without UDP*: when nothing comes back over QUIC within the connect timeout and the
+  WebSocket then gets through, the client leaves QUIC out for two minutes; found again right after
+  that, for half an hour, then six hours at a time. It is about the network the device is in then
+  (its own address on the way to the relay): in another one, QUIC is tried at once.
 * *Pinning the fallback*: `SONA_CALL_TRANSPORT=ws` skips the QUIC attempt entirely. An
   escape hatch for UDP-hostile networks, and the controlled comparison that says whether
   a bad call is bad **because** of the transport — no log can answer that from one leg.

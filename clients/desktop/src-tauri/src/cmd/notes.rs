@@ -51,8 +51,9 @@ pub(crate) fn write(
     match what {
         What::Text(text) => history.record_full(note, out, &id, &text, at, reply, None),
         What::Sticker(sticker) => history.record_sticker_note(&id, sticker, at, reply),
-        What::File(file) => {
+        What::File(mut file) => {
             let at = file.ts;
+            file.reply = reply;
             history.record_attachment(note, out, &id, file, at, None);
         }
     }
@@ -131,9 +132,7 @@ pub(crate) async fn send_note_attachment(
     state: &tauri::State<'_, AppState>,
     filename: String,
     data: Vec<u8>,
-    voice_secs: Option<u32>,
-    caption: Option<String>,
-    peaks: Vec<u8>,
+    mut about: cmd::files::About,
 ) -> Result<MsgView, String> {
     let client = {
         let s = state.inner.lock().await;
@@ -144,15 +143,11 @@ pub(crate) async fn send_note_attachment(
         .upload_attachment(&filename, &data)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(secs) = voice_secs {
-        attachment.voice = true;
-        attachment.duration_secs = secs;
-    }
-    attachment.caption = caption;
-    attachment.peaks = peaks;
+    let reply_to = about.reply_to.take();
+    about.put_on(&mut attachment);
     let view = {
         let mut s = state.inner.lock().await;
-        let id = write(&mut s, What::File(attachment), None, false)?;
+        let id = write(&mut s, What::File(attachment), reply_to, false)?;
         let note = s.history.message(NOTE_TO_SELF_PEER, &id);
         MsgView::from(note.ok_or("no such message")?)
     };
@@ -223,4 +218,4 @@ pub(super) async fn round(inner: &Arc<Mutex<Session>>) -> Round {
 
 #[cfg(test)]
 #[path = "notes_tests.rs"]
-mod notes_tests;
+pub(super) mod notes_tests;

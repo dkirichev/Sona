@@ -1,0 +1,113 @@
+/* Sona — calls: watching one member's camera or screen in a group call (94-watch.js), and
+   the other person of a 1:1 call wherever it shows (94-callface.js). */
+
+/* ── The watched stream's tile ────────────────────────────────────────────────────── */
+/* The way back to the people: in words, among the tile's buttons. */
+.vt .vt-stop {
+  display: inline-flex; align-items: center; gap: 7px; width: auto; padding: 0 13px 0 10px;
+  font-family: inherit; font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.vt .vt-stop svg { width: 15px; height: 15px; }
+.vt-thumb .vt-stop { display: none; } /* (small, while one of ours has the stage: its menu has it) */
+.vt-main.vt-strait .vt-ctls { flex-direction: column; align-items: flex-end; }
+.vt-main.vt-strait .vt-stop { padding: 0; width: 34px; justify-content: center; }
+.vt-main.vt-strait .vt-stop > span { display: none; }
+.vt-main .vt-muted { max-width: calc(100% - 200px); } /* (clear of the row they make) */
+.vt-main.vt-strait .vt-muted { max-width: calc(100% - 70px); }
+@media (hover: none), (pointer: coarse) { .vt-main.vt-strait .vt-stop { width: 40px; } }
+/* Fullscreen on a phone: eight faces are as wide as the screen, and lay over the picture's buttons. */
+@media (max-width: 700px) {
+  .call-people.over-full[data-as="pill"] { top: calc(68px + env(safe-area-inset-top, 0px)); }
+  .callui.folk .call-video.full .vt-main .vt-flag, .callui.folk .call-video.full .vt-main .vt-reach { top: calc(124px + env(safe-area-inset-top, 0px)) !important; }
+}
+/* The call's own window: a word needs more than a round button's width, and the header's shade lay
+   over the picture's buttons in its row. It is the picture's now, under them. */
+html.callwin .vt .vt-stop { width: auto; }
+html.callwin .callui.has-video .call-top { background: none; }
+html.callwin .call-video:not(.full) .vt-main::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: calc(88px + env(safe-area-inset-top, 0px));
+  background: linear-gradient(to bottom, rgba(0, 0, 0, .74), rgba(0, 0, 0, .42) 50%, rgba(0, 0, 0, 0));
+  z-index: 1; pointer-events: none; transition: opacity .28s ease;
+}
+html.callwin .call-video:not(.full) .vt-main > :is(.vt-ctls, .vt-reach, .vt-flag, .vt-muted) { z-index: 2; }
+html.callwin .callui.ui-idle .vt-main::before { opacity: 0; }
+/* No picture yet: nothing is live. */
+.vt-nopic .vt-live { display: none; }
+/* Its owner's name and its reach share the top line with a longer row of buttons now. */
+.vt-main .vt-flag { max-width: calc(100% - 250px); }
+@media (max-width: 480px) {
+  .vt-stop-more { display: none; }
+  .vt-main .vt-flag { top: 58px; max-width: calc(100% - 20px); }
+}
+
+/* ── On a member's tile ───────────────────────────────────────────────────────────── */
+/* The one that has the stage. (What else is on has a box: boxes.css.) */
+.pt-watched:not(.veiled) { --edge: rgba(52, 211, 153, .55); }
+.pt-watched .pt-mark { color: var(--brand-2); }
+.pt-live:not(.pt-watched) .pt-mark { display: none; }
+.pt-card .pt-face { top: calc(var(--lift, 0px) * -1); }
+/* (What an older version cannot see, on a narrow card: the sentence over two lines.) */
+.pt-card.pt-old .pt-mark > span:last-child { white-space: normal; text-align: center; line-height: 15px; }
+/* The face alone: what is on, as a badge on it. */
+.pt-on { display: none; }
+.pt-mini .pt-on:not([hidden]) {
+  position: absolute; left: -3px; bottom: -3px; display: grid; place-items: center;
+  width: 18px; height: 18px; border-radius: 50%; color: #2b0707; background: #fca5a5;
+  box-shadow: 0 0 0 2px hsl(var(--av-h, 160) 30% 14%);
+}
+@media (max-height: 420px) { html.callwin .call-people[data-as="pill"] .pt-on:not([hidden]) { width: 14px; height: 14px; } }
+.pt-mini.pt-watched .pt-on { color: #04231a; background: var(--brand-2); }
+.pt-on svg { width: 62%; height: 62%; stroke-width: 2.4; }
+
+/* ── Our own previews ─────────────────────────────────────────────────────────────── */
+.vt-thumb .vt-reach > span { display: block; }
+.vt-reach-slim { display: none; }
+.vt-slim .vt-reach .vt-reach-short { display: none; }
+.vt-slim .vt-reach-seen .vt-reach-slim { display: flex; align-items: center; gap: 4px; }
+.vt-reach-slim svg { flex: none; width: 13px; height: 13px; }
+.vt-reach-slim > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.vt-slim .vt-reach-lim .vt-reach-short { display: inline; }
+.vt-thumb .vt-reach-cant { display: none !important; } /* (their own tile says it; large, or in the menu, so does ours) */
+
+/* ── The other person of a 1:1 call ───────────────────────────────────────────────── */
+.call-idlename { display: none; margin: 0; max-width: min(80vw, 520px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 22px; font-weight: 700; line-height: 28px; }
+@media (min-width: 701px) and (min-height: 380px) { .call-idlename:not(:empty) { display: block; } }
+/* Speaking: a green ring around their picture, wherever it is. */
+.call-avatar, .cm-avatar, .cm-awayav, .barav .avatar, .vt-avatar .avatar { transition: box-shadow .14s ease; }
+.callui.peer-speaking .call-avatar { box-shadow: 0 0 0 4px var(--brand-2), 0 0 34px rgba(52, 211, 153, .35); }
+.callui.peer-speaking .barav .avatar, .callmini.peer-speaking .cm-awayav { box-shadow: 0 0 0 2px var(--brand-2); }
+.callmini.peer-speaking .cm-avatar, .call-video.peer-speaking .vt-avatar .avatar { box-shadow: 0 0 0 3px var(--brand-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  .call-avatar, .cm-avatar, .cm-awayav, .barav .avatar, .vt-avatar .avatar { transition: none; }
+}
+
+/* ── "theo is sharing a screen · Watch" ───────────────────────────────────────────── */
+/* (Centred by a transform from its left edge at 50 %, a toast is given half the window: this
+   one is as wide as its line, on a phone too.) */
+.toast.act { width: max-content; max-width: min(92%, 460px); }
+.toast.act .btn { color: var(--brand-2); }
+/* On a phone the call's name and time stand where it would be: there it is over the buttons. */
+@media (max-width: 899px) and (min-height: 560px) {
+  body:has(#callui:not([hidden])) .toast.act { top: auto; bottom: calc(112px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* ── Our own camera on a phone with two of them (94-camflip.js) ───────────────────── */
+.vt-pic.vt-mirror { transform: scaleX(-1); }
+.vt:not(.vt-two) .vt-flip { display: none; }
+.vt .cv-ctl.vt-flip { width: 44px; height: 44px; border-radius: 50%; }
+.vt .cv-ctl.vt-flip svg { width: 21px; height: 21px; }
+/* Small, it has this one button, in the corner its name is not in: what is seen of it is less than
+   what a finger may touch, or it would cover the picture. */
+.vt-two:is(.vt-thumb, .vt-box) .vt-ctls { display: flex; top: 0; right: 0; opacity: 1; }
+.vt-two:is(.vt-thumb, .vt-box) .vt-ctls > :not(.vt-flip) { display: none; }
+.vt-two:is(.vt-thumb, .vt-box) .cv-ctl.vt-flip {
+  place-items: start end; padding: 4px 4px 0 0; border-radius: 0;
+  background: none; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+.vt-two:is(.vt-thumb, .vt-box) .cv-ctl.vt-flip svg {
+  width: 28px; height: 28px; padding: 6px; border-radius: 50%; background: rgba(12, 16, 20, .66);
+}
+.vt-two.vt-thumb .vt-reach { max-width: calc(100% - 46px); }
+.vt-two.vt-main:not(.vt-strait) .vt-ctls { align-items: center; }
+.vt-two.vt-main:not(.vt-strait) .vt-reach { max-width: calc(100% - 158px); }

@@ -2,7 +2,7 @@
 //! a member's device is owed while nothing is known of the member.
 
 use super::*;
-use crate::history::{GroupRecord, Owed, RosterDevice, WhyLeftOut};
+use crate::history::{GroupRecord, Owed, OwnNews, RosterDevice, WhyLeftOut};
 use crate::{Group, GroupMember};
 
 fn account(name: &str) -> Account {
@@ -207,4 +207,224 @@ fn a_change_goes_to_the_device_the_conversation_is_with() {
     let mailbox = l.client.device_mailbox("bob", "cd").unwrap();
     assert_eq!(l.history.outbox_for(&mailbox).len(), 1);
     assert_eq!(l.history.outbox_for(&l.bob).len(), 0, "not at the new one");
+}
+
+fn resolved(of: &[RosterDevice]) -> (ResolvedDevices, RosterUpdate) {
+    let primary = of[0].identity_key.clone();
+    let devices = ResolvedDevices {
+        primary_key: primary.clone(),
+        roster_seq: Some(1),
+        devices: of.to_vec(),
+        proven: Vec::new(),
+    };
+    let update = RosterUpdate::Verified {
+        binding_seq: 0,
+        seq: 1,
+        primary_key: primary,
+        devices: of.to_vec(),
+    };
+    (devices, update)
+}
+
+/// Maya's laptop with a tablet beside her phone, and the phone's own account to read what comes.
+fn three() -> (Laptop, Account, [String; 2]) {
+    let mut l = laptop();
+    let (mut phone, mut tablet) = (account("maya"), account("maya"));
+    for a in [&mut phone, &mut tablet] {
+        let bundle = a.ratchet().create_bundle();
+        l.account.ratchet().establish_outbound(&bundle).unwrap();
+    }
+    l.roster[0] = device("0", &key(&phone));
+    l.roster.push(device("cd", &key(&tablet)));
+    l.history = History::new();
+    l.history.set_self_device("ab", false);
+    l.history.set_self_primary_key(&key(&phone));
+    let pinned = l
+        .history
+        .pin_roster("maya", 0, 1, &key(&phone), l.roster.clone());
+    pinned.unwrap();
+    let at = [
+        IdentityHash::from_identifier("maya").as_str().to_string(),
+        l.client.device_mailbox("maya", "cd").unwrap(),
+    ];
+    (l, phone, at)
+}
+
+fn read(account: &mut Account, sealed: Vec<Envelope>) -> Vec<crate::InboundEvent> {
+    let opened = sealed.iter().map(|e| {
+        let frame = serde_json::json!({ "type": "message", "envelope": e }).to_string();
+        match crate::decode_frame(&frame, account) {
+            crate::Decoded::Event { event, .. } => event,
+            other => panic!("{other:?}"),
+        }
+    });
+    opened.collect()
+}
+
+/// A device that asks is answered, and nobody else is. What is set goes in as many messages as it
+/// takes for each to be let through, and every bit of it is in one of them.
+#[test]
+fn who_asks_is_told_all_that_is_set_in_parts() {
+    let (mut l, mut phone, [to_phone, to_tablet]) = three();
+    let name = "n".repeat(500);
+    for i in 0..100 {
+        let (user, their) = (format!("u{i}"), format!("k{i}"));
+        l.history.auto_pin_contact(&user, &their);
+        let named = |c: &mut crate::history::ContactPin| c.nickname = Some(name.clone());
+        assert!(l.history.set_for_contact(&user, named));
+    }
+    l.history.keep_note_news(Vec::new());
+    l.history.apply(&crate::InboundEvent::SelfNews {
+        sender_identity_key: key(&phone),
+        news: OwnNews {
+            ask: true,
+            ..Default::default()
+        },
+    });
+    let mut routes = FanRoutes::of_group("maya", resolved(&l.roster), false);
+    routes.leave_out(&l.group.members[1], WhyLeftOut::Unknown);
+    l.client
+        .seal_notes(&routes, &mut l.account, &mut l.history, |m| m)
+        .unwrap();
+    assert_eq!(l.history.outbox_for(&to_tablet).len(), 0);
+    let sealed = l.history.outbox_for(&to_phone);
+    assert!(sealed.len() > 2, "{}", sealed.len());
+    let mut there = History::new();
+    there.set_self_device("0", true);
+    there.set_self_primary_key(&key(&phone));
+    let pinned = there.pin_roster("maya", 0, 1, &key(&phone), l.roster.clone());
+    pinned.unwrap();
+    for i in 0..100 {
+        there.auto_pin_contact(&format!("u{i}"), &format!("k{i}"));
+    }
+    for event in read(&mut phone, sealed) {
+        there.apply(&event);
+    }
+    let mut names = there.contact_pins().map(|(_, p)| p.nickname.as_ref());
+    assert!(names.all(|n| n == Some(&name)));
+}
+
+/// Our own copies wait any time up to a second, another one each time; and the outbox, which counts
+/// in whole seconds, sends none of them before that.
+#[test]
+fn our_own_copies_wait_a_second_at_the_most() {
+    let waits: Vec<u128> = (0..200).map(|_| self_sync_delay().as_millis()).collect();
+    assert!(waits.iter().all(|ms| *ms <= 1_000));
+    let (least, most) = (waits.iter().min().unwrap(), waits.iter().max().unwrap());
+    assert!(*least < 200 && *most > 800, "{least}..{most}");
+    const { assert!((SELF_SYNC_DUE_SECS - 1) * 1_000 >= SELF_SYNC_MAX_DELAY_MS) };
+}
+
+/// The primary unlinks the tablet. The laptop hears of it before anything else, without a look at
+/// the list: what the tablet says from then on is a stranger's, and a list from before it does not
+/// bring it back. Nobody but the primary can say so.
+#[test]
+fn the_others_hear_at_once_that_a_device_was_unlinked() {
+    let (mut phone, mut laptop, tablet) = (account("maya"), account("maya"), account("maya"));
+    let bundle = laptop.ratchet().create_bundle();
+    phone.ratchet().establish_outbound(&bundle).unwrap();
+    let list = vec![
+        device("0", &key(&phone)),
+        device("ab", &key(&laptop)),
+        device("cd", &key(&tablet)),
+    ];
+    let knows = |id: &str| {
+        let mut h = History::new();
+        h.set_self_device(id, id == "0");
+        h.set_self_primary_key(&key(&phone));
+        h.pin_roster("maya", 0, 0, &key(&phone), list.clone())
+            .unwrap();
+        h.pin_contact("bob", "bob-key", false);
+        h
+    };
+    let (mut here, mut there) = (knows("0"), knows("ab"));
+    here.tell_of_note("n");
+    here.pin_roster("maya", 0, 1, &key(&phone), list[..2].to_vec())
+        .unwrap();
+    here.tell_of_unlinked(1, vec![key(&tablet)]);
+    let client = Client::new("http://127.0.0.1:9", "ws://127.0.0.1:9/v1/ws", "");
+    let routes = FanRoutes::of_group("maya", resolved(&list[..2]), false);
+    client
+        .seal_notes(&routes, &mut phone, &mut here, |m| m)
+        .unwrap();
+    let to = client.device_mailbox("maya", "ab").unwrap();
+    let mut told = read(&mut laptop, here.outbox_for(&to));
+    let first = told.remove(0);
+    let gone = crate::InboundEvent::SelfNews {
+        sender_identity_key: key(&phone),
+        news: OwnNews {
+            unlinked: Some(crate::history::Unlinked {
+                seq: 1,
+                devices: vec![key(&tablet)],
+            }),
+            ..Default::default()
+        },
+    };
+    assert_eq!(format!("{first:?}"), format!("{gone:?}"));
+
+    // From the tablet, about the primary or about the laptop, it is nothing.
+    let by_tablet = OwnNews {
+        unlinked: Some(crate::history::Unlinked {
+            seq: 9,
+            devices: vec![key(&phone), key(&laptop)],
+        }),
+        ..Default::default()
+    };
+    there.apply(&crate::InboundEvent::SelfNews {
+        sender_identity_key: key(&tablet),
+        news: by_tablet,
+    });
+    assert!(there.is_own_device(&key(&phone)) && there.is_own_device(&key(&laptop)));
+    assert!(there.is_own_device(&key(&tablet)));
+
+    there.apply(&first);
+    assert!(!there.is_own_device(&key(&tablet)));
+    assert!(there.is_own_device(&key(&phone)) && there.is_own_device(&key(&laptop)));
+    let block = crate::history::SetAt {
+        set: crate::history::OwnSetting::Blocked {
+            of: "bob-key".into(),
+            on: true,
+            name: None,
+        },
+        at: u64::MAX,
+        by: "cd".into(),
+    };
+    there.apply(&crate::InboundEvent::SelfNews {
+        sender_identity_key: key(&tablet),
+        news: OwnNews {
+            set: vec![block],
+            ..Default::default()
+        },
+    });
+    assert!(there.take_adopted().is_empty(), "the tablet set something");
+    let before = there.pin_roster("maya", 0, 0, &key(&phone), list.clone());
+    assert!(before.is_err() && !there.is_own_device(&key(&tablet)));
+    // Told twice, or late: the same.
+    there.apply(&first);
+    let mut later = there.clone();
+    later
+        .pin_roster("maya", 0, 2, &key(&phone), list.clone())
+        .unwrap();
+    later.apply(&first);
+    assert!(later.is_own_device(&key(&tablet)), "linked anew since");
+}
+
+/// Two are unlinked before anybody could be told: both are in the word that goes.
+#[test]
+fn who_was_unlinked_is_told_together() {
+    let l = laptop();
+    let mut h = l.history;
+    h.set_self_device("0", true);
+    h.keep_note_news(Vec::new());
+    h.tell_of_unlinked(2, vec!["a".into()]);
+    h.tell_of_note("n");
+    h.tell_of_unlinked(3, vec!["b".into()]);
+    h.tell_of_unlinked(3, Vec::new());
+    let news = h.take_note_news();
+    let said: Vec<_> = news.iter().filter_map(|n| n.unlinked.as_ref()).collect();
+    assert_eq!((said.len(), said[0].seq), (1, 3));
+    let mut all = said[0].devices.clone();
+    all.sort();
+    assert_eq!(all, ["a", "b"]);
+    assert!(news[0].unlinked.is_some() && news.len() == 2);
 }

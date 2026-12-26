@@ -63,6 +63,9 @@ mod screen;
 // When the page has stopped taking frames altogether: ask it for a fresh channel.
 mod stall;
 mod sysaudio;
+// A camera for running the app in a test, in debug builds.
+#[cfg(all(debug_assertions, not(target_os = "android")))]
+mod test_camera;
 
 use pixels::{scale_i420, shrink_i420};
 // The capture threads are desktop-only: on Android the Kotlin bridge fills the frame

@@ -792,6 +792,7 @@ impl ClientError {
             | ClientError::Protocol(_)
             | ClientError::Crypto(_)
             | ClientError::KtVerification(_)
+            | ClientError::WrongPassword
             | ClientError::DeviceRevoked
             | ClientError::RosterRollback(_)
             | ClientError::OtherSigner(_)

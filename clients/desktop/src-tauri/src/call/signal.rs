@@ -215,6 +215,9 @@ pub(crate) async fn handle_call_signal(
             // Busy (in a call, reconnecting one, or already ringing), or blocked:
             // auto-decline.
             let blocked = s.history.peer_blocked(&sender_identity_key);
+            if !blocked {
+                super::placed::older_is_over(&mut s, &sender_identity_key, created_at, expires_at);
+            }
             if !call_slot_free(&s) || blocked {
                 if blocked {
                     let _ = send_call_terminal_to_device(
@@ -529,7 +532,9 @@ pub(crate) async fn handle_call_signal(
             expires_at,
         } => {
             let mut s = inner.lock().await;
-            if !client_core::callstate::valid_control_expiry(expires_at, now_secs()) {
+            if !client_core::callstate::valid_control_expiry(expires_at, now_secs())
+                || super::self_signal::is_a_groups(&s, &call_instance_id)
+            {
                 return;
             }
             let expected_peer = s

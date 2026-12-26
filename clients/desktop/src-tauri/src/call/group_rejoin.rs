@@ -23,8 +23,12 @@
 //! * **Nobody there** — no pair heard and no member's offer within [`PROBE`] (and no member
 //!   said the call ran in the last [`FRESH_SECS`]) — is a call that ended unseen: we tell
 //!   every member we are not coming, remember the call as over, and the caller starts a fresh
-//!   call (it rings). Members there but no pair up within [`GIVE_UP`]: we stop trying and say
-//!   so; the button still offers the call.
+//!   call (it rings). A word from before we came back only buys time, until [`HEARSAY`]:
+//!   whoever is in the call has answered us by then. Members there but no pair up within
+//!   [`GIVE_UP`]: we stop trying and say so; the button still offers the call.
+//! * **An answer that comes later still** (a slow line) takes that back: the call is offered
+//!   again, and the ring we made meanwhile moves into it (`group_redirect`). If we do not get in
+//!   then either, we say so and ring nobody.
 //!
 //! Our ring tombstone for the call (we declined it, missed it, left it) stays as it is: it
 //! still stops a late ring for it from ringing. So the registry does not decide a call we
@@ -40,6 +44,10 @@ use crate::*;
 
 /// No pair heard and no member's word within this: nobody is in the call.
 pub(crate) const PROBE: Duration = Duration::from_secs(8);
+/// No pair heard and no word since we came back within this, though a member's word was fresh
+/// ([`FRESH_SECS`]) when we did: nobody is in the call. The app of the only other member had been
+/// ended, say, and we hung up on what was left of them. (Past the owners' second round, at 10 s.)
+pub(crate) const HEARSAY: Duration = Duration::from_secs(12);
 /// No pair heard within this, though members answered: we stop trying.
 pub(crate) const GIVE_UP: Duration = Duration::from_secs(20);
 /// Our second word to a pair's owner (see the module doc).
@@ -59,7 +67,10 @@ pub(crate) struct Rejoin {
     /// button's way in warmed up and opened the audio included — for [`begin`], which was
     /// handed what we believed when the button was pressed.
     pub(crate) latest: Option<SeenCall>,
+    /// When we came back.
+    pub(crate) since: u64,
     pub(crate) probe: Duration,
+    pub(crate) hearsay: Duration,
     pub(crate) give_up: Duration,
 }
 
@@ -69,7 +80,9 @@ impl Default for Rejoin {
             evidence: false,
             was: None,
             latest: None,
+            since: now_secs(),
             probe: PROBE,
+            hearsay: HEARSAY,
             give_up: GIVE_UP,
         }
     }
@@ -127,21 +140,18 @@ pub(crate) async fn rejoin_group_call(
     inner: &Arc<Mutex<Session>>,
     seen: SeenCall,
 ) -> Result<(), String> {
-    let (client, me, my_key, group_name, others) = {
+    let (client, my_key, group_name, names, reserved) = {
         let s = inner.lock().await;
+        let reserved = super::group_start::reserved(&s)?;
         let client = s.client.clone().ok_or("not configured")?;
         let account = s.account.as_ref().ok_or("locked")?;
         let me = account.account_id().to_string();
         let my_key = account.ratchet_ref().identity_key();
         let group = s.history.group(&seen.group_id).ok_or("unknown group")?;
         crate::cmd::groups::ensure_in_group(group)?;
-        let others: Vec<String> = group
-            .members
-            .iter()
-            .filter(|m| !s.history.is_me(m, &me))
-            .map(|m| m.username.clone())
-            .collect();
-        (client, me, my_key, group.name.clone(), others)
+        let others = super::group::others_in(&s, &seen.group_id, &me);
+        let names = super::group::whom_to_warm(&others, &me);
+        (client, my_key, group.name.clone(), names, reserved)
     };
     crate::diag!(
         "[group] joining the running call {} of {}",
@@ -151,16 +161,15 @@ pub(crate) async fn rejoin_group_call(
     // Off-lock, bounded as a join's: every member's verified roster (their devices) and
     // ours — what sealing to them needs.
     let warmed = tokio::time::timeout(super::group_join::JOIN_WARM_UP_GIVEUP, async {
-        for member in &others {
-            warm_call_routes(inner, &client, member).await;
-        }
-        warm_call_routes(inner, &client, &me).await;
+        super::warm::warm_routes_at_once(inner, &client, &names).await;
         check_group_names(inner, &client, &seen.group_id).await;
     })
     .await;
     if warmed.is_err() {
         return Err("the group call could not be prepared in time".into());
     }
+    // (Before the audio is opened for it; and it is not installed if hung up after that.)
+    super::group_start::given_up(&*inner.lock().await, reserved)?;
     // Installed first, then announced: a hang-up pressed meanwhile (the page hangs up a
     // late `outgoing`) then finds the call. The page's `video_ready` may come first; it
     // reads it either way.
@@ -177,7 +186,7 @@ pub(crate) async fn rejoin_group_call(
         seen.deadline.unwrap_or_else(unknown_deadline),
         my_key,
         HashMap::new(),
-        super::group_join::GroupSetup::Rejoin,
+        super::group_join::GroupSetup::Rejoin { reserved },
     )
     .await?;
     eng().emit(
@@ -210,8 +219,10 @@ async fn fresh_call(inner: &Arc<Mutex<Session>>, group_id: &str) {
     let started = async {
         let slot = CallSlot::reserve(inner).await?;
         let started = super::group::start_fresh_group_call(inner, group_id).await;
-        slot.release().await;
-        started
+        match slot.release().await {
+            true => started,
+            false => Ok(()), // hung up: whoever did has ended it
+        }
     }
     .await;
     if let Err(error) = started {
@@ -435,9 +446,10 @@ enum Stands {
     Gone,
     /// A pair is heard: we are in.
     In,
-    /// Not yet. `word`: a member has said something since we came back, or did shortly
-    /// before.
-    Waiting { word: bool },
+    /// Not yet, but a member has said something since we came back.
+    Spoken,
+    /// Not yet, and nobody has. `fresh`: a member did shortly before.
+    Waiting { fresh: bool },
 }
 
 fn stands(s: &Session, call_instance: &str, install: u64) -> Stands {
@@ -468,8 +480,11 @@ fn stands(s: &Session, call_instance: &str, install: u64) -> Stands {
     let believed = rejoin.was.iter().flat_map(|was| was.present.keys());
     let spoke = gc.caps_seen.keys();
     let left = !gc.departed.is_empty() && believed.chain(spoke).all(gone);
-    Stands::Waiting {
-        word: (rejoin.evidence || fresh) && !left,
+    match rejoin.evidence && !left {
+        true => Stands::Spoken,
+        false => Stands::Waiting {
+            fresh: fresh && !left,
+        },
     }
 }
 
@@ -483,34 +498,39 @@ pub(crate) async fn probe(
     call_instance: &str,
     install: u64,
 ) -> bool {
-    let Some((first, last)) = inner
+    let Some((first, hearsay, last)) = inner
         .lock()
         .await
         .group_call
         .as_ref()
         .filter(|g| g.is(call_instance, install))
         .and_then(|g| g.rejoin.as_ref())
-        .map(|r| (r.probe, r.give_up))
+        .map(|r| (r.probe, r.hearsay.clamp(r.probe, r.give_up), r.give_up))
     else {
         return false;
     };
-    tokio::time::sleep(first).await;
-    {
+    // (Each look at the call, and whether a word from before we came back still counts.)
+    for (wait, believed) in [
+        (first, true),
+        (hearsay.saturating_sub(first), false),
+        (last.saturating_sub(hearsay), false),
+    ] {
+        tokio::time::sleep(wait).await;
         let mut s = inner.lock().await;
         match stands(&s, call_instance, install) {
-            Stands::Gone | Stands::In => return false,
-            Stands::Waiting { word: true } => {}
-            Stands::Waiting { word: false } => {
+            Stands::Gone => return false,
+            Stands::In => {
+                s.group_seen.think_again(call_instance);
+                return false;
+            }
+            Stands::Waiting { fresh } if !(fresh && believed) => {
                 return give_up(&mut s, client, call_instance, install, true);
             }
+            Stands::Waiting { .. } | Stands::Spoken => {}
         }
     }
-    tokio::time::sleep(last.saturating_sub(first)).await;
     let mut s = inner.lock().await;
-    match stands(&s, call_instance, install) {
-        Stands::Gone | Stands::In => false,
-        Stands::Waiting { word } => give_up(&mut s, client, call_instance, install, !word),
-    }
+    give_up(&mut s, client, call_instance, install, false)
 }
 
 /// End a call we came back to and never got into. `over`: nobody was there — the call is
@@ -530,6 +550,9 @@ fn give_up(
     else {
         return false;
     };
+    // Taken to be over once before, and a member spoke from it after all: our line is slow, and
+    // the group is not rung a second time without the user's asking.
+    let over = !s.group_seen.think_again(call_instance) && over;
     super::group_end::log_group_end(
         &gc,
         if over {
@@ -560,7 +583,8 @@ fn give_up(
         client_core::callstate::CallTerminalReason::DeclinedHere,
     );
     if over {
-        super::group_seen::over(s, &gc.call_instance);
+        let since = gc.rejoin.as_ref().map_or_else(now_secs, |r| r.since);
+        super::group_seen::seems_over(s, &gc.call_instance, since);
         let mute = gc.media.mute.for_the_next_call(); // the group is rung next, on it
         super::group_glare::keep_mute(s, &gc.group_id, Some(mute));
         eng().emit("group_call", serde_json::json!({ "kind": "rejoin_over" }));

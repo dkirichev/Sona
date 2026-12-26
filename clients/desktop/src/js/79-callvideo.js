@@ -169,7 +169,7 @@ function reapStaleTiles() {
   if (callUi.mode !== 'connected' || callUi.away) return;
   if (callUi.group) groupTick(); // members gone too long to keep waiting for (90)
   for (const track of [1, 2, ...Object.keys(vtileOf).map(Number).filter(isGroupId)]) {
-    if (!vtileOf[track].live) continue; // (not tileFor: that would make a painter for nothing)
+    if (!vtileOf[track].live || unwatched(vtileOf[track].key)) continue; // (not tileFor: that would make a painter for nothing)
     const last = lastFrameAt[track] || 0;
     if (!last || Date.now() - last <= STALE_TILE_MS) continue;
     // A group member's silent stream hides but stays theirs: no event will name it again.
@@ -186,8 +186,21 @@ function trackWentOff(track, soon) {
   // A group member's stream goes the way their tile came: see 89-groupstage.js.
   if (isGroupId(track)) { groupMarkerOff(track, soon); return; }
   trackOffAt[track] = Date.now();
+  if (soon) {
+    // The channel's marker comes too when we stop watching: only the picture is over. Whether
+    // the stream is, the event says, and the shell if the event does not come.
+    const tile = vtileOf[track];
+    if (!tile.live || unwatched(tile.key)) return;
+    tile.pic = false;
+    if (yuvTiles[track]) yuvTiles[track].clear();
+    paintPeerTile(tile);
+    clearTimeout(tile.offTimer);
+    tile.offTimer = setTimeout(peerTracksNow, OFF_WAIT_MS);
+    return;
+  }
   // Announced twice (see above), so the second time is usually a no-op for the stage.
   const changed = setTileLive(vtileOf[track], false);
+  vtileOf[track].pic = false;
   // Drop the picture as well as the tile: a hidden canvas keeps its last frame, and that
   // frame is somebody's screen sitting in GPU memory after they stopped sharing it.
   if (yuvTiles[track]) yuvTiles[track].clear();
@@ -200,10 +213,8 @@ function trackWentOff(track, soon) {
   // good enough to update the state behind it.
   if (track === 1) callUi.peerCam = false;
   if (track === 2) callUi.peerScr = false;
-  if (changed) {
-    if (soon) stageSoon(true);
-    else updateVideoStage();
-  }
+  peerTiles();
+  if (changed) updateVideoStage();
   setCallButtons();
 }
 function trackCameOn(track) {

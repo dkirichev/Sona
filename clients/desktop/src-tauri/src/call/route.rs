@@ -241,15 +241,9 @@ pub(crate) async fn warm_call_routes_with_self(
         let s = inner.lock().await;
         s.account.as_ref().map(|a| a.account_id().to_string())
     };
-    match me {
-        Some(me) if me != username => {
-            // Sequential, not concurrent: both halves take the same lock between their
-            // requests, and the account is borrowed mutably to install sessions.
-            warm_call_routes(inner, client, username).await;
-            warm_call_routes(inner, client, &me).await;
-        }
-        _ => warm_call_routes(inner, client, username).await,
-    }
+    let mut names = vec![username.to_string()];
+    names.extend(me.filter(|me| me != username));
+    super::warm::warm_routes_at_once(inner, client, &names).await;
 }
 
 /// [`resolve_send_contact`] for the call paths: same KT rules, but the discovery round

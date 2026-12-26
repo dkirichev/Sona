@@ -1,21 +1,23 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // What a click, a right-click or a long press on somebody's tile in a group call opens
-// (92-people.js): how loud this device plays them, muting them for us, their share. The
+// (92-people.js): how loud this device plays them, muting them for us, their camera and screen. The
 // same popover as every other call menu (83-callmenus.js), and like those a listener's own
 // business: nothing here is sent, and nobody learns they were turned down.
 // ═══════════════════════════════════════════════════════════════════════════════
 const personMenuKey = (u) => `person:${u}`;
 const isPersonMenu = (key) => typeof key === 'string' && key.startsWith('person:');
 
-// Every way into the menu, on the tile itself: a plain click too — there is nothing else a
-// tile could do — and the dots that show under a pointer say so.
+// Every way into the menu, on the tile itself: a plain click too where there is nothing to watch,
+// and the dots that show under a pointer say so. On a box a click watches (93-boxes.js).
 function wirePerson(t) {
-  const open = (x, y, opts) => openPersonMenu(t.u, x, y, opts);
+  const open = (x, y, opts) => openPersonMenu(t.u, x, y, { ...opts, tile: t });
+  const box = () => folk.as !== 'pill' && t.veil && t.veil.key;
   t.el.addEventListener('click', (e) => {
     e.stopPropagation();
     const dots = e.target.closest('.pt-menu');
     // A second click on the same tile closes what the first one opened.
     if (dots) open(...underButton(dots), { toggle: true });
+    else if (box()) { closeVolMenu(); watchKey(t.veil.key); }
     else open(e.clientX, e.clientY, { toggle: true });
   });
   t.el.addEventListener('contextmenu', (e) => {
@@ -26,6 +28,7 @@ function wirePerson(t) {
   t.el.addEventListener('keydown', (e) => {
     if ((e.key !== 'Enter' && e.key !== ' ') || e.target !== t.el) return;
     e.preventDefault();
+    if (box()) { watchKey(t.veil.key); return; }
     const r = t.el.getBoundingClientRect();
     open(r.left + 12, r.top + 12, { toggle: true });
   });
@@ -39,7 +42,7 @@ async function openPersonMenu(u, x, y, opts = {}) {
   if (volState.open === key && opts.toggle) return closeVolMenu();
   const items = u === ME ? myItems() : await personItems(u);
   // The levels took a round trip: is there still a tile to hang this on?
-  const t = folk.tiles.get(u);
+  const t = opts.tile && folk.tiles.get(opts.tile.id) === opts.tile ? opts.tile : folk.tiles.get(u);
   if (!t || !callUi.mode || callUi.collapsed || callUi.away || !folk.as) return;
   openVolMenu(x, y, key, items, t.el);
 }
@@ -47,38 +50,20 @@ async function openPersonMenu(u, x, y, opts = {}) {
 async function personItems(u) {
   let v = { gain: 100, muted: false, max: 200, saved: true };
   try { v = (await invoke('call_voice_volume', { username: u })) || v; } catch { /* defaults */ }
-  const items = [
-    { kind: 'title', label: u },
+  const items = [{ kind: 'title', label: u }];
+  // First their camera and screen, to watch or to stop, and the screen's sound while it is heard.
+  items.push(...streamItems(u));
+  if (watch.key === memberKey(u, 'screen')) items.push(...await shareSoundItems(u));
+  if (items.length > 1) items.push({ kind: 'sep' });
+  items.push(
     silenceItem(u, v.muted),
     {
       kind: 'slider', id: 'voice', label: 'Voice volume', value: v.gain, max: v.max, disabled: v.muted,
       fn: (n) => setPersonGain(u, n),
     },
-  ];
+  );
   if (v.saved === false) items.push({ kind: 'note', label: 'Not in your contacts — kept until Sona is closed' });
-  const share = memberKey(u, 'screen');
-  if (streamByKey(share)) {
-    let sv = { gain: 50, muted: false, max: 100 };
-    try { sv = (await invoke('call_share_volume', { username: u })) || sv; } catch { /* defaults */ }
-    const onStage = stageFocus.key === share;
-    items.push({ kind: 'sep' });
-    if (!onStage) items.push({ kind: 'item', label: 'Watch their screen', icon: 'screen', fn: () => pickTile(share) });
-    items.push(
-      {
-        kind: 'check', label: sv.muted ? 'Unmute stream' : 'Mute stream',
-        labelFor: (on) => (on ? 'Unmute stream' : 'Mute stream'), icon: 'voloff', on: sv.muted,
-        fn: (on) => {
-          invoke('call_set_share_muted', { muted: on, username: u }).catch((e) => toast(say(e), 'err'));
-          dimSlider('share', on);
-        },
-      },
-      {
-        kind: 'slider', id: 'share', label: 'Stream volume', value: sv.gain, max: sv.max, disabled: sv.muted,
-        fn: (n) => invoke('call_set_share_gain', { percent: n, username: u }).catch(() => {}),
-      },
-    );
-    if (!onStage) items.push({ kind: 'note', label: 'Heard when it is on the stage' });
-  }
+  if (gshare.ready && callUi.cameraOn && gshare.cams.get(u) === false) items.push({ kind: 'note', label: "Can't see your camera (older version)" });
   return items;
 }
 
@@ -89,7 +74,8 @@ function myItems() {
     items.push({ kind: 'item', label: callUi.muted ? 'Unmute microphone' : 'Mute microphone',
       icon: callUi.muted ? 'micoff' : 'mic', fn: () => $('#call-mute').click() });
   }
-  if (callUi.screenOn) items.push({ kind: 'item', label: 'Stop screen share', icon: 'stopsq', danger: true, fn: () => setScreenShare(false) });
+  if (callUi.cameraOn) items.push(...reachNotes('camera'), ...flipItems(), { kind: 'item', label: 'Turn camera off', icon: 'camoff', danger: true, fn: () => $('#call-cam').click() });
+  if (callUi.screenOn) items.push(...reachNotes('screen'), { kind: 'item', label: 'Stop screen share', icon: 'stopsq', danger: true, fn: () => setScreenShare(false) });
   items.push({ kind: 'item', label: 'Call settings', icon: 'gear', fn: () => $('#call-gear').click() });
   return items;
 }

@@ -54,6 +54,11 @@ Android is structurally immune: `AudioPlaybackCapture` never captures
 `USAGE_VOICE_COMMUNICATION` streams, which is what the Kotlin bridge plays the call into.
 None of `aec/` is compiled there.
 
+**The call's own short sounds** (`audio/cue.rs`: a camera or a screen came on, a microphone was muted or is
+live again; everybody in the call hears each, whoever pressed included) are mixed in at the same place, on every platform. So they come out of the speaker or headset the
+call uses, they are in the canceller's reference and do not echo into the call, and a share's sound does not carry
+them. Which news makes one: `call/sounds.rs`. The ring, the ringback and the end of a call are the page's.
+
 ## The trap that cost two days
 
 **Never open an audio stream with `BufferSize::Default` on the PulseAudio host.**
@@ -515,15 +520,14 @@ sending side (redundancy on the datagram path), and that has deliberately not be
 Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`). With it off, a
 group call is voice only and runs the voice-only engine
 (`client-core/src/groupcall.rs`), exactly as before; with it on, the group media engine
-(`client-core/src/media/group/`) carries the voices and the members' screen shares. Both play into the same mixer as a 1:1 call.
+(`client-core/src/media/group/`) carries the voices and the members' cameras and screen shares. Both play into the same mixer as a 1:1 call.
 
 - **One share heard at a time.** A sharer sends its share's sound only with the full
-  picture — to the members who have that share on their stage — and drops it for a viewer
-  whose link is too slow for it, by the 1:1 rule. The receiving side lets through only the
-  sound of the share on its own stage, into the one aux ring and its `AuxPlayout`, never
-  two mixed: a share still arriving in full during the twenty seconds after it left the
-  stage is not heard. Until the page has said which share is on the stage, whichever
-  sharer's sound came first plays while it keeps coming.
+  picture — to the members who watch that share — and drops it for a viewer whose link is
+  too slow for it, by the 1:1 rule. The receiving side lets through only the sound of the
+  share watched there, into the one aux ring and its `AuxPlayout`, never two mixed: what
+  still arrives of a share just let go is not heard. Watching a member's camera brings no
+  share's sound.
 - **The level is per sharer**, by member, for that call (50 % to start), not the one share
   level of a 1:1 call; the mixer's share gain is the level of whoever's sound is passing.
 - **What a group share captures is the 1:1 share's source.** On Linux and Windows the

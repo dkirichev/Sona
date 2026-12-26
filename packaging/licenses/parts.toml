@@ -230,11 +230,6 @@ license = "MIT"
 texts = ["tauri.txt"]
 
 [[crate]]
-names = ["unic-char-property", "unic-char-range", "unic-common", "unic-ucd-ident", "unic-ucd-version"]
-license = "MIT"
-texts = ["unic.txt"]
-
-[[crate]]
 names = ["v4l2-sys-mit"]
 license = "MIT"
 texts = ["libv4l-rs.txt"]

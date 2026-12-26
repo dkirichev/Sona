@@ -166,6 +166,44 @@ impl Client {
         Ok((fetched, head))
     }
 
+    /// [`fetch_account_devices`](Self::fetch_account_devices) of several accounts for somebody who
+    /// waits for all of them (a call that is to ring): everything is asked for at once, so it takes
+    /// one way to the relay and back however many they are. In order, each with its own answer.
+    pub async fn fetch_accounts_devices(
+        &self,
+        usernames: &[String],
+    ) -> Vec<Result<(ResolvedDevices, RosterUpdate)>> {
+        let each = usernames
+            .iter()
+            .map(|username| self.fetch_at_once(username));
+        futures_util::future::join_all(each).await
+    }
+
+    /// One account's devices, binding and roster asked for side by side. The roster has to be as
+    /// new as the binding: one the relay served from before the binding's tree head is asked for
+    /// again, so the answer is what asking for one after the other gives.
+    async fn fetch_at_once(&self, username: &str) -> Result<(ResolvedDevices, RosterUpdate)> {
+        let hash = IdentityHash::from_identifier(username).as_str().to_string();
+        let (entry, roster) = tokio::join!(
+            self.fetch_verified_entry_headed(&hash, false),
+            self.fetch_roster(&hash, false),
+        );
+        let (entry, sth, proven) = entry?;
+        let mut roster = roster?;
+        let older = |served: &ServedRoster| served.sth.tree_size < sth.tree_size;
+        if roster.as_ref().is_some_and(older) {
+            roster = self.fetch_roster(&hash, false).await?;
+        }
+        // (That there is no roster does not say as of when: such an answer is not kept.)
+        let dated = roster.is_some();
+        let fetched = devices_of(entry, proven, roster);
+        if dated {
+            let head = crate::patience::LogHead::of(&sth);
+            self.rate.remember_routes(username, &fetched, head);
+        }
+        Ok(fetched)
+    }
+
     /// The roster half of a resolve, for the binding `entry` of `hash` just verified and what
     /// is `proven` of its key.
     async fn account_devices_for(
@@ -175,29 +213,17 @@ impl Client {
         proven: Vec<ProvenPair>,
         patient: bool,
     ) -> Result<(ResolvedDevices, RosterUpdate)> {
-        let primary_key = entry.identity_key.clone();
-        let single = |primary_key: String, signing_key: String| ResolvedDevices {
-            devices: vec![RosterDevice {
-                device_id: PRIMARY_DEVICE_ID.to_string(),
-                identity_key: primary_key.clone(),
-                signing_key,
-            }],
-            primary_key,
-            roster_seq: None,
-            proven: proven.clone(),
-        };
+        let roster = self.fetch_roster(hash, patient).await?;
+        Ok(devices_of(entry, proven, roster))
+    }
 
+    /// The roster the log has for `hash`, proved to be in it. `None`: it has none.
+    async fn fetch_roster(&self, hash: &str, patient: bool) -> Result<Option<ServedRoster>> {
         let resp = self
             .kt_get(&format!("{}/v1/kt/roster/{hash}", self.base_url), patient)
             .await?;
         if resp.status().as_u16() == 404 {
-            return Ok((
-                single(primary_key.clone(), entry.signing_key.clone()),
-                RosterUpdate::Absent {
-                    primary_key,
-                    binding_seq: entry.seq,
-                },
-            ));
+            return Ok(None);
         }
 
         let v: Value = resp.error_for_status()?.json().await?;
@@ -222,46 +248,12 @@ impl Client {
                 crypto_core::kt::KtCheck::NotInLog,
             ));
         }
-        // A roster lists a device once. One that lists a key twice says two things about it.
-        let twice = |(i, d): (usize, &kt_log::DeviceRecord)| {
-            let earlier = &roster.devices[..i];
-            earlier.iter().any(|e| e.identity_key == d.identity_key)
-        };
-        let ambiguous = roster.devices.iter().enumerate().any(twice);
-        if ambiguous || roster.validate_against(&entry).is_err() {
-            return Ok((single(primary_key, entry.signing_key), RosterUpdate::Stale));
-        }
-
-        let devices: Vec<RosterDevice> = roster
-            .devices
-            .iter()
-            .map(|d| RosterDevice {
-                device_id: d.device_id.clone(),
-                identity_key: d.identity_key.clone(),
-                signing_key: d.signing_key.clone(),
-            })
-            .collect();
-        let served: Vec<kt_log::KeyProof> =
-            serde_json::from_value(v["key_proofs"].clone()).unwrap_or_default();
-        let named = devices
-            .iter()
-            .map(|d| d.identity_key.as_str())
-            .filter(|key| proven.iter().all(|(identity, _)| identity != key));
-        let also = proven_pairs(&served, named);
-        Ok((
-            ResolvedDevices {
-                primary_key: primary_key.clone(),
-                roster_seq: Some(roster.seq),
-                devices: devices.clone(),
-                proven: proven.iter().cloned().chain(also).collect(),
-            },
-            RosterUpdate::Verified {
-                binding_seq: entry.seq,
-                seq: roster.seq,
-                primary_key,
-                devices,
-            },
-        ))
+        let key_proofs = serde_json::from_value(v["key_proofs"].clone()).unwrap_or_default();
+        Ok(Some(ServedRoster {
+            roster,
+            sth,
+            key_proofs,
+        }))
     }
 
     /// Which of `resolved`'s devices we cannot seal to yet, because no ratchet session
@@ -376,6 +368,82 @@ impl Client {
         }
         Ok(resolved)
     }
+}
+
+/// A roster as the relay served it, proved to be in the log.
+struct ServedRoster {
+    roster: KtRosterEntry,
+    sth: SignedTreeHead,
+    key_proofs: Vec<kt_log::KeyProof>,
+}
+
+/// An account's devices: the binding `entry`, what is `proven` of its key, and its roster.
+fn devices_of(
+    entry: KtEntry,
+    proven: Vec<ProvenPair>,
+    served: Option<ServedRoster>,
+) -> (ResolvedDevices, RosterUpdate) {
+    let primary_key = entry.identity_key.clone();
+    let single = |primary_key: String, signing_key: String| ResolvedDevices {
+        devices: vec![RosterDevice {
+            device_id: PRIMARY_DEVICE_ID.to_string(),
+            identity_key: primary_key.clone(),
+            signing_key,
+        }],
+        primary_key,
+        roster_seq: None,
+        proven: proven.clone(),
+    };
+    let Some(ServedRoster {
+        roster, key_proofs, ..
+    }) = served
+    else {
+        return (
+            single(primary_key.clone(), entry.signing_key.clone()),
+            RosterUpdate::Absent {
+                primary_key,
+                binding_seq: entry.seq,
+            },
+        );
+    };
+    // A roster lists a device once. One that lists a key twice says two things about it.
+    let twice = |(i, d): (usize, &kt_log::DeviceRecord)| {
+        let earlier = &roster.devices[..i];
+        earlier.iter().any(|e| e.identity_key == d.identity_key)
+    };
+    let ambiguous = roster.devices.iter().enumerate().any(twice);
+    if ambiguous || roster.validate_against(&entry).is_err() {
+        return (single(primary_key, entry.signing_key), RosterUpdate::Stale);
+    }
+
+    let devices: Vec<RosterDevice> = roster
+        .devices
+        .iter()
+        .map(|d| RosterDevice {
+            device_id: d.device_id.clone(),
+            identity_key: d.identity_key.clone(),
+            signing_key: d.signing_key.clone(),
+        })
+        .collect();
+    let named = devices
+        .iter()
+        .map(|d| d.identity_key.as_str())
+        .filter(|key| proven.iter().all(|(identity, _)| identity != key));
+    let also = proven_pairs(&key_proofs, named);
+    (
+        ResolvedDevices {
+            primary_key: primary_key.clone(),
+            roster_seq: Some(roster.seq),
+            devices: devices.clone(),
+            proven: proven.iter().cloned().chain(also).collect(),
+        },
+        RosterUpdate::Verified {
+            binding_seq: entry.seq,
+            seq: roster.seq,
+            primary_key,
+            devices,
+        },
+    )
 }
 
 #[cfg(test)]

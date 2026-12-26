@@ -30,6 +30,7 @@ async function renderDelivery() {
   const offline = h && h.network === false && d.conn === 'reconnecting';
   st.textContent = issues ? `${issues} issue${issues > 1 ? 's' : ''}` : offline ? 'No network' : (CONN_LABELS[d.conn] || d.conn);
   st.className = issues ? 'warn' : (d.conn === 'connected' ? 'ok' : '');
+  $('#se-menu-health').textContent = issues ? st.textContent : '';
   // Push transport row: only shown where it matters — devices WITHOUT Play Services
   // (GrapheneOS etc.), or when a UnifiedPush distributor is already in use. Stock
   // devices keep their familiar Google-push settings untouched.

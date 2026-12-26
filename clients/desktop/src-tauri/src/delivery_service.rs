@@ -40,7 +40,7 @@ mod imp {
     /// `crate::bio` — `FindClass` on a native thread only sees system classes) and
     /// invoke `DeliveryService.<method>(activity)`.
     pub fn call(method: &str) -> Result<(), String> {
-        let ctx = ndk_context::android_context();
+        let ctx = client_core::android_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
             .map_err(|e| format!("JavaVM: {e}"))?;
         let mut env = vm

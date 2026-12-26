@@ -46,6 +46,7 @@ use rusqlite::{params, Connection};
 use tokio::sync::oneshot;
 
 use super::{Keys, IDX_MESSAGE_TARGET};
+use crate::store::{CopyTag, RowId};
 
 /// How long a write on either connection waits for the other's commit before it fails.
 /// A commit on a disk that stalls was measured at 6 s; a write that gives up instead is
@@ -82,10 +83,12 @@ pub(crate) enum Op {
     /// Queue an envelope (`INSERT OR IGNORE`: a row the relay already holds stays as it is).
     Insert {
         env: Envelope,
+        /// The tag in its row's name, if it has one ([`RowId`]).
+        copy: Option<CopyTag>,
         expires_at: Option<u64>,
     },
     /// Drop one message from one mailbox (an ack, or an eviction).
-    Delete { target: String, msg_id: String },
+    Delete { target: String, row: RowId },
     /// Drop a whole mailbox (account deletion).
     DeleteMailbox(String),
     /// The reaper's sweep of expired rows.
@@ -430,8 +433,12 @@ pub(crate) fn report(e: &rusqlite::Error) {
 
 pub(crate) fn apply(conn: &Connection, keys: &Keys, op: &Op) -> rusqlite::Result<()> {
     match op {
-        Op::Insert { env, expires_at } => insert(conn, keys, env, *expires_at),
-        Op::Delete { target, msg_id } => delete(conn, keys, target, msg_id),
+        Op::Insert {
+            env,
+            copy,
+            expires_at,
+        } => insert(conn, keys, env, *copy, *expires_at),
+        Op::Delete { target, row } => delete(conn, keys, target, &row.msg_id, row.copy),
         Op::DeleteMailbox(target) => delete_mailbox(conn, keys, target),
         Op::PruneExpired(now) => prune_expired(conn, *now),
         Op::ClampNullExpiry(ceiling) => clamp_null_expiry(conn, *ceiling),
@@ -447,6 +454,7 @@ pub(super) fn insert(
     conn: &Connection,
     keys: &Keys,
     env: &Envelope,
+    copy: Option<CopyTag>,
     expires_at: Option<u64>,
 ) -> rusqlite::Result<()> {
     let plain = serde_json::to_vec(env).expect("Envelope serializes");
@@ -455,7 +463,7 @@ pub(super) fn insert(
         "INSERT OR IGNORE INTO messages (msg_key, target_idx, blob, expires_at)
          VALUES (?1, ?2, ?3, ?4)",
         params![
-            keys.blind_row(env.to.as_str(), &env.msg_id),
+            keys.row_key(env.to.as_str(), &env.msg_id, copy),
             keys.blind(IDX_MESSAGE_TARGET, env.to.as_str()),
             blob,
             expires_at.map(|e| e as i64)
@@ -469,10 +477,11 @@ pub(super) fn delete(
     keys: &Keys,
     target_hash: &str,
     msg_id: &str,
+    copy: Option<CopyTag>,
 ) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM messages WHERE msg_key = ?1",
-        params![keys.blind_row(target_hash, msg_id)],
+        params![keys.row_key(target_hash, msg_id, copy)],
     )?;
     Ok(())
 }

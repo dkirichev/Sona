@@ -350,7 +350,11 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
 
     let a_toggles = MediaToggles::default();
     a_toggles.camera_on.store(true, Ordering::Relaxed);
+    a_toggles.screen_on.store(true, Ordering::Relaxed);
     a_toggles.screen_audio_on.store(true, Ordering::Relaxed);
+    // Bob watches her screen first, whose sound comes with it, then her camera.
+    let b_toggles = MediaToggles::default();
+    b_toggles.watch.set(Some(Track::Screen));
 
     let a_key = ticket.key_b64.clone();
     let a_tg = a_toggles.clone();
@@ -366,7 +370,10 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
                     last: std::time::Instant::now(),
                     n: 0,
                 },
-                screen: NoVideo,
+                screen: FakeCamera {
+                    last: std::time::Instant::now(),
+                    n: 0,
+                },
                 screen_audio: SineScreenAudio(0.0),
                 encoders: None,
                 sink: NullSink,
@@ -379,6 +386,7 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
     });
     let b_key = key_b64.clone();
     let b_sink = sink.clone();
+    let b_tg = b_toggles.clone();
     let b_task = tokio::spawn(async move {
         run_media_call(
             b_media,
@@ -394,7 +402,7 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
                 sink: b_sink,
             },
             b_stop_rx,
-            MediaToggles::default(),
+            b_tg,
             b_ev_tx,
         )
         .await
@@ -435,8 +443,9 @@ async fn video_and_screen_audio_flow_e2e_through_the_blind_relay() {
     }
 
     // Pictures and sound keep coming: more than the opening keyframe, and a stretch of audio.
-    comes_to(5, "camera pictures", &sink.cam_frames).await;
     comes_to(30, "screen-audio frames", &sink.sa_frames).await;
+    b_toggles.watch.set(Some(Track::Camera));
+    comes_to(5, "camera pictures", &sink.cam_frames).await;
 
     // Alice turns the camera off — Bob's UI hears about it both ways.
     a_toggles.camera_on.store(false, Ordering::Relaxed);

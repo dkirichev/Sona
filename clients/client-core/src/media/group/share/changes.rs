@@ -138,7 +138,14 @@ impl Changes {
     }
 
     /// The line to log, when the state changed since the last look.
-    pub(super) fn look(&mut self, fan: &Fan, opened: Instant, now: Instant) -> Option<String> {
+    pub(super) fn look(
+        &mut self,
+        name: &str,
+        fan: Option<&Fan>,
+        opened: Instant,
+        now: Instant,
+    ) -> Option<String> {
+        let fan = fan?;
         if self
             .looked
             .is_some_and(|at| now.saturating_duration_since(at) < LOOK_EVERY)
@@ -151,11 +158,11 @@ impl Changes {
         let what = match &self.last {
             Some(was) if *was == state => return None,
             Some(was) => what_changed(was, &state).join(", "),
-            None => "share opened".to_string(),
+            None => "opened".to_string(),
         };
         self.last = Some(state);
         Some(format!(
-            "group share state at {} ms ({} UTC): {what} — {}",
+            "{name} state at {} ms ({} UTC): {what} — {}",
             now.saturating_duration_since(opened).as_millis(),
             clock(SystemTime::now()),
             account(&diag),
@@ -260,7 +267,7 @@ mod tests {
             now,
         );
         let line = Changes::default()
-            .look(&fan, now, now)
+            .look("group share", Some(&fan), now, now)
             .expect("the first look says the share opened");
         for token in ["fan r", "STARVED", "counted [", "thrown away"] {
             assert!(!line.contains(token), "{token:?} in {line}");

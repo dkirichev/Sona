@@ -23,6 +23,8 @@
 }
 
 * { box-sizing: border-box; }
+/* (A button has a font of its own unless it is told otherwise.) */
+button, select { font-family: inherit; }
 [hidden] { display: none !important; } /* author display rules must never resurrect hidden elements */
 html, body { height: 100%; }
 /* No browser zoom on touch: `pan-x pan-y` allows scrolling but withholds the pinch-zoom
@@ -83,12 +85,15 @@ input, textarea { user-select: text; }
 
 /* ── Centered onboarding panes ──────────────────────────────────── */
 .pane { padding: 22px; overflow-y: auto; flex: 1; }
+/* A column in the middle; it scrolls at the window's edge, and from its very top. */
 .pane-center {
-  display: flex; flex-direction: column; gap: 12px;
-  justify-content: center; align-items: stretch;
-  max-width: 380px; margin: 0 auto; width: 100%;
+  display: flex; flex-direction: column; gap: 12px; align-items: stretch;
+  padding-inline: max(22px, calc(50% - 168px));
 }
-.pane-center .mark { margin: 0 auto 4px; }
+.pane-center::before, .pane-center::after { content: ""; margin: auto; }
+.pane-center::before { margin-bottom: -12px; }
+.pane-center::after { margin-top: -12px; }
+.pane-center .mark { margin: 0 auto 4px; flex: none; }
 .pane-center h1 { font-size: 22px; margin: 0; text-align: center; }
 .lede { color: var(--muted); font-size: 13.5px; line-height: 1.5; margin: 0 0 6px; text-align: center; }
 
@@ -115,7 +120,7 @@ textarea { line-height: 1.4; }
   margin-top: 8px; transition: filter .15s, transform .05s, opacity .15s;
   box-shadow: 0 6px 18px rgba(16,185,129,.22);
 }
-.btn:hover { filter: brightness(1.06); }
+@media (hover: hover) { .btn:hover { filter: brightness(1.06); } }
 .btn:active { transform: translateY(1px); }
 .btn:disabled { opacity: .4; cursor: not-allowed; box-shadow: none; filter: saturate(.4); }
 .btn-sm { padding: 9px 14px; font-size: 13.5px; margin-top: 4px; }
@@ -123,12 +128,12 @@ textarea { line-height: 1.4; }
   background: transparent; color: var(--muted); box-shadow: none; font-weight: 500;
   border: 1px solid var(--line-2);
 }
-.btn-ghost:hover { color: var(--text); filter: none; }
+@media (hover: hover) { .btn-ghost:hover { color: var(--text); filter: none; } }
 .btn-danger {
   background: transparent; color: var(--danger);
   border: 1px solid var(--danger-dim); box-shadow: none;
 }
-.btn-danger:hover { background: rgba(248,113,113,.08); filter: none; }
+@media (hover: hover) { .btn-danger:hover { background: rgba(248,113,113,.08); filter: none; } }
 
 .hint { font-size: 12px; color: var(--muted); line-height: 1.45; margin: 2px 0; }
 .hint strong { color: var(--brand-2); }
@@ -158,7 +163,7 @@ textarea { line-height: 1.4; }
   color: var(--muted); border-radius: 10px; cursor: pointer; display: grid; place-items: center;
   transition: background .15s, color .15s;
 }
-.icon-btn:hover { background: var(--panel-2); color: var(--text); }
+@media (hover: hover) { .icon-btn:hover { background: var(--panel-2); color: var(--text); } }
 .icon-btn svg { width: 21px; height: 21px; }
 /* The group's call button while a call of the group runs without us: "Join call". */
 .icon-btn.join {
@@ -168,15 +173,15 @@ textarea { line-height: 1.4; }
 }
 .icon-btn.join svg { width: 18px; height: 18px; }
 
-.bar-peer { flex: 1; display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: none; cursor: pointer; color: inherit; padding: 4px 6px; border-radius: 8px; }
-.bar-peer:hover { background: var(--panel-2); }
-.bar-peer-av { width: 34px; height: 34px; font-size: 14px; flex: none; }
+.bar-peer { flex: 1; display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: none; cursor: pointer; color: inherit; min-width: 0; padding: 0 6px; min-height: 38px; border-radius: 8px; }
+@media (hover: hover) { .bar-peer:hover { background: var(--panel-2); } }
+.avatar.bar-peer-av { width: 36px; height: 36px; font-size: 14px; }
 /* Header timer badge rides the avatar (chat-list style) — smaller to fit the 34px av. */
 .bar-peer-av .av-timer { font-size: 8px; padding: 0 4px; right: -5px; bottom: -4px; }
 .bar-peer-av .av-timer svg { width: 8px; height: 8px; }
 .bar-peer-text { min-width: 0; }
-.bar-peer-name { display: block; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bar-peer-sub { display: block; font-size: 11.5px; color: var(--faint); margin-top: 1px; }
+.bar-peer-name { display: block; font-size: 16px; line-height: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-peer-sub { display: block; font-size: 12px; line-height: 16px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timer-chip {
   display: inline-flex; align-items: center; gap: 4px; flex: none;
   padding: 4px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
@@ -205,11 +210,12 @@ textarea { line-height: 1.4; }
   display: flex; align-items: center; gap: 12px; padding: 12px 12px;
   border-radius: var(--r); cursor: pointer; transition: background .12s;
 }
-.conv:hover { background: var(--panel); }
+@media (hover: hover) { .conv:hover { background: var(--panel); } }
 .avatar {
   width: 46px; height: 46px; flex: none; border-radius: 50%; position: relative;
   display: grid; place-items: center; font-weight: 700; font-size: 17px; color: #04150e;
-  background: linear-gradient(150deg, hsl(var(--av-h, 160) 62% 62%), hsl(var(--av-h, 160) 55% 30%));
+  /* The same as on the call screen (people.css), light enough for the letter on every hue. */
+  background: linear-gradient(150deg, hsl(var(--av-h, 160) 70% 74%), hsl(var(--av-h, 160) 52% 46%));
 }
 .avatar .av-img {
   position: absolute; inset: 0; width: 100%; height: 100%;
@@ -217,8 +223,8 @@ textarea { line-height: 1.4; }
 }
 /* Editable avatar (own profile / group settings): a soft ring + a camera badge, lifts on
    hover so it reads as a button. */
-.avatar.editable { cursor: pointer; box-shadow: 0 0 0 2px var(--line-2); transition: box-shadow .14s, transform .14s; }
-.avatar.editable:hover { box-shadow: 0 0 0 2px var(--brand); transform: scale(1.02); }
+.avatar.editable { border: none; padding: 0; cursor: pointer; box-shadow: 0 0 0 2px var(--line-2); transition: box-shadow .14s, transform .14s; }
+@media (hover: hover) { .avatar.editable:hover { box-shadow: 0 0 0 2px var(--brand); transform: scale(1.02); } }
 .avatar.editable:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--brand); }
 .avatar .av-cam {
   position: absolute; right: -2px; bottom: -2px; display: grid; place-items: center;
@@ -238,7 +244,8 @@ textarea { line-height: 1.4; }
 .avatar .av-timer svg { width: 9px; height: 9px; }
 .conv-body { flex: 1; min-width: 0; }
 .conv-top { display: flex; align-items: baseline; gap: 8px; }
-.conv-name { font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.conv-name { font-size: 15.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.conv-who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conv-time { margin-left: auto; font-size: 11px; color: var(--faint); flex: none; }
 .conv-bottom { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
 .conv-last { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -293,7 +300,7 @@ textarea { line-height: 1.4; }
   box-shadow: 0 8px 24px rgba(16,185,129,.4);
   transition: transform .08s, filter .15s;
 }
-.fab:hover { filter: brightness(1.06); }
+@media (hover: hover) { .fab:hover { filter: brightness(1.06); } }
 .fab:active { transform: scale(.95); }
 .fab svg { width: 26px; height: 26px; }
 
@@ -308,10 +315,10 @@ textarea { line-height: 1.4; }
   word-wrap: break-word; white-space: pre-wrap; position: relative; animation: pop .18s ease;
 }
 @keyframes pop { from { opacity: 0; transform: translateY(4px); } }
-.bubble .t { display: flex; align-items: center; justify-content: flex-end; gap: 2px; font-size: 10px; color: rgba(255,255,255,.5); margin-top: 3px; }
-.tick { display: inline-flex; align-items: center; margin-left: 3px; color: rgba(4,21,14,.5); }
+.bubble .t { display: flex; align-items: center; justify-content: flex-end; gap: 2px; font-size: 10.5px; color: rgba(255,255,255,.6); margin-top: 3px; }
+.tick { display: inline-flex; align-items: center; margin-left: 3px; color: rgba(4,21,14,.82); }
 .tick svg { width: 15px; height: 11px; }
-.tick.seen { color: #1e50e0; }
+.tick.seen { color: #1a3fc4; }
 /* (In steps, like the dots of "typing…": in a busy chat one of them is always there, and each
    step has the pane drawn again.) */
 .tick.spin { width: 10px; height: 10px; border: 1.6px solid rgba(4,21,14,.3); border-top-color: rgba(4,21,14,.75); border-radius: 50%; animation: spin .72s steps(12) infinite; margin-left: 4px; }
@@ -324,7 +331,7 @@ textarea { line-height: 1.4; }
   background: linear-gradient(160deg, var(--brand-2), var(--brand));
   border-bottom-right-radius: 5px;
 }
-.bubble.out .t { color: rgba(4,21,14,.55); }
+.bubble.out .t { color: rgba(4,21,14,.82); }
 .bubble.in {
   align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line);
   border-bottom-left-radius: 5px;
@@ -333,11 +340,11 @@ textarea { line-height: 1.4; }
 /* Disappearing-message countdown badge (one per timed message) */
 .bubble .expiry {
   display: flex; align-items: center; justify-content: flex-end; gap: 3px;
-  font-size: 9.5px; color: rgba(255,255,255,.5); margin-top: 2px;
+  font-size: 9.5px; color: rgba(255,255,255,.6); margin-top: 2px;
   font-variant-numeric: tabular-nums;
 }
 .bubble .expiry svg { width: 10px; height: 10px; }
-.bubble.out .expiry { color: rgba(4,21,14,.55); }
+.bubble.out .expiry { color: rgba(4,21,14,.82); }
 .daysep { align-self: center; font-size: 11px; color: var(--faint); margin: 10px 0 6px; }
 
 /* ── Safety / key-change panels ─────────────────────────────────── */
@@ -375,7 +382,7 @@ textarea { line-height: 1.4; }
   background: var(--panel); color: var(--muted); border: 1px solid var(--line-2);
   transition: background .15s, color .15s, border-color .15s;
 }
-.topt:hover { color: var(--text); }
+@media (hover: hover) { .topt:hover { color: var(--text); } }
 .topt.on { background: rgba(16,185,129,.15); border-color: var(--brand-dim); color: var(--brand-2); }
 .topt:disabled { opacity: .5; cursor: wait; }
 
@@ -406,7 +413,7 @@ textarea { line-height: 1.4; }
   background: var(--panel-2); color: var(--muted); cursor: pointer;
   display: grid; place-items: center;
 }
-.msg-act button:hover { color: var(--text); background: var(--panel); }
+@media (hover: hover) { .msg-act button:hover { color: var(--text); background: var(--panel); } }
 .msg-act button svg { width: 16px; height: 16px; }
 /* Touch UI: no hover exists — long-press opens the message sheet instead. Without
    this, the tap-emulated hover made the icons appear UNDER the long-press menu. */
@@ -428,8 +435,9 @@ textarea { line-height: 1.4; }
   display: flex; align-items: center; gap: 8px; padding: 8px 14px;
   background: var(--bg-2); border-top: 1px solid var(--line); animation: drop .12s ease;
 }
-.rb-body { flex: 1; min-width: 0; border-left: 3px solid var(--brand); padding-left: 9px; }
-.rb-label { display: block; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; color: var(--brand-2); }
+.rb-body { flex: 1; min-width: 0; border: none; border-left: 3px solid var(--brand); padding: 0 0 0 9px; background: none; color: inherit; text-align: left; cursor: pointer; }
+.rb-label { display: block; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rb-label b { color: var(--brand-2); font-weight: 650; }
 .rb-text { display: block; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* settings: real username under nickname */
@@ -458,7 +466,7 @@ textarea { line-height: 1.4; }
   color: var(--muted); cursor: pointer; display: grid; place-items: center;
   border-radius: 50%; transition: color .15s, transform .12s, opacity .15s;
 }
-.cmp-ico:hover { color: var(--text); }
+@media (hover: hover) { .cmp-ico:hover { color: var(--text); } }
 .cmp-ico:active { transform: scale(.85); }
 .cmp-ico svg { width: 21px; height: 21px; }
 /* Side tools (camera + mic): collapse away while composing… */
@@ -484,7 +492,7 @@ textarea { line-height: 1.4; }
   background: linear-gradient(180deg, var(--brand-2), var(--brand)); color: #04150e;
   display: grid; place-items: center; transition: transform .08s, filter .15s;
 }
-.send-btn:hover { filter: brightness(1.06); }
+@media (hover: hover) { .send-btn:hover { filter: brightness(1.06); } }
 .send-btn:active { transform: scale(.92); }
 .send-btn svg { width: 20px; height: 20px; }
 .cmp-main { position: relative; }
@@ -556,7 +564,7 @@ textarea { line-height: 1.4; }
   background: var(--panel-2); border: 1px solid var(--line-2); color: var(--text);
   transition: background .15s, transform .1s;
 }
-.msel-opt:hover .msel-ico { background: var(--line); }
+@media (hover: hover) { .msel-opt:hover .msel-ico { background: var(--line); } }
 .msel-opt:active .msel-ico { transform: scale(.92); }
 .msel-ico svg { width: 26px; height: 26px; }
 
@@ -588,13 +596,15 @@ textarea { line-height: 1.4; }
 }
 .bubble.in .att-chip .att-ico { background: var(--panel); border: 1px solid var(--line-2); }
 .att-chip .att-ico svg { width: 17px; height: 17px; }
-.att-chip .att-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.att-chip .att-name { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
 .att-chip .att-sub { display: block; font-size: 10.5px; opacity: .7; }
-.att-img { display: block; max-width: 240px; max-height: 280px; border-radius: 12px; margin: 2px 0; cursor: pointer; }
+.att-img { display: block; max-width: 100%; border-radius: 12px; margin: 2px 0; cursor: pointer; object-fit: cover; }
+.att-img:not(.sized) { max-width: 260px; max-height: 300px; }
 .att-loading {
-  width: 200px; height: 120px; border-radius: 12px; display: grid; place-items: center;
+  width: 200px; max-width: 100%; border-radius: 12px; margin: 2px 0; display: grid; place-items: center;
   background: rgba(0,0,0,.12);
 }
+.att-loading:not(.sized) { height: 120px; }
 
 /* ── Loading dots / inline spinners ─────────────────────────────── */
 .spinner-sm {
@@ -637,7 +647,7 @@ textarea { line-height: 1.4; }
   background: none; border: none; border-radius: 8px; color: var(--text);
   font-size: 13.5px; cursor: pointer; text-align: left;
 }
-.ctxmenu button:hover { background: var(--panel); }
+@media (hover: hover) { .ctxmenu button:hover { background: var(--panel); } }
 .ctxmenu button.danger { color: var(--danger); }
 .ctxmenu button svg { width: 16px; height: 16px; }
 
@@ -652,6 +662,7 @@ textarea { line-height: 1.4; }
 .modal-card {
   position: relative; width: min(320px, 88vw); background: var(--panel); border: 1px solid var(--line-2);
   border-radius: 16px; padding: 18px; box-shadow: var(--shadow);
+  max-height: calc(100% - 16px); overflow-y: auto; /* a small phone with its keyboard up */
 }
 /* Explicit close X for modals that are menus rather than confirm dialogs. */
 .modal-x {
@@ -659,7 +670,7 @@ textarea { line-height: 1.4; }
   display: grid; place-items: center; border: none; background: none; cursor: pointer;
   color: var(--muted); border-radius: 8px;
 }
-.modal-x:hover { background: var(--panel-2); color: var(--text); }
+@media (hover: hover) { .modal-x:hover { background: var(--panel-2); color: var(--text); } }
 .modal-x svg { width: 16px; height: 16px; }
 .modal-card h3 { margin: 0 0 6px; font-size: 16px; }
 .modal-card p { margin: 0 0 12px; font-size: 13px; color: var(--muted); line-height: 1.45; }
@@ -672,7 +683,7 @@ textarea { line-height: 1.4; }
   background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
   font-size: 14px; cursor: pointer; text-align: left; width: 100%;
 }
-.modal-list button:hover { border-color: var(--brand-dim); }
+@media (hover: hover) { .modal-list button:hover { border-color: var(--brand-dim); } }
 .modal-list button.danger { color: var(--danger); }
 .modal-list button svg { width: 17px; height: 17px; }
 .modal-list button em { margin-left: auto; font-style: normal; font-size: 12px; color: var(--faint); }
@@ -708,7 +719,7 @@ textarea { line-height: 1.4; }
 .member-row + .member-row { border-top: 1px solid var(--line); }
 .member-row .avatar { width: 34px; height: 34px; font-size: 14px; }
 .member-row .check {
-  margin-left: auto; width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line-2);
+  flex: none; margin-left: auto; width: 20px; height: 20px; border-radius: 6px; border: 1.5px solid var(--line-2);
   display: grid; place-items: center; color: transparent; transition: all .12s;
 }
 .member-row.sel .check { background: var(--brand); border-color: var(--brand); color: #04150e; }
@@ -735,7 +746,7 @@ textarea { line-height: 1.4; }
   right: calc(10px + env(safe-area-inset-right, 0px));
 }
 .lb-btn { background: rgba(21, 27, 33, .85); border: 1px solid var(--line-2); color: var(--text); }
-.lb-btn:hover { background: var(--panel-2); }
+@media (hover: hover) { .lb-btn:hover { background: var(--panel-2); } }
 
 /* ── Toast ──────────────────────────────────────────────────────── */
 .toast {
@@ -806,7 +817,7 @@ textarea { line-height: 1.4; }
 .bubble.in .vc-track { background: var(--line-2); }
 .vc-fill { display: block; height: 100%; width: 0; background: var(--brand-2); transition: width .2s linear; }
 .vc-dur { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 34px; text-align: right; }
-.bubble.out .vc-dur { color: rgba(255, 255, 255, .75); }
+.bubble.out .vc-dur { color: rgba(4,21,14,.82); }
 
 /* ── Voice calls ─────────────────────────────────────────────────────────────────
    Three stacked regions: the top bar (collapse + gear, and on a phone the identity),
@@ -816,8 +827,7 @@ textarea { line-height: 1.4; }
 .callui {
   position: fixed; inset: 0; z-index: 60;
   display: flex; flex-direction: column;
-  background: rgba(4, 6, 8, .94);
-  backdrop-filter: blur(6px);
+  background: #04070a; /* nothing of the chat under it shows through */
 }
 .call-top {
   display: flex; align-items: center; gap: 12px; flex: none;
@@ -1176,10 +1186,7 @@ textarea { line-height: 1.4; }
 /* In the corner bubble a tile is just the picture. */
 .vt-bubble { border-radius: 0; box-shadow: none; cursor: inherit; }
 .vt-bubble .vt-tag, .vt-bubble .vt-ctls, .vt-bubble .vt-note { display: none; }
-/* Group calls (89-groupstage.js). "Preview" in the stage's tag while the sharer still sends
-   the thumbnail layer (the full stream follows a pick within a second or two). */
-.vt-q { flex: none; font-weight: 500; color: rgba(255, 255, 255, .72); }
-.vt-q::before { content: "· "; }
+/* Group calls (89-groupstage.js). */
 /* Top-left notices, on the same glass as the tag, clear of the buttons top-right: our own
    share's reach, and a member's share that this end's connection holds to a preview. */
 .vt-reach, .vt-flag {
@@ -1201,7 +1208,7 @@ textarea { line-height: 1.4; }
 }
 .vt-thumb .vt-reach-long { display: none; }
 .vt-thumb .vt-reach-short { display: inline; }
-.vt-tiny .vt-reach, .vt-bubble .vt-reach, .vt-thumb .vt-reach-why,
+.vt-tiny .vt-reach, .vt-bubble .vt-reach,
 .vt-thumb .vt-flag, .vt-bubble .vt-flag { display: none; }
 /* A member's leg dropped and is being brought back: their last picture, dimmed, under
    "reconnecting…" — in the corner bubble too, where nothing else is said. */
@@ -1213,21 +1220,6 @@ textarea { line-height: 1.4; }
   background: rgba(12, 16, 20, .8); color: #fff; font-size: 12.5px; font-weight: 600;
 }
 .vt-bubble .vt-awaynote { display: flex; }
-/* The "+N" chip: the streams the strip has no room for. Framed like a thumbnail, and a
-   button like one. */
-.vt-more {
-  position: absolute; left: 0; top: 0; z-index: 2; pointer-events: auto;
-  display: grid; place-items: center; padding: 0;
-  border: none; border-radius: 10px; cursor: pointer;
-  background: var(--panel-2); color: var(--text);
-  font-family: inherit; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
-  box-shadow: 0 0 0 1px var(--line-2), 0 4px 18px rgba(0, 0, 0, .45);
-  transition: box-shadow .16s ease; -webkit-tap-highlight-color: transparent;
-}
-.vt-more:hover, .vt-more[aria-expanded="true"] {
-  box-shadow: 0 0 0 2px var(--brand), 0 4px 18px rgba(0, 0, 0, .45);
-}
-.vt-more:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--brand-2), 0 4px 18px rgba(0, 0, 0, .45); }
 @media (prefers-reduced-motion: reduce) {
   .callui.has-tiles .call-idle { transition: none; }
   .vt { transition: none; }
@@ -1292,7 +1284,7 @@ textarea { line-height: 1.4; }
    so its newest message scrolls clear of the bubble; the jump-to-latest button stays above. */
 .thread.cm-room-b::after { content: ""; flex: none; height: var(--cm-room-b, 0px); }
 .thread.cm-room-t::before { content: ""; flex: none; height: var(--cm-room-t, 0px); }
-.jump-fab { margin-bottom: var(--cm-fab-lift, 0px); }
+.jump-fab { top: calc(-1 * var(--cm-fab-lift, 0px)); } /* (its margins hold it over the thread) */
 
 /* ── Desktop two-pane layout (≥900px): chats sidebar + main area ─── */
 .main-empty { display: none; }
@@ -1318,7 +1310,7 @@ textarea { line-height: 1.4; }
   .screen[data-screen="chatsettings"] .pane,
   .screen[data-screen="settings"] .pane,
   .screen[data-screen="newchat"] .pane,
-  .screen[data-screen="newgroup"] .pane { max-width: 640px; margin: 0 auto; width: 100%; }
+  .screen[data-screen="newgroup"] .pane { padding-inline: max(22px, calc(50% - 298px)); }
   .bubble { max-width: 62%; }
   .thread { padding: 20px 24px; }
   .composer { padding: 12px 18px; }
@@ -1361,6 +1353,7 @@ textarea { line-height: 1.4; }
 .fingerprint {
   text-align: center; letter-spacing: 0.06em; word-break: normal;
   max-width: none; overflow: visible; text-overflow: clip; /* .mono truncates; a fingerprint must never be cut */
+  white-space: normal; text-wrap: balance; /* nor run out of a narrow dialog */
 }
 .dev-promote { flex: 0 0 auto; width: auto; margin-top: 0; padding: 7px 10px; font-size: 13px; }
 
@@ -1402,6 +1395,7 @@ button:focus-visible, a:focus-visible, select:focus-visible, summary:focus-visib
   outline: 2px solid var(--brand-2); outline-offset: 2px; border-radius: 8px;
 }
 input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2); outline-offset: 1px; }
+.composer textarea:focus-visible { outline: none; } /* (the whole field around it shows it) */
 
 /* ── Inline text formatting (D) ─────────────────────────────────────────────── */
 .bubble code.mono-inline {
@@ -1436,7 +1430,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   width: 100%; padding: 9px 8px; border: none; border-radius: var(--r-sm);
   background: none; color: var(--text); font-size: 14px; text-align: left; cursor: pointer;
 }
-.rd-row:hover { background: var(--panel-2); }
+@media (hover: hover) { .rd-row:hover { background: var(--panel-2); } }
 .rd-emoji { font-size: 20px; flex: none; }
 .rd-who { flex: 1; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-count { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
@@ -1448,7 +1442,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: none; background: none; cursor: pointer; font-size: 20px; line-height: 1;
   padding: 3px 4px; border-radius: 8px;
 }
-.react-picker button:hover { background: var(--panel); transform: scale(1.15); }
+@media (hover: hover) { .react-picker button:hover { background: var(--panel); transform: scale(1.15); } }
 /* The desktop quick-react bar borrows the #ctxmenu node and swaps its class for
    .react-picker — which drops everything .ctxmenu gave it, `position: fixed` included.
    Without this the bar was an ordinary in-flow element: the left/top the script computes
@@ -1492,20 +1486,26 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .typing-bubble .typing-dots i { width: 7px; height: 7px; }
 
 /* ── Attachment queue + drag/drop + caption (E) ─────────────────────────────── */
-.attach-queue { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 12px 0; }
-.aq-chip {
-  display: flex; align-items: center; gap: 7px; background: var(--panel-2);
-  border: 1px solid var(--line-2); border-radius: 10px; padding: 5px 6px 5px 8px; max-width: 220px;
+.attach-queue { display: flex; gap: 8px; overflow-x: auto; padding: 10px 12px 4px; }
+.aq-tile {
+  position: relative; flex: none; width: 84px; height: 84px; border-radius: 12px; overflow: hidden;
+  background: var(--panel-2); border: 1px solid var(--line-2); cursor: grab;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
 }
-.aq-chip .aq-thumb { width: 30px; height: 30px; border-radius: 6px; object-fit: cover; flex: none; }
-.aq-chip .aq-ico { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex: none; }
-.aq-chip .aq-name { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.aq-chip .aq-rm { border: none; background: none; color: var(--faint); cursor: pointer; display: inline-flex; padding: 2px; border-radius: 6px; flex: none; }
-.aq-chip .aq-rm:hover { color: var(--danger); background: var(--panel); }
+.aq-tile.pic { width: auto; min-width: 60px; }
+.aq-tile.pic img { height: 100%; min-width: 60px; max-width: 150px; object-fit: cover; display: block; pointer-events: none; }
+.aq-tile.dragged { cursor: grabbing; z-index: 2; box-shadow: var(--shadow); border-color: var(--brand-dim); }
 /* Every icon holder sizes its own <svg>; without these the file glyph and the remove
    button collapse to nothing in WebKitGTK and a queued file cannot be taken back out. */
-.aq-chip .aq-ico svg { width: 18px; height: 18px; }
-.aq-chip .aq-rm svg { width: 14px; height: 14px; }
+.aq-ico { display: inline-flex; color: var(--muted); }
+.aq-ico svg { width: 24px; height: 24px; }
+.aq-name { font-size: 11px; line-height: 1.2; max-width: 72px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aq-rm {
+  position: absolute; top: 4px; right: 4px; width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
+  background: rgba(4,6,8,.72); color: #fff; cursor: pointer; display: grid; place-items: center;
+}
+.aq-rm::after { content: ""; position: absolute; inset: -8px; } /* (a finger's worth) */
+.aq-rm svg { width: 13px; height: 13px; }
 .drop-overlay {
   position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center;
   background: color-mix(in srgb, var(--brand) 14%, rgba(0,0,0,.55)); backdrop-filter: blur(2px);
@@ -1552,7 +1552,10 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 }
 .sticky-date.show { opacity: 1; }
 .jump-fab {
-  position: absolute; right: 16px; bottom: 84px; z-index: 20; width: 42px; height: 42px;
+  /* In the flow, right under the thread, and pulled up over its end by all its height: so it
+     stands above whatever is docked there (a reply, an edit, the emoji panel). */
+  position: relative; align-self: flex-end; flex: none; margin: -54px 16px 12px;
+  z-index: 20; width: 42px; height: 42px; padding: 0;
   border-radius: 50%; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--text);
   cursor: pointer; box-shadow: var(--shadow); display: flex; align-items: center; justify-content: center;
 }
@@ -1577,13 +1580,17 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .vc-wave { display: block; height: 30px; flex: 1; min-width: 70px; cursor: pointer; }
 .vc-wave svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .vc-wave .wb {
-  --i: 0;
   fill: currentColor; opacity: .3;
   transform-box: fill-box; transform-origin: center; transition: opacity .12s;
 }
 .vc-wave .wb.on { opacity: .95; }
 /* Live equalizer while the note plays — played bars gently pulse, staggered by index. */
-.vc-wave.playing .wb.on { animation: eqbar .9s ease-in-out infinite; animation-delay: calc(var(--i) * -70ms); }
+.vc-wave.playing .wb.on { animation: eqbar .9s ease-in-out infinite; }
+.vc-wave .wb:nth-child(6n+2) { animation-delay: -150ms; }
+.vc-wave .wb:nth-child(6n+3) { animation-delay: -300ms; }
+.vc-wave .wb:nth-child(6n+4) { animation-delay: -450ms; }
+.vc-wave .wb:nth-child(6n+5) { animation-delay: -600ms; }
+.vc-wave .wb:nth-child(6n) { animation-delay: -750ms; }
 @keyframes eqbar { 0%, 100% { transform: scaleY(.72); } 50% { transform: scaleY(1.15); } }
 .vc-speed {
   border: none; background: rgba(127,127,127,.2); color: inherit; cursor: pointer;
@@ -1612,7 +1619,8 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px;
   border: none; background: none; color: var(--text); cursor: pointer; text-align: left; width: 100%;
 }
-.qs-item.active, .qs-item:hover { background: var(--panel-2); }
+.qs-item.active { background: var(--panel-2); }
+@media (hover: hover) { .qs-item:hover { background: var(--panel-2); } }
 .ctxmenu button.active { background: var(--panel-2); }
 
 /* ── Chat list: archived section + typing preview (F/B) ─────────────────────── */
@@ -1621,7 +1629,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: none; background: none; color: var(--muted); cursor: pointer; font-size: 13px;
   border-top: 1px solid var(--line);
 }
-.archived-head:hover { background: var(--panel); }
+@media (hover: hover) { .archived-head:hover { background: var(--panel); } }
 .archived-head svg { width: 15px; height: 15px; }
 .typing-preview { color: var(--brand-2); font-style: italic; }
 
@@ -1632,7 +1640,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: 1px solid rgba(255,255,255,.5); border-radius: 8px; background: rgba(255,255,255,.12);
   color: #fff; font-size: 11.5px; font-weight: 700; padding: 3px 9px; cursor: pointer;
 }
-.failed-btn:hover { background: rgba(255,255,255,.22); }
+@media (hover: hover) { .failed-btn:hover { background: rgba(255,255,255,.22); } }
 
 /* ── Group settings page: title + roster rows with admin actions ────────────── */
 .gi-name { display: flex; align-items: center; justify-content: center; gap: 6px; }
@@ -1651,11 +1659,11 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .gs-act { margin-left: auto; display: flex; gap: 2px; flex: none; }
 .gs-act .icon-btn svg { width: 15px; height: 15px; }
 .gs-mkadmin { color: var(--muted); }
-.gs-mkadmin:hover { color: var(--brand-2); }
+@media (hover: hover) { .gs-mkadmin:hover { color: var(--brand-2); } }
 .gs-pick { max-height: 40vh; overflow-y: auto; }
 .gs-pick .member-row { border: none; }
 .gi-kick { margin-left: 0; color: var(--muted); }
-.gi-kick:hover { color: var(--danger); }
+@media (hover: hover) { .gi-kick:hover { color: var(--danger); } }
 .gi-kick svg { width: 14px; height: 14px; }
 
 /* Typing bubble in groups carries the typist's name above the dots. */
@@ -1672,13 +1680,14 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   background: none; color: var(--text); cursor: pointer; text-align: left;
   border-radius: 8px; font-size: 14px;
 }
-.m-item.active, .m-item:hover { background: var(--panel); }
+.m-item.active { background: var(--panel); }
+@media (hover: hover) { .m-item:hover { background: var(--panel); } }
 .bubble .mention {
   color: var(--brand-2); font-weight: 700; border-radius: 6px; padding: 0 2px;
   background: color-mix(in srgb, var(--brand) 14%, transparent);
 }
 .bubble .mention.me { background: var(--brand); color: #04150e; }
-.bubble.out .mention { background: rgba(255,255,255,.18); color: #fff; }
+.bubble.out .mention { background: rgba(4,21,14,.14); color: #04150e; }
 .bubble.out .mention.me { background: #fff; color: #04150e; }
 
 /* ── Safety-number QR verify ────────────────────────────────────────────────── */
@@ -1720,7 +1729,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: none; border-bottom: 1px solid var(--line); background: none; color: var(--text);
   cursor: pointer; text-align: left;
 }
-.mg-row:hover { background: var(--panel); }
+@media (hover: hover) { .mg-row:hover { background: var(--panel); } }
 .mg-rowico { display: inline-flex; width: 18px; height: 18px; color: var(--muted); flex: none; }
 .mg-rowico svg { width: 100%; height: 100%; }
 .mg-rowbody { display: flex; flex-direction: column; min-width: 0; }
@@ -1736,7 +1745,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   width: 32px; height: 32px; margin-right: 4px; border: none; border-radius: 8px;
   background: none; color: var(--faint); cursor: pointer;
 }
-.mg-jump:hover { background: var(--panel); color: var(--text); }
+@media (hover: hover) { .mg-jump:hover { background: var(--panel); color: var(--text); } }
 .mg-jump svg { width: 16px; height: 16px; }
 .mg-tjump {
   position: absolute; top: 4px; right: 4px; z-index: 2;
@@ -1744,7 +1753,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   width: 26px; height: 26px; border: none; border-radius: 8px;
   background: rgba(8, 12, 15, .62); color: #fff; cursor: pointer; opacity: .85;
 }
-.mg-tjump:hover { opacity: 1; }
+@media (hover: hover) { .mg-tjump:hover { opacity: 1; } }
 .mg-tjump svg { width: 14px; height: 14px; }
 
 /* ── Inline video ───────────────────────────────────────────────────────────── */
@@ -1766,7 +1775,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   position: absolute; top: 6px; right: 6px; z-index: 1;
   background: rgba(21, 27, 33, .72); border: 1px solid var(--line-2); color: #fff;
 }
-.att-vid-fs:hover { background: rgba(21, 27, 33, .92); }
+@media (hover: hover) { .att-vid-fs:hover { background: rgba(21, 27, 33, .92); } }
 #vidbox video { max-width: 96vw; max-height: 88vh; border-radius: 8px; }
 
 /* ── Pinned-messages banner + per-message pin mark ─────────────────────────── */
@@ -1775,20 +1784,20 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: none; border-bottom: 1px solid var(--line); background: var(--panel);
   color: var(--text); cursor: pointer; text-align: left;
 }
-.pinbar:hover { background: var(--panel-2); }
+@media (hover: hover) { .pinbar:hover { background: var(--panel-2); } }
 .pinbar-ico { display: inline-flex; width: 15px; height: 15px; color: var(--brand-2); flex: none; }
 .pinbar-ico svg { width: 100%; height: 100%; }
 .pinbar-body { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .pinbar-label { font-size: 10.5px; font-weight: 800; letter-spacing: .04em; color: var(--brand-2); text-transform: uppercase; }
 .pinbar-text { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pinbar-list { display: inline-flex; width: 17px; height: 17px; color: var(--muted); flex: none; padding: 4px; box-sizing: content-box; border-radius: 8px; }
-.pinbar-list:hover { background: var(--panel); color: var(--text); }
+@media (hover: hover) { .pinbar-list:hover { background: var(--panel); color: var(--text); } }
 .pinbar-list svg { width: 100%; height: 100%; }
 .bubble .pin-mark { display: inline-flex; width: 11px; height: 11px; margin-right: 3px; vertical-align: -1px; opacity: .8; }
 .bubble .pin-mark svg { width: 100%; height: 100%; }
 .pin-row { position: relative; }
 .pin-un { margin-left: auto; color: var(--muted); flex: none; }
-.pin-un:hover { color: var(--danger); }
+@media (hover: hover) { .pin-un:hover { color: var(--danger); } }
 .pin-un svg { width: 13px; height: 13px; }
 
 /* ── "Forwarded" tag ────────────────────────────────────────────────────────── */
@@ -1812,7 +1821,8 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .ghit {
   display: flex; align-items: center; gap: 11px; padding: 9px 16px; cursor: pointer;
 }
-.ghit:hover, .ghit:focus-visible { background: color-mix(in srgb, var(--panel) 65%, transparent); }
+.ghit:focus-visible { background: color-mix(in srgb, var(--panel) 65%, transparent); }
+@media (hover: hover) { .ghit:hover { background: color-mix(in srgb, var(--panel) 65%, transparent); } }
 .ghit .avatar { width: 36px; height: 36px; font-size: 14px; flex: none; }
 .ghit-body { flex: 1; min-width: 0; }
 .ghit-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -1882,7 +1892,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   padding: 0; min-height: 90px; cursor: pointer; overflow: hidden;
 }
 .gif-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.gif-tile:hover { border-color: var(--brand-dim); }
+@media (hover: hover) { .gif-tile:hover { border-color: var(--brand-dim); } }
 
 /* ── Message requests ─────────────────────────────────────────────────────── */
 /* Entry row: pinned above the chat list — a soft brand-tinted band with the count
@@ -1894,7 +1904,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   background: linear-gradient(90deg, rgba(16, 185, 129, .10), transparent 70%);
   color: var(--text); font-family: inherit;
 }
-.req-entry:hover { background: linear-gradient(90deg, rgba(16, 185, 129, .16), transparent 75%); }
+@media (hover: hover) { .req-entry:hover { background: linear-gradient(90deg, rgba(16, 185, 129, .16), transparent 75%); } }
 .req-ico {
   position: relative; width: 44px; height: 44px; flex: none;
   display: grid; place-items: center; border-radius: 50%;
@@ -1919,7 +1929,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
 .reqdot {
   position: absolute; top: -1px; right: -1px; width: 11px; height: 11px;
   border-radius: 50%; background: var(--danger); border: 2px solid var(--bg-2);
-  animation: reqpulse 2s ease-in-out infinite;
+  animation: reqpulse 2s ease-in-out 3; /* then it rests: it is seen by now */
 }
 .reqdot.inline { position: static; width: 8px; height: 8px; border: 0; flex: none; }
 @keyframes reqpulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(.78); opacity: .55; } }
@@ -1957,7 +1967,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   color: var(--danger); display: grid; place-items: center;
   transition: background .15s, transform .08s;
 }
-.req-iconbtn:hover { background: rgba(248,113,113,.08); }
+@media (hover: hover) { .req-iconbtn:hover { background: rgba(248,113,113,.08); } }
 .req-iconbtn:active { transform: scale(.9); }
 .req-iconbtn svg { width: 18px; height: 18px; }
 
@@ -1972,7 +1982,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   width: 28px;
 }
 .react-picker .react-more svg { width: 16px; height: 16px; }
-.react-picker .react-more:hover { color: var(--text); }
+@media (hover: hover) { .react-picker .react-more:hover { color: var(--text); } }
 
 #emojipk { position: fixed; inset: 0; z-index: 48; } /* above sheet/menus, below the call UI */
 #emojipk .ep-backdrop { position: absolute; inset: 0; }
@@ -2025,7 +2035,7 @@ input:focus-visible, textarea:focus-visible { outline: 2px solid var(--brand-2);
   border: none; background: none; cursor: pointer; font-size: 21px; line-height: 1;
   padding: 6px 0; border-radius: 8px;
 }
-.ep-cell:hover { background: var(--panel-2); transform: scale(1.12); }
+@media (hover: hover) { .ep-cell:hover { background: var(--panel-2); transform: scale(1.12); } }
 .ep-empty { grid-column: 1 / -1; text-align: center; color: var(--muted); font-size: 13px; }
 
 /* ── Call stream controls: each tile's buttons + the volume popover ──────

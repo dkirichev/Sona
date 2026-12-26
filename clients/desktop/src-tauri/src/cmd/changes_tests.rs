@@ -80,6 +80,14 @@ async fn send_out(t: &Linked, text: &str) -> String {
     m.msg_id
 }
 
+/// Our other device has its copy, and we know (the network can go now: nothing is posted again).
+async fn our_copy_is_out(t: &Linked) {
+    until("our copy", async || {
+        had(t, &t.linked_mailbox) == 1 && t.inner.lock().await.history.outbox_is_empty()
+    })
+    .await;
+}
+
 /// How many envelopes `mailbox` has had.
 fn had(t: &Linked, mailbox: &str) -> usize {
     let posted = t.asked.posted.lock().unwrap();
@@ -172,7 +180,7 @@ async fn a_deletion_made_offline_reaches_a_device_linked_before_it_goes() {
     let (laptop, mut tablet) = (bobs_new_device(&t).await, bobs_new_device(&t).await);
     bob_has(&t, 1, &[&laptop]);
     let id = send_out(&t, "oops").await;
-    until("our copy", async || had(&t, &t.linked_mailbox) == 1).await;
+    our_copy_is_out(&t).await;
     t.asked.set_net(Net::Down);
     cmd::chat::delete_everyone_inner(&t.inner, "bob", &t.bob_key, &id)
         .await
@@ -259,7 +267,7 @@ async fn deleting_a_chat_for_both_goes_everywhere_and_before_what_is_new() {
     let (laptop, mut tablet) = (bobs_new_device(&t).await, bobs_new_device(&t).await);
     bob_has(&t, 1, &[&laptop]);
     send_out(&t, "old").await;
-    until("our copy", async || had(&t, &t.linked_mailbox) == 1).await;
+    our_copy_is_out(&t).await;
     t.asked.set_net(Net::Down);
     cmd::contacts::delete_chat_inner(&t.inner, "bob", &t.bob_key, true)
         .await
@@ -283,7 +291,8 @@ async fn deleting_a_chat_for_both_goes_everywhere_and_before_what_is_new() {
     let at = tablet.mailbox.clone();
     let shown = shows(&t, &mut tablet.account, &at, &mut h, &t.alice_key).await;
     assert_eq!(shown, ["new"]);
-    until("our copies", async || had(&t, &t.linked_mailbox) == 3).await;
+    // (Four: that the chat is deleted is said once more, in the way v0.1.75 does not know.)
+    until("our copies", async || had(&t, &t.linked_mailbox) == 4).await;
     let mut h = our_other(&t);
     let mut ours = t.linked.lock().await;
     let shown = shows(&t, &mut ours, &t.linked_mailbox, &mut h, &t.bob_key).await;
@@ -310,7 +319,8 @@ async fn deleting_a_chat_for_both_tells_a_blocked_contact_nothing() {
     until("our other device", async || {
         let s = t.inner.lock().await;
         let done = s.history.pending_changes().is_empty() && s.history.outbox_is_empty();
-        done && had(&t, &t.linked_mailbox) == 2
+        // (And of the block, and once more of the deletion: `cmd::own`.)
+        done && s.history.note_news().is_empty() && had(&t, &t.linked_mailbox) >= 3
     })
     .await;
     assert_eq!(had(&t, &bob), before);
@@ -494,4 +504,100 @@ async fn an_edit_of_a_message_that_failed_does_not_come_after_a_later_one() {
     let mut ours = t.linked.lock().await;
     let shown = shows(&t, &mut ours, &t.linked_mailbox, &mut h, &t.bob_key).await;
     assert_eq!(shown, ["three"]);
+}
+
+/// What the page was told since the last look of changes that did not get to them.
+pub(crate) fn notices() -> Vec<serde_json::Value> {
+    let said = crate::engine::observed::take();
+    let said = said
+        .iter()
+        .filter_map(|e| e.strip_prefix("emit change_failed "));
+    said.map(|e| serde_json::from_str(e).unwrap()).collect()
+}
+
+/// An edit and a deletion wait for Bob when he is blocked: he does not get them, and the user, who
+/// saw them happen, is told, once, of the deletion. Nothing is said if he had them.
+#[tokio::test]
+async fn the_page_hears_of_a_change_that_a_block_took_back() {
+    let t = linked();
+    t.keep_routes();
+    bob_has(&t, 1, &[]);
+    let (one, two) = (send_out(&t, "teh").await, send_out(&t, "oops").await);
+    until("our copies", async || had(&t, &t.linked_mailbox) == 2).await;
+    t.asked.set_net(Net::Down);
+    cmd::chat::edit_inner(&t.inner, "bob", &t.bob_key, &one, "the")
+        .await
+        .unwrap();
+    cmd::chat::delete_everyone_inner(&t.inner, "bob", &t.bob_key, &two)
+        .await
+        .unwrap();
+    notices();
+    let block = async |blocked| {
+        cmd::contacts::set_blocked_inner(&t.inner, "bob", blocked)
+            .await
+            .unwrap()
+    };
+    block(true).await;
+    let why = cmd::checks::blocked("bob");
+    let deletion = serde_json::json!({ "convo": t.bob_key, "what": "deletion", "why": why });
+    assert_eq!(notices(), [deletion]);
+    // It goes once he is not blocked; after that a block takes nothing back.
+    t.asked.set_net(Net::Up);
+    block(false).await;
+    until("both are in", async || {
+        t.keep_routes();
+        bob_has(&t, 1, &[]);
+        let s = t.inner.lock().await;
+        s.history.pending_changes().is_empty() && s.history.outbox_is_empty()
+    })
+    .await;
+    block(true).await;
+    assert_eq!(notices(), [] as [serde_json::Value; 0]);
+}
+
+/// A reaction waits for Bob when he is blocked: he does not get it, and does when he is not
+/// blocked any more, also after a restart.
+#[tokio::test]
+async fn a_reaction_that_a_block_took_back_goes_when_it_ends() {
+    let t = linked();
+    t.keep_routes();
+    let mut laptop = bobs_new_device(&t).await;
+    bob_has(&t, 1, &[&laptop]);
+    let one = send_out(&t, "one").await;
+    our_copy_is_out(&t).await;
+    t.asked.set_net(Net::Down);
+    for (emoji, add) in [("👍", true), ("🎉", true), ("🎉", false)] {
+        t.keep_routes();
+        bob_has(&t, 1, &[&laptop]);
+        cmd::reactions::react_inner(&t.inner, "bob", &t.bob_key, &one, emoji, add)
+            .await
+            .unwrap();
+    }
+    cmd::contacts::set_blocked_inner(&t.inner, "bob", true)
+        .await
+        .unwrap();
+    t.asked.set_net(Net::Up);
+    cmd::queue::resume(&t.inner, &t.client).await;
+    // (The message, three times the reaction, and that he is blocked.)
+    until("ours", async || had(&t, &t.linked_mailbox) == 5).await;
+    assert_eq!(had(&t, &laptop.mailbox), 1, "blocked");
+    {
+        let mut s = t.inner.lock().await;
+        s.history = s.read_history(s.account.as_ref().unwrap());
+    }
+    cmd::contacts::set_blocked_inner(&t.inner, "bob", false)
+        .await
+        .unwrap();
+    until("as they stand", async || {
+        t.keep_routes();
+        bob_has(&t, 1, &[&laptop]);
+        had(&t, &laptop.mailbox) == 3 && had(&t, &identity_hash_for("bob")) == 3
+    })
+    .await;
+    let mut h = knows_alice(&t);
+    let at = laptop.mailbox.clone();
+    shows(&t, &mut laptop.account, &at, &mut h, &t.alice_key).await;
+    let m = h.message(&t.alice_key, &one).unwrap();
+    let reactions: Vec<&str> = m.reactions.iter().map(|r| r.emoji.as_str()).collect();
+    assert_eq!(reactions, ["👍"]);
 }

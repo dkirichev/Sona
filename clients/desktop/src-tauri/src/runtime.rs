@@ -249,6 +249,8 @@ pub(crate) fn spawn_delivery_loop(
         // Nor are the connections of its requests what they were once the network changed.
         let _told = (alias.is_none()).then(|| crate::delivery_link::tell_of_network(&client));
         let mut doubts = (client.doubts(), tokio::time::Instant::now());
+        let (mailbox, main) = (subscribe_hash.clone(), alias.is_none());
+        let mut beside = crate::delivery_beside::Beside::new(&inner, &client, mailbox, main).await;
         let mut was_away = false;
         'reconnect: loop {
             if *stop_rx.borrow() {
@@ -330,6 +332,7 @@ pub(crate) fn spawn_delivery_loop(
             }
 
             crate::delivery_link::opened(&mut doubts);
+            beside.opened();
             // The relay's clock, for the call deadlines in the frames to come (`call/route.rs`).
             sync_clock_on_connect(&client, drain, alias.is_none()).await;
 
@@ -344,13 +347,15 @@ pub(crate) fn spawn_delivery_loop(
             let mut ended = None;
             let mut unacked = crate::receive::Unacked::new();
             let mut idle_from = tokio::time::Instant::now();
+            // What waited for this device while it was away, until it has all of it.
+            let (mut came, mut here) = (0, false);
             loop {
                 if frames.is_empty() {
                     // Wait for a frame with NO lock held (cancel-safe, so select is fine —
                     // and the timeouts below can only ever cancel the WAIT, never a
                     // decrypted-but-unacked frame).
                     let frame = tokio::select! {
-                        f = crate::delivery_link::next_frame(&mut sub, &mut urgent_rx, &mut doubts, &inner),
+                        f = beside.next_frame(&mut sub, &mut urgent_rx, &mut doubts, &inner),
                             if ended.is_none() => f,
                         _ = std::future::ready(()), if ended.is_some() => {
                             ended.take().unwrap_or(Ok(None))
@@ -365,12 +370,12 @@ pub(crate) fn spawn_delivery_loop(
                         }
                         _ = tokio::time::sleep_until(idle_from + drain_idle), if drain => {
                             // Backlog flushed and nothing new: this wake is served.
-                            unacked.last(&client, &mut sub).await;
+                            unacked.last(&inner, &client, &mut sub).await;
                             sub.close().await;
                             break 'reconnect;
                         }
                         _ = stop_rx.changed() => {
-                            unacked.last(&client, &mut sub).await;
+                            unacked.last(&inner, &client, &mut sub).await;
                             sub.close().await;
                             break 'reconnect;
                         }
@@ -407,19 +412,25 @@ pub(crate) fn spawn_delivery_loop(
                 // Short critical section: decrypt, apply, prepare the receipts.
                 let taken = {
                     let mut s = inner.lock().await;
+                    came += frames.len();
                     let taken = crate::receive::take(&mut s, &client, &mut frames);
+                    came -= frames.len();
                     let up = alias.is_none() && taken.as_ref().is_some_and(|t| t.caught_up);
                     if up {
+                        cmd::own::begin(&inner, &mut s, came);
+                        here = true;
                         s.caught_up = Some(crate::delivery_link::CaughtUp {
                             unlock: s.unlock_seq,
                             heard: sub.heard(),
                         });
+                        cmd::handover::take_back(&inner, &s);
                         // What was done to a group may have waited for this.
                         for group in s.history.groups_to_tell() {
                             cmd::queue::kick(&inner, &group, true);
                         }
                     }
                     if taken.as_ref().is_some_and(|t| t.news) {
+                        cmd::own::follow(&inner, &mut s, here);
                         crate::group_look::kick(&inner, &client, &mut s);
                     }
                     if up || taken.as_ref().is_some_and(|t| t.news) {
@@ -445,7 +456,9 @@ pub(crate) fn spawn_delivery_loop(
                 // Something addressed to us arrived that we could not open. Surface it so a
                 // silently-dead conversation is diagnosable instead of looking like silence.
                 if taken.undecryptable {
-                    eng().emit("undecryptable", ());
+                    use crate::opened::{say_unless_it_comes, SAY_UNOPENED_AFTER as AFTER};
+                    let (inner, ids) = (inner.clone(), std::mem::take(&mut taken.unopened));
+                    eng().spawn(async move { say_unless_it_comes(&inner, ids, AFTER).await });
                 }
                 // …and is acknowledged, and answered, once it is on the disk.
                 unacked.add(&mut taken);
@@ -471,13 +484,24 @@ pub(crate) fn spawn_delivery_loop(
                     if let Some(plan) = after.notif {
                         notify_now(&plan);
                     }
-                    if let Some((sender_key, provisioning_id, link_secret_b64)) = after.resync {
+                    if let Some(name) = after.older_list {
+                        cmd::lists::look_up(&inner, &mut *inner.lock().await, name);
+                    }
+                    if after.handover {
+                        cmd::handover::kick(&inner, &mut *inner.lock().await);
+                        // (The list of devices no longer says "Not opened yet".)
+                        eng().emit("devices", ());
+                    }
+                    if let Some((sender_key, provisioning_id, link_secret_b64, parts)) =
+                        after.resync
+                    {
                         eng().emit(
                             "resync_request",
                             serde_json::json!({
                                 "sender_key": sender_key,
                                 "provisioning_id": provisioning_id,
                                 "link_secret_b64": link_secret_b64,
+                                "parts": parts,
                             }),
                         );
                     }

@@ -1,8 +1,8 @@
-//! A group call's stage, on the shell's side: the members' streams on the page's frame
-//! channel (ids 3..=16, [`super::group_streams`]), what the page says it shows of each (the
-//! focus behind the engine's `Want`, and whose share sound plays), each sharer's share
-//! volume, who receives our own share, and the members whose leg dropped and is being
-//! brought back.
+//! A group call's stage, on the shell's side: the members' cameras and screens on the page's
+//! frame channel (ids 3..=16, [`super::group_streams`]), the one of them this device watches
+//! ([`super::group_watch`]: the only one with a picture, or a sound), each sharer's share
+//! volume, who receives our own camera and share, and the members whose leg dropped and is
+//! being brought back.
 //!
 //! One per call, cheap to clone and shared: the call holds it ([`CallStage`] in
 //! `GroupCallCtl::stage`), the event pump writes what the group media engine reports, the
@@ -14,19 +14,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
 
-use client_core::groupshare::api::{Layer, ShareFocus};
+use client_core::groupshare::api::{Layer, Watch};
+use client_core::media::preview::Preview;
 use client_core::media::Track;
 use serde_json::{json, Value};
 use tokio::time::Instant as TokioInstant;
 
 use super::group_streams::GroupStreams;
+use super::group_watch::{Over, Watching};
 
 /// How a member's stream ended, as the page is told (`member_stream.reason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
-    /// The member stopped sharing (`TrackOff`).
+    /// The member switched it off (`TrackOff`).
     Stopped,
     /// Their leg died without a terminal: the pair is being brought back.
     Dropped,
@@ -67,10 +68,6 @@ struct Reconnecting {
     until: TokioInstant,
 }
 
-/// How long the share sound of a member nobody put on the stage keeps the speaker after
-/// its last frame, against another's (see [`GroupStage::audible`]).
-const HOLD_AUDIO: Duration = Duration::from_millis(500);
-
 #[derive(Debug, Default)]
 struct Viewers {
     full: Vec<String>,
@@ -81,33 +78,41 @@ struct Viewers {
 #[derive(Default)]
 struct State {
     ids: GroupStreams,
-    /// Member devices whose terminal is in: their frames bind nothing (a frame still in
-    /// flight from a member who left must not take an id back), until they are back.
-    gone: HashSet<String>,
     /// Streams that are on, by id.
     on: BTreeMap<u8, On>,
     kept: HashMap<(String, Track), Kept>,
-    /// The sharer the page put on the stage (said `thumb: false` for), if it said.
-    stage: Option<String>,
-    /// With no stage said: whose share sound has the speaker, and when its last frame came.
-    holder: Option<(String, Instant)>,
+    /// The latest preview of each stream that is on, as the page was sent it.
+    previews: BTreeMap<u8, Value>,
+    /// The one stream watched here.
+    watch: Watching,
     /// Each sharer's share volume (percent, muted), by username: per call.
     gains: HashMap<String, (u32, bool)>,
-    /// Who receives our share, by device key (the engine's `Viewers`).
-    viewers: Viewers,
-    /// Member devices heard in this call at some point.
-    heard: HashSet<String>,
+    /// Who receives our camera and our screen, by device key (the engine's `Viewers`).
+    viewers: HashMap<Track, Viewers>,
+    /// Member devices heard in this call at some point, since when.
+    heard: HashMap<String, TokioInstant>,
     /// Member devices whose voice is speaking right now (device key → username), and us.
     speaking: HashMap<String, String>,
     self_speaking: bool,
     reconnecting: HashMap<String, Reconnecting>,
 }
 
+impl State {
+    /// A stream that was watched here is not any more: what its owner said it served was of
+    /// then. Its channel id.
+    fn let_go(&mut self, stream: Option<(String, Track)>) -> Option<u8> {
+        let (owner, track) = stream?;
+        if let Some(kept) = self.kept.get_mut(&(owner.clone(), track)) {
+            kept.served = None;
+        }
+        self.ids.get(&owner, track)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// This call runs the group media engine (the page's `video_ready`).
     media: bool,
-    focus: ShareFocus,
     state: Mutex<State>,
 }
 
@@ -132,12 +137,16 @@ fn served_word(layer: Layer, reduced: bool) -> Option<&'static str> {
     }
 }
 
-/// The kind of stream a track is to the page; only shares this round.
-fn stream_kind(track: Track) -> Option<&'static str> {
-    matches!(track, Track::Screen).then_some("screen")
+/// The kind of stream a track is to the page.
+pub(crate) fn stream_kind(track: Track) -> Option<&'static str> {
+    match track {
+        Track::Camera => Some("camera"),
+        Track::Screen => Some("screen"),
+        _ => None,
+    }
 }
 
-fn stream_on(id: u8, on: &On, kept: Kept) -> Value {
+fn stream_on(id: u8, on: &On, kept: Kept, watched: bool) -> Value {
     let mut event = json!({
         "kind": "member_stream",
         "username": on.username,
@@ -146,7 +155,7 @@ fn stream_on(id: u8, on: &On, kept: Kept) -> Value {
         "on": true,
         "since": kept.since,
     });
-    if let Some(served) = kept.served {
+    if let Some(served) = kept.served.filter(|_| watched) {
         event["served"] = served.into();
     }
     event
@@ -178,9 +187,9 @@ impl GroupStage {
         self.0.media
     }
 
-    /// The page's focus, shared with the engine (`GroupMediaShared::focus`).
-    pub(crate) fn focus(&self) -> ShareFocus {
-        self.0.focus.clone()
+    /// What is watched here, shared with the engine (`GroupMediaShared::viewing`).
+    pub(crate) fn engine_watch(&self) -> Watch {
+        self.with(|s| s.watch.engine())
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
@@ -197,10 +206,7 @@ impl GroupStage {
     /// leaving is a member again). The pump binds through [`GroupStage::track_on`].
     #[cfg(test)]
     pub(crate) fn id(&self, member: &str, track: Track) -> Option<u8> {
-        self.with(|s| {
-            s.gone.remove(member);
-            s.ids.id(member, track)
-        })
+        self.with(|s| s.ids.id(member, track))
     }
 
     /// The id `member`'s `track` has, without handing one out.
@@ -208,30 +214,23 @@ impl GroupStage {
         self.with(|s| s.ids.get(member, track))
     }
 
-    /// The id a decoded frame of `member`'s `track` goes to the page on: bound on the first
-    /// frame if the announcement has not been handled yet (the page holds such a frame until
-    /// it is), never for a member who has left, never for anything but a share.
+    /// The id a decoded frame of `member`'s `track` goes to the page on: only of the stream
+    /// watched here. (One of a stream just let go may still be on its way.)
     pub(crate) fn frame_id(&self, member: &str, track: Track) -> Option<u8> {
-        stream_kind(track)?;
         self.with(|s| {
-            if s.gone.contains(member) {
-                return None;
-            }
-            s.ids.id(member, track)
+            s.watch
+                .is(member, track)
+                .then(|| s.ids.get(member, track))?
         })
     }
 
     /// `member` left the call (their terminal): their ids go back, every stream of theirs
-    /// that was on ends ("left"), and what the page said about their share is forgotten.
+    /// that was on ends ("left"), and one of them is not watched any more.
     pub(crate) fn release_member(&self, member: &str) -> Vec<StreamEnd> {
-        self.0.focus.forget(member);
         self.with(|s| {
-            s.gone.insert(member.to_string());
             s.ids.release_member(member);
             s.kept.retain(|(owner, _), _| owner != member);
-            if s.stage.as_deref() == Some(member) {
-                s.stage = None;
-            }
+            s.watch.left(member);
             s.reconnecting.remove(member);
             let ended: Vec<u8> =
                 s.on.iter()
@@ -240,7 +239,10 @@ impl GroupStage {
                     .collect();
             ended
                 .into_iter()
-                .filter_map(|id| s.on.remove(&id).map(|on| (id, on)))
+                .filter_map(|id| {
+                    s.previews.remove(&id);
+                    s.on.remove(&id).map(|on| (id, on))
+                })
                 .map(|(id, on)| StreamEnd {
                     id,
                     event: stream_off(id, &on, Ended::Left),
@@ -262,8 +264,8 @@ impl GroupStage {
     ) -> Option<Value> {
         stream_kind(track)?;
         self.with(|s| {
-            s.gone.remove(owner);
             let id = s.ids.id(owner, track)?;
+            s.watch.on(owner, username, track);
             // (What the sharer serves may have been said first; when it began was not.)
             let kept = s.kept.entry((owner.to_string(), track)).or_default();
             if kept.since == 0 {
@@ -275,31 +277,47 @@ impl GroupStage {
                 track,
                 username: username.to_string(),
             };
-            let event = stream_on(id, &on, kept);
+            let event = stream_on(id, &on, kept, s.watch.is(owner, track));
             s.on.insert(id, on);
             Some(event)
         })
     }
 
+    /// Whether `owner`'s `track` coming on now would be its beginning, and not a stream that is
+    /// back with its leg.
+    pub(crate) fn begins(&self, owner: &str, track: Track) -> bool {
+        self.with(|s| {
+            s.kept
+                .get(&(owner.to_string(), track))
+                .is_none_or(|k| k.since == 0)
+        })
+    }
+
+    /// Whether `owner`'s `track` is on.
+    pub(crate) fn is_on(&self, owner: &str, track: Track) -> bool {
+        self.with(|s| {
+            let mut on = s.on.values();
+            on.any(|on| on.owner == owner && on.track == track)
+        })
+    }
+
     /// `owner`'s `track` ended, for `why`: the page's `member_stream` "off", and the id
-    /// whose tile comes down. A stop or a leave forgets when it began and what the page
-    /// said of it; a drop keeps both for its return.
+    /// whose tile comes down. A stop or a leave forgets when it began, and it is not watched
+    /// any more; a drop keeps both for its return.
     pub(crate) fn track_off(&self, owner: &str, track: Track, why: Ended) -> Option<StreamEnd> {
-        let ended = self.with(|s| {
+        self.with(|s| {
+            s.watch.off(owner, track, why);
             let id = s.ids.get(owner, track)?;
             if why != Ended::Dropped {
                 s.kept.remove(&(owner.to_string(), track));
             }
+            s.previews.remove(&id);
             let on = s.on.remove(&id)?;
             Some(StreamEnd {
                 id,
                 event: stream_off(id, &on, why),
             })
-        });
-        if why != Ended::Dropped {
-            self.forget_focus(owner);
-        }
-        ended
+        })
     }
 
     /// Every stream of `owner`'s that is on, ended for `why` (their leg went).
@@ -316,17 +334,9 @@ impl GroupStage {
             .collect()
     }
 
-    fn forget_focus(&self, owner: &str) {
-        self.0.focus.forget(owner);
-        self.with(|s| {
-            if s.stage.as_deref() == Some(owner) {
-                s.stage = None;
-            }
-        });
-    }
-
     /// What `owner` says it is sending us of `track`: the `member_stream` "on" again when
-    /// that changed and the stream is on (the label goes with it).
+    /// that changed and the stream is on (the label goes with it). Said of one we do not
+    /// watch it is a moment old, or a version's that says it of every share: nothing.
     pub(crate) fn serving(
         &self,
         owner: &str,
@@ -337,6 +347,9 @@ impl GroupStage {
         stream_kind(track)?;
         let served = served_word(layer, reduced);
         self.with(|s| {
+            if !s.watch.is(owner, track) {
+                return None;
+            }
             let kept = s.kept.entry((owner.to_string(), track)).or_default();
             if kept.served == served {
                 return None;
@@ -345,38 +358,69 @@ impl GroupStage {
             let kept = *kept;
             let id = s.ids.get(owner, track)?;
             let on = s.on.get(&id)?;
-            Some(stream_on(id, on, kept))
+            Some(stream_on(id, on, kept, true))
         })
     }
 
-    /// Who receives our share now (the engine's `Viewers`), by device key.
-    pub(crate) fn set_viewers(&self, full: Vec<String>, thumb: Vec<String>, limited: Vec<String>) {
+    /// A preview of `owner`'s `track`, which is on: the page's `preview`, if it is not the
+    /// stream watched here.
+    pub(crate) fn preview(&self, owner: &str, track: Track, preview: Preview) -> Option<Value> {
         self.with(|s| {
-            s.viewers = Viewers {
-                full,
-                thumb,
-                limited,
-            }
-        });
+            let id = s.ids.get(owner, track)?;
+            let username = s.on.get(&id)?.username.as_str();
+            let event = super::watch::preview_event(Some(username), track, preview);
+            s.previews.insert(id, event.clone());
+            (!s.watch.is(owner, track)).then_some(event)
+        })
     }
 
-    /// `{seen, cant, limited}` of our share, by username: `name` turns a device key into
-    /// the page's name; `cant` is worked out by the caller (it is about the call's members,
-    /// not the share).
-    pub(crate) fn reach(&self, name: impl Fn(&str) -> String, cant: Vec<String>) -> Value {
+    /// The latest preview of each stream, for `call_status`.
+    pub(crate) fn previews(&self) -> Value {
+        self.with(|s| s.previews.values().cloned().collect())
+    }
+
+    /// Who receives our `track` now (the engine's `Viewers`), by device key.
+    pub(crate) fn set_viewers(
+        &self,
+        track: Track,
+        full: Vec<String>,
+        thumb: Vec<String>,
+        limited: Vec<String>,
+    ) {
+        let viewers = Viewers {
+            full,
+            thumb,
+            limited,
+        };
+        self.with(|s| s.viewers.insert(track, viewers));
+    }
+
+    /// `{watchers, seen, cant, limited}` of our `track`, by username: `name` turns a device
+    /// key into the page's name; `cant` is worked out by the caller (it is about the call's
+    /// members, not the stream). Who watches is sent the full stream, or is held on the small
+    /// picture; whoever else sees something is on a version that shows a preview unasked.
+    pub(crate) fn reach(
+        &self,
+        track: Track,
+        name: impl Fn(&str) -> String,
+        cant: Vec<String>,
+    ) -> Value {
         self.with(|s| {
-            let names = |keys: &[String]| -> Vec<String> {
-                let mut names: Vec<String> = keys.iter().map(|k| name(k)).collect();
+            let names = |of: &[&Vec<String>]| -> Vec<String> {
+                let mut names: Vec<String> =
+                    of.iter().copied().flatten().map(|k| name(k)).collect();
                 names.sort();
                 names.dedup();
                 names
             };
-            let seen: Vec<String> = {
-                let mut both = s.viewers.full.clone();
-                both.extend(s.viewers.thumb.iter().cloned());
-                names(&both)
-            };
-            json!({ "seen": seen, "cant": cant, "limited": names(&s.viewers.limited) })
+            let none = Viewers::default();
+            let v = s.viewers.get(&track).unwrap_or(&none);
+            json!({
+                "watchers": names(&[&v.full, &v.limited]),
+                "seen": names(&[&v.full, &v.thumb]),
+                "cant": cant,
+                "limited": names(&[&v.limited]),
+            })
         })
     }
 
@@ -397,7 +441,8 @@ impl GroupStage {
                             "id": id,
                             "since": kept.since,
                         });
-                        if let Some(served) = kept.served {
+                        let watched = s.watch.is(&on.owner, on.track);
+                        if let Some(served) = kept.served.filter(|_| watched) {
                             status["served"] = served.into();
                         }
                         status
@@ -407,55 +452,52 @@ impl GroupStage {
         })
     }
 
-    // ── What the page says ──────────────────────────────────────────────────────────
+    // ── What is watched here ────────────────────────────────────────────────────────
 
-    /// The page reported channel id `id` with `thumb` (`call_tile_room`/`call_frame_ack`):
-    /// for a member's stream, `false` (or nothing) is "on the stage" — the engine asks the
-    /// sharer for the full layer — and `true` anywhere else. Unsmoothed: the engine keeps
-    /// the hysteresis. Whether the id is a member's stream.
-    pub(crate) fn page_says(&self, id: u8, thumb: Option<bool>) -> bool {
-        let layer = if thumb == Some(true) {
-            Layer::Thumb
-        } else {
-            Layer::Full
-        };
-        let Some(owner) = self.with(|s| {
-            let owner = s.ids.owner(id).map(|(owner, _)| owner.to_string())?;
-            match layer {
-                Layer::Thumb if s.stage.as_deref() == Some(owner.as_str()) => s.stage = None,
-                Layer::Thumb => {}
-                _ => s.stage = Some(owner.clone()),
-            }
-            Some(owner)
-        }) else {
-            return false;
-        };
-        self.0.focus.set(&owner, layer);
-        true
+    /// Watch `username`'s `track` and nothing else — on the device of theirs it came on last.
+    /// Returns the channel id of the stream this ended, if there was another. Refused, and
+    /// nothing changed, if theirs is not on.
+    pub(crate) fn watch(&self, username: &str, track: Track) -> Result<Option<u8>, String> {
+        self.with(|s| {
+            let since = |on: &On| s.kept.get(&(on.owner.clone(), on.track)).map(|k| k.since);
+            let owner =
+                s.on.values()
+                    .filter(|on| on.username == username && on.track == track)
+                    .max_by_key(|on| since(on))
+                    .map(|on| on.owner.clone())
+                    .ok_or(match track {
+                        Track::Camera => "Their camera is off.",
+                        _ => "They are not sharing their screen any more.",
+                    })?;
+            let before = s.watch.start(&owner, username, track);
+            Ok(s.let_go(before))
+        })
     }
 
-    /// Whether `owner`'s share sound plays — only the share on the stage's does, and only
-    /// while the page shows it there — and at what level (`username`'s share volume).
-    /// With no stage said yet (a page that never reports one), one sharer's sound at a time
-    /// rather than two interleaved: whoever's came first, until it pauses.
-    pub(crate) fn audible(&self, owner: &str, username: Option<&str>) -> Option<u32> {
-        if self.0.focus.get(owner) != Layer::Full {
-            return None;
-        }
+    /// Watch nothing: the person said so. Returns the channel id of the stream this ended.
+    pub(crate) fn unwatch(&self) -> Option<u8> {
         self.with(|s| {
-            match &s.stage {
-                Some(on_stage) if on_stage != owner => return None,
-                Some(_) => {}
-                None => {
-                    let held = s
-                        .holder
-                        .as_ref()
-                        .is_some_and(|(who, at)| who != owner && at.elapsed() < HOLD_AUDIO);
-                    if held {
-                        return None;
-                    }
-                    s.holder = Some((owner.to_string(), Instant::now()));
-                }
+            let before = s.watch.stop(Over::User);
+            s.let_go(before)
+        })
+    }
+
+    /// `{username, stream}` of what is watched, or `null`.
+    pub(crate) fn watching(&self) -> Value {
+        self.with(|s| s.watch.status())
+    }
+
+    /// The `watching` events the page has not been told yet ([`super::group_watch::tell`]).
+    pub(crate) fn watch_news(&self) -> Vec<Value> {
+        self.with(|s| s.watch.news())
+    }
+
+    /// Whether `owner`'s share sound plays — only that of the share watched here does — and
+    /// at what level (`username`'s share volume).
+    pub(crate) fn audible(&self, owner: &str, username: Option<&str>) -> Option<u32> {
+        self.with(|s| {
+            if !s.watch.is(owner, Track::Screen) {
+                return None;
             }
             let (gain, muted) = username
                 .and_then(|u| s.gains.get(u).copied())
@@ -490,15 +532,22 @@ impl GroupStage {
     /// of theirs that dropped (they came back on this one).
     pub(crate) fn heard(&self, owner: &str, username: &str) {
         self.with(|s| {
-            s.heard.insert(owner.to_string());
-            s.gone.remove(owner);
+            s.heard
+                .entry(owner.to_string())
+                .or_insert_with(TokioInstant::now);
+            s.watch.back(username, TokioInstant::now());
             s.reconnecting.retain(|_, r| r.username != username);
         });
     }
 
+    /// When `owner` was first heard in this call.
+    pub(crate) fn met(&self, owner: &str) -> Option<TokioInstant> {
+        self.with(|s| s.heard.get(owner).copied())
+    }
+
     /// `owner` (`username`) was heard in this call at some point.
     pub(crate) fn was_heard(&self, owner: &str) -> bool {
-        self.with(|s| s.heard.contains(owner))
+        self.with(|s| s.heard.contains_key(owner))
     }
 
     // ── Who is speaking ─────────────────────────────────────────────────────────────
@@ -553,15 +602,21 @@ impl GroupStage {
         });
     }
 
-    /// When the next reconnecting member's window runs out.
+    /// When the next reconnecting member's window runs out, or a stream watched here has to
+    /// be back.
     pub(crate) fn next_lapse(&self) -> Option<TokioInstant> {
-        self.with(|s| s.reconnecting.values().map(|r| r.until).min())
+        self.with(|s| {
+            let windows = s.reconnecting.values().map(|r| r.until);
+            windows.chain(s.watch.due()).min()
+        })
     }
 
     /// The members whose window ran out by `now` without them coming back: no longer
-    /// reconnecting. Their usernames — less any of them in the call on another device.
+    /// reconnecting, nor watched. Their usernames — less any of them in the call on another
+    /// device.
     pub(crate) fn lapsed(&self, now: TokioInstant, in_call: &HashSet<String>) -> Vec<String> {
         self.with(|s| {
+            s.watch.lapse(now);
             let mut gone: Vec<String> = Vec::new();
             s.reconnecting.retain(|_, r| {
                 let lapsed = r.until <= now;
@@ -572,6 +627,9 @@ impl GroupStage {
             });
             gone.sort();
             gone.dedup();
+            for username in &gone {
+                s.watch.lost(username);
+            }
             gone
         })
     }
@@ -597,11 +655,26 @@ impl GroupStage {
 /// commands (`call_tile_room`, `call_frame_ack`) are synchronous and carry no call, and
 /// must not wait on the session for every acknowledgement; the share-volume commands
 /// likewise.
+#[cfg(not(test))]
 static LIVE: Mutex<Option<GroupStage>> = Mutex::new(None);
+
+// (Tests have many calls beside each other, each on a thread of its own.)
+#[cfg(test)]
+thread_local! {
+    static LIVE: Mutex<Option<GroupStage>> = const { Mutex::new(None) };
+}
+
+fn with_live<R>(f: impl FnOnce(&mut Option<GroupStage>) -> R) -> R {
+    let f = |live: &Mutex<_>| f(&mut live.lock().unwrap_or_else(PoisonError::into_inner));
+    #[cfg(not(test))]
+    return f(&LIVE);
+    #[cfg(test)]
+    LIVE.with(f)
+}
 
 /// The live group call's stage (see [`LIVE`]).
 pub(crate) fn live() -> Option<GroupStage> {
-    LIVE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    with_live(|live| live.clone())
 }
 
 /// A call's hold on being the live stage: taken when the call is made, let go when the
@@ -611,19 +684,20 @@ struct Live(GroupStage);
 
 impl Live {
     fn take(stage: &GroupStage) -> Live {
-        *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(stage.clone());
+        with_live(|live| *live = Some(stage.clone()));
         Live(stage.clone())
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
-        if live.as_ref().is_some_and(|s| s.same(&self.0)) {
-            *live = None;
-            // Whatever share sound is still in the mixer plays at the 1:1 level again.
-            crate::audio::set_group_share_gain(None);
-        }
+        with_live(|live| {
+            if live.as_ref().is_some_and(|s| s.same(&self.0)) {
+                *live = None;
+                // Whatever share sound is still in the mixer plays at the 1:1 level again.
+                crate::audio::set_group_share_gain(None);
+            }
+        });
     }
 }
 

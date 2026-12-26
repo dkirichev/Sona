@@ -6,7 +6,7 @@
 //! can still fail outright, the local change is undone rather than left showing. A group's
 //! are done and put down for everybody in one write ([`super::group_news`]).
 
-use client_core::history::GroupNews;
+use client_core::history::{GroupNews, Setting};
 
 use super::group_news::{change, ours, tell};
 use crate::*;
@@ -22,35 +22,47 @@ pub async fn react(
     emoji: String,
     add: bool,
 ) -> Result<(), String> {
-    let emoji = emoji.trim().to_string();
+    let (username, peer) = (username.trim(), peer.trim());
+    let (msg_id, emoji) = (msg_id.trim(), emoji.trim());
+    react_inner(&state.inner, username, peer, msg_id, emoji, add).await
+}
+
+pub(crate) async fn react_inner(
+    inner: &Arc<Mutex<Session>>,
+    username: &str,
+    peer: &str,
+    msg_id: &str,
+    emoji: &str,
+    add: bool,
+) -> Result<(), String> {
     if emoji.is_empty() || emoji.chars().count() > 8 {
         return Err("bad emoji".into());
     }
-    let mut s = state.inner.lock().await;
-    cmd::checks::ensure_out(&s, msg_id.trim())?;
-    cmd::checks::ensure_not_blocked(&s, username.trim(), peer.trim())?;
+    let mut s = inner.lock().await;
+    cmd::checks::ensure_out(&s, msg_id)?;
+    cmd::checks::ensure_not_blocked(&s, username, peer)?;
     let client = s.client.clone().ok_or("not configured")?;
     // Did this toggle change anything? Needed to undo it exactly if the send below
     // cannot even be prepared — a reaction this device shows and nobody else will ever
     // receive is the failure this function exists to rule out.
     let changed = s
         .history
-        .message(peer.trim(), msg_id.trim())
-        .map(|m| own_reaction(m, &emoji) != add);
-    if !s.history.react(peer.trim(), msg_id.trim(), "", &emoji, add) {
+        .message(peer, msg_id)
+        .map(|m| own_reaction(m, emoji) != add);
+    if !s.history.react(peer, msg_id, "", emoji, add) {
         return Err("no such message".into());
     }
     let undo = |s: &mut Session| {
         if changed == Some(true) {
-            s.history
-                .react(peer.trim(), msg_id.trim(), "", &emoji, !add);
+            s.history.react(peer, msg_id, "", emoji, !add);
         }
     };
-    // Note-to-self: reactions are local bookmarks — nothing to send anywhere.
-    if peer.trim() == client_core::NOTE_TO_SELF_PEER {
-        return s.persist();
+    // Note-to-self: only our own other devices are told.
+    if peer == client_core::NOTE_TO_SELF_PEER {
+        s.history.tell_of_note_reaction(msg_id, emoji, add);
+        return cmd::own::save_and_tell(inner, &mut s);
     }
-    let contact = contact_for(username.trim(), peer.trim());
+    let contact = contact_for(username, peer);
     if s.multi_device {
         let sess = &mut *s;
         let account = sess.account.as_mut().ok_or("locked")?;
@@ -59,8 +71,8 @@ pub async fn react(
                 account,
                 &mut sess.history,
                 &contact,
-                msg_id.trim().to_string(),
-                emoji.clone(),
+                msg_id.to_string(),
+                emoji.to_string(),
                 add,
             )
             .await
@@ -78,15 +90,17 @@ pub async fn react(
         // Queued and persisted first, the reaction now survives being offline, a relay
         // hiccup or the app being closed, and goes out on the next drain (immediately,
         // on reconnect, or on the next wake).
-        sess.history.outbox_push_to(peer.trim(), fan.immediate);
+        let what = Setting::reaction(msg_id, emoji);
+        let history = &mut sess.history;
+        history.outbox_push_setting(peer, &what, fan.immediate);
         sess.history.outbox_push(fan.deferred, 0);
         sess.persist()?;
         drop(s);
-        spawn_outbox_drain(state.inner.clone(), client.clone(), 0);
+        spawn_outbox_drain(inner.clone(), client.clone(), 0);
     } else {
         let account = s.account.as_mut().ok_or("locked")?;
         if let Err(e) = client
-            .send_reaction(account, &contact, msg_id.trim(), &emoji, add)
+            .send_reaction(account, &contact, msg_id, emoji, add)
             .await
         {
             undo(&mut s);

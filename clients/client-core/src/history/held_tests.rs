@@ -32,6 +32,7 @@ pub(super) fn said(device: &str, id: &str, sent_at: u64) -> InboundEvent {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     }
 }
@@ -340,11 +341,13 @@ fn a_rename_a_timer_and_a_departure_are_applied_once_their_device_is_known() {
         sender_identity_key: device.into(),
         group_id: "g".into(),
         name: name.into(),
+        at: None,
     };
     let timer = |device: &str, secs| InboundEvent::GroupTimerUpdate {
         sender_identity_key: device.into(),
         group_id: "g".into(),
         disappearing_secs: secs,
+        at: None,
     };
     let found = answers(&[
         ("carol", with_laptop("carol")),
@@ -357,6 +360,7 @@ fn a_rename_a_timer_and_a_departure_are_applied_once_their_device_is_known() {
         &InboundEvent::GroupMemberLeft {
             sender_identity_key: "dave-laptop".into(),
             group_id: "g".into(),
+            epoch: None,
         },
         T + 2,
     );
@@ -411,6 +415,7 @@ fn an_older_version_opens_what_is_kept_here() {
         sender_identity_key: "carol-laptop".into(),
         group_id: "g".into(),
         name: "Walks".into(),
+        at: None,
     };
     h.apply_at(&rename, T);
     h.apply_at(&said("carol-laptop", "one", T), T);
@@ -526,6 +531,7 @@ fn a_group_without_answers_does_not_hold_up_another() {
             reply: None,
             forwarded: false,
             after: None,
+            epoch: None,
             sticker: None,
         },
         other => other,

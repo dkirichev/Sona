@@ -96,6 +96,7 @@ impl GroupStreams {
     }
 
     /// Who an id belongs to (member device key, track).
+    #[cfg(test)]
     pub(crate) fn owner(&self, id: u8) -> Option<(&str, Track)> {
         self.live
             .iter()

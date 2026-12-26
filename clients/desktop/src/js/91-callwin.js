@@ -28,7 +28,7 @@ let winFullSaid = false; // what this page last asked of its window's fullscreen
 let pickNoted; // the stage's pick as last told to the shell (a call's own window)
 function callwinAfterLayout() {
   const want = !!volState.fullscreen && !!callUi.mode && !callUi.away && !callUi.collapsed;
-  if (want !== winFullSaid && HAS_WINDOWS) {
+  if (want !== winFullSaid && (HAS_WINDOWS || IS_ANDROID)) {
     winFullSaid = want;
     invoke('call_window_fullscreen', { on: want }).catch(() => {});
   }
@@ -85,7 +85,9 @@ function setCallAway(on) {
     volState.fullscreen = null; // the window leaves it below (callwinAfterLayout)
     $('#call-settings').hidden = true;
     closeSharePick();
-    for (const t of vtiles.values()) if (t.owner !== 'self' && t.track) t.live = false;
+    if (callUi.group) watchShow(); // the watched stream's tile is that window's
+    for (const t of vtiles.values()) if (t.owner !== 'self' && t.track) { t.live = false; t.pic = false; }
+    if (!callUi.group) peerTiles();
     clearTiles();
     for (const k of Object.keys(roomSent)) delete roomSent[k];
     roomDue.clear();
@@ -100,8 +102,10 @@ function setCallAway(on) {
 function stageBack(pick) {
   if (!callUi.away) return;
   callUi.away = false;
-  if (pick) stageResume = { pick, full: null, at: Date.now() };
+  if (pick && tileLive(pick) && !unwatched(pick)) stageFocus.pick = pick; // (one of ours: it is here)
+  else if (pick) stageResume = { pick, full: null, at: Date.now() };
   setCollapsed(false);
+  if (callUi.group) watchShow(); else peerTiles();
   bindMediaChannel();
   // What the call sends may have changed while it was elsewhere: as the shell has it now.
   if (callUi.group) groupResync();
@@ -126,6 +130,7 @@ async function stillACall() {
 function callwinGone() {
   callUi.away = false;
   $('#callmini').classList.remove('away');
+  if (IS_ANDROID && winFullSaid) invoke('call_window_fullscreen', { on: false }).catch(() => {});
   winFullSaid = false;
   pickNoted = undefined;
   setIdle(false);
@@ -198,6 +203,8 @@ if (CALL_WINDOW) {
   // The vault locked (the main window's lock, or the engine's): the call is over.
   window.__TAURI__.event.listen('locked', () => { if (callUi.mode) hideCall(); });
 }
+
+if (IS_ANDROID) invoke('call_window_fullscreen', { on: false }).catch(() => {}); // (a page that was loaded anew in fullscreen)
 
 // ── What the shell says ─────────────────────────────────────────────────────────────────
 (async () => {

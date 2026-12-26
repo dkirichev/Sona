@@ -285,7 +285,7 @@ pub(super) async fn handle_group_answer_signal(
             else {
                 return;
             };
-            let Some(group) = s.history.group(&group_id) else {
+            let Some(group) = s.history.group(&group_id).filter(|g| !g.left) else {
                 return;
             };
             let member = s.history.member_speaking(group, &sender_identity_key);
@@ -298,7 +298,19 @@ pub(super) async fn handle_group_answer_signal(
                 || !client_core::callstate::valid_control_expiry(expires_at, now_secs())
                 || !is_member
                 || !device(&sender_identity_key, &actor_device_id)
-                || !device(&coordinator_identity_key, &coordinator_device_id)
+                || !(device(&coordinator_identity_key, &coordinator_device_id)
+                    || verified_member_device(
+                        &s.history,
+                        &s.history.gone_from_group(&group_id),
+                        &coordinator_identity_key,
+                        &coordinator_device_id,
+                    )
+                    || super::auth::call_goes_by(
+                        &s,
+                        &call_instance,
+                        &coordinator_identity_key,
+                        &coordinator_device_id,
+                    ))
             {
                 return;
             }
@@ -310,6 +322,9 @@ pub(super) async fn handle_group_answer_signal(
                         | client_core::callstate::CallTerminalReason::Expired
                         | client_core::callstate::CallTerminalReason::TransportError
                 );
+            if coordinator_terminal && !moved_to.is_empty() {
+                super::ring_kept::moved(inner, &mut s, &call_instance, &moved_to);
+            }
             if coordinator_terminal
                 && matches!(
                     record_call_terminal(&mut s, &call_instance, &ring_id, reason),
@@ -322,13 +337,32 @@ pub(super) async fn handle_group_answer_signal(
             }
             // When its sender said it.
             let left_at = expires_at.saturating_sub(client_core::callstate::CALL_SIGNAL_TTL_SECS);
+            // Said before they came back, which we know of already: it is not news.
+            if !coordinator_terminal
+                && super::group_left::overtaken(&s, &call_instance, &sender_identity_key, left_at)
+            {
+                crate::diag!("[group] a leave older than its sender's return: passed over");
+                super::group_left::note(
+                    &mut s,
+                    &call_instance,
+                    &sender_identity_key,
+                    false,
+                    left_at,
+                );
+                return;
+            }
             // What we know of calls we are not in (`group_seen`): the coordinator's terminal
             // ends this one for everyone; a member's takes them out of it. (From 0.1.70 the
             // starter sends the coordinator's terminal only while nobody else is in the call;
             // leaving one that runs, it sends a member's leave — `group_leave`. A v0.1.69
             // starter's hang-up is still honoured as the end: its v0.1.69 members all end.)
             if coordinator_terminal {
-                super::group_seen::over(&mut s, &call_instance);
+                // (Run out for us, not called off: a member's later word is that it runs.)
+                if reason == client_core::callstate::CallTerminalReason::Expired {
+                    super::group_seen::seems_over(&mut s, &call_instance, left_at);
+                } else {
+                    super::group_seen::over(&mut s, &call_instance);
+                }
                 super::group_left::note(
                     &mut s,
                     &call_instance,
@@ -371,6 +405,7 @@ pub(super) async fn handle_group_answer_signal(
                 );
             }
             if coordinator_terminal {
+                let pressed = s.crossing.pressed.as_ref() == Some(&call_instance);
                 if let Some(call) = s.group_call.take_if(|call| {
                     call.call_instance == call_instance
                         && call.ring_id == ring_id
@@ -396,7 +431,7 @@ pub(super) async fn handle_group_answer_signal(
                             moved_to: &moved_to,
                             carried: super::group_glare::Carried {
                                 mute: Some(call.media.mute.for_the_next_call()),
-                                started: false,
+                                started: never_in && pressed,
                             },
                         };
                         if super::group_glare::carry_on(inner, client, &mut s, gone) {

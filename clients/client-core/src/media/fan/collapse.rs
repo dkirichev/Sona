@@ -91,21 +91,34 @@ pub(super) struct Uplink {
 impl Fan {
     /// Each tick: is every copy queuing in the uplink, what does it carry, and can it carry
     /// the bottom rung for all of them? See the module docs.
-    pub(super) fn watch_uplink(&mut self, now: Instant) {
+    pub(super) fn watch_uplink(&mut self, other: Option<&Fan>, now: Instant) {
         if !self.rules.collapse {
             return;
         }
         let counted = self.counted_ids();
-        self.measure_uplink(&counted, now);
+        self.measure_uplink(&counted, other, now);
         if self.rules.starve_evidence {
             self.confirm_short(&counted, now);
         }
     }
 
-    fn measure_uplink(&mut self, counted: &[u32], now: Instant) {
+    fn measure_uplink(&mut self, counted: &[u32], other: Option<&Fan>, now: Instant) {
+        // Every counted viewer of either of our streams: the uplink is under them all
+        // (`beside`). The other's are counted by the other.
+        let theirs = other.map(|o| (o, o.counted_ids()));
+        let them = || {
+            let theirs = theirs
+                .iter()
+                .flat_map(|(o, ids)| o.viewers.iter().filter(move |v| ids.contains(&v.id)));
+            self.viewers
+                .iter()
+                .filter(|v| counted.contains(&v.id))
+                .chain(theirs)
+        };
         let queued = {
-            let mut them = self.viewers.iter().filter(|v| counted.contains(&v.id));
-            counted.len() >= 2
+            let mut them = them();
+            !counted.is_empty()
+                && them.clone().count() >= 2
                 && them
                     .clone()
                     .all(|v| v.path.late(now).is_some_and(|l| l >= QUEUED))
@@ -134,10 +147,7 @@ impl Fan {
         // nothing — a window run on past it measures the silence. (The model, every
         // `Path` holding after a fall from 20 to 3 Mbit/s: 154 → 140 kbit/s a copy, on a
         // link giving each ~560.)
-        let to = self
-            .viewers
-            .iter()
-            .filter(|v| counted.contains(&v.id))
+        let to = them()
             .filter_map(|v| v.path.heard_at())
             .min()
             .unwrap_or(now)
@@ -150,21 +160,24 @@ impl Fan {
             .unwrap_or(since);
         let window = to.saturating_duration_since(from);
         let copies = self.copies();
-        if window < MEASURE_MIN || copies < 2 {
+        let beside = other.map_or(0, Fan::copies);
+        if window < MEASURE_MIN || copies == 0 || copies + beside < 2 {
             return;
         }
-        let delivered: u64 = self
-            .viewers
-            .iter()
-            .filter(|v| v.layer == Layer::Full && !v.reopen)
-            .map(|v| v.path.delivered_between(from, to))
-            .sum();
+        let delivered =
+            self.delivered_between(from, to) + other.map_or(0, |o| o.delivered_between(from, to));
         if delivered == 0 {
             return; // nothing moved at all: an outage, not a queue
         }
-        let per = delivered as f64 * 8.0 / window.as_secs_f64() / copies as f64;
+        let carried = delivered as f64 * 8.0 / window.as_secs_f64();
+        let mut per = carried / (copies + beside) as f64;
+        if let Some(other) = other.filter(|_| beside > 0) {
+            // What a copy of the other stream has no use for is there for ours.
+            let used = per.min(other.rung().bitrate as f64 / USE) * beside as f64;
+            per = (carried - used) / copies as f64;
+        }
         self.uplink.measured = Some((per, now));
-        if per < floor_rate() && window < MEASURE_SURE {
+        if per < self.stream.floor_rate() && window < MEASURE_SURE {
             self.uplink.unsure = Some(per);
             return;
         }
@@ -178,9 +191,18 @@ impl Fan {
         self.cut_copies(per, carries, now);
     }
 
+    /// Bytes of the full stream its viewers' far ends had opened in `[from, to]`.
+    fn delivered_between(&self, from: Instant, to: Instant) -> u64 {
+        self.viewers
+            .iter()
+            .filter(|v| v.layer == Layer::Full && !v.reopen)
+            .map(|v| v.path.delivered_between(from, to))
+            .sum()
+    }
+
     /// A measure under the bottom rung for every copy is evidence of starvation.
     fn measured_short(&mut self, per: f64, now: Instant) {
-        if per < floor_rate() && self.rules.starve_evidence {
+        if per < self.stream.floor_rate() && self.rules.starve_evidence {
             self.uplink.short.get_or_insert(now);
             if self.uplink.probed.is_some() {
                 // Short again while the bottom rung was tried: the uplink cannot carry it.
@@ -191,7 +213,7 @@ impl Fan {
 
     /// Every copy cut to `per` — when that is under `carries` of what the share's rung sends.
     fn cut_copies(&mut self, per: f64, carries: f64, now: Instant) {
-        if per >= SCREEN_LADDER[self.rung].bitrate as f64 * carries {
+        if per >= self.stream.ladder[self.rung].bitrate as f64 * carries {
             return;
         }
         let mut cut = false;
@@ -213,7 +235,7 @@ impl Fan {
     /// The uplink measured short of the bottom rung: confirmed by a trial of it for every
     /// copy that every one of them refused — or voided by any of them carrying it.
     fn confirm_short(&mut self, counted: &[u32], now: Instant) {
-        let floor = floor_rate();
+        let floor = self.stream.floor_rate();
         // The same evidence from the `Path`s themselves: every counted one under the floor
         // with a ceiling under it that it still believes — each was made late at less than
         // the bottom rung needs (a cut it measured, a trial refused). (Not a share still

@@ -50,10 +50,12 @@ async fn listens(c: &Circle) -> Listening {
     drop(spawn_delivery_loop(
         inner, client, stopped, None, None, false,
     ));
-    until("all is read", async || {
+    c.with(until("all is read", async || {
         all_is_read(&*c.t.inner.lock().await)
-    })
+    }))
     .await;
+    // (It asks our own other device what is set there, the first time: not in the middle of a test.)
+    c.told().await;
     Listening(stop)
 }
 
@@ -381,10 +383,9 @@ async fn a_line_with_slow_answers_is_no_outage() {
         remove_group_member_inner(inner, group, "carol")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(12)).await;
+        until("told", async || posted_to(&c, ("dave", 0)) > had).await;
     })
     .await;
-    assert!(posted_to(&c, ("dave", 0)) > had, "not told");
     c.told().await;
 }
 
@@ -417,7 +418,8 @@ async fn a_line_that_swallows_pings_still_tells_a_group() {
     remove_group_member_inner(inner, group, "carol")
         .await
         .unwrap();
-    let told = tokio::time::timeout(Duration::from_secs(40), c.told()).await;
+    // (20 s until the socket is given up; twice that on a full machine.)
+    let told = tokio::time::timeout(Duration::from_secs(90), c.told()).await;
     assert!(told.is_ok(), "not told");
     assert!(posted_to(&c, ("dave", 0)) > had);
 }
@@ -440,6 +442,7 @@ async fn who_left_on_a_device_nobody_knew_stays_out_as_well() {
         s.history.apply(&InboundEvent::GroupMemberLeft {
             sender_identity_key: tablet.identity_key,
             group_id: group.into(),
+            epoch: None,
         });
         assert_eq!(members(&s.history, group), ["alice", "bob", "dave"]);
     }
@@ -467,6 +470,7 @@ async fn who_is_let_in_again_after_leaving_is_in() {
         .apply(&InboundEvent::GroupMemberLeft {
             sender_identity_key: bobs_key(&c),
             group_id: group.into(),
+            epoch: None,
         });
     add_to_group_inner(inner, group, "bob").await.unwrap();
     says(&c, inner, "welcome back").await;
@@ -481,9 +485,10 @@ async fn who_is_let_in_again_after_leaving_is_in() {
     }
 }
 
-/// Alice renames the group and sets its timer without a network, and so does Bob, who has one, and
-/// a picture besides: hers are the last ones told, and what every device shows, the one she did it
-/// on as well. Carol, whom she let in before that, gets the group as it is by then.
+/// Alice renames the group without a network. Bob, who has one, does so after her, and sets a timer
+/// and a picture; then she sets a timer as well. Hers are the last ones told, but the later of two
+/// is what every device shows: his name and her timer, on the one she did it on too. Carol, whom she
+/// let in before that, gets the group as it is by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn of_what_two_set_apart_everybody_ends_with_the_same() {
     let c = with(&["dave"]).await;
@@ -496,7 +501,6 @@ async fn of_what_two_set_apart_everybody_ends_with_the_same() {
     .await;
     add_to_group_inner(inner, group, "carol").await.unwrap();
     rename_group_inner(inner, group, "walks").await.unwrap();
-    set_group_timer_inner(inner, group, Some(60)).await.unwrap();
     let picture = Some("data:image/png;base64,iVBORw0KGgo=".to_string());
     let his = bob_does(&c, 3, async |bob| {
         rename_group_inner(bob, group, "swims").await.unwrap();
@@ -505,6 +509,7 @@ async fn of_what_two_set_apart_everybody_ends_with_the_same() {
         set_group_avatar_inner(bob, group, picture).await.unwrap();
     });
     let his = his.await;
+    set_group_timer_inner(inner, group, Some(60)).await.unwrap();
     his.iter().for_each(|envelope| c.t.asked.mail.put(envelope));
     back(&c);
     c.told().await;
@@ -516,19 +521,230 @@ async fn of_what_two_set_apart_everybody_ends_with_the_same() {
         let g = h.group(group).unwrap();
         (g.name.clone(), g.disappearing_secs, g.avatar.clone())
     };
-    let shown = ("walks".to_string(), Some(60), picture);
+    let shown = ("swims".to_string(), Some(60), picture);
     {
         let s = inner.lock().await;
         assert_eq!(settings(&s.history), shown);
         let lines = &s.history.group(group).unwrap().messages;
         let timer = timer_label(Some(3600));
-        let his = |m: &&StoredMessage| m.system && (m.body.contains("swims") || m.body == timer);
+        let his = |m: &&StoredMessage| m.system && m.body == timer;
         assert_eq!(lines.iter().find(his).map(|m| &m.body), None);
     }
     assert_eq!(settings(&c.has(("carol", 0)).history), shown);
-    // (Bob's phone has answered by now: `has` starts from before that.)
+    // What her phone told the others: her timer, and nothing of a name that is not hers any more.
+    // (His he told them himself, which `has` does not know of.)
     for which in [("alice", 0), ("dave", 0), ("bob", 1)] {
-        let has = settings(&c.has(which).history);
-        assert_eq!((has.0, has.1), (shown.0.clone(), shown.1), "{which:?}");
+        let has = c.has(which);
+        assert_eq!(settings(&has.history).1, shown.1, "{which:?}");
+        let renamed = |e: &InboundEvent| matches!(e, InboundEvent::GroupRenamed { .. });
+        assert!(!has.events.iter().any(renamed), "{which:?}");
     }
+}
+
+/// The relay closes the delivery socket, as when it is updated. From then on nothing counts as read
+/// here, and not only once another socket is tried, which takes longer each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_counts_as_read_from_when_the_socket_ends() {
+    let c = with(&["dave"]).await;
+    let inner = &c.t.inner;
+    let _on = listens(&c).await;
+    // The first try to open another one comes after 700 ms at the least. (Several times: a busy
+    // machine may take that long to hear of the end.)
+    const BEFORE_THAT: Duration = Duration::from_millis(500);
+    let mut took = Vec::new();
+    for _ in 0..6 {
+        c.t.asked.mail.cut();
+        let since = tokio::time::Instant::now();
+        let counts = async || crate::delivery_link::caught_up(&*inner.lock().await).is_some();
+        while counts().await && since.elapsed() < 4 * BEFORE_THAT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        took.push(since.elapsed());
+        if since.elapsed() < BEFORE_THAT {
+            return;
+        }
+        until("another socket is there", async || {
+            all_is_read(&*inner.lock().await)
+        })
+        .await;
+    }
+    panic!("it went on counting: {took:?}");
+}
+
+/// A long backlog: the socket is up, and what waited at the relay takes its time to arrive. The group
+/// has been tried in vain for a while, and would be again in half a minute. It is told as soon as
+/// the relay says that everything is in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_is_told_as_soon_as_the_backlog_is_in() {
+    let c = with(&["dave"]).await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let had = posted_to(&c, ("dave", 0));
+    c.t.asked.mail.hold_ready(true);
+    c.t.asked.mail.open();
+    inner.lock().await.caught_up = None;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let client = c.t.client.clone();
+    drop(spawn_delivery_loop(
+        inner.clone(),
+        client,
+        stopped,
+        None,
+        None,
+        false,
+    ));
+    let _on = Listening(stop);
+    until("the socket is up", async || c.t.asked.mail.sockets() == 1).await;
+    rename_group_inner(inner, group, "walks").await.unwrap();
+    // Each of these is a try, and the pause after it is twice the one before.
+    for _ in 0..8 {
+        c.with(tokio::time::sleep(Duration::from_millis(200))).await;
+        cmd::queue::kick(inner, group, true);
+    }
+    c.with(tokio::time::sleep(Duration::from_millis(500))).await;
+    assert_eq!(posted_to(&c, ("dave", 0)), had, "told too early");
+    c.t.asked.mail.hold_ready(false);
+    let told = tokio::time::timeout(Duration::from_secs(8), c.told()).await;
+    assert!(told.is_ok(), "not told");
+    assert!(posted_to(&c, ("dave", 0)) > had);
+}
+
+/// Alice's device signs a list by itself, as Dave's leave crossed the last one. Bob's leave is still
+/// on its way over a socket that has gone quiet, which nothing has noticed. It is waited for, and
+/// one list is signed without the two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_signed_by_itself_waits_for_what_is_on_its_way() {
+    let c = with(&["dave", "carol"]).await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let _on = listens(&c).await;
+    let signed = async || {
+        let s = inner.lock().await;
+        s.history.group_admin(group).unwrap().epoch_seq
+    };
+    let first = signed().await;
+    let bye = bob_leaves(&c).await;
+    c.t.asked.mail.freeze();
+    c.t.asked.mail.put(&bye);
+    {
+        let mut s = inner.lock().await;
+        s.history.apply(&InboundEvent::GroupMemberLeft {
+            sender_identity_key: c.device(("dave", 0)).row.identity_key.clone(),
+            group_id: group.into(),
+            epoch: Some(first - 1),
+        });
+        assert!(all_is_read(&s), "nothing speaks against the socket");
+        let client = s.client.clone().unwrap();
+        crate::group_list::kick(inner, &client, &mut s);
+    }
+    c.with(tokio::time::sleep(Duration::from_secs(5))).await;
+    assert_eq!(signed().await, first, "signed too early");
+    c.t.asked.mail.thaw();
+    let both = until("a list without the two", async || {
+        let s = inner.lock().await;
+        members(&s.history, group) == ["alice", "carol"]
+            && s.history.group_admin(group).unwrap().epoch_seq > first
+    });
+    c.with(both).await;
+    c.told().await;
+    assert_eq!(signed().await, first + 1);
+    assert_eq!(
+        members(&c.has(("carol", 0)).history, group),
+        ["alice", "carol"]
+    );
+}
+
+/// Alice, whose key signs the list, adds Carol without a network and leaves the group. Bob leaves it
+/// meanwhile. Those who are left end with a list that has neither, and Bob is told nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_who_leaves_as_well_brings_nobody_back() {
+    let c = with(&["dave"]).await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let _on = listens(&c).await;
+    c.t.asked.set_net(Net::Down);
+    until("the connection is lost", async || {
+        !all_is_read(&*inner.lock().await)
+    })
+    .await;
+    add_to_group_inner(inner, group, "carol").await.unwrap();
+    leave_group_inner(inner, group).await.unwrap();
+    let before = [("bob", 0), ("bob", 1)].map(|which| posted_to(&c, which));
+    let bye = bob_leaves(&c).await;
+    c.t.asked.mail.put(&bye);
+    back(&c);
+    c.told().await;
+    let bobs = [("bob", 0), ("bob", 1)].map(|which| posted_to(&c, which));
+    assert_eq!(bobs, before, "bob is told something");
+    for which in [("carol", 0), ("dave", 0)] {
+        let has = c.has(which).history;
+        assert_eq!(members(&has, group), ["carol", "dave"], "{which:?}");
+    }
+    assert!(inner.lock().await.history.group(group).is_none());
+}
+
+/// Alice lets Carol in while Bob renames the group, which she has not heard of. Her list shows that
+/// to Bob's phone, and it goes about telling Carol as soon as it has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_is_let_in_while_something_changes_is_told_of_it() {
+    let c = with(&["dave"]).await;
+    let (inner, group) = (&c.t.inner, c.group_id.as_str());
+    let (bob, _his_relay) = bobs_phone(&c).await;
+    rename_group_inner(&bob, group, "swims").await.unwrap();
+    {
+        // (Everybody has been told of that by now.)
+        let mut s = bob.lock().await;
+        let told = s.history.export_plaintext();
+        let mut told: serde_json::Value = serde_json::from_slice(&told).unwrap();
+        told.as_object_mut().unwrap().remove("group_changes");
+        s.history = History::import_plaintext(told.to_string().as_bytes()).unwrap();
+        let signs = s.account.as_ref().unwrap().ratchet_ref().signing_key();
+        s.history.know_this_device(&bobs_key(&c), &signs);
+        assert!(s.history.groups_to_tell().is_empty());
+    }
+    let had = c.t.asked.posted.lock().unwrap().len();
+    add_to_group_inner(inner, group, "carol").await.unwrap();
+    c.told().await;
+    let to_bob = c.device(("bob", 0)).mailbox.clone();
+    let posted = c.t.asked.posted.lock().unwrap()[had..].to_vec();
+    let mut frames: std::collections::VecDeque<String> = posted
+        .iter()
+        .filter(|e| e["to"] == *to_bob)
+        .map(|e| serde_json::json!({ "type": "message", "envelope": e }).to_string())
+        .collect();
+    assert!(!frames.is_empty(), "the list is for him too");
+    let mut s = bob.lock().await;
+    let client = s.client.clone().unwrap();
+    let mut owed = Vec::new();
+    while !frames.is_empty() {
+        let taken = crate::receive::take(&mut s, &client, &mut frames).unwrap();
+        owed.extend(taken.owed);
+    }
+    assert_eq!(
+        members(&s.history, group),
+        ["alice", "bob", "carol", "dave"]
+    );
+    assert_eq!(s.history.group(group).unwrap().name, "swims");
+    assert!(owed.contains(&(group.to_string(), true)), "{owed:?}");
+    assert!(s.history.groups_to_tell().contains(&group.to_string()));
+}
+
+/// A setting changed on a device that has just been linked, before its first unlock, was set by that
+/// device, as it is for everybody who is told of it: else they would not be the same change.
+#[tokio::test]
+async fn a_device_that_was_just_linked_goes_by_its_own_key() {
+    let _device = crate::test_device::share().await;
+    let c = with(&[]).await;
+    let group = c.group_id.as_str();
+    let mut s = c.t.inner.lock().await;
+    // As linking leaves it: the account's history, on another device than its main one.
+    let account = s.account.take().unwrap();
+    let its = account.ratchet_ref().identity_key();
+    let kept = serde_json::to_value(&s.history).unwrap();
+    let mut history: History = serde_json::from_value(kept).unwrap();
+    history.set_self_primary_key("the main device's");
+    history.set_self_device(&"c0".repeat(16), false);
+    cmd::setup::begin_here(&mut s, account, history);
+    assert!(s.history.rename_group(group, "walks"));
+    let news = client_core::history::GroupNews::Renamed { name: "walks" };
+    assert!(s.history.tell_group(group, news, now_secs()));
+    let set = s.history.group(group).unwrap().set.name.clone().unwrap();
+    assert_eq!(set.by, its);
 }

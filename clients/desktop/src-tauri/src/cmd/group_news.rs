@@ -47,6 +47,7 @@ pub(crate) async fn change(
             s.history = before;
             return Err(e);
         }
+        crate::call::outcall::follow(inner, &mut s);
     }
     cmd::queue::kick(inner, group_id, true);
     Ok(())
@@ -151,8 +152,19 @@ pub(super) async fn round(inner: &Arc<Mutex<Session>>, group_id: &str) -> Step {
             }
         };
         if told.changed {
-            sess.owed.stuck.remove(group_id);
+            if told.failed.is_none() {
+                sess.owed.stuck.remove(group_id);
+            }
             save_and_post(inner, &snap, s.change());
+        }
+        drop(s);
+        if told.too_long {
+            crate::diag!("[groups] a change is too long to be told");
+            let why = client_core::ClientError::TooLong.to_string();
+            say_untold(inner, group_id, &why, true).await;
+        }
+        if let Some(why) = told.failed {
+            stuck(inner, &snap, group_id, &why).await;
         }
         if told.no_room {
             return Step::NoRoom;
@@ -307,10 +319,23 @@ async fn stuck(inner: &Arc<Mutex<Session>>, snap: &Snapshot, group_id: &str, why
         return;
     }
     crate::diag!("[groups] a change cannot be told: {why}");
+    drop(s);
+    say_untold(inner, group_id, why, false).await;
+}
+
+/// The page is to say that something done to `group_id` has not reached the others, or, with
+/// `never`, that it will not.
+async fn say_untold(inner: &Arc<Mutex<Session>>, group_id: &str, why: &str, never: bool) {
+    let s = inner.lock().await;
     let name = s.history.group(group_id).map(|g| g.name.clone());
     eng().emit(
         "change_failed",
-        serde_json::json!({ "convo": group_id, "group": name.unwrap_or_default(), "why": why }),
+        serde_json::json!({
+            "convo": group_id,
+            "group": name.unwrap_or_default(),
+            "why": why,
+            "never": never,
+        }),
     );
 }
 

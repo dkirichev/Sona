@@ -76,8 +76,8 @@ pub async fn group_thread(
                 .map(|a| a.peaks.clone())
                 .unwrap_or_default(),
             edited: m.edited,
-            reply_to_id: m.reply.as_ref().map(|r| r.msg_id.clone()),
-            reply_preview: m.reply.as_ref().map(quoted),
+            reply_to_id: m.answers().map(|r| r.msg_id.clone()),
+            reply_preview: m.answers().map(quoted),
             unread: !mine && !m.seen_receipted && !m.system,
             pinned: m.pinned,
             forwarded: m.forwarded,
@@ -222,7 +222,7 @@ pub(crate) async fn send_to_group(
     // (While the relay has not said whether it knows of devices, it waits for that.)
     if s.multi_device || s.prefs.relay_multi_device.is_none() {
         let recorded = cmd::queue::enqueue(&mut s, draft)?;
-        s.history.mark_group_seen(&group_id);
+        cmd::receipts::group_is_read(inner, &mut s, &group_id);
         drop(s);
         return Ok(MsgView::from(&recorded.on_its_way(inner).await?));
     }
@@ -263,7 +263,7 @@ pub(crate) async fn send_to_group(
     Ok(view)
 }
 
-/// Delete one group message locally ("delete for me" — any sender's message). One of ours
+/// Delete one group message for ourselves (any sender's message), on all our devices. One of ours
 /// still on its way does not go out.
 #[tauri::command]
 pub async fn delete_group_message(
@@ -272,11 +272,11 @@ pub async fn delete_group_message(
     msg_id: String,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    s.history.delete_group_message(&group_id, msg_id.trim());
-    s.persist()
+    cmd::own::delete_message(&mut s, &group_id, msg_id.trim());
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
-/// Pin/unpin a group in the chat list (local-only).
+/// Pin/unpin a group in the chat list.
 #[tauri::command]
 pub async fn set_group_pinned(
     state: tauri::State<'_, AppState>,
@@ -287,10 +287,10 @@ pub async fn set_group_pinned(
     if !s.history.set_group_pinned(&group_id, pinned) {
         return Err("no such group".into());
     }
-    s.persist()
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
-/// Archive/unarchive a group (local-only).
+/// Archive/unarchive a group.
 #[tauri::command]
 pub async fn set_group_archived(
     state: tauri::State<'_, AppState>,
@@ -301,10 +301,10 @@ pub async fn set_group_archived(
     if !s.history.set_group_archived(&group_id, archived) {
         return Err("no such group".into());
     }
-    s.persist()
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
-/// Manually mark a group unread (or clear it) — local-only, like the 1:1 flag.
+/// Manually mark a group unread (or clear it), like a 1:1 chat.
 #[tauri::command]
 pub async fn set_group_unread(
     state: tauri::State<'_, AppState>,
@@ -315,7 +315,7 @@ pub async fn set_group_unread(
     if !s.history.set_group_manual_unread(&group_id, unread) {
         return Err("no such group".into());
     }
-    s.persist()
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 /// Clear a group's manual-unread and archived flags when it's opened (1:1 parity).
@@ -328,21 +328,21 @@ pub async fn clear_group_unread_on_open(
     let a = s.history.set_group_manual_unread(&group_id, false);
     let b = s.history.set_group_archived(&group_id, false);
     if a || b {
-        s.persist()
+        cmd::own::save_and_tell(&state.inner, &mut s)
     } else {
         Ok(())
     }
 }
 
-/// Leave/delete a group locally (no wire message; others keep their copies).
+/// Delete a group from our devices (the other members are not told, and keep their copies).
 #[tauri::command]
 pub async fn delete_group(
     state: tauri::State<'_, AppState>,
     group_id: String,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    s.history.delete_group(&group_id);
-    s.persist()
+    s.history.delete_group_here(&group_id);
+    cmd::own::save_and_tell(&state.inner, &mut s)
 }
 
 #[tauri::command]

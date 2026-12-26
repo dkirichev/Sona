@@ -75,9 +75,10 @@ function onSendFailed(p) {
 
 // An edit or a deletion that could be told to nobody: here it is made, there it is not.
 function onChangeFailed(p) {
-  // (A group's change stays put down, and is tried again.)
+  // (A group's change stays put down, and is tried again, unless nobody can ever get it.)
   if (p.group !== undefined) {
-    return toast(`What you changed in ${p.group || 'a group'} has not reached the others yet: ${say(p.why)}`, 'err');
+    const not = p.never ? 'cannot reach the others' : 'has not reached the others yet';
+    return toast(`What you changed in ${p.group || 'a group'} ${not}: ${say(p.why)}`, 'err');
   }
   const c = lastConvs.find((x) => x.peer === p.convo && x.kind !== 'group');
   toast(`Your ${p.what} did not reach ${c ? c.nickname || c.username : 'them'}: ${say(p.why)}`, 'err');
@@ -115,7 +116,7 @@ async function retryFailedSend(entry) {
   if (entry.kind === 'text') return sendTextMessage(entry.text, entry.replyTo);
   if (entry.kind === 'sticker') return sendStickerMessage(entry.sticker, entry.replyTo);
   if (entry.kind === 'file') {
-    const r = await sendOneFile({ file: entry.file, bytes: entry.bytes, name: entry.name }, entry.caption || null);
+    const r = await sendOneFile({ file: entry.file, bytes: entry.bytes, name: entry.name, isImage: entry.isImage, px: entry.px }, entry.caption || null, entry.replyTo);
     if (r !== 'key_changed' && cur.peer) {
       await (cur.kind === 'group' ? renderGroupThread(cur.peer) : renderThread(cur.peer));
       loadChats();
@@ -209,7 +210,7 @@ async function sendTextMessage(text, rt) {
   const { username } = cur;
   // Shown at once; the thread has it (as "sending") as soon as the app has recorded it.
   const optimistic = bubble({ direction: 'outgoing', body: text, sent_at: Math.floor(Date.now() / 1000) }, true);
-  if (rowsStream()) optimistic.style.animation = 'none';
+  rise(optimistic);
   box.appendChild(optimistic);
   box.scrollTop = box.scrollHeight;
   notePendingSend(sentFromKey, optimistic);

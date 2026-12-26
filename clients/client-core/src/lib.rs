@@ -42,6 +42,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use http::{build_http, Http, Traffic};
 
+#[cfg(any(target_os = "android", test))]
+pub mod android_context;
 mod api;
 pub mod attest;
 pub mod call;
@@ -65,6 +67,9 @@ pub mod media;
 pub mod multidevice;
 mod padding;
 mod patience;
+pub mod picture;
+mod quicback;
+mod quicfind;
 mod quicmedia;
 pub mod relayclock;
 pub mod sealorder;
@@ -112,6 +117,9 @@ pub enum ClientError {
     Protocol(String),
     #[error("crypto error: {0}")]
     Crypto(String),
+    /// What the account's password opens did not open with the one that was typed.
+    #[error("wrong password")]
+    WrongPassword,
     #[error("key transparency verification failed: {0:?}")]
     KtVerification(KtCheck),
     #[error("websocket error: {0}")]
@@ -313,6 +321,8 @@ fn normalize_proxy(proxy: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod onion_tests;
+#[cfg(test)]
+mod prompt_tests;
 
 /// Where Tor listens when nobody says otherwise: the `tor` daemon's default SOCKS port,
 /// which is also Orbot's on Android. (Tor Browser's bundled Tor uses 9150 — that one
@@ -370,6 +380,8 @@ pub struct Client {
     /// What was found out about usernames that lead to another key than a group lists (see
     /// `multidevice::members`).
     owners: multidevice::members::Owners,
+    /// Where the relay takes call media over QUIC.
+    quic: quicfind::Finder,
 }
 
 impl Client {
@@ -408,6 +420,7 @@ impl Client {
             rate: Default::default(),
             large: Default::default(),
             owners: Default::default(),
+            quic: Default::default(),
         }
     }
 
@@ -450,6 +463,17 @@ impl Client {
         self.http.doubt();
     }
 
+    /// The delivery socket says nothing when it is asked to: what is as old is not used any more, and a
+    /// request that waits for its answer goes out again at once if the relay may see it twice.
+    pub fn gone_silent(&self) {
+        self.http.gone_silent();
+    }
+
+    /// How long the relay may take to say something, as this link is, before that is late.
+    pub fn late_after(&self) -> std::time::Duration {
+        self.http.late_after()
+    }
+
     /// Is a SOCKS proxy configured?
     pub fn proxy_active(&self) -> bool {
         self.proxy.is_some()
@@ -468,7 +492,8 @@ impl Client {
     > {
         use tokio_tungstenite::tungstenite::Error as WsError;
         let Some(proxy) = &self.proxy else {
-            return tokio_tungstenite::connect_async(req)
+            // `true`: send at once (see below).
+            return tokio_tungstenite::connect_async_with_config(req, None, true)
                 .await
                 .map(|(ws, _)| ws);
         };
@@ -492,9 +517,13 @@ impl Client {
         let stream = tokio_socks::tcp::Socks5Stream::connect(proxy_addr, (host.as_str(), port))
             .await
             .map_err(|e| WsError::Io(std::io::Error::other(format!("socks proxy: {e}"))))?;
+        let stream = stream.into_inner();
+        // TCP by itself keeps a small packet back until the one before is confirmed. A call that
+        // goes over the WebSocket sends one every 20 ms: they would arrive in heaps.
+        let _ = stream.set_nodelay(true);
         // Hand the proxied TcpStream to tungstenite's TLS connector: same wss:// +
         // webpki-roots posture as the direct path, so certificate checking is identical.
-        tokio_tungstenite::client_async_tls(req, stream.into_inner())
+        tokio_tungstenite::client_async_tls(req, stream)
             .await
             .map(|(ws, _)| ws)
     }

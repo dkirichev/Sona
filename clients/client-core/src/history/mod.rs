@@ -22,9 +22,13 @@ use crate::{GroupMember, InboundEvent};
 mod attribution;
 #[cfg(test)]
 mod attribution_tests;
+mod away;
+mod came_went;
 mod changes;
 #[cfg(test)]
 mod changes_tests;
+#[cfg(test)]
+mod circle_tests;
 mod claims;
 #[cfg(test)]
 mod claims_flow_tests;
@@ -35,13 +39,19 @@ mod edits;
 #[cfg(test)]
 mod edits_tests;
 mod forwards;
+mod gone;
 mod group_changes;
+mod had;
+pub mod handover;
+#[cfg(test)]
+mod handover_tests;
 mod held;
 #[cfg(test)]
 mod held_tests;
 mod known_names;
 #[cfg(test)]
 mod known_names_tests;
+mod leaves;
 mod members;
 #[cfg(test)]
 mod members_tests;
@@ -55,6 +65,10 @@ mod order;
 mod order_tests;
 mod outbox;
 mod owed;
+mod own_news;
+mod own_settings;
+#[cfg(test)]
+mod own_settings_tests;
 mod posts;
 mod proven;
 #[cfg(test)]
@@ -65,14 +79,23 @@ mod renewal;
 mod renewal_tests;
 mod running_calls;
 mod saved;
+mod settings;
 #[cfg(test)]
 mod size_tests;
 #[cfg(test)]
 mod sticker_tests;
 mod stickers;
+mod taken_back;
+mod taking;
+#[cfg(test)]
+mod taking_tests;
+mod timer;
+#[cfg(test)]
+mod timer_tests;
 mod unsent;
 #[cfg(test)]
 mod unsent_tests;
+mod untold;
 mod waiting;
 #[cfg(test)]
 mod waiting_tests;
@@ -82,20 +105,28 @@ pub use claims::PinRefused;
 pub use edits::EditedAt;
 pub(crate) use forwards::Forward;
 pub use group_changes::{GroupNews, PendingGroupChange};
+pub use had::Absent;
 pub use held::Look;
 pub use known_names::Replaced;
+pub use leaves::{Beside, KnownLeave};
 pub use members::{KeyChange, LeftOut, Listed, WhyLeftOut};
+pub(crate) use model::those_known;
 pub use model::*;
 pub use notes::NoteNews;
 use order::{insert_arrived, Arrival};
 pub(crate) use outbox::As;
 pub use outbox::OUTBOX_FULL;
 pub use owed::Owed;
+pub use own_news::{CallLine, Delivered, OwnNews, Unlinked};
+pub use own_settings::{OwnSetting, SetAt};
 pub use posts::Posts;
 pub(crate) use receipts::{WaitingReceipt, IDS_AT_ONCE};
 pub use renewal::{AdminKey, NewList};
 pub use running_calls::{KeptLeave, RunningCall, RunningCallStarter, RUNNING_CALLS_KEPT_SECS};
 pub use saved::vault_mark;
+pub use settings::{GroupSetting, SetTimes};
+pub use taken_back::Setting;
+pub use timer::TimerBefore;
 pub use unsent::{Renewed, Sealed, SealedCopies, Settled, Unsent, AFTER_LOCK_SECS, RECHECK_SECS};
 pub use waiting::Waiting;
 
@@ -118,6 +149,8 @@ struct GroupMeta<'a> {
     name: &'a str,
     avatar: &'a Option<String>,
     disappearing_secs: Option<u64>,
+    /// From the device that signed it only.
+    beside: Option<&'a Beside>,
 }
 
 /// Convert an epoch's member entries to the display [`GroupMember`] roster.
@@ -251,6 +284,16 @@ pub struct History {
     /// What groups are still to be told of what was done here (see `group_changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     group_changes: Vec<PendingGroupChange>,
+    /// Groups that we left, and that are not here any more (see `leaves`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_groups: Vec<leaves::LeftGroup>,
+    /// This device's identity key, once it was said ([`know_this_device`](Self::know_this_device)).
+    /// In memory only.
+    #[serde(skip)]
+    this_device: Option<String>,
+    /// Groups for which something was put down as an event was applied. In memory only.
+    #[serde(skip)]
+    news_for: Vec<String>,
     /// Edits and deletions that came before the message they are for (see `changes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     early_changes: Vec<changes::Early>,
@@ -298,15 +341,39 @@ pub struct History {
     /// Messages that went out without a device that had no keys yet (see `owed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owed: Vec<Owed>,
+    /// What a device that had no keys yet was not told of (see `untold`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    untold: Vec<untold::UntoldTo>,
     /// What our own other devices are to be told of the notes to self (see `notes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     note_news: Vec<NoteNews>,
+    /// What the user set on any of their devices (see `own_settings`).
+    #[serde(default, skip_serializing_if = "own_settings::Settings::is_empty")]
+    own_settings: own_settings::Settings,
+    /// When this device was last connected, unix seconds; 0: not since that is kept (see `away`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    last_here: u64,
+    /// Since when this device has missed something it is still to ask another of ours for…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    missed: Option<u64>,
+    /// …and the one that has answered, and can be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answered_by: Option<String>,
+    /// …and when so much waited for it that the relay may have let go of some; 0: never.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    was_full: u64,
     /// What came in and is still to be passed on to our others (see `forwards`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     forwards: Vec<Forward>,
     /// Receipts that go with the next one (see `receipts`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     waiting_receipts: Vec<WaitingReceipt>,
+    /// Those that are being posted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    receipts_out: Vec<receipts::ReceiptOut>,
+    /// What a contact is to be told again when they are not blocked any more (see `taken_back`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    taken_back: Vec<taken_back::TakenBack>,
     /// The messages this device opened lately (see `opened`).
     #[serde(default, skip_serializing_if = "opened::Opened::is_empty")]
     opened: opened::Opened,
@@ -317,6 +384,12 @@ pub struct History {
         skip_serializing_if = "waiting::written::is_empty"
     )]
     waiting: Vec<Waiting>,
+    /// What devices linked here are still to be given of the chats, and what this device still
+    /// gets of them from its primary (see `handover`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handing: Vec<handover::Handing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taking: Option<handover::Taking>,
     /// The vault this was written with, as read from the disk (see `saved`).
     #[serde(default, skip_serializing)]
     written_with: Option<String>,
@@ -467,6 +540,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
                 sticker,
+                epoch: None,
             },
             arrival,
         );
@@ -507,6 +581,7 @@ impl History {
             pinned: false,
             forwarded: false,
             sticker: None,
+            epoch: None,
         });
     }
 
@@ -535,6 +610,7 @@ impl History {
             pinned: false,
             forwarded: false,
             sticker: None,
+            epoch: None,
         });
     }
 
@@ -563,6 +639,7 @@ impl History {
             pinned: false,
             forwarded: false,
             sticker: None,
+            epoch: None,
         });
     }
 
@@ -620,7 +697,7 @@ impl History {
 
     /// Pin (or unpin) a group message (any member may — roster trust model).
     pub fn set_group_msg_pinned(&mut self, group_id: &str, msg_id: &str, pin: bool) -> bool {
-        self.note_setting(group_id, held::Setting::Pin(msg_id.to_string()));
+        self.note_setting(group_id, held::AnySetting::Pin(msg_id.to_string()));
         if let Some(g) = self.groups.get_mut(group_id) {
             if let Some(m) = g.messages.iter_mut().find(|m| m.msg_id == msg_id) {
                 m.pinned = pin;
@@ -673,6 +750,7 @@ impl History {
     }
 
     fn delete_from_thread(&mut self, peer: &str, msg_id: &str) {
+        self.deleted_while_taking(peer, msg_id);
         if let Some(c) = self.conversations.get_mut(peer) {
             c.messages.retain(|m| m.msg_id != msg_id);
         }
@@ -687,7 +765,7 @@ impl History {
     /// group. The caller fans the matching `GroupTimer` control message out to the
     /// members so everyone agrees.
     pub fn set_group_timer(&mut self, group_id: &str, secs: Option<u64>) -> bool {
-        self.note_setting(group_id, held::Setting::Timer);
+        self.note_setting(group_id, held::AnySetting::Timer);
         match self.groups.get_mut(group_id) {
             Some(g) => {
                 g.disappearing_secs = secs;
@@ -793,7 +871,7 @@ impl History {
     /// Set (or clear) a group's picture. Sanitized; a no-op for an unknown group.
     pub fn set_group_avatar(&mut self, group_id: &str, avatar: Option<String>) -> bool {
         let clean = sanitize_avatar(avatar);
-        self.note_setting(group_id, held::Setting::Avatar);
+        self.note_setting(group_id, held::AnySetting::Avatar);
         match self.groups.get_mut(group_id) {
             Some(g) => {
                 g.avatar = clean;
@@ -805,13 +883,7 @@ impl History {
 
     /// Mute (or unmute with `None`) a group.
     pub fn set_group_muted(&mut self, group_id: &str, until: Option<u64>) -> bool {
-        match self.groups.get_mut(group_id) {
-            Some(g) => {
-                g.muted_until = until;
-                true
-            }
-            None => false,
-        }
+        self.set_for_group(group_id, |g| g.muted_until = until)
     }
 
     /// Record an attachment in the timeline (same disappearing-timer treatment as a
@@ -876,6 +948,7 @@ impl History {
                 pinned: false,
                 forwarded: false,
                 sticker: None,
+                epoch: None,
             },
             arrival,
         );
@@ -921,7 +994,7 @@ impl History {
     /// (and admin pin) are updated to the epoch's. Never touches name/avatar/timer — those
     /// stay egalitarian and are handled by the caller/their own events.
     pub fn adopt_group_epoch(&mut self, epoch: &GroupEpoch) -> GroupEpochOutcome {
-        self.adopt_epoch(epoch, None)
+        self.adopt_epoch(epoch, None, None)
     }
 
     /// (Not as a change made now: what waited for the group is newer than its invite.)
@@ -939,8 +1012,18 @@ impl History {
     }
 
     /// [`adopt_group_epoch`](Self::adopt_group_epoch), with what an invite says of a group that
-    /// is new here, or that we are let into again: in place before what waited for the group is applied, which is newer.
-    fn adopt_epoch(&mut self, epoch: &GroupEpoch, meta: Option<&GroupMeta>) -> GroupEpochOutcome {
+    /// is new here, or that we are let into again: in place before what waited for the group is
+    /// applied, which is newer. `beside`: what goes with it, from whoever signed it (see `leaves`).
+    fn adopt_epoch(
+        &mut self,
+        epoch: &GroupEpoch,
+        meta: Option<&GroupMeta>,
+        beside: Option<&Beside>,
+    ) -> GroupEpochOutcome {
+        if !is_group_id(&epoch.group_id) {
+            let why = "not an id of a group".into();
+            return GroupEpochOutcome::Refused(kt_log::GroupEpochError::Malformed(why));
+        }
         let members: Vec<GroupMember> = epoch
             .members
             .iter()
@@ -960,6 +1043,9 @@ impl History {
                     return GroupEpochOutcome::Refused(e);
                 }
                 let creator = pin.creator_admin_key.clone();
+                self.note_we_left(&epoch.group_id);
+                let out = self.groups.get(&epoch.group_id);
+                let out = out.is_some_and(|g| !self.we_are_in(g));
                 let g = self.groups.get_mut(&epoch.group_id).expect("group present");
                 let had = g.with_signed_names();
                 let before = std::mem::replace(&mut g.members, members);
@@ -970,19 +1056,18 @@ impl History {
                     admin_identity_key: epoch.admin_identity_key.clone(),
                     creator_admin_key: creator,
                 });
+                self.judge_leaves(epoch, &before, beside);
                 self.list_adopted(&epoch.group_id, &had);
+                self.members_changed(&epoch.group_id, &before);
                 // Let in again: the group may have another name, timer and picture by now, and
                 // nobody told us.
-                let out = !self.lists_us(&before);
                 let here = self.groups.get(&epoch.group_id);
-                let back = out && here.is_some_and(|g| self.lists_us(&g.members));
-                if let Some(meta) = meta.filter(|_| back) {
-                    // (No picture: it was removed, or comes right behind.)
-                    self.groups
-                        .entry(epoch.group_id.clone())
-                        .or_default()
-                        .avatar = None;
-                    self.set_group_meta(&epoch.group_id, meta);
+                let back = out && here.is_some_and(|g| self.we_are_in(g));
+                if let Some(meta) = meta {
+                    self.settings_of_list(&epoch.group_id, meta, back);
+                    if !out {
+                        self.tell_newcomers(epoch, &before, meta, unix_now());
+                    }
                 }
                 // The roster just changed: any quarantined content whose sender it now
                 // vouches for (the add-race) replays losslessly.
@@ -1005,11 +1090,16 @@ impl History {
                     admin_identity_key: epoch.admin_identity_key.clone(),
                     creator_admin_key,
                 });
+                self.judge_leaves(epoch, &[], beside);
                 self.list_adopted(&epoch.group_id, &had);
                 // First messages may have beaten the creating epoch here (or sat out a
                 // pending message request) — replay them now that the roster exists.
-                if let Some(meta) = meta {
-                    self.set_group_meta(&epoch.group_id, meta);
+                match meta {
+                    Some(meta) if meta.beside.is_some() => {
+                        self.settings_of_list(&epoch.group_id, meta, true);
+                    }
+                    Some(meta) => self.set_group_meta(&epoch.group_id, meta),
+                    None => {}
                 }
                 self.release_after_epoch(&epoch.group_id, None, unix_now());
                 GroupEpochOutcome::Created
@@ -1061,6 +1151,8 @@ impl History {
         arrival: Arrival,
         sticker: Option<StickerRef>,
     ) {
+        // (Written by us, here or on another of our devices: nobody has to read it.)
+        let ours = self.self_primary_key() == Some(sender);
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
         };
@@ -1081,7 +1173,7 @@ impl History {
                 attachment: None,
                 sender: Some(sender.to_string()),
                 status: DeliveryStatus::default(),
-                seen_receipted: false,
+                seen_receipted: ours,
                 edited: false,
                 edited_at: None,
                 reply,
@@ -1090,9 +1182,11 @@ impl History {
                 pinned: false,
                 forwarded: false,
                 sticker,
+                epoch: None,
             },
             arrival,
         );
+        self.pin_early(group_id, msg_id);
     }
 
     /// One group message by id (for reply previews / edit-window checks).
@@ -1112,6 +1206,7 @@ impl History {
     }
 
     fn delete_from_group_thread(&mut self, group_id: &str, msg_id: &str) {
+        self.deleted_while_taking(group_id, msg_id);
         if let Some(g) = self.groups.get_mut(group_id) {
             g.messages.retain(|m| m.msg_id != msg_id);
         }
@@ -1120,15 +1215,19 @@ impl History {
     /// Apply an inbound group "delete for everyone": only messages stored under `sender`
     /// may be deleted by them.
     pub fn apply_incoming_group_delete(&mut self, group_id: &str, msg_id: &str, sender: &str) {
-        if let Some(g) = self.groups.get_mut(group_id) {
-            g.messages
-                .retain(|m| !(m.msg_id == msg_id && m.sender.as_deref() == Some(sender)));
+        let theirs = |m: &StoredMessage| m.msg_id == msg_id && m.sender.as_deref() == Some(sender);
+        let Some(g) = self.groups.get_mut(group_id) else {
+            return;
+        };
+        if g.messages.iter().any(theirs) {
+            g.messages.retain(|m| !theirs(m));
+            self.deleted_while_taking(group_id, msg_id);
         }
     }
 
     /// Rename a group. Returns false for an unknown group.
     pub fn rename_group(&mut self, group_id: &str, name: &str) -> bool {
-        self.note_setting(group_id, held::Setting::Name);
+        self.note_setting(group_id, held::AnySetting::Name);
         match self.groups.get_mut(group_id) {
             Some(g) if !name.trim().is_empty() => {
                 g.name = name.trim().to_string();
@@ -1162,41 +1261,27 @@ impl History {
 
     /// Pin/unpin a group in the chat list (local-only).
     pub fn set_group_pinned(&mut self, group_id: &str, pinned: bool) -> bool {
-        match self.groups.get_mut(group_id) {
-            Some(g) => {
-                g.pinned = pinned;
-                true
-            }
-            None => false,
-        }
+        self.set_for_group(group_id, |g| g.pinned = pinned)
     }
 
     /// Archive/unarchive a group (local-only). Archiving clears any manual-unread mark.
     pub fn set_group_archived(&mut self, group_id: &str, archived: bool) -> bool {
-        match self.groups.get_mut(group_id) {
-            Some(g) => {
-                g.archived = archived;
-                if archived {
-                    g.unread = false;
-                }
-                true
+        self.set_for_group(group_id, |g| {
+            g.archived = archived;
+            if archived {
+                g.unread = false;
             }
-            None => false,
-        }
+        })
     }
 
     /// Manually mark a group unread (or clear it). Marking unread un-archives.
     pub fn set_group_manual_unread(&mut self, group_id: &str, unread: bool) -> bool {
-        match self.groups.get_mut(group_id) {
-            Some(g) => {
-                g.unread = unread;
-                if unread {
-                    g.archived = false;
-                }
-                true
+        self.set_for_group(group_id, |g| {
+            g.unread = unread;
+            if unread {
+                g.archived = false;
             }
-            None => false,
-        }
+        })
     }
 
     /// Append an attachment to a group thread — [`record_group_message`]'s shape with
@@ -1234,6 +1319,8 @@ impl History {
         expire_secs: Option<u64>,
         arrival: Arrival,
     ) {
+        // (Written by us, here or on another of our devices: nobody has to read it.)
+        let ours = self.self_primary_key() == Some(sender);
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
         };
@@ -1254,7 +1341,7 @@ impl History {
                 attachment: Some(attachment),
                 sender: Some(sender.to_string()),
                 status: DeliveryStatus::default(),
-                seen_receipted: false,
+                seen_receipted: ours,
                 edited: false,
                 edited_at: None,
                 reply: None,
@@ -1263,14 +1350,22 @@ impl History {
                 pinned: false,
                 forwarded: false,
                 sticker: None,
+                epoch: None,
             },
             arrival,
         );
+        self.pin_early(group_id, msg_id);
     }
 
     /// Record a local, centered system-event chip in a group thread (member added/removed).
     /// Never transmitted. Deduped against an identical current-last entry.
     pub fn record_group_system(&mut self, group_id: &str, text: &str, at: u64) {
+        let n = self.groups.get(group_id).map_or(0, |g| g.messages.len());
+        self.record_group_line(group_id, format!("sys-{at}-{n}"), text, at);
+    }
+
+    /// The same under an id of its own.
+    fn record_group_line(&mut self, group_id: &str, msg_id: String, text: &str, at: u64) {
         let Some(g) = self.groups.get_mut(group_id) else {
             return;
         };
@@ -1281,7 +1376,7 @@ impl History {
             return;
         }
         g.messages.push(StoredMessage {
-            msg_id: format!("sys-{at}-{}", g.messages.len()),
+            msg_id,
             direction: Direction::Incoming,
             body: text.to_string(),
             sent_at: at,
@@ -1300,6 +1395,7 @@ impl History {
             pinned: false,
             forwarded: false,
             sticker: None,
+            epoch: None,
         });
     }
 
@@ -1357,11 +1453,15 @@ impl History {
         } else if let InboundEvent::GroupMemberLeft {
             sender_identity_key,
             group_id,
+            ..
         } = event
         {
             // (Nobody's here: maybe somebody we took off the list, and nobody has heard of that.)
             self.tell_no_more(group_id, sender_identity_key);
+            let sender = self.group_sender(group_id, sender_identity_key);
+            self.went_by_themselves(group_id, &sender, now);
         }
+        self.settle_settings();
     }
 
     /// [`apply_at`](Self::apply_at) for an event that need not wait, or has: since `waited`.
@@ -1433,12 +1533,15 @@ impl History {
             } => self.change_from_own_device(sender_identity_key, peer_key, change, *theirs, now),
             InboundEvent::TimerUpdate {
                 sender_identity_key,
+                sender_username: _,
                 disappearing_secs,
+                at,
             } => {
                 let convo = self.attribute_device(sender_identity_key);
                 // A stranger / pending requester must not set our disappearing timer.
                 if !self.control_gated(&convo) {
-                    self.set_timer(&convo, *disappearing_secs)
+                    let set = at.map(|at| (at, String::new()));
+                    self.timer_told(&convo, *disappearing_secs, set);
                 }
             }
             InboundEvent::Attachment {
@@ -1576,7 +1679,7 @@ impl History {
                 ids,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.mark_seen_receipted(&self.thread_of(peer_key), ids);
+                    self.read_elsewhere(&self.thread_of(peer_key), ids);
                 }
             }
             // Our primary forwarded a legacy sender's message to us; record it as incoming
@@ -1644,10 +1747,13 @@ impl History {
                 name,
                 disappearing_secs,
                 avatar,
+                beside,
             } => {
+                let beside = beside.as_ref();
+                let beside = beside.filter(|_| self.is_admins(sender_identity_key, epoch));
                 if !self.groups.contains_key(&epoch.group_id) {
                     // Signed before its admin could hear that we left.
-                    if self.leaves(&epoch.group_id) {
+                    if self.stays_left(epoch, beside) {
                         return;
                     }
                     let convo = self.attribute_device(sender_identity_key);
@@ -1658,6 +1764,7 @@ impl History {
                         disappearing_secs: *disappearing_secs,
                         avatar: sanitize_avatar(avatar.clone()),
                         epoch: epoch.clone(),
+                        beside: beside.cloned(),
                     };
                     if self.screen_group_invite(&convo, held, now) {
                         return;
@@ -1666,32 +1773,51 @@ impl History {
                 // Snapshot our pre-adoption membership: re-entering the roster after a kick
                 // (below) is only a REJOIN if we were actually out before this epoch.
                 let before = self.groups.get(&epoch.group_id);
-                let was_member = before.is_some_and(|g| self.lists_us(&g.members));
+                let was_member = before.is_some_and(|g| !g.left && self.we_are_in(g));
+                let was_listed = before.is_some_and(|g| self.lists_us(&g.members));
+                let had_left = before.is_some_and(|g| g.left);
+                let members_before = before.map(|g| g.members.clone()).unwrap_or_default();
+                let signs = self.group_admin(&epoch.group_id);
+                let by_us = signs.is_some_and(|a| self.is_ours(&a.admin_identity_key));
                 let meta = GroupMeta {
                     name,
                     avatar,
                     disappearing_secs: *disappearing_secs,
+                    beside,
                 };
-                match self.adopt_epoch(epoch, Some(&meta)) {
+                match self.adopt_epoch(epoch, Some(&meta), beside) {
                     // Brand-new admin-model group: it has the carried meta, so a newcomer sees
-                    // the group fully (name/avatar/timer are egalitarian and travel here only
-                    // on creation, and to who is let in again; never on another advance).
-                    GroupEpochOutcome::Created => {}
+                    // the group fully (name/avatar/timer are egalitarian and count from here on
+                    // creation, for who is let in again, and where newer: `settings_of_list`).
+                    //
+                    // The line gives it its place in the list of chats, among what is new.
+                    GroupEpochOutcome::Created => {
+                        let line = match self.is_ours(sender_identity_key) {
+                            false => Some(known_names::ADDED),
+                            true => (epoch.seq == 0).then_some(known_names::CREATED),
+                        };
+                        if let Some(line) = line {
+                            self.record_group_system(&epoch.group_id, line, now);
+                        }
+                    }
                     // The chain advanced. If WE are no longer in the roster, the admin kicked
                     // us: keep the thread readable but block sends. The pin still advanced,
                     // so a relay replay of the old epoch cannot silently un-remove us. The
                     // mirror case — the admin re-ADDED us after a kick (we re-enter a roster
-                    // we had fallen out of) — clears the block again. `was_member` keeps a
-                    // unilateral self-leave sticky: there we never left the epoch roster, so
-                    // a later epoch that still lists us must not silently rejoin us.
+                    // we had fallen out of) — clears the block again. After we left by
+                    // ourselves the list may go on having us: whether it lets us in again is
+                    // for `judge_leaves` to say.
                     GroupEpochOutcome::Advanced => {
-                        let is_member = self.lists_us(&members_from_epoch(epoch));
-                        if was_member && !is_member {
+                        let here = self.groups.get(&epoch.group_id);
+                        let is_member = here.is_some_and(|g| self.we_are_in(g));
+                        if was_listed && !had_left && !is_member {
                             self.set_group_left(&epoch.group_id, true);
                             self.record_group_system(&epoch.group_id, known_names::REMOVED, now);
                         } else if !was_member && is_member {
                             self.set_group_left(&epoch.group_id, false);
                             self.record_group_system(&epoch.group_id, known_names::ADDED_BACK, now);
+                        } else if is_member {
+                            self.say_who_came_and_went(epoch, &members_before, by_us, now);
                         }
                     }
                     // Refused (bad signature / rollback / broken chain): ignore.
@@ -1708,6 +1834,7 @@ impl History {
                 reply,
                 forwarded,
                 after,
+                epoch,
                 sticker,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
@@ -1726,6 +1853,9 @@ impl History {
                 );
                 if *forwarded {
                     self.set_group_forwarded(group_id, msg_id);
+                }
+                if self.is_ours(&sender) {
+                    self.written_under(group_id, msg_id, *epoch);
                 }
             }
             // A member edited/deleted one of THEIR OWN group messages — the stored-sender
@@ -1757,13 +1887,15 @@ impl History {
                 sender_identity_key,
                 group_id,
                 name,
+                at,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
                 let who = self.group_member_label(group_id, &sender);
                 let (Some(who), false) = (who, name.trim().is_empty()) else {
                     return;
                 };
-                if self.gives_way(group_id, group_changes::NAME)
+                let set = EditedAt::set(*at, sender_identity_key);
+                if self.takes_setting(group_id, &held::AnySetting::Name, set)
                     && self.rename_group(group_id, name)
                 {
                     let chip = format!("{} renamed the group to \"{}\"", who, name.trim());
@@ -1773,11 +1905,17 @@ impl History {
             InboundEvent::GroupMemberLeft {
                 sender_identity_key,
                 group_id,
+                epoch,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
                 let Some(who) = self.group_member_label(group_id, &sender) else {
                     return;
                 };
+                let ours = (who == "You").then(|| self.our_listed_key(group_id));
+                let listed = ours.flatten().unwrap_or_else(|| sender.clone());
+                if !self.note_leave(group_id, &listed, *epoch) {
+                    return; // let in again since
+                }
                 if who == "You" {
                     // Our own other device left the group: converge (block sends here too).
                     self.set_group_left(group_id, true);
@@ -1786,7 +1924,8 @@ impl History {
                     return;
                 }
                 self.tell_no_more(group_id, sender_identity_key);
-                if self.remove_group_member(group_id, &sender).is_some() {
+                if let Some(member) = self.remove_group_member(group_id, &sender) {
+                    self.member_left(group_id, member, *epoch);
                     self.record_group_system(group_id, &format!("{who} left the group"), now);
                 }
             }
@@ -1799,6 +1938,7 @@ impl History {
                 expire_secs,
                 forwarded,
                 after,
+                epoch,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
                 let arrival =
@@ -1815,6 +1955,9 @@ impl History {
                 if *forwarded {
                     self.set_group_forwarded(group_id, msg_id);
                 }
+                if self.is_ours(&sender) {
+                    self.written_under(group_id, msg_id, *epoch);
+                }
             }
             // A member changed the group's disappearing timer — adopt it. Honored only
             // from a CURRENT member (roster trust model): a removed member must not be
@@ -1823,14 +1966,18 @@ impl History {
                 sender_identity_key,
                 group_id,
                 disappearing_secs,
+                at,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
+                let set = EditedAt::set(*at, sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_some()
-                    && self.gives_way(group_id, group_changes::TIMER)
+                    && self.takes_setting(group_id, &held::AnySetting::Timer, set)
                 {
                     self.set_group_timer(group_id, *disappearing_secs);
                 }
             }
+            // (Whoever has an older list looks the new one up: `older_list_of`.)
+            InboundEvent::DevicesChanged { .. } => {}
             InboundEvent::Renamed {
                 sender_identity_key,
                 new_username,
@@ -1879,9 +2026,18 @@ impl History {
                 sender_identity_key,
                 peer_key,
                 disappearing_secs,
+                set,
             } => {
-                if self.is_own_device(sender_identity_key) {
-                    self.set_timer(&self.thread_of(peer_key), *disappearing_secs);
+                if !self.is_own_device(sender_identity_key) {
+                    return;
+                }
+                // (Of notes, its place among the settings says whose stands: it comes after this.)
+                match peer_key == crate::NOTE_TO_SELF_PEER {
+                    true => self.set_timer(peer_key, *disappearing_secs),
+                    false => {
+                        let convo = self.thread_of(peer_key);
+                        self.timer_told(&convo, *disappearing_secs, set.clone());
+                    }
                 }
             }
             // Self-sync of a reaction WE made from another of our devices — stored as ours
@@ -1929,10 +2085,12 @@ impl History {
                 sender_identity_key,
                 group_id,
                 avatar,
+                at,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
+                let set = EditedAt::set(*at, sender_identity_key);
                 if self.group_member_label(group_id, &sender).is_some()
-                    && self.gives_way(group_id, group_changes::PICTURE)
+                    && self.takes_setting(group_id, &held::AnySetting::Avatar, set)
                 {
                     self.set_group_avatar(group_id, avatar.clone());
                 }
@@ -1942,11 +2100,16 @@ impl History {
             InboundEvent::SelfProfileUpdate {
                 sender_identity_key,
                 avatar,
+                set,
             } => {
                 if self.is_own_device(sender_identity_key) {
-                    self.set_my_avatar(avatar.clone());
+                    self.picture_from_own_device(avatar.clone(), set.clone());
                 }
             }
+            InboundEvent::SelfNews {
+                sender_identity_key,
+                news,
+            } => self.news_from_own_device(sender_identity_key, news),
             // A pin from the peer (1:1): shared metadata, either side may toggle it.
             InboundEvent::MessagePinned {
                 sender_identity_key,
@@ -1978,12 +2141,12 @@ impl History {
                 group_id,
                 msg_id,
                 pin,
+                at,
             } => {
                 let sender = self.group_sender(group_id, sender_identity_key);
-                if self.group_member_label(group_id, &sender).is_some()
-                    && self.gives_way(group_id, &group_changes::pin_of(msg_id))
-                {
-                    self.set_group_msg_pinned(group_id, msg_id, *pin);
+                if self.group_member_label(group_id, &sender).is_some() {
+                    let set = EditedAt::set(*at, sender_identity_key);
+                    self.pin_told(group_id, msg_id, *pin, set);
                 }
             }
             // Typing indicators are ephemeral by design and never touch the timeline.
@@ -2003,6 +2166,7 @@ impl History {
             | InboundEvent::GroupCallTerminalV2 { .. }
             | InboundEvent::SelfCallTerminalV2 { .. }
             | InboundEvent::SyncRequested { .. }
+            | InboundEvent::HandoverAsked { .. }
             | InboundEvent::PrimaryTransferOffered { .. } => {}
         }
     }
@@ -2610,7 +2774,7 @@ impl History {
 
     /// True when the gate blocks non-content control traffic (timer changes, pins)
     /// from this key: requests on AND the sender is unknown or still pending.
-    fn control_gated(&self, convo: &str) -> bool {
+    pub fn control_gated(&self, convo: &str) -> bool {
         if !self.requests_enabled() || self.request_exempt(convo) {
             return false;
         }
@@ -2623,6 +2787,9 @@ impl History {
     /// Accept a pending message request: the contact becomes a normal chat and every
     /// held group invite replays. `key` is the contacts-map key the requests list handed
     /// out — the requester's identity key, not their claimed name (SP-02).
+    ///
+    /// If the user has meanwhile found the requester by name (New chat), there is a contact with
+    /// this very key already: they stay as they are, and the request is done.
     ///
     /// Returns `false` for an unknown / non-pending key, and for the one case the accept
     /// cannot be honoured: the claimed name has meanwhile been taken by a *different*
@@ -2644,14 +2811,23 @@ impl History {
         } else {
             req.claimed.clone()
         };
-        if name != key && self.contacts.contains_key(&name) {
+        let peer = pin.identity_key.clone();
+        let is_them =
+            |row: &str, p: &ContactPin| row != key && p.identity_key == peer && p.request.is_none();
+        let mut rows = self.contacts.iter();
+        let known = rows.find(|(row, p)| is_them(row, p));
+        let known = known.map(|(row, _)| row.clone());
+        if known.is_none() && name != key && self.contacts.contains_key(&name) {
             return false;
         }
         // Promote: the row moves from "stranger at key K" to "contact named N".
         let mut pin = self.contacts.remove(key).expect("key just found");
-        pin.request = None;
-        let peer = pin.identity_key.clone();
-        self.contacts.insert(name, pin);
+        if let Some(contact) = known.and_then(|row| self.contacts.get_mut(&row)) {
+            contact.avatar = contact.avatar.take().or(pin.avatar);
+        } else {
+            pin.request = None;
+            self.contacts.insert(name, pin);
+        }
         self.take_invites(req.invites);
         self.record_system(&peer, "You accepted the message request", unix_now());
         true
@@ -2667,9 +2843,14 @@ impl History {
                 name: &inv.name,
                 avatar: &inv.avatar,
                 disappearing_secs: inv.disappearing_secs,
+                beside: inv.beside.as_ref(),
             };
-            if self.adopt_epoch(&inv.epoch, Some(&meta)) == GroupEpochOutcome::Advanced {
+            let adopted = self.adopt_epoch(&inv.epoch, Some(&meta), meta.beside);
+            if adopted == GroupEpochOutcome::Advanced && meta.beside.is_none() {
                 self.set_group_meta(&inv.group_id, &meta);
+            }
+            if adopted == GroupEpochOutcome::Created {
+                self.record_group_system(&inv.group_id, known_names::ADDED, unix_now());
             }
         }
     }
@@ -2734,7 +2915,9 @@ impl History {
     ///
     /// A blocked row deliberately stays keyed by identity key: blocking is a judgement
     /// about a *key*, not a name, and promoting a declined stranger's claimed name into
-    /// the address book would hand them the squat the accept path refuses them.
+    /// the address book would hand them the squat the accept path refuses them. The name they
+    /// gave stays as the row's nickname, so that the list shows who was blocked and not a key.
+    /// The row goes when the block does ([`unblocked`](Self::unblocked)).
     pub fn decline_request(&mut self, key: &str, block: bool) -> bool {
         let Some(pin) = self.contacts.get_mut(key) else {
             return false;
@@ -2752,6 +2935,8 @@ impl History {
             .collect();
         let peer = pin.identity_key.clone();
         if block {
+            let claimed = Some(req.claimed.clone()).filter(|name| !name.is_empty());
+            pin.nickname = pin.nickname.take().or(claimed);
             pin.request = None;
             pin.blocked = true;
         } else {
@@ -2762,6 +2947,22 @@ impl History {
         }
         self.delete_conversation(&peer);
         true
+    }
+
+    /// The block on `peer` was lifted. A stranger who was blocked from their request never was a
+    /// contact and has no name to write to: they are forgotten, and may ask again. True if so.
+    pub fn unblocked(&mut self, peer: &str) -> bool {
+        let stranger = |p: &ContactPin| p.identity_key == peer && !p.blocked && p.request.is_none();
+        // (Their messages went with the block. Whoever has some is no stranger.)
+        let talked = self
+            .conversations
+            .get(peer)
+            .is_some_and(|c| !c.messages.is_empty());
+        let gone = !talked && self.contacts.get(peer).is_some_and(stranger);
+        if gone {
+            self.remove_contact(peer);
+        }
+        gone
     }
 
     /// Every pending request as `(map key, pin)`, newest activity first. The key is the
@@ -2956,12 +3157,16 @@ impl History {
         if self.has_other_devices() {
             self.remember_conversation_gone(peer);
         }
+        self.drop_from_taking(peer);
+        self.taken_back.retain(|t| t.convo != peer);
+        self.untold.retain(|u| u.convo != peer);
         self.conversations.remove(peer);
     }
 
     /// Remove a contact pin entirely (used together with delete_conversation when the
     /// user deletes a chat and doesn't want the contact around).
     pub fn remove_contact(&mut self, username: &str) {
+        self.drop_from_taking(username);
         self.contacts.remove(username);
     }
 
@@ -2988,6 +3193,8 @@ impl History {
     /// Delete a group and its thread locally.
     pub fn delete_group(&mut self, group_id: &str) {
         self.drop_unsent(group_id);
+        self.remember_left(group_id);
+        self.drop_from_taking(group_id);
         self.groups.remove(group_id);
         self.held_group_content.remove(group_id);
     }
@@ -3022,6 +3229,10 @@ impl History {
             device_id: device_id.to_string(),
             is_primary,
         });
+        if !is_primary {
+            // (What devices linked here were to get is the new primary's to give.)
+            self.handing.clear();
+        }
     }
 
     /// Our account's own primary (KT-bound) identity key, if known.
@@ -3431,11 +3642,24 @@ impl History {
         let plain = crypto_core::localbox::open(data_key, blob)?;
         let mut h: Self = serde_json::from_slice(&plain).ok()?;
         h.migrate_requests_to_key_addressing();
+        h.look_over_what_is_kept();
         h.keep_pinned_pairs();
         h.show_names();
         h.stay_where_listed();
         h.unsent_reopened();
+        h.receipts_reopened();
         Some(h)
+    }
+
+    /// What would not be taken in today is not kept either: a group whose id is a person's or the
+    /// notes', and a picture that is too large to be drawn.
+    fn look_over_what_is_kept(&mut self) {
+        self.groups.retain(|id, _| is_group_id(id));
+        let faces = self.contacts.values_mut().map(|p| &mut p.avatar);
+        let faces = faces.chain(self.groups.values_mut().map(|g| &mut g.avatar));
+        for face in faces.chain([&mut self.my_avatar]) {
+            *face = sanitize_avatar(face.take());
+        }
     }
 
     /// One-time migration for vaults written before SP-02: pending-request rows were
@@ -3484,6 +3708,11 @@ impl History {
     /// The caller seals this with [`crypto_core::sync::seal_history`] (password/PIN + link
     /// secret) before it ever leaves the device.
     pub fn export_plaintext(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.shared()).expect("History serializes")
+    }
+
+    /// What of this is the account's and not this device's.
+    fn shared(&self) -> Self {
         let mut shared = self.clone();
         shared.self_device = None;
         shared.self_roster_seq = None;
@@ -3497,7 +3726,7 @@ impl History {
         shared.pending_demotion = None;
         shared.pending_promotion = None;
         shared.drop_own_sending();
-        serde_json::to_vec(&shared).expect("History serializes")
+        shared
     }
 
     /// Import a history exported by [`export_plaintext`] and decrypted on the new device.
@@ -3517,15 +3746,22 @@ impl History {
         self.call_outbox.clear();
         self.early_receipts.clear();
         self.owed.clear();
+        self.untold.clear();
         self.note_news.clear();
         self.forwards.clear();
         self.waiting_receipts.clear();
+        self.receipts_out.clear();
+        self.taken_back.clear();
         self.opened = opened::Opened::default();
         self.changes.clear();
         self.group_changes.clear();
         self.early_changes.clear();
         self.gone.clear();
         self.waiting.clear();
+        self.handing.clear();
+        self.taking = None;
+        self.own_settings.hand_over();
+        (self.last_here, self.was_full) = (0, 0);
     }
 
     /// Merge another history (e.g. imported from a linked device) into this one without
@@ -3534,8 +3770,12 @@ impl History {
     /// linking, or on a re-sync.
     pub fn merge_from(&mut self, other: &History) {
         for (peer, convo) in &other.conversations {
+            // (Whose timer stands is for `own_settings` to say. One that was set before that was
+            // written down goes to a device that never knew it, not back to the primary.)
+            let known = self.conversations.contains_key(peer)
+                && (self.is_primary_device() || self.timer_was_set(peer));
             let dst = self.conversations.entry(peer.clone()).or_default();
-            if dst.disappearing_secs.is_none() {
+            if dst.disappearing_secs.is_none() && !known {
                 dst.disappearing_secs = convo.disappearing_secs;
             }
             // Nothing this device already shows moves; what the other device adds goes in
@@ -3556,11 +3796,16 @@ impl History {
             mine.or_insert_with(|| names.clone());
         }
         for (id, g) in &other.groups {
-            self.groups.entry(id.clone()).or_insert_with(|| g.clone());
+            if self.groups.contains_key(id) {
+                self.merge_settings(id, g);
+            } else if is_group_id(id) && !self.left_here(id, g) {
+                self.groups.insert(id.clone(), g.clone());
+            }
         }
         self.show_names();
         self.merge_bound_keys(other);
         self.merge_proven(other);
+        self.merge_own_settings(other);
         self.drop_gone();
     }
 }
@@ -3712,6 +3957,7 @@ mod tests {
             sender_identity_key: "mallorykey".into(),
             group_id: "g1".into(),
             name: "pwned".into(),
+            at: None,
         });
         assert_eq!(h.group("g1").unwrap().name, "escape committee");
         // A member's rename applies and drops a system chip.
@@ -3719,6 +3965,7 @@ mod tests {
             sender_identity_key: "alicekey".into(),
             group_id: "g1".into(),
             name: "tunnel crew".into(),
+            at: None,
         });
         let g = h.group("g1").unwrap();
         assert_eq!(g.name, "tunnel crew");
@@ -3736,6 +3983,7 @@ mod tests {
         h.apply(&InboundEvent::GroupMemberLeft {
             sender_identity_key: "bobkey".into(),
             group_id: "g1".into(),
+            epoch: None,
         });
         let g = h.group("g1").unwrap();
         assert!(!g.members.iter().any(|m| m.identity_key == "bobkey"));
@@ -3748,6 +3996,7 @@ mod tests {
         h.apply(&InboundEvent::GroupMemberLeft {
             sender_identity_key: "mallorykey".into(),
             group_id: "g1".into(),
+            epoch: None,
         });
         assert_eq!(h.group("g1").unwrap().members.len(), 2);
         assert_eq!(h.group("g1").unwrap().messages.len(), before);
@@ -3776,11 +4025,13 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         // Our other device left the group → left, thread kept.
         h.apply(&InboundEvent::GroupMemberLeft {
             sender_identity_key: "me-idk".into(),
             group_id: "g1".into(),
+            epoch: None,
         });
         assert!(h.group("g1").unwrap().left);
         // Admin adds carol at seq 1, roster still listing us — we stay left.
@@ -3804,6 +4055,7 @@ mod tests {
             name: String::new(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         assert!(h.group("g1").unwrap().left);
     }
@@ -3838,6 +4090,7 @@ mod tests {
             group_id: "g1".into(),
             msg_id: "gm1".into(),
             pin: true,
+            at: None,
         });
         assert!(!h3.group_message("g1", "gm1").unwrap().pinned);
         h3.apply(&InboundEvent::GroupMessagePinned {
@@ -3845,6 +4098,7 @@ mod tests {
             group_id: "g1".into(),
             msg_id: "gm1".into(),
             pin: true,
+            at: None,
         });
         assert!(h3.group_message("g1", "gm1").unwrap().pinned);
     }
@@ -3872,6 +4126,7 @@ mod tests {
             name: "escape committee".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         assert_eq!(h.group("g1").unwrap().members.len(), 2);
         // (a) A non-admin (mallory) forges an "add mallory" epoch, signing with her own key.
@@ -3896,6 +4151,7 @@ mod tests {
             name: "pwned".into(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         assert!(!h
             .group("g1")
@@ -3925,6 +4181,7 @@ mod tests {
             name: String::new(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         assert!(h
             .group("g1")
@@ -3948,6 +4205,7 @@ mod tests {
             sender_identity_key: "mallorykey".into(),
             group_id: "g1".into(),
             disappearing_secs: Some(1),
+            at: None,
         });
         assert_eq!(h.group_timer("g1"), Some(60));
         // (c) A current member's timer change applies.
@@ -3955,6 +4213,7 @@ mod tests {
             sender_identity_key: "alicekey".into(),
             group_id: "g1".into(),
             disappearing_secs: Some(300),
+            at: None,
         });
         assert_eq!(h.group_timer("g1"), Some(300));
         // Our own other device (self) is authorized even when not in the roster list.
@@ -3963,6 +4222,7 @@ mod tests {
             sender_identity_key: "mykey".into(),
             group_id: "g1".into(),
             disappearing_secs: None,
+            at: None,
         });
         assert_eq!(h.group_timer("g1"), None);
         // (d) Non-member avatar change refused, member's applies.
@@ -3970,12 +4230,14 @@ mod tests {
             sender_identity_key: "mallorykey".into(),
             group_id: "g1".into(),
             avatar: Some(png.into()),
+            at: None,
         });
         assert_eq!(h.group_avatar("g1"), None);
         h.apply(&InboundEvent::GroupAvatarUpdate {
             sender_identity_key: "alicekey".into(),
             group_id: "g1".into(),
             avatar: Some(png.into()),
+            at: None,
         });
         assert_eq!(h.group_avatar("g1"), Some(png.to_string()));
     }
@@ -4250,6 +4512,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         assert_eq!(h.group("g1").unwrap().name, "trip");
         assert!(h.group_admin("g1").is_some());
@@ -4277,6 +4540,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         assert!(h.group("g1").unwrap().left);
         assert!(h
@@ -4305,6 +4569,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         let g = h.group("g1").unwrap();
         assert!(!g.left);
@@ -4339,6 +4604,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         // Carol (added by the admin, but her epoch hasn't reached us yet) says hi and
         // reacts to her own message — nothing renders yet.
@@ -4353,6 +4619,7 @@ mod tests {
             forwarded: false,
             sticker: None,
             after: None,
+            epoch: None,
         });
         h.apply(&InboundEvent::GroupReaction {
             sender_identity_key: "carol-idk".into(),
@@ -4383,6 +4650,7 @@ mod tests {
             name: String::new(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         let m = h.group_message("g1", "c1").expect("replayed");
         assert_eq!(m.body, "hi everyone");
@@ -4416,6 +4684,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         h.apply(&InboundEvent::GroupMessage {
             sender_identity_key: "bob-idk".into(),
@@ -4428,6 +4697,7 @@ mod tests {
             forwarded: false,
             sticker: None,
             after: None,
+            epoch: None,
         });
         assert!(h.group_message("g1", "b1").is_some());
         // Admin kicks bob at seq 1.
@@ -4447,6 +4717,7 @@ mod tests {
             name: String::new(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         // Bob still has the group_id + live sessions and spams — invisible; and his edit
         // of his own pre-kick message is quarantined too, not applied.
@@ -4461,6 +4732,7 @@ mod tests {
             forwarded: false,
             sticker: None,
             after: None,
+            epoch: None,
         });
         h.apply(&InboundEvent::GroupMessageEdited {
             sender_identity_key: "bob-idk".into(),
@@ -4492,6 +4764,7 @@ mod tests {
             name: String::new(),
             disappearing_secs: None,
             avatar: None,
+            beside: None,
         });
         assert!(h.group_message("g1", "b2").is_none());
         assert_eq!(h.group_message("g1", "b1").unwrap().body, "pre-kick");
@@ -4517,6 +4790,7 @@ mod tests {
             forwarded: false,
             sticker: None,
             after: None,
+            epoch: None,
         });
         assert!(h.group("g1").is_none());
         let g0 = GroupEpoch::genesis(
@@ -4537,6 +4811,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: None,
+            beside: None,
         });
         assert_eq!(h.group_message("g1", "c1").unwrap().body, "first!");
     }
@@ -4556,6 +4831,7 @@ mod tests {
                 forwarded: false,
                 sticker: None,
                 after: None,
+                epoch: None,
             });
         }
         let held = h.held_group_content.get("g1").expect("held");
@@ -4629,7 +4905,9 @@ mod tests {
         h.pin_contact("alice", "alice", false);
         h.apply(&InboundEvent::TimerUpdate {
             sender_identity_key: "alice".into(),
+            sender_username: "bob".into(),
             disappearing_secs: Some(30),
+            at: None,
         });
         h.apply(&InboundEvent::Message {
             sender_identity_key: "alice".into(),
@@ -5013,6 +5291,7 @@ mod tests {
             sender_identity_key: "mydevice2".into(),
             peer_key: "bobkey".into(),
             disappearing_secs: Some(60),
+            set: None,
         });
         assert_eq!(h.timer("bobkey"), Some(60));
         h.record("bobkey", Direction::Incoming, "m1", "hi", 1000);
@@ -5024,6 +5303,7 @@ mod tests {
             sender_identity_key: "attacker".into(),
             peer_key: "bobkey".into(),
             disappearing_secs: None,
+            set: None,
         });
         assert_eq!(h.timer("bobkey"), Some(60), "forged timer must be ignored");
     }
@@ -5057,12 +5337,14 @@ mod tests {
         h.apply(&InboundEvent::SelfProfileUpdate {
             sender_identity_key: "mydevice2".into(),
             avatar: Some(png.into()),
+            set: None,
         });
         assert_eq!(h.my_avatar(), Some(png));
         // A forged self-profile from a stranger must NOT overwrite our own picture.
         h.apply(&InboundEvent::SelfProfileUpdate {
             sender_identity_key: "attacker".into(),
             avatar: None,
+            set: None,
         });
         assert_eq!(
             h.my_avatar(),
@@ -5162,6 +5444,7 @@ mod tests {
                 name: "trip".into(),
                 disappearing_secs: carried,
                 avatar: None,
+                beside: None,
             });
             h
         };
@@ -5177,6 +5460,7 @@ mod tests {
             sender_identity_key: "bobkey".into(),
             group_id: "g1".into(),
             disappearing_secs: Some(300),
+            at: None,
         });
         assert_eq!(h.group_timer("g1"), Some(300));
         // Unknown group id: ignored, nothing created.
@@ -5184,6 +5468,7 @@ mod tests {
             sender_identity_key: "bobkey".into(),
             group_id: "unknown".into(),
             disappearing_secs: Some(300),
+            at: None,
         });
         assert!(h.group("unknown").is_none());
     }
@@ -5239,6 +5524,7 @@ mod tests {
             sender_identity_key: "alice".into(),
             group_id: "g1".into(),
             avatar: Some(png.into()),
+            at: None,
         });
         assert_eq!(h.group_avatar("g1"), Some(png.to_string()));
         // A newcomer adopts the picture carried in the group-creating roster.
@@ -5259,6 +5545,7 @@ mod tests {
             name: "trip".into(),
             disappearing_secs: Some(0),
             avatar: Some(png.into()),
+            beside: None,
         });
         assert_eq!(fresh.group_avatar("g2"), Some(png.to_string()));
     }
@@ -5583,12 +5870,15 @@ mod tests {
             name: "crew".into(),
             disappearing_secs: Some(60),
             avatar: None,
+            beside: None,
         });
         assert!(h.group("g9").is_none());
         assert!(h.accept_request("strangerkey"));
         assert!(!h.is_request_pending("strangerkey"));
         // Replayed on accept: the group exists with the carried timer.
-        assert!(h.group("g9").is_some());
+        let g9 = h.group("g9").expect("joined");
+        assert_eq!(g9.messages[0].body, known_names::ADDED);
+        assert!(g9.messages[0].sent_at > 0, "it has a place in the list");
         assert_eq!(h.group_timer("g9"), Some(60));
         // Accepting twice is a no-op.
         assert!(!h.accept_request("strangerkey"));
@@ -5610,6 +5900,22 @@ mod tests {
         assert!(h.peer_blocked("strangerkey"));
         assert_eq!(h.request_count(), 0);
         assert!(h.messages("strangerkey").is_empty());
+        // The row is kept by the key and shown by the name they gave.
+        let shown = |h: &History| h.contact_pins().next().unwrap().1.nickname.clone();
+        assert_eq!(shown(&h).as_deref(), Some("mallory"));
+        assert!(!h.unblocked("strangerkey"), "blocked still");
+        // The block is lifted: nobody is left who cannot be written to. They may ask again.
+        assert!(h.set_for_contact("strangerkey", |p| p.blocked = false));
+        assert!(h.unblocked("strangerkey"));
+        assert_eq!(h.contact_pins().count(), 0);
+        h.apply(&stranger_msg("m3", "hello again"));
+        assert_eq!(h.request_count(), 1);
+        // Somebody who is a contact stays one.
+        h.pin_contact("alice", "alicekey", false);
+        assert!(!h.unblocked("alicekey"));
+        h.pin_contact("knownbykey", "knownbykey", false);
+        h.record("knownbykey", Direction::Incoming, "k1", "hello", 1);
+        assert!(!h.unblocked("knownbykey"));
     }
 
     #[test]
@@ -5783,7 +6089,9 @@ mod tests {
         // A stranger cannot set our disappearing timer…
         h.apply(&InboundEvent::TimerUpdate {
             sender_identity_key: "strangerkey".into(),
+            sender_username: "bob".into(),
             disappearing_secs: Some(5),
+            at: None,
         });
         assert_eq!(h.timer("strangerkey"), None);
         // …and a pending requester cannot pin messages in the held conversation.
@@ -5931,6 +6239,7 @@ mod tests {
                 name: format!("group {gid}"),
                 disappearing_secs: None,
                 avatar: None,
+                beside: None,
             }
         };
         for i in 0..(MAX_HELD_INVITES + 4) {

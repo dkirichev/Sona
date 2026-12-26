@@ -160,7 +160,8 @@ async fn with_the_flag_on_a_drop_is_reconnecting_until_back_or_lost() {
     assert_eq!(
         page(),
         vec![
-            json!({ "kind": "peer_connected", "username": "carol", "gshare": true }),
+            json!({ "kind": "peer_connected", "username": "carol", "gshare": true,
+                    "gcam": true }),
             json!({ "kind": "peer_connected", "username": "dave" }),
         ]
     );

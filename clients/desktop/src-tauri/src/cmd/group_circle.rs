@@ -247,7 +247,8 @@ pub(super) async fn quiet(inner: &Arc<Mutex<Session>>) {
     until("everything told", async || {
         let s = inner.lock().await;
         let h = &s.history;
-        h.groups_to_tell().is_empty() && h.unsent().is_empty() && h.outbox_is_empty()
+        let ours = !h.note_news_waits(); // what our own other devices are told beside it
+        ours && h.groups_to_tell().is_empty() && h.unsent().is_empty() && h.outbox_is_empty()
     })
     .await;
 }

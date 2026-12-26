@@ -91,6 +91,52 @@ fn what_group_members_get_has_no_place_in_it() {
         fwd: false,
         sticker: None,
         after: None,
+        epoch: None,
     };
-    assert!(!serde_json::to_string(&text).unwrap().contains("after"));
+    let wire = serde_json::to_string(&text).unwrap();
+    assert!(!wire.contains("after") && !wire.contains("epoch"));
+}
+
+/// `ChatPayload::GroupText` and `GroupFile` as v0.1.75 has them. **Frozen.**
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+enum ChatPayloadV0175 {
+    GroupText {
+        group_id: String,
+        body: String,
+        ts: u64,
+        #[serde(default)]
+        expire_secs: Option<u64>,
+        #[serde(default)]
+        reply: Option<ReplyRef>,
+        #[serde(default)]
+        fwd: bool,
+        #[serde(default)]
+        after: Option<String>,
+    },
+}
+
+/// The copy for our own devices says under which list of members it was written: a v0.1.75 device
+/// reads it all the same, and one of its copies says nothing.
+#[test]
+fn a_v0_1_75_device_reads_a_copy_that_names_its_list() {
+    let copy = ChatPayload::GroupText {
+        group_id: "g".into(),
+        body: "hi".into(),
+        ts: 1_800_000_000,
+        expire_secs: Some(0),
+        reply: None,
+        fwd: false,
+        sticker: None,
+        after: Some("m1".into()),
+        epoch: Some(3),
+    };
+    let wire = serde_json::to_string(&copy).unwrap();
+    assert!(wire.contains(r#""epoch":3"#));
+    let read: ChatPayloadV0175 = serde_json::from_str(&wire).expect("an old device parses it");
+    let ChatPayloadV0175::GroupText { after, body, .. } = read;
+    assert_eq!((after.as_deref(), body.as_str()), (Some("m1"), "hi"));
+    let older = wire.replace(r#","epoch":3"#, "");
+    let read: ChatPayload = serde_json::from_str(&older).unwrap();
+    assert!(matches!(read, ChatPayload::GroupText { epoch: None, .. }));
 }

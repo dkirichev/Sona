@@ -1,7 +1,7 @@
 //! The shell wired to the group media engine, with a scripted engine in its place: the
 //! same signature as `client_core::groupshare::run::run_group_media`, playing what each
 //! test tells it — events, frames and share sound into the sink — and reading back what the
-//! real engine reads (the page's focus, the call's switches). Everything else is real: the
+//! real engine reads (what is watched here, the call's switches). Everything else is real: the
 //! assembly and launch of the call (`group_media`), its pump, its stage, the sink and the
 //! frame path, the page's commands, the terminal handler, the hang-up.
 //!
@@ -16,14 +16,16 @@ use std::time::Duration;
 use client_core::callstate::{CallPhase, CallTerminalReason, CALL_RING_TIMEOUT_SECS};
 use client_core::groupcall::GroupLeg;
 use client_core::groupshare::api::{
-    GroupMediaEvent, GroupMediaIo, GroupMediaShared, GroupMediaSink, Layer,
+    GroupMediaEvent, GroupMediaIo, GroupMediaShared, GroupMediaSink, Layer, Viewing,
 };
-use client_core::groupshare::{caps_for, PeerCaps};
+use client_core::groupshare::{caps_for, PeerCaps, GROUP_CAMERA_CAP, GROUP_SHARE_CAP};
 use client_core::media::{
     video, NoScreenAudio, NoVideo, ScreenAudioSource, Track, VideoSource, SCREEN_AUDIO_SAMPLES,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
+
+mod members;
 
 use super::group_media::{launch, media, Platform, Setup};
 use super::group_pump_tests::past_drop_grace;
@@ -56,10 +58,10 @@ pub(crate) enum Step {
     VideoOff(&'static str, Track),
     /// 20 ms of (owner)'s share sound, every sample this value.
     Sound(&'static str, i16),
-    /// What the page's focus on (owner) reads now.
-    Focus(&'static str, oneshot::Sender<Layer>),
-    /// Whether our share is switched on, as the engine reads it.
-    ScreenOn(oneshot::Sender<bool>),
+    /// What is watched here, as the engine reads it.
+    Watched(oneshot::Sender<Option<(String, Track)>>),
+    /// Whether our camera and our share are switched on, as the engine reads them.
+    SwitchedOn(oneshot::Sender<(bool, bool)>),
     /// Return, cleanly or not.
     End,
     Fail,
@@ -68,9 +70,9 @@ pub(crate) enum Step {
 type Steps = mpsc::UnboundedReceiver<(Step, oneshot::Sender<()>)>;
 
 /// The scripted engine. `stopped`: set when the call's stop reached it.
-async fn scripted<A, S, SA, K>(
+async fn scripted<A, C, S, SA, K>(
     mut legs: mpsc::UnboundedReceiver<GroupLeg>,
-    mut io: GroupMediaIo<A, S, SA, K>,
+    mut io: GroupMediaIo<A, C, S, SA, K>,
     shared: GroupMediaShared,
     mut stop: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<GroupMediaEvent>,
@@ -79,6 +81,7 @@ async fn scripted<A, S, SA, K>(
 ) -> client_core::Result<()>
 where
     A: client_core::call::AudioIo,
+    C: VideoSource,
     S: VideoSource,
     SA: ScreenAudioSource,
     K: GroupMediaSink,
@@ -106,11 +109,15 @@ where
                     ),
                     Step::VideoOff(owner, track) => io.sink.video_off(owner, track),
                     Step::Sound(owner, v) => io.sink.screen_audio(owner, &[v; SCREEN_AUDIO_SAMPLES]),
-                    Step::Focus(owner, answer) => {
-                        let _ = answer.send(shared.focus.get(owner));
+                    Step::Watched(answer) => {
+                        let Viewing::Watch(watch) = &shared.viewing else {
+                            panic!("the shell watches one stream at a time");
+                        };
+                        let _ = answer.send(watch.get());
                     }
-                    Step::ScreenOn(answer) => {
-                        let _ = answer.send(shared.toggles.screen_on.load(SeqCst));
+                    Step::SwitchedOn(answer) => {
+                        let t = &shared.toggles;
+                        let _ = answer.send((t.camera_on.load(SeqCst), t.screen_on.load(SeqCst)));
                     }
                     Step::End => {
                         let _ = done.send(());
@@ -194,7 +201,8 @@ pub(crate) fn channel() -> (media_shell::UiChannel, Arc<StdMutex<Vec<Vec<u8>>>>)
     (Arc::new(StdMutex::new(Some(channel))), seen)
 }
 
-/// The rig, its members' devices having advertised `caps` (device key → gshare1).
+/// The rig, its members' devices having advertised `caps` (device key → what this version
+/// does, or nothing).
 pub(crate) async fn rig_with(caps: &[(&str, bool)]) -> Rig {
     rig_in(Arc::new(group(CALL_RING_TIMEOUT_SECS)), caps).await
 }
@@ -254,8 +262,12 @@ pub(crate) async fn rig_in(g: Arc<Group>, caps: &[(&str, bool)]) -> Rig {
         peer_caps,
     };
     let (ui, seen) = channel();
+    // In the app the two are one channel: what a command sends the page (`group_call_watch`
+    // takes a tile down) is written down with the rest.
+    *eng().media_ui.lock().unwrap() = ui.lock().unwrap().clone();
     let aux = crate::audio::test_aux();
     let platform = Platform {
+        camera: NoVideo,
         screen: NoVideo,
         screen_audio: NoScreenAudio,
         encoders: None,
@@ -301,7 +313,7 @@ pub(crate) async fn rig_in(g: Arc<Group>, caps: &[(&str, bool)]) -> Rig {
     rig
 }
 
-/// Carol's device can see shares, Dave's is an older version.
+/// Carol's device can see shares and cameras, Dave's is a version from before both.
 pub(crate) async fn rig() -> Rig {
     rig_with(&[(CAROL, true), (DAVE, false)]).await
 }
@@ -336,24 +348,44 @@ impl Rig {
     }
 
     pub(crate) async fn track(&self, key: &str, on: bool) {
+        self.track_of(key, Track::Screen, on).await;
+    }
+
+    pub(crate) async fn track_of(&self, key: &str, track: Track, on: bool) {
         self.event(GroupMediaEvent::PeerTrack {
             peer_key: key.into(),
-            track: Track::Screen,
+            track,
             on,
         })
         .await;
     }
 
-    pub(crate) async fn focus(&self, owner: &'static str) -> Layer {
+    async fn serving(&self, key: &str, track: Track, layer: Layer, reduced: bool) {
+        self.event(GroupMediaEvent::Serving {
+            peer_key: key.into(),
+            track,
+            layer,
+            reduced,
+        })
+        .await;
+    }
+
+    async fn watched(&self) -> Option<(String, Track)> {
         let (answer, read) = oneshot::channel();
-        self.step(Step::Focus(owner, answer)).await;
+        self.step(Step::Watched(answer)).await;
         read.await.unwrap()
     }
 
-    pub(crate) async fn screen_on(&self) -> bool {
+    async fn switched_on(&self) -> (bool, bool) {
         let (answer, read) = oneshot::channel();
-        self.step(Step::ScreenOn(answer)).await;
+        self.step(Step::SwitchedOn(answer)).await;
         read.await.unwrap()
+    }
+
+    async fn status(&self) -> serde_json::Map<String, Value> {
+        let s = self.dev.inner.lock().await;
+        let g = s.group_call.as_ref().unwrap();
+        crate::call::group_share::stage_status(&s.history, g).unwrap()
     }
 
     /// The frame-channel messages since the last call: (id, width, height, bytes).
@@ -386,6 +418,20 @@ pub(crate) fn page() -> Vec<Value> {
 
 fn kinds(events: &[Value]) -> Vec<&str> {
     events.iter().filter_map(|e| e["kind"].as_str()).collect()
+}
+
+/// The person clicks "Watch" on `username`'s `stream`, or (`None`) "Stop watching".
+fn click(what: Option<(&str, &str)>) -> Result<Value, String> {
+    let (username, stream) = what.map(|(u, s)| (u.into(), s.into())).unzip();
+    super::group_watch::group_call_watch(username, stream)
+}
+
+fn watching(username: &str, stream: &str) -> Value {
+    json!({ "kind": "watching", "username": username, "stream": stream })
+}
+
+fn watching_nothing(why: &str) -> Value {
+    json!({ "kind": "watching", "username": null, "stream": null, "reason": why })
 }
 
 fn stream(events: &[Value]) -> Vec<Value> {
@@ -447,6 +493,7 @@ async fn video_ready_once_the_call_is_installed() {
         peer_caps: PeerCaps::default(),
     };
     let platform = Platform {
+        camera: NoVideo,
         screen: NoVideo,
         screen_audio: NoScreenAudio,
         encoders: None,
@@ -486,11 +533,11 @@ async fn video_ready_once_the_call_is_installed() {
     drop(one);
 }
 
-/// Each member's share goes to the page on its own id, header and all, through the 1:1
-/// frame path; the page is told what is on which id, what the sharer serves, and when it
-/// ends. A frame ahead of its announcement binds the same id; a camera goes nowhere.
+/// The stream watched here goes to the page on its own id, header and all, through the 1:1
+/// frame path, and no other stream's does; the page is told what is on which id, what the
+/// sender serves of the one watched, and when each ends.
 #[tokio::test]
-async fn members_shares_reach_the_page_on_their_own_ids() {
+async fn the_stream_watched_reaches_the_page_on_its_own_id() {
     let rig = rig().await;
     page();
     rig.connected(CAROL).await;
@@ -499,8 +546,8 @@ async fn members_shares_reach_the_page_on_their_own_ids() {
     assert_eq!(
         events,
         vec![
-            json!({ "kind": "peer_connected", "username": "carol", "gshare": true }),
-            json!({ "kind": "peer_connected", "username": "dave", "gshare": false }),
+            json!({ "kind": "peer_connected", "username": "carol", "gshare": true, "gcam": true }),
+            json!({ "kind": "peer_connected", "username": "dave", "gshare": false, "gcam": false }),
         ]
     );
     let before = crate::now_secs() * 1000;
@@ -515,88 +562,146 @@ async fn members_shares_reach_the_page_on_their_own_ids() {
     );
     let since = events[0]["since"].as_u64().unwrap();
     assert!(since >= before && since <= crate::now_secs() * 1000 + 1000);
+    rig.track_of(CAROL, Track::Camera, true).await;
+    rig.track(DAVE, true).await;
+    let ids: Vec<Value> = stream(&page())
+        .iter()
+        .map(|e| json!([e["username"], e["stream"], e["id"]]))
+        .collect();
+    assert_eq!(
+        ids,
+        [json!(["carol", "camera", 4]), json!(["dave", "screen", 5])]
+    );
+    // Nobody has clicked anything: whatever comes, no picture, and no word on its quality.
+    rig.step(Step::Video(CAROL, Track::Screen, (64, 36))).await;
+    rig.serving(CAROL, Track::Screen, Layer::Thumb, false).await;
+    assert!(rig.sent().is_empty() && page().is_empty());
+    assert_eq!(rig.watched().await, None);
+    // Carol's screen.
+    assert_eq!(
+        click(Some(("carol", "screen"))),
+        Ok(json!({ "username": "carol", "stream": "screen" }))
+    );
+    assert_eq!(page(), vec![watching("carol", "screen")]);
+    assert_eq!(rig.watched().await, Some((CAROL.into(), Track::Screen)));
     rig.step(Step::Video(CAROL, Track::Screen, (64, 36))).await;
     assert_eq!(rig.sent(), vec![(3, 64, 36, 5 + 64 * 36 * 3 / 2)]);
     crate::call::frame_cmd::frame_ack(3, Some(320.0), Some(180.0), Some(false));
-    // Dave's frame first, then his announcement: the same id.
-    rig.step(Step::Video(DAVE, Track::Screen, (32, 18))).await;
-    assert_eq!(rig.sent(), vec![(4, 32, 18, 5 + 32 * 18 * 3 / 2)]);
-    crate::call::frame_cmd::frame_ack(4, None, None, Some(true));
-    rig.track(DAVE, true).await;
-    assert_eq!(stream(&page())[0]["id"], 4);
-    // A camera (out of scope) and an unknown member's off: nothing.
-    rig.step(Step::Video(CAROL, Track::Camera, (32, 18))).await;
-    rig.step(Step::VideoOff("nobody", Track::Screen)).await;
-    assert!(rig.sent().is_empty());
-    // What Carol serves us, labelled; the same again is not news.
-    for (layer, reduced) in [
-        (Layer::Thumb, false),
-        (Layer::Thumb, false),
-        (Layer::Thumb, true),
+    for (owner, track) in [(CAROL, Track::Camera), (DAVE, Track::Screen)] {
+        rig.step(Step::Video(owner, track, (32, 18))).await;
+        assert!(rig.sent().is_empty(), "a picture nobody asked for");
+    }
+    // What Carol serves us, labelled; the same again is not news, nor is what she says of
+    // the stream not watched.
+    for (track, layer, reduced) in [
+        (Track::Screen, Layer::Thumb, false),
+        (Track::Screen, Layer::Thumb, false),
+        (Track::Camera, Layer::Full, false),
+        (Track::Screen, Layer::Thumb, true),
     ] {
-        rig.event(GroupMediaEvent::Serving {
-            peer_key: CAROL.into(),
-            track: Track::Screen,
-            layer,
-            reduced,
-        })
-        .await;
+        rig.serving(CAROL, track, layer, reduced).await;
     }
     let served: Vec<Value> = stream(&page())
         .iter()
-        .map(|e| e["served"].clone())
+        .map(|e| json!([e["stream"], e["served"]]))
         .collect();
-    assert_eq!(served, vec![json!("thumb"), json!("reduced")]);
-    // She stops: the page is told, and her tile comes down on the channel.
-    rig.track(CAROL, false).await;
     assert_eq!(
-        stream(&page()),
+        served,
+        [json!(["screen", "thumb"]), json!(["screen", "reduced"])]
+    );
+    // Her camera instead: the screen's tile comes down, its late frame goes nowhere, and it
+    // is still on for whoever wants it.
+    click(Some(("carol", "camera"))).unwrap();
+    assert_eq!(page(), vec![watching("carol", "camera")]);
+    assert_eq!(rig.sent(), vec![(3, 0, 0, 5)]);
+    assert_eq!(rig.watched().await, Some((CAROL.into(), Track::Camera)));
+    rig.step(Step::Video(CAROL, Track::Screen, (64, 36))).await;
+    assert!(rig.sent().is_empty());
+    rig.step(Step::Video(CAROL, Track::Camera, (32, 18))).await;
+    assert_eq!(rig.sent(), vec![(4, 32, 18, 5 + 32 * 18 * 3 / 2)]);
+    let status = rig.status().await;
+    assert_eq!(
+        status["watching"],
+        json!({ "username": "carol", "stream": "camera" })
+    );
+    assert_eq!(status["streams"][0]["stream"], "screen");
+    assert_eq!(status["streams"][0].get("served"), None, "said of then");
+    // A stream that is not on is not watched, and what was still is.
+    assert!(click(Some(("dave", "camera"))).is_err());
+    assert!(click(Some(("nobody", "screen"))).is_err());
+    assert!(click(Some(("carol", "microphone"))).is_err());
+    assert_eq!(rig.watched().await, Some((CAROL.into(), Track::Camera)));
+    // An unknown member's off: nothing.
+    rig.step(Step::VideoOff("nobody", Track::Screen)).await;
+    assert!(rig.sent().is_empty() && page().is_empty());
+    // "Stop watching", and nothing is.
+    assert_eq!(click(None), Ok(Value::Null));
+    assert_eq!(page(), vec![watching_nothing("user")]);
+    assert_eq!(rig.sent(), vec![(4, 0, 0, 5)]);
+    assert_eq!(rig.watched().await, None);
+    assert_eq!(click(None), Ok(Value::Null));
+    assert!(
+        page().is_empty() && rig.sent().is_empty(),
+        "nothing to stop"
+    );
+    // She stops sharing while we watch: the page is told both, and her tile comes down.
+    click(Some(("carol", "screen"))).unwrap();
+    page();
+    rig.track(CAROL, false).await;
+    let events = page();
+    assert_eq!(
+        stream(&events),
         vec![
             json!({ "kind": "member_stream", "username": "carol", "stream": "screen",
                      "id": 3, "on": false, "reason": "stopped" })
         ]
     );
+    assert_eq!(events.last(), Some(&watching_nothing("stopped")));
+    assert_eq!(rig.watched().await, None);
     assert_eq!(rig.sent(), vec![(3, 0, 0, 5)]);
     // The engine's own off for it: the marker again (the page takes the first).
     rig.step(Step::VideoOff(CAROL, Track::Screen)).await;
     assert_eq!(rig.sent(), vec![(3, 0, 0, 5)]);
-    // `call_status` for a page reloaded now: Dave's share, the switches, the stage.
-    let status = {
-        let s = rig.dev.inner.lock().await;
-        let g = s.group_call.as_ref().unwrap();
-        crate::call::group_share::stage_status(&s.history, g).unwrap()
-    };
+    // `call_status` for a page reloaded now: what is on, the switches, the stage.
+    let status = rig.status().await;
     assert_eq!(status["video_ready"], true);
     assert_eq!(status["screen_on"], false);
-    assert_eq!(status["streams"][0]["username"], "dave");
-    assert_eq!(status["streams"][0]["id"], 4);
-    assert_eq!(status["streams"].as_array().unwrap().len(), 1);
+    assert_eq!(status["camera_on"], false);
+    assert_eq!(status["watching"], Value::Null);
+    assert_eq!(status["cams"], json!({ "carol": true, "dave": false }));
+    assert_eq!(status["streams"][0]["username"], "carol");
+    assert_eq!(status["streams"][0]["stream"], "camera");
+    assert_eq!(status["streams"][1]["username"], "dave");
+    assert_eq!(status["streams"][1]["id"], 5);
+    assert_eq!(status["streams"].as_array().unwrap().len(), 2);
     assert_eq!(status["reconnecting"], json!([]));
+    let nobody = json!({ "watchers": [], "seen": [], "cant": ["dave"], "limited": [] });
+    assert_eq!(status["reach"], nobody);
+    assert_eq!(status["camera_reach"], nobody);
 }
 
-/// The page's `thumb` for a member's stream is what the engine reads as the focus behind its
-/// `Want`, from either command, the newest counting; only the share on the stage is heard,
-/// at its sharer's own level, which the share-volume commands set by name.
+/// Only the share watched here is heard, at its sharer's own level, which the share-volume
+/// commands set by name. How the page shows a stream says nothing of what is watched.
 #[tokio::test]
-async fn the_pages_word_is_the_focus_and_the_stage_is_what_is_heard() {
+async fn the_share_watched_is_what_is_heard() {
     let rig = rig().await;
     rig.connected(CAROL).await;
     rig.connected(DAVE).await;
     rig.track(CAROL, true).await; // 3
     rig.track(DAVE, true).await; // 4
-    assert_eq!(rig.focus(CAROL).await, Layer::Full, "nothing said: full");
     use crate::call::frame_cmd::{frame_ack as call_frame_ack, tile_room as call_tile_room};
     use crate::call::volume::{call_set_share_gain, call_set_share_muted, call_share_volume};
     call_tile_room(3, 300.0, 170.0, Some(true));
     call_frame_ack(4, Some(1600.0), Some(900.0), Some(false));
-    assert_eq!(rig.focus(CAROL).await, Layer::Thumb);
-    assert_eq!(rig.focus(DAVE).await, Layer::Full);
-    // Another id (our own preview) says nothing about anyone's share.
-    call_tile_room(102, 300.0, 170.0, Some(true));
-    assert_eq!(rig.focus(DAVE).await, Layer::Full);
-    // Only Dave's sound — the stage's — and at his level.
+    assert_eq!(rig.watched().await, None, "a click, and nothing else");
+    rig.step(Step::Sound(DAVE, 5)).await;
+    assert!(rig.aux.drain().is_empty(), "nothing is watched");
+    // Only Dave's sound — his share is watched, whatever size it is shown at — at his level.
+    click(Some(("dave", "screen"))).unwrap();
+    call_tile_room(4, 300.0, 170.0, Some(true));
+    assert_eq!(rig.watched().await, Some((DAVE.into(), Track::Screen)));
     rig.step(Step::Sound(CAROL, 7)).await;
-    assert!(rig.aux.drain().is_empty(), "a thumbnail's sound was played");
+    assert!(rig.aux.drain().is_empty(), "a share not watched was heard");
     rig.step(Step::Sound(DAVE, 5)).await;
     assert_eq!(rig.aux.drain().len(), 1);
     assert_eq!(LEVEL.load(SeqCst), 50, "the default share level");
@@ -608,270 +713,54 @@ async fn the_pages_word_is_the_focus_and_the_stage_is_what_is_heard() {
     rig.step(Step::Sound(DAVE, 5)).await;
     assert_eq!(LEVEL.load(SeqCst), 80);
     assert_eq!(rig.aux.drain().len(), 1);
-    // The viewer puts Carol on the stage: her sound (muted for this call), not his.
-    call_tile_room(3, 1600.0, 900.0, Some(false));
-    call_tile_room(4, 300.0, 170.0, Some(true));
+    // Carol's share instead: her sound (muted for this call), not his.
+    click(Some(("carol", "screen"))).unwrap();
     rig.step(Step::Sound(DAVE, 5)).await;
     assert!(rig.aux.drain().is_empty());
     rig.step(Step::Sound(CAROL, 7)).await;
     assert_eq!(rig.aux.drain().len(), 1);
     assert_eq!(LEVEL.load(SeqCst), 0, "muted");
+    // Her camera: a share's sound does not come with it.
+    rig.track_of(CAROL, Track::Camera, true).await;
+    click(Some(("carol", "camera"))).unwrap();
+    rig.step(Step::Sound(CAROL, 7)).await;
+    assert!(rig.aux.drain().is_empty());
     // The call over, the commands reach no stage.
     drop(rig.dev.inner.lock().await.group_call.take());
     assert!(super::group_stage::live().is_none());
+    assert!(click(Some(("carol", "screen"))).is_err());
 }
 
-/// Our share in a group call is the call's own switches: the share command reaches them,
-/// the engine reads them, and a capture that stops by itself turns them off.
+/// Our camera and our share in a group call are the call's own switches: the commands reach
+/// them, the engine reads them, and a capture that stops by itself turns its own off.
 #[tokio::test]
-async fn the_share_switches_are_the_calls() {
+async fn the_camera_and_share_switches_are_the_calls() {
     let rig = rig().await;
     {
         let s = rig.dev.inner.lock().await;
         let media = crate::call::group_share::share_switches(&s).expect("the group call's");
         crate::call::capture::switch_screen(media, true);
+        let media = crate::call::group_share::camera_switches(&s).expect("the group call's");
+        crate::call::capture::switch_camera(media, true);
     }
-    assert!(rig.screen_on().await);
+    assert_eq!(rig.switched_on().await, (true, true));
+    assert_eq!(rig.status().await["camera_on"], true);
     {
         let s = rig.dev.inner.lock().await;
         let media = crate::call::group_share::capture_switches(&s).expect("the group call's");
         crate::call::capture::switch_screen(media, false);
     }
-    assert!(!rig.screen_on().await, "a lost share is off for the engine");
-    let s = rig.dev.inner.lock().await;
     assert_eq!(
-        crate::call::group_share::camera_switches(&s)
-            .err()
-            .as_deref(),
-        Some(crate::call::group_share::GROUP_CAMERA)
+        rig.switched_on().await,
+        (true, false),
+        "a lost share is off for the engine"
     );
-}
-
-/// Who sees our share: by name, those that cannot (older versions) by the caps their
-/// devices sent or proved on the leg, and again when the call's membership changes while we
-/// share.
-#[tokio::test]
-async fn share_reach_follows_the_audience_and_the_members() {
-    let rig = rig().await;
-    rig.connected(CAROL).await;
-    rig.connected(DAVE).await;
     {
         let s = rig.dev.inner.lock().await;
-        let media = crate::call::group_share::share_switches(&s).unwrap();
-        crate::call::capture::switch_screen(media, true);
+        let media = crate::call::group_share::capture_switches(&s).expect("the group call's");
+        crate::call::capture::switch_camera(media, false);
     }
-    page();
-    rig.event(GroupMediaEvent::Viewers {
-        full: vec![CAROL.into()],
-        thumb: Vec::new(),
-        limited: Vec::new(),
-    })
-    .await;
-    assert_eq!(
-        page(),
-        vec![
-            json!({ "kind": "share_reach", "seen": ["carol"], "cant": ["dave"],
-                     "limited": [] })
-        ]
-    );
-    // Dave's device proves it can on the leg: known from now on, and the page told.
-    rig.event(GroupMediaEvent::Capable {
-        peer_key: DAVE.into(),
-    })
-    .await;
-    assert_eq!(
-        page(),
-        vec![
-            json!({ "kind": "peer_connected", "username": "dave", "gshare": true }),
-            json!({ "kind": "share_reach", "seen": ["carol"], "cant": [], "limited": [] }),
-        ]
-    );
-    assert_eq!(
-        rig.call(|c| c.peer_caps.group_share(DAVE)).await,
-        Some(true)
-    );
-    // Carol's leg drops while we share: the reach again, without her.
-    rig.event(GroupMediaEvent::Viewers {
-        full: Vec::new(),
-        thumb: vec![DAVE.into()],
-        limited: vec![DAVE.into()],
-    })
-    .await;
-    page();
-    rig.event(GroupMediaEvent::PeerLeft {
-        peer_key: CAROL.into(),
-    })
-    .await;
-    past_drop_grace().await;
-    let events = page();
-    assert_eq!(
-        events.last().unwrap(),
-        &json!({ "kind": "share_reach", "seen": ["dave"], "cant": [], "limited": ["dave"] })
-    );
-}
-
-/// A member's leg dropping is not their leaving: the page hears "dropped", their share ends
-/// "dropped", they are reconnecting; back, their share returns on the same id, in the same
-/// place in the order, with the page's pick of it kept. Their terminal — before or after
-/// the leg goes — is a leave, and gives the id back.
-#[tokio::test]
-async fn a_drop_comes_back_and_a_leave_does_not() {
-    let rig = rig().await;
-    rig.connected(CAROL).await;
-    rig.connected(DAVE).await;
-    rig.track(CAROL, true).await;
-    let since = page().last().unwrap()["since"].clone();
-    crate::call::frame_cmd::tile_room(3, 1600.0, 900.0, Some(false));
-    rig.sent();
-    rig.event(GroupMediaEvent::PeerLeft {
-        peer_key: CAROL.into(),
-    })
-    .await;
-    assert_eq!(
-        page(),
-        Vec::<serde_json::Value>::new(),
-        "a drop said before its grace"
-    );
-    past_drop_grace().await;
-    assert_eq!(
-        page(),
-        vec![
-            json!({ "kind": "member_stream", "username": "carol", "stream": "screen", "id": 3,
-                    "on": false, "reason": "dropped" }),
-            json!({ "kind": "peer_left", "username": "carol", "reason": "dropped" }),
-        ]
-    );
-    assert_eq!(rig.sent(), vec![(3, 0, 0, 5)]);
-    let reconnecting = |rig: &Rig| {
-        let inner = rig.dev.inner.clone();
-        async move {
-            let s = inner.lock().await;
-            let g = s.group_call.as_ref().unwrap();
-            crate::call::group_share::stage_status(&s.history, g).unwrap()["reconnecting"].clone()
-        }
-    };
-    assert_eq!(reconnecting(&rig).await, json!(["carol"]));
-    // The pair is brought back (`group_recover`): her leg is up, her share re-announced.
-    rig.connected(CAROL).await;
-    assert_eq!(reconnecting(&rig).await, json!([]));
-    rig.track(CAROL, true).await;
-    let events = page();
-    let back = events.last().unwrap();
-    assert_eq!(
-        (back["id"].clone(), back["since"].clone()),
-        (json!(3), since)
-    );
-    assert_eq!(rig.focus(CAROL).await, Layer::Full, "the pick kept");
-    // Dave hangs up: his terminal, then his leg ends.
-    rig.track(DAVE, true).await;
-    page();
-    let leave = rig.terminal(DAVE, CallTerminalReason::DeclinedHere);
-    super::group_signal::handle_group_answer_signal(&rig.dev.inner, &rig.dev.client, leave).await;
-    assert_eq!(
-        stream(&page()),
-        vec![
-            json!({ "kind": "member_stream", "username": "dave", "stream": "screen",
-                     "id": 4, "on": false, "reason": "left" })
-        ]
-    );
-    assert_eq!(
-        rig.call(|c| c.stage.get(DAVE, Track::Screen)).await,
-        Some(None)
-    );
-    rig.event(GroupMediaEvent::PeerLeft {
-        peer_key: DAVE.into(),
-    })
-    .await;
-    assert_eq!(
-        page(),
-        vec![json!({ "kind": "peer_left", "username": "dave", "reason": "left" })]
-    );
-    // Carol's leg drops, and then her terminal comes (within the grace, as a hang-up's
-    // does): it was a leave after all, and the page never heard of a drop.
-    rig.event(GroupMediaEvent::PeerLeft {
-        peer_key: CAROL.into(),
-    })
-    .await;
-    let leave = rig.terminal(CAROL, CallTerminalReason::DeclinedHere);
-    super::group_signal::handle_group_answer_signal(&rig.dev.inner, &rig.dev.client, leave).await;
-    past_drop_grace().await;
-    let events = page();
-    assert!(
-        events.contains(&json!({ "kind": "peer_left", "username": "carol", "reason": "left" })),
-        "{events:?}"
-    );
-    assert!(
-        !events.iter().any(|e| e["reason"] == "dropped"),
-        "a leave shown as a drop first: {events:?}"
-    );
-    assert!(
-        events.contains(
-            &json!({ "kind": "member_stream", "username": "carol", "stream": "screen",
-                                  "id": 3, "on": false, "reason": "left" })
-        ),
-        "her share not ended: {events:?}"
-    );
-    assert_eq!(reconnecting(&rig).await, json!([]));
-}
-
-/// However the call ends, the engine is stopped, the page's commands reach nothing of it,
-/// and what it captured stops — hang-up, the coordinator's end, the engine's own end or
-/// failure, and the session dropping it (vault lock, account wipe, no answer: all take it).
-#[tokio::test]
-async fn every_end_takes_the_media_down() {
-    let g = Arc::new(group(CALL_RING_TIMEOUT_SECS));
-    for how in [
-        "hang-up",
-        "coordinator",
-        "engine end",
-        "engine failure",
-        "taken",
-    ] {
-        let rig = rig_in(g.clone(), &[]).await;
-        {
-            let s = rig.dev.inner.lock().await;
-            let media = crate::call::group_share::share_switches(&s).unwrap();
-            crate::call::capture::switch_screen(media, true);
-        }
-        page();
-        match how {
-            "hang-up" => {
-                crate::call::group_end::group_call_hangup_inner(&rig.dev.inner)
-                    .await
-                    .unwrap();
-            }
-            "coordinator" => {
-                let end = rig.terminal(&rig.g.alice_key, CallTerminalReason::CallerCancelled);
-                super::group_signal::handle_group_answer_signal(
-                    &rig.dev.inner,
-                    &rig.dev.client,
-                    end,
-                )
-                .await;
-            }
-            "engine end" => rig.step(Step::End).await,
-            "engine failure" => rig.step(Step::Fail).await,
-            _ => drop(rig.dev.inner.lock().await.group_call.take()),
-        }
-        settle().await;
-        assert!(rig.dev.inner.lock().await.group_call.is_none(), "{how}");
-        if how.starts_with("engine") {
-            assert!(kinds(&page()).contains(&"ended"), "{how}");
-        } else {
-            assert!(rig.stopped.load(SeqCst), "{how}: the engine runs on");
-        }
-        assert!(super::group_stage::live().is_none(), "{how}");
-        let stopped: Vec<Capturing> = CAPTURE_STOPPED.with(|s| s.borrow_mut().drain(..).collect());
-        assert_eq!(
-            stopped,
-            vec![Capturing {
-                camera: false,
-                screen: true,
-                screen_audio: false
-            }],
-            "{how}"
-        );
-    }
+    assert_eq!(rig.switched_on().await, (false, false), "and a lost camera");
 }
 
 /// The group media engine runs only with the feature on in a build that carries it; every

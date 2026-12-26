@@ -163,6 +163,23 @@ impl Mesh {
         super::group_seen::running(&*self.nodes[k].dev.inner.lock().await, &self.g.group_id)
     }
 
+    /// Until `n` messages wait in device `k`'s mailbox (bounded: the caller looks at what came).
+    pub(crate) async fn queued(&self, k: usize, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let waiting = |e: &Engines| e.mailbox.iter().filter(|(to, _)| *to == k).count();
+        while waiting(&self.engines.lock().unwrap()) < n && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Until device `k` believes the call runs (bounded, as [`queued`](Self::queued)).
+    pub(crate) async fn told(&self, k: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while self.seen(k).await.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Device `k` presses the group's call button while it believes the call runs: as
     /// `group_rejoin::rejoin_group_call` after the audio — the call installed (a rejoin),
     /// then `begin`, and its watch running (its outcome: `true` = nobody was there).
@@ -192,7 +209,9 @@ impl Mesh {
         call.recover_cadence = cadence;
         let install = {
             let mut s = node.dev.inner.lock().await;
-            let installed = install_group_call(&mut s, &node.dev.client, call, &GroupSetup::Rejoin)
+            let reserved = s.call_setup_seq;
+            let setup = GroupSetup::Rejoin { reserved };
+            let installed = install_group_call(&mut s, &node.dev.client, call, &setup)
                 .unwrap_or_else(|e| panic!("not installed: {e}"));
             let rejoin = s.group_call.as_mut().unwrap().rejoin.as_mut().unwrap();
             // Pressed and installed in one step here: what it believed at the install is

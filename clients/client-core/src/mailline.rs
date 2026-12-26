@@ -35,6 +35,13 @@ pub struct Placed {
     pub queued: bool,
 }
 
+impl Placed {
+    /// Is there nothing to be posted now?
+    pub fn is_empty(&self) -> bool {
+        self.now.is_empty()
+    }
+}
+
 /// What one post came to.
 #[derive(Debug)]
 pub enum Posted {
@@ -92,6 +99,11 @@ impl Client {
         }
     }
 
+    /// Is the envelope `id` one that was placed to go now?
+    pub(crate) fn goes_now(&self, placed: &Placed, id: &str) -> bool {
+        placed.now.iter().any(|(_, env)| env.msg_id == id)
+    }
+
     /// [`place`](Self::place) for what is worth nothing later (a typing signal): what cannot go
     /// now is dropped.
     pub fn place_now_or_never(&self, history: &History, envelopes: Vec<Envelope>) -> Placed {
@@ -118,6 +130,12 @@ impl Client {
     /// Post what was placed to go now, each once however long the relay refuses it for rate
     /// (up to the patience); the first error, once all were tried.
     pub async fn post_placed(&self, placed: Placed) -> Result<()> {
+        let mut posted = self.post_each(placed).await.into_iter();
+        posted.try_for_each(|(_, went)| went)
+    }
+
+    /// [`post_placed`](Self::post_placed): what became of each envelope, by its id.
+    pub async fn post_each(&self, placed: Placed) -> Vec<(String, Result<()>)> {
         let posts = placed.now.into_iter().map(|(line, env)| async move {
             crate::sealorder::posting(&env);
             let url = format!("{}/v1/messages", self.base_url);
@@ -133,10 +151,13 @@ impl Client {
                 })
                 .await;
             drop(line);
-            crate::ensure_ok(resp?).await
+            let went = match resp {
+                Ok(resp) => crate::ensure_ok(resp).await,
+                Err(e) => Err(e),
+            };
+            (env.msg_id, went)
         });
-        let results: Vec<Result<()>> = futures_util::future::join_all(posts).await;
-        results.into_iter().collect()
+        futures_util::future::join_all(posts).await
     }
 
     /// Post `envelope` once, at the head of its mailbox's `line`.

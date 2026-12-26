@@ -21,6 +21,10 @@ pub(crate) async fn establish_group_leg(
 ) {
     {
         let mut s = inner.lock().await;
+        // (Taken out of the group since they offered: no room of theirs, nor one of ours.)
+        if super::outcall::gone(&s, &peer_key) {
+            return;
+        }
         let Some(gc) = s
             .group_call
             .as_mut()
@@ -167,7 +171,7 @@ pub(crate) async fn spawn_group_call(
         let mut s = inner.lock().await;
         let mute = super::group_join::starting_mute(&s, &call_instance, &setup)?;
         // (On from another call of the group: as it was there.)
-        let carried = matches!(setup, super::group_join::GroupSetup::Rejoin)
+        let carried = matches!(setup, super::group_join::GroupSetup::Rejoin { .. })
             .then(|| super::group_glare::take_mute(&mut s, &group_id));
         let mute = carried.flatten().unwrap_or(mute);
         (
@@ -290,8 +294,11 @@ pub(crate) async fn call_pressed(
         CallSlot::reserve_locked(inner, &mut s).ok_or("already in a call")?
     };
     let started = group_call_start_inner(inner, group_id).await;
-    slot.release().await;
-    started
+    // Hung up before it rang anybody: whatever it ran into on its way down is no news.
+    match slot.release().await {
+        true => started,
+        false => Ok(()),
+    }
 }
 
 /// What the group's call button does: get into the group's running call when this device
@@ -331,7 +338,7 @@ pub(crate) async fn start_fresh_group_call(
 }
 
 /// The members of `group_id` besides us, `me`.
-fn others_in(s: &Session, group_id: &str, me: &str) -> Vec<client_core::GroupMember> {
+pub(super) fn others_in(s: &Session, group_id: &str, me: &str) -> Vec<client_core::GroupMember> {
     let members = s.history.group(group_id).map(|g| g.members.iter());
     let others = members.into_iter().flatten();
     others
@@ -340,19 +347,39 @@ fn others_in(s: &Session, group_id: &str, me: &str) -> Vec<client_core::GroupMem
         .collect()
 }
 
+/// Whose devices a call's offers go to: every member's, and our own others.
+pub(super) fn whom_to_warm(others: &[client_core::GroupMember], me: &str) -> Vec<String> {
+    let others = others.iter().map(|m| m.username.clone());
+    others.chain([me.to_string()]).collect()
+}
+
 /// [`ring_every_member`], unless somebody else's ring of this group comes before our offers are
 /// out: then we answer that one (`group_glare`).
 async fn ring_the_group(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
-    super::group_glare::prepares(&mut *inner.lock().await, Some(group_id));
-    let rung = ring_every_member(inner, group_id).await;
-    super::group_glare::prepares(&mut *inner.lock().await, None);
+    let reserved = {
+        let mut s = inner.lock().await;
+        let reserved = super::group_start::reserved(&s)?;
+        super::group_glare::prepares(&mut s, Some(group_id));
+        reserved
+    };
+    let rung = ring_every_member(inner, group_id, reserved).await;
+    {
+        let mut s = inner.lock().await;
+        if super::group_start::given_up(&s, reserved).is_ok() {
+            super::group_glare::prepares(&mut s, None);
+        }
+    }
     match rung {
         Err(gave_way) if gave_way == super::group_glare::GAVE_WAY => Ok(()),
         rung => rung,
     }
 }
 
-async fn ring_every_member(inner: &Arc<Mutex<Session>>, group_id: &str) -> Result<(), String> {
+async fn ring_every_member(
+    inner: &Arc<Mutex<Session>>,
+    group_id: &str,
+    reserved: u64,
+) -> Result<(), String> {
     let (client, me, my_key, group_name, others) = {
         let s = inner.lock().await;
         let client = s.client.clone().ok_or("not configured")?;
@@ -374,14 +401,23 @@ async fn ring_every_member(inner: &Arc<Mutex<Session>>, group_id: &str) -> Resul
     }
     // Off-lock: every member's verified roster (so their linked devices are rung) and our
     // own (for the sibling terminal fan). Preparation below is then network-free.
-    for member in &others {
-        warm_call_routes(inner, &client, &member.username).await;
-    }
-    warm_call_routes(inner, &client, &me).await;
-    check_group_names(inner, &client, group_id).await;
     // The deadlines stamped below leave this device in the relay's time (see
     // `sync_call_clock`); normally a no-op.
-    sync_call_clock(&client, std::time::Duration::from_millis(2500)).await;
+    let clock = sync_call_clock(&client, std::time::Duration::from_millis(2500));
+    let names = whom_to_warm(&others, &me);
+    let warm = async {
+        tokio::join!(
+            super::warm::warm_routes_at_once(inner, &client, &names),
+            clock
+        );
+        check_group_names(inner, &client, group_id).await;
+    };
+    // Somebody else's ring of this group meanwhile: there is nothing left to look up, ours will
+    // not be (`before_ours` below).
+    tokio::select! {
+        () = warm => {}
+        () = super::group_glare::until_another_rings(inner, group_id) => {}
+    }
 
     let call_instance = client_core::call::CallTicket::mint().call_id;
     let ring_id = client_core::callstate::random_call_id();
@@ -401,6 +437,8 @@ async fn ring_every_member(inner: &Arc<Mutex<Session>>, group_id: &str) -> Resul
         if !is_current(&s, &client) {
             return Err("not configured".into());
         }
+        // Hung up while the members were looked up: not one offer goes out.
+        super::group_start::given_up(&s, reserved)?;
         if super::group_glare::before_ours(inner, &client, &mut s, group_id) {
             return Err(super::group_glare::GAVE_WAY.into());
         }
@@ -496,8 +534,12 @@ fn accept_shown(
         return Err("already in a call".into());
     }
     let client = s.client.clone().ok_or("not configured")?;
-    claim_ring(inner, &client, s, offer, carried)?;
-    eng().emit("group_call", serde_json::json!({ "kind": "claiming" }));
+    let of = (offer.group_id.clone(), offer.ring_handle.clone());
+    match claim_ring(inner, &client, s, offer, carried) {
+        Ok(()) => eng().emit("group_call", serde_json::json!({ "kind": "claiming" })),
+        // (Which tells the page, whoever pressed Answer.)
+        Err(why) => super::group_answer::failed(s, (&of.0, &of.1), why),
+    }
     Ok(())
 }
 
@@ -509,7 +551,7 @@ pub(super) fn claim_ring(
     client: &Arc<Client>,
     s: &mut Session,
     offer: PendingGroupOffer,
-    carried: super::group_glare::Carried,
+    mut carried: super::group_glare::Carried,
 ) -> Result<(), String> {
     let answering_device_id = s.history.self_device_id();
     s.account.as_ref().ok_or("locked")?;
@@ -537,20 +579,38 @@ pub(super) fn claim_ring(
         client_core::callstate::CallPhase::Claiming,
         now_secs(),
     );
-    send_group_call_claim_to_coordinator(
-        client,
-        s,
-        &offer.coordinator,
-        &offer.group_id,
-        &offer.call_instance,
-        &offer.ring_id,
-        &claim_nonce,
-        &answering_device_id,
-        &reply_to_mailbox,
-        expires_at,
-    )?;
-    s.persist()?;
+    let (sent, claim) = crate::outbox::sends(s, |s| {
+        send_group_call_claim_to_coordinator(
+            client,
+            s,
+            &offer.coordinator,
+            &offer.group_id,
+            &offer.call_instance,
+            &offer.ring_id,
+            &claim_nonce,
+            &answering_device_id,
+            &reply_to_mailbox,
+            expires_at,
+        )
+    });
+    if let Err(error) = sent.and_then(|()| s.persist()) {
+        // Not on the disk, so not to be posted, now or later.
+        super::group_answer::withdraw(s, &offer, &claim);
+        return Err(match claim.is_empty() {
+            true => error, // not even sealed
+            false => crate::outbox::NOT_SAVED.into(),
+        });
+    }
     let call_instance = offer.call_instance.clone();
+    // Muted by its user, or its audio taken by another call, before the winner is named.
+    let mute = || super::switches::Mute::new(Arc::default());
+    carried.mute.get_or_insert_with(mute);
+    s.crossing.pressed = carried.started.then(|| call_instance.clone());
+    // What our offers will need: asked for while the coordinator decides, not after it has.
+    let me = s.account.as_ref().map(|a| a.account_id().to_string());
+    let me = me.unwrap_or_default();
+    let names = whom_to_warm(&others_in(s, &offer.group_id, &me), &me);
+    let warming = super::warm::Warming::begin(inner, client, names);
     s.group_claiming = Some(PendingGroupClaim {
         offer,
         claim_nonce: claim_nonce.clone(),
@@ -558,11 +618,14 @@ pub(super) fn claim_ring(
         won: None,
         offers_out: false,
         carried,
+        warming,
     });
     // No winner within seconds (the starter's device off, locked, cut off): we get in by
     // ourselves (`group_fallback`), long before the claim's own deadline.
-    super::group_fallback::arm(inner, client, &call_instance, &claim_nonce);
+    let answer = (call_instance.as_str(), claim_nonce.as_str());
+    super::group_fallback::arm(inner, client, answer, claim, expires_at);
     super::group_join::spawn_claim_timeout(inner, call_instance, claim_nonce, expires_at);
+    s.word.awaited(); // the starter's, that this device is the one
     Ok(())
 }
 
@@ -595,11 +658,10 @@ pub(crate) async fn finish_group_call_accept_within(
     warm_up: std::time::Duration,
 ) -> Result<(), String> {
     use super::group_join::{won_claim, GroupSetup, JOIN_ENDED};
-    let (me, my_key, others, target) = {
+    let (me, my_key, others, target, warming) = {
         let s = inner.lock().await;
-        let offer = &won_claim(&s, call_instance, claim_nonce)
-            .ok_or(JOIN_ENDED)?
-            .offer;
+        let claim = won_claim(&s, call_instance, claim_nonce).ok_or(JOIN_ENDED)?;
+        let (offer, warming) = (&claim.offer, claim.warming.clone());
         let account = s.account.as_ref().ok_or("locked")?;
         let me = account.account_id().to_string();
         let my_key = account.ratchet_ref().identity_key();
@@ -618,28 +680,20 @@ pub(crate) async fn finish_group_call_accept_within(
             offer.coordinator.clone(),
             offer.deadline,
         );
-        (me, my_key, others, target)
+        (me, my_key, others, target, warming)
     };
     let (group_id, group_name, ring_id, ring_handle, coordinator, deadline) = target;
-    // Announce ourselves to every member: warm their rosters off-lock first, exactly as
-    // the coordinator did when it rang — within a bound, because the won claim keeps the
-    // account busy meanwhile, and stopping as soon as the join is ended.
+    // Announce ourselves to every member: their rosters are warmed off-lock first, exactly as
+    // the coordinator did when it rang (since our answer, as a rule: `claim_ring`) — within a
+    // bound, because the won claim keeps the account busy meanwhile.
     let warmed = tokio::time::timeout(warm_up, async {
-        for member in &others {
-            warm_call_routes(inner, client, &member.username).await;
-            if won_claim(&*inner.lock().await, call_instance, claim_nonce).is_none() {
-                return false;
-            }
-        }
-        warm_call_routes(inner, client, &me).await;
+        let names = whom_to_warm(&others, &me);
+        warming.finish(inner, client, &names).await;
         check_group_names(inner, client, &group_id).await;
-        true
     })
     .await;
-    match warmed {
-        Err(_) => return Err("the group call could not be prepared in time".into()),
-        Ok(false) => return Err(JOIN_ENDED.into()),
-        Ok(true) => {}
+    if warmed.is_err() {
+        return Err("the group call could not be prepared in time".into());
     }
     // Still ours — and from this moment our offers may be out: an end of the join is told
     // to every member from here (`leave_unjoined`), not to the coordinator alone.
@@ -654,18 +708,33 @@ pub(crate) async fn finish_group_call_accept_within(
         };
         claim.offers_out = true;
     }
-    let my_tickets = match send_offers_for_group(
-        inner,
-        client,
-        &group_id,
-        call_instance,
-        &ring_id,
-        &coordinator,
-        deadline,
-        &others,
-    )
-    .await
-    {
+    let offered = loop {
+        let offered = send_offers_for_group(
+            inner,
+            client,
+            &group_id,
+            call_instance,
+            &ring_id,
+            &coordinator,
+            deadline,
+            &others,
+        )
+        .await;
+        // The relay takes nothing from us just now, and said when it will.
+        let refused = |error: &String| super::relay_busy::refused(error);
+        if !offered.as_ref().is_err_and(refused) {
+            break offered;
+        }
+        let wanted = || async {
+            let s = inner.lock().await;
+            won_claim(&s, call_instance, claim_nonce).is_some()
+        };
+        let until = deadline.expires_at;
+        if !super::group_answer::until_relay_takes(client, until, wanted).await {
+            break offered;
+        }
+    };
+    let my_tickets = match offered {
         Ok(tickets) => tickets,
         Err(error) => {
             // Some may have got through before it failed (or timed out).

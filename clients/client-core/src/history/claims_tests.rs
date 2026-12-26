@@ -239,6 +239,7 @@ fn our_devices_are_those_our_signing_key_lists() {
                 sender_identity_key: from(),
                 peer_key: "carol".into(),
                 disappearing_secs: Some(5),
+                set: None,
             },
             InboundEvent::SelfReadSeen {
                 sender_identity_key: from(),
@@ -261,6 +262,7 @@ fn our_devices_are_those_our_signing_key_lists() {
             InboundEvent::SelfProfileUpdate {
                 sender_identity_key: from(),
                 avatar: Some("data:image/png;base64,AAAA".into()),
+                set: None,
             },
             InboundEvent::ForwardedIncoming {
                 sender_identity_key: from(),
@@ -277,6 +279,7 @@ fn our_devices_are_those_our_signing_key_lists() {
             InboundEvent::GroupMemberLeft {
                 sender_identity_key: from(),
                 group_id: "g".into(),
+                epoch: None,
             },
         ] {
             h.apply(&event);
@@ -385,6 +388,7 @@ fn a_member_speaks_through_the_devices_their_signing_key_lists() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     };
     learn(&mut h, "max", &mispaired_on("dave"));
@@ -416,6 +420,7 @@ fn another_groups_list_changes_nothing_in_this_one() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     };
     let mut h = bobs();
@@ -478,6 +483,7 @@ fn a_renamed_members_new_device_speaks_for_them() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     });
     // What came meanwhile is shown once every member was looked at.
@@ -507,6 +513,7 @@ fn what_waited_is_released_as_its_own_members() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     };
     h.apply_at(&said("max-phone"), 1_000);

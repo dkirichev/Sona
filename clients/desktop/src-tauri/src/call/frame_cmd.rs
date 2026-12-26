@@ -43,10 +43,6 @@ pub async fn call_media_channel(
 ///
 /// The page acknowledges its own previews (101, 102) the same way, which is what lets them
 /// be sent one at a time; a page that never does gets them as it always did.
-///
-/// For a group member's stream (3..=16, a group call running the media engine) `thumb` is
-/// also what the page shows of that share — the focus behind what its sharer sends us (see
-/// [`call_tile_room`]).
 #[tauri::command]
 pub fn call_frame_ack(
     webview: tauri::Webview,
@@ -64,11 +60,6 @@ pub fn call_frame_ack(
 pub(crate) fn frame_ack(track: u8, tile_w: Option<f64>, tile_h: Option<f64>, thumb: Option<bool>) {
     let room = tile_w.map(device_px).zip(tile_h.map(device_px));
     media_shell::frames::acked(track, room, thumb);
-    if crate::call::group_streams::is_group_stream(track) {
-        if let Some(stage) = crate::call::group_stage::live() {
-            stage.page_says(track, thumb);
-        }
-    }
 }
 
 /// A size from the page, in device pixels. Taken as a number and rounded here: an integer
@@ -95,12 +86,9 @@ fn device_px(v: f64) -> u32 {
 /// narrow window). The user's own previews are sized by their room and take no notice of
 /// it (see `media_shell::frames`).
 ///
-/// In a group call running the media engine, 3..=16 are its members' streams, and for those
-/// `thumb` decides more than the size: `false` (or absent) is "on the stage", and the
-/// sharer is asked for its full stream; `true` is anywhere else, and it sends the thumbnail
-/// layer. Said as the page has it, unsmoothed — the engine keeps the hysteresis
-/// (`call::group_stage::GroupStage::page_says`). A deliberate difference from a 1:1 call,
-/// where `thumb` is the display path's alone.
+/// In a group call running the media engine, 3..=16 are its members' streams; what is said of
+/// one is about the display path here too. (What a member sends us is by the person's choice
+/// alone: `call::group_watch`.)
 #[tauri::command]
 pub fn call_tile_room(
     webview: tauri::Webview,
@@ -118,12 +106,11 @@ pub fn call_tile_room(
 /// [`call_tile_room`], once it is known to come from the window showing the call.
 pub(crate) fn tile_room(track: u8, tile_w: f64, tile_h: f64, thumb: Option<bool>) {
     let room = (device_px(tile_w), device_px(tile_h));
-    if matches!(track, 1 | 2 | 101 | 102) {
+    let member = || {
+        crate::call::group_streams::is_group_stream(track)
+            && crate::call::group_stage::live().is_some()
+    };
+    if matches!(track, 1 | 2 | 101 | 102) || member() {
         media_shell::frames::room(track, room, thumb);
-    } else if crate::call::group_streams::is_group_stream(track) {
-        if let Some(stage) = crate::call::group_stage::live() {
-            media_shell::frames::room(track, room, thumb);
-            stage.page_says(track, thumb);
-        }
     }
 }

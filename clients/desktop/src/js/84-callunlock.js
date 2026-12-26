@@ -10,20 +10,29 @@
 // to ask, so Sona asks for its own password or unlock PIN instead. Never a silent pass —
 // the backend sends no answer claim until this succeeds, and the attempt times out by
 // itself if it never does.
-let askingCredential = false;
+let answerQuestion = null; // a field of the dialog, which says whether it is still that one
+const answerQuestionOpen = () =>
+  !!answerQuestion && answerQuestion.isConnected && !$('#modal').hidden;
 async function promptAnswerCredential() {
-  if (askingCredential) return; // the event and the resync can both arrive
-  askingCredential = true;
+  if (answerQuestionOpen()) return; // the event and the resync can both arrive
   try {
     if (!sec) await refreshSec();
-    const auth = await unlockAuthPrompt('Unlock to answer',
+    if (answerQuestionOpen()) return;
+    const asked = unlockAuthPrompt('Unlock to answer',
       'This phone has no fingerprint or screen lock for Sona to check, so it asks here.');
+    answerQuestion = $('#mo-no');
+    // Over the ring, which is still up: under it nobody saw the question, only a ring again.
+    $('#modal').classList.add('oncall');
+    const auth = await asked;
     if (!auth) return; // cancelled: the call's own deadline ends the attempt
     await invoke('answer_with_app_credential',
       { password: auth.password || null, pin: auth.pin || null });
   } catch (e) {
     toast(say(e), 'err');
-  } finally {
-    askingCredential = false;
   }
+}
+// The call is over: there is nothing left to unlock, and the next one is not to find this in
+// front of it.
+function dropAnswerQuestion() {
+  if (answerQuestionOpen()) answerQuestion.click(); // its Cancel
 }

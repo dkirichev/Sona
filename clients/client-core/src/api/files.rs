@@ -60,6 +60,8 @@ impl Client {
             duration_secs: 0,
             caption: None,
             peaks: Vec::new(),
+            px: None,
+            reply: None,
         })
     }
     /// Encrypt an attachment reference (key + blob id) into an envelope for a contact —

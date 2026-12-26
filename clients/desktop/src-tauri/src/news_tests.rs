@@ -68,6 +68,7 @@ fn a_contacts_message_is_about_their_conversation() {
         reply: None,
         forwarded: false,
         after: None,
+        epoch: None,
         sticker: None,
     };
     assert_eq!(about(&in_group(&member)), News::of(&group));
@@ -107,4 +108,36 @@ fn a_typing_signal_is_no_news_and_more_than_one_thing_is_all_of_them() {
     news.add(News::Anything);
     news.add(News::of("bob-key"));
     assert_eq!(news, News::Anything);
+}
+
+/// What our other device read in a group, or heard of what it sent, is about that alone.
+#[test]
+fn what_our_other_device_saw_is_about_that_conversation() {
+    use client_core::history::{Delivered, OwnNews};
+    let (h, group, _) = history();
+    let about = |event: &InboundEvent| News::from_event(&h, event);
+    assert_eq!(about(&read("our-laptop", &group)), News::of(&group));
+    assert_eq!(about(&read("bob-key", &group)), News::Anything);
+    let heard = |device: &str, convos: &[&str], ask: bool| {
+        let one = |convo: &&str| Delivered {
+            convo: convo.to_string(),
+            ids: vec!["m".into()],
+        };
+        about(&InboundEvent::SelfNews {
+            sender_identity_key: device.into(),
+            news: OwnNews {
+                delivered: convos.iter().map(one).collect(),
+                ask,
+                ..Default::default()
+            },
+        })
+    };
+    assert_eq!(
+        heard("our-laptop", &["bob-key"], false),
+        News::of("bob-key")
+    );
+    let with_a_stranger = ["bob-key", "carol-key"];
+    assert_eq!(heard("our-laptop", &with_a_stranger, false), News::Anything);
+    assert_eq!(heard("our-laptop", &["bob-key"], true), News::Anything);
+    assert_eq!(heard("bob-key", &["bob-key"], false), News::Anything);
 }

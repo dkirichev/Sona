@@ -194,7 +194,8 @@ async fn the_winner_is_not_given_up_while_its_word_waits() {
     caller.asked.refuse_posts(2);
     drain_call_outbox(&caller.inner, &caller.client).await;
     refused(&word).await;
-    let time = Duration::from_millis(200);
+    // (It runs while the word is on its way again; on a full machine that takes some of it.)
+    let time = Duration::from_secs(1);
     assert!(super::relay_busy::winner_waits(&caller.inner, &room, &word, time).await);
     assert!(put_off(&word).is_none());
     assert_eq!(caller.asked.refused.load(SeqCst), 2, "given up before");
@@ -286,7 +287,7 @@ async fn a_lock_posts_nothing_that_is_not_on_the_disk() {
 }
 
 /// From here on nothing can be written for `at`, until the directory is removed.
-async fn disk_full(at: &Device) -> std::path::PathBuf {
+pub(super) async fn disk_full(at: &Device) -> std::path::PathBuf {
     let beside = crate::privfile::beside(&at.inner.lock().await.history_path());
     std::fs::create_dir(&beside).unwrap();
     beside

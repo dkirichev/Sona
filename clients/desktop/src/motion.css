@@ -1,0 +1,20 @@
+/* How things move, as far as the stylesheet does it (the rest: js/02-motion.js). Only transform
+   and opacity, and nothing that goes on for as long as something waits. */
+
+/* Whoever asked their system for less motion gets none, wherever it is written. What turns
+   while something is being waited for keeps turning: standing still it would say "stuck". */
+@media (prefers-reduced-motion: reduce) {
+  *:not(.spinner, .spinner-sm, .tick), *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* A message of ours comes out of the field (by less than the room under the last message: more
+   would make the thread longer for that moment, and shake it; js/30-rows.js says for how long, and from where). */
+.bubble.out { transform-origin: 100% 100%; }
+@keyframes rise { from { opacity: 0; transform: translateY(16px) scale(.9); } }
+/* It arrived: the second tick slides in beside the first. (Read is a colour, and only that.) */
+.tick.second svg path:last-child { animation: tick2 .12s ease-out; }
+@keyframes tick2 { from { opacity: 0; transform: translateX(-5px); } }

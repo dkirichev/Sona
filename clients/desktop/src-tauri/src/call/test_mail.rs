@@ -26,6 +26,8 @@ struct Box_ {
     slow: Duration,
     /// The sockets up to this one stay open and do nothing: their network is gone.
     frozen: usize,
+    /// `ready` is not said yet: what is queued is still coming, for all a device knows.
+    not_ready: bool,
     /// Sockets opened, and those to be cut.
     sockets: usize,
     cut: usize,
@@ -89,6 +91,11 @@ impl Mail {
         self.0.lock().unwrap().frozen = 0;
     }
 
+    /// Whether a socket that has not heard `ready` yet has to go on waiting for it.
+    pub(crate) fn hold_ready(&self, hold: bool) {
+        self.0.lock().unwrap().not_ready = hold;
+    }
+
     /// Every socket there is ends.
     pub(crate) fn cut(&self) {
         let mut mail = self.0.lock().unwrap();
@@ -137,10 +144,14 @@ impl Mail {
             .collect();
             // In one piece, as a backlog comes.
             let mut out: Vec<u8> = new.iter().flat_map(|f| server_frame(f)).collect();
-            if !std::mem::replace(&mut ready, true) {
+            let (slow, not_ready) = {
+                let mail = self.0.lock().unwrap();
+                (mail.slow, mail.not_ready)
+            };
+            if !ready && !not_ready {
+                ready = true;
                 out.extend(server_frame(r#"{"type":"ready"}"#));
             }
-            let slow = self.0.lock().unwrap().slow;
             while let Some((_, said)) = pinged.first().filter(|(at, _)| at.elapsed() >= slow) {
                 self.0.lock().unwrap().pings += 1;
                 out.extend([0x8a, said.len() as u8]); // pong, with what the ping said

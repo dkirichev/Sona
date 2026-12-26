@@ -59,7 +59,8 @@ impl Bus {
             dir,
         };
         let from = Instant::now();
-        while !bus.dir.join("bus").exists() {
+        // The file is there before the bus listens on it.
+        while std::os::unix::net::UnixStream::connect(bus.dir.join("bus")).is_err() {
             assert!(from.elapsed() < Duration::from_secs(10), "no bus");
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -1,5 +1,32 @@
 //! What a message frame that did not open says to the user, if anything.
 
+use std::time::Duration;
+
+use crate::*;
+
+/// How long the page is not told of a message that did not open (see [`say_unless_it_comes`]).
+pub(crate) const SAY_UNOPENED_AFTER: Duration = Duration::from_secs(30);
+
+/// Messages came that did not open: the page is to say so, unless each of them has come again by
+/// then and opened.
+///
+/// Whoever wrote one may have sealed it a second time while the first post of it hung in a network
+/// that was gone. Once that is back the two get here in any order, the first perhaps too late for
+/// the keys this device has kept. Nothing is lost then, and nobody is to be told to reset a
+/// session.
+pub(crate) async fn say_unless_it_comes(
+    inner: &Arc<Mutex<Session>>,
+    ids: Vec<String>,
+    after: Duration,
+) {
+    tokio::time::sleep(after).await;
+    let s = inner.lock().await;
+    // (Locked meanwhile: nobody can say; the page of a locked vault shows none of it.)
+    if s.account.is_some() && !ids.iter().all(|id| s.history.has_opened(id)) {
+        eng().emit("undecryptable", ());
+    }
+}
+
 /// A message frame was dropped unopened or unread (`Decoded::Ignore`). Notes what it was,
 /// and says whether the user should be warned that a session may be desynced.
 ///
@@ -80,6 +107,32 @@ mod tests {
         }
         let unread = dropped(client_core::DropReason::UnknownPayload);
         assert!(!warn_of_dropped(&history, Some("x€y"), Some(&unread)));
+    }
+
+    /// What did not open is said, unless the same message comes once more and does.
+    #[tokio::test]
+    async fn one_that_comes_again_and_opens_is_not_said_to_be_lost() {
+        let account = crate::call::group_test_mesh::account("alice");
+        let inner = Arc::new(Mutex::new(Session {
+            account: Some(account),
+            ..Session::default()
+        }));
+        let soon = Duration::from_millis(20);
+        let late = || vec!["late".to_string()];
+        let said = || {
+            let all = crate::engine::observed::take();
+            let of_it = |e: &&String| e.starts_with("emit undecryptable");
+            all.iter().filter(of_it).count()
+        };
+        said();
+        say_unless_it_comes(&inner, late(), soon).await;
+        assert_eq!(said(), 1);
+        inner.lock().await.history.note_opened("late");
+        say_unless_it_comes(&inner, late(), soon).await;
+        assert_eq!(said(), 0);
+        let one_lost = vec!["late".to_string(), "lost".to_string()];
+        say_unless_it_comes(&inner, one_lost, soon).await;
+        assert_eq!(said(), 1);
     }
 
     /// A second copy of a message that was opened is no sign of a broken session — nor when it

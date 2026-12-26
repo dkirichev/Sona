@@ -469,6 +469,36 @@ async fn offers_that_reach_the_relay_run_out() {
     assert!(call.reoffer_attempts.values().all(|&n| n == 0));
 }
 
+/// An offer is posted only once the state it was sealed in is on the disk, whoever seals it. The
+/// member's asks went out before that: with the app killed in the call after one, the two could
+/// not read each other any more, and nothing told either of them.
+#[tokio::test]
+async fn an_offer_waits_for_the_state_it_was_sealed_in() {
+    let mesh = mesh(CADENCE).await;
+    let dev = &mesh.nodes[2].dev;
+    let mut s = dev.inner.lock().await;
+    s.persist().unwrap();
+    assert!(s.what_was_sealed().is_on_disk());
+    let to = mesh.nodes[0].name.clone();
+    let (group, ring) = (mesh.g.group_id.clone(), &mesh.g.ring);
+    let (call, ring_id, by) = (&ring.call_instance, &ring.ring_id, &ring.coordinator);
+    let sealed = super::group_recover::seal_group_offer(
+        &dev.client,
+        &mut s,
+        &group,
+        call,
+        ring_id,
+        by,
+        &to,
+        &ticket(),
+    );
+    assert!(sealed.is_some_and(|offers| !offers.is_empty()));
+    assert!(
+        !s.what_was_sealed().is_on_disk(),
+        "it would be posted from a state that a kill takes back"
+    );
+}
+
 /// The two members of the call who are not each other's contacts.
 fn strangers(mesh: &Mesh) -> (usize, usize) {
     let mut them = (0..3).filter(|&k| mesh.nodes[k].name != "alice");

@@ -68,6 +68,8 @@
 
 #[path = "group_share/baseline.rs"]
 mod baseline;
+#[path = "group_share/camera.rs"]
+mod camera;
 #[path = "group_share/capture.rs"]
 mod capture;
 #[path = "group_share/collapse.rs"]

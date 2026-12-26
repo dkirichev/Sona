@@ -212,6 +212,10 @@ pub struct CallStore {
     /// ring that is up now as well: see [`CallStore::seal_with`].)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<KeptRing>,
+    /// The call this device has placed and nobody has answered yet: found by the next process, it is
+    /// one whose own ended. (`from` and `name` are who is called.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<KeptRing>,
 }
 
 impl CallStore {
@@ -256,6 +260,7 @@ impl CallStore {
         store.kept.retain(KeptRing::well_formed);
         let excess = store.kept.len().saturating_sub(MAX_KEPT_RINGS);
         store.kept.drain(..excess);
+        store.placed = store.placed.filter(KeptRing::well_formed);
         store.seal(store_key)
     }
 
@@ -270,6 +275,7 @@ impl CallStore {
             && self.rings.iter().all(PendingRing::well_formed)
             && self.kept.len() <= MAX_KEPT_RINGS
             && self.kept.iter().all(KeptRing::well_formed)
+            && self.placed.iter().all(KeptRing::well_formed)
             && self.outbox.iter().all(|entry| {
                 valid_call_id(&entry.id)
                     && entry.attempts <= MAX_OUTBOX_ATTEMPTS
@@ -823,6 +829,7 @@ mod tests {
             name: "bob".into(),
             rang_at: NOW,
             ring_expires_at: NOW + CALL_RING_TIMEOUT_SECS,
+            starter: None,
         };
         let store = stored();
         let blob = store.seal_with(Some(up.clone()), &store_key());

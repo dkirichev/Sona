@@ -35,23 +35,46 @@ pub(crate) async fn resolve_send_contact(
     }
 }
 
+/// What goes with a file besides its bytes and its name.
+#[derive(Default)]
+pub(crate) struct About {
+    /// It is a voice message, this long.
+    pub(crate) voice_secs: Option<u32>,
+    pub(crate) caption: Option<String>,
+    pub(crate) peaks: Vec<u8>,
+    /// It is a picture, this large.
+    pub(crate) px: Option<(u32, u32)>,
+    /// It answers this message.
+    pub(crate) reply_to: Option<String>,
+}
+
+impl About {
+    pub(crate) fn put_on(self, attachment: &mut client_core::AttachmentRef) {
+        if let Some(secs) = self.voice_secs {
+            attachment.voice = true;
+            attachment.duration_secs = secs;
+        }
+        attachment.caption = self.caption;
+        attachment.peaks = self.peaks;
+        attachment.px = self.px;
+    }
+}
+
 /// Shared body of `send_file` / `send_voice`: encrypt + upload the blob (lock released —
 /// uploads can be slow), then encrypt the reference over the ratchet and relay it.
-/// `voice_secs` marks the attachment as a voice message with that duration.
 pub(crate) async fn send_attachment_inner(
     state: &tauri::State<'_, AppState>,
     username: &str,
     group_id: Option<String>,
     filename: &str,
     data_b64: &str,
-    voice_secs: Option<u32>,
-    caption: Option<String>,
-    peaks: Vec<u8>,
+    mut about: About,
 ) -> Result<MsgView, String> {
-    let caption = caption
+    about.caption = about
+        .caption
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty());
-    cmd::checks::ensure_fits(caption.as_deref().unwrap_or_default())?;
+    cmd::checks::ensure_fits(about.caption.as_deref().unwrap_or_default())?;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let data = STANDARD
         .decode(data_b64.trim())
@@ -72,15 +95,12 @@ pub(crate) async fn send_attachment_inner(
     // Group target: same blob pipeline, pairwise reference fan-out instead of a
     // single contact (`group_id` wins over `username` when both are set).
     if let Some(gid) = group_id.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        return send_group_attachment(state, gid, filename, data, voice_secs, caption, peaks).await;
+        return send_group_attachment(state, gid, filename, data, about).await;
     }
 
     // Note-to-self: record + self-sync only (no recipient, no KT resolve).
     if username == client_core::NOTE_TO_SELF_PEER {
-        return crate::cmd::notes::send_note_attachment(
-            state, filename, data, voice_secs, caption, peaks,
-        )
-        .await;
+        return crate::cmd::notes::send_note_attachment(state, filename, data, about).await;
     }
 
     let (client, contact) = {
@@ -95,12 +115,8 @@ pub(crate) async fn send_attachment_inner(
         .upload_attachment(&filename, &data)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(secs) = voice_secs {
-        attachment.voice = true;
-        attachment.duration_secs = secs;
-    }
-    attachment.caption = caption;
-    attachment.peaks = peaks;
+    let reply_to = about.reply_to.take();
+    about.put_on(&mut attachment);
 
     // The blob is at the relay; the reference to it is a message like any other: recorded, and
     // on its way in this conversation's order from here (the upload did not hold that up).
@@ -109,7 +125,7 @@ pub(crate) async fn send_attachment_inner(
         username: String::new(),
         group: false,
         body: attachment.filename.clone(),
-        reply_to: None,
+        reply_to,
         attachment: Some(attachment),
         sticker: None,
         forwarded: false,
@@ -117,6 +133,7 @@ pub(crate) async fn send_attachment_inner(
     cmd::chat::send_to_contact(&state.inner, &contact.username, draft).await
 }
 
+#[allow(clippy::too_many_arguments)] // (each a field of the page's call)
 #[tauri::command]
 pub async fn send_file(
     state: tauri::State<'_, AppState>,
@@ -125,6 +142,8 @@ pub async fn send_file(
     filename: String,
     data_b64: String,
     caption: Option<String>,
+    px: Option<(u32, u32)>,
+    reply_to: Option<String>,
 ) -> Result<MsgView, String> {
     send_attachment_inner(
         &state,
@@ -132,9 +151,12 @@ pub async fn send_file(
         group_id,
         &filename,
         &data_b64,
-        None,
-        caption,
-        Vec::new(),
+        About {
+            caption,
+            px,
+            reply_to,
+            ..About::default()
+        },
     )
     .await
 }
@@ -203,6 +225,8 @@ pub async fn send_gif(
     username: String,
     group_id: Option<String>,
     url: String,
+    px: Option<(u32, u32)>,
+    reply_to: Option<String>,
 ) -> Result<MsgView, String> {
     let client = {
         let s = state.inner.lock().await;
@@ -217,9 +241,11 @@ pub async fn send_gif(
         group_id,
         "gif.gif",
         &data_b64,
-        None,
-        None,
-        Vec::new(),
+        About {
+            px,
+            reply_to,
+            ..About::default()
+        },
     )
     .await
 }
@@ -227,6 +253,7 @@ pub async fn send_gif(
 /// Send a recorded voice message: same E2E attachment pipeline (client-side encryption,
 /// padded blob, key inside the ratchet — the server sees a voice note and a PDF as the
 /// same opaque blob), plus the voice flag + duration for the recipient's player.
+#[allow(clippy::too_many_arguments)] // (each a field of the page's call)
 #[tauri::command]
 pub async fn send_voice(
     state: tauri::State<'_, AppState>,
@@ -236,6 +263,7 @@ pub async fn send_voice(
     mime: String,
     duration_secs: u32,
     peaks: Option<Vec<u8>>,
+    reply_to: Option<String>,
 ) -> Result<MsgView, String> {
     if duration_secs == 0 {
         return Err("recording too short".into());
@@ -257,15 +285,19 @@ pub async fn send_voice(
         group_id,
         &filename,
         &data_b64,
-        Some(duration_secs),
-        None,
-        peaks,
+        About {
+            voice_secs: Some(duration_secs),
+            peaks,
+            reply_to,
+            ..About::default()
+        },
     )
     .await
 }
 
 /// Download + verify + decrypt an attachment and return it as base64 (for inline
-/// image previews). The download runs with no lock held.
+/// image previews). The download runs with no lock held. One that would take too much to draw stays
+/// a file.
 #[tauri::command]
 pub async fn fetch_attachment(
     state: tauri::State<'_, AppState>,
@@ -278,7 +310,20 @@ pub async fn fetch_attachment(
         .download_attachment(&att)
         .await
         .map_err(|e| e.to_string())?;
+    if is_shown_as_picture(&att.filename) && !client_core::picture::can_be_shown(&bytes) {
+        return Err(NOT_SHOWN.into());
+    }
     Ok(STANDARD.encode(bytes))
+}
+
+/// (The page tells it from a failure by this: `30-attview.js`.)
+const NOT_SHOWN: &str = "this picture cannot be shown";
+
+/// Does the page draw a file of this name? (`IMG_EXT` in `30-attview.js`.)
+fn is_shown_as_picture(name: &str) -> bool {
+    let end = name.rsplit('.').next().unwrap_or_default();
+    let kinds = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp"];
+    kinds.iter().any(|kind| end.eq_ignore_ascii_case(kind))
 }
 
 /// Download + decrypt an attachment and let the user pick where to save it (native

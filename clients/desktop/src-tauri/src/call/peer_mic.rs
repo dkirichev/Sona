@@ -56,7 +56,8 @@ impl PeerMics {
     /// the page's event. The first is told even when it is nothing new here — a page that was
     /// left with something from the call before is put right by it.
     pub(crate) fn heard_one(&self, muted: Option<bool>) -> serde_json::Value {
-        self.lock().one = muted;
+        let was = std::mem::replace(&mut self.lock().one, muted);
+        super::sounds::mic(was, muted);
         serde_json::json!({ "kind": "peer_muted", "muted": muted })
     }
 
@@ -94,6 +95,7 @@ impl PeerMics {
             Some(muted) => known.told.insert(username.to_string(), muted),
             None => known.told.remove(username),
         };
+        super::sounds::mic(was, now);
         (was != now).then(
             || serde_json::json!({ "kind": "peer_muted", "username": username, "muted": now }),
         )

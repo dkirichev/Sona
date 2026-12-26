@@ -7,8 +7,10 @@
 //!
 //! Modules:
 //! * [`store`]  — the blind, hash-addressed message queue (no I/O, no crypto).
+//! * [`droplog`] — a line now and then on what the relay dropped to stay in its bounds.
 //! * [`auth`]   — Ed25519 signature verification, single-use login nonces, rate limiting.
 //! * [`access`] — discoverability tiers (open/token/stealth) + optional IP allowlist.
+//! * [`mailbox`] — whose a mailbox is: a name's, or the device's it is derived for.
 //! * [`state`]  — shared in-memory state (directory, queue, live channels).
 //! * [`room`]   — how many bytes one address may leave in mailboxes in a minute.
 //! * [`http`]   — the Axum REST + WebSocket surface.
@@ -17,7 +19,10 @@ pub mod access;
 pub mod auth;
 pub mod call;
 pub mod db;
+pub mod droplog;
 pub mod http;
+pub mod mailbox;
+pub mod promptly;
 pub mod push;
 pub mod quic;
 pub mod reqlog;

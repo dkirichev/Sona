@@ -11,7 +11,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function cmpComposed() {
-  return !!($('#th-input').value.trim() || attachQueue.length);
+  return !!(editing || $('#th-input').value.trim() || attachQueue.length);
 }
 function updateCmp() {
   $('#th-form').classList.toggle('composed', cmpComposed());
@@ -29,13 +29,12 @@ $('#th-plusinline').onclick = () => openMsel();
 function openMsel() {
   if (!cur.peer || cur.keyChanged || cur.left) return;
   const m = $('#msel');
-  m.hidden = false;
+  comeBack(m);
   requestAnimationFrame(() => m.classList.add('open'));
 }
 function closeMsel() {
   const m = $('#msel');
-  m.classList.remove('open');
-  m.hidden = true;
+  leave(m, 'sheet', () => m.classList.remove('open'));
 }
 $('#msel-backdrop').onclick = closeMsel;
 // The one hidden <input type=file> serves both entries — the accept attr is set per
@@ -128,7 +127,7 @@ $('#cam-send').onclick = async () => {
   if (!f) return;
   const isGroup = cur.kind === 'group';
   const peer = cur.peer;
-  if ((await sendOneFile({ file: f, name: f.name, isImage: true, thumb: null }, null)) === 'key_changed') return;
+  if ((await sendOneFile({ file: f, name: f.name, isImage: true, thumb: null }, null, takeReply())) === 'key_changed') return;
   if (cur.peer === peer) await (isGroup ? renderGroupThread(peer) : renderThread(peer));
   loadChats();
 };
@@ -144,14 +143,11 @@ let cmpTab = 'emoji';
 function cmpPanelOpen() { return !$('#cmp-panel').hidden; }
 function openCmpPanel(tab) {
   if (!cur.peer || cur.keyChanged) return;
-  const box = $('#th-thread');
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   $('#th-input').blur(); // trade the keyboard for the panel
   $('#cpt-gif').hidden = !gifOk;
   $('#cmp-panel').hidden = false;
   $('#th-emoji').innerHTML = icon('keyboard');
   setCmpTab(tab || cmpTab || 'emoji');
-  if (nearBottom) box.scrollTop = box.scrollHeight; // panel shrank the thread — keep the tail visible
 }
 function closeCmpPanel(focus) {
   if (!cmpPanelOpen()) return;
@@ -243,7 +239,7 @@ async function gifPaneShow() {
     tile.className = 'gif-tile';
     if (r.width && r.height) tile.style.aspectRatio = `${r.width} / ${r.height}`;
     grid.appendChild(tile);
-    tile.onclick = () => sendPickedGif(r.url);
+    tile.onclick = () => sendPickedGif(r.url, r.width && r.height ? [r.width, r.height] : null);
     gifPreviewData(r.preview || r.url)
       .then((data) => { if (my === gifPaneSeq) tile.innerHTML = `<img src="${data}" alt="GIF" loading="lazy" />`; })
       .catch(() => tile.remove());
@@ -253,7 +249,8 @@ $('#cpg-q').addEventListener('input', () => {
   clearTimeout(gifQTimer);
   gifQTimer = setTimeout(gifPaneShow, 400);
 });
-async function sendPickedGif(url) {
+async function sendPickedGif(url, px) {
+  const rt = takeReply();
   const isGroup = cur.kind === 'group';
   const peer = cur.peer;
   closeCmpPanel();
@@ -262,7 +259,7 @@ async function sendPickedGif(url) {
     await invoke('send_gif', {
       username: isGroup ? '' : cur.username,
       groupId: isGroup ? peer : null,
-      url,
+      url, px, replyTo: rt || null,
     });
     if (cur.peer === peer) await (isGroup ? renderGroupThread(peer) : renderThread(peer));
     loadChats();

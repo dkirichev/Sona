@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use client_core::history::Look;
+use client_core::history::{GroupSetting, Look};
 use client_core::Reuse;
 
 use crate::*;
@@ -62,6 +62,7 @@ async fn run(inner: &Arc<Mutex<Session>>, client: &Arc<Client>, unlock: u64) {
         let mut s = inner.lock().await;
         if holds(&s, client, unlock) {
             conclude(&mut s, &look, answers);
+            crate::call::outcall::follow(inner, &mut s);
         }
     }
 }
@@ -158,19 +159,22 @@ pub(crate) fn show(s: &mut Session, released: &[InboundEvent]) {
 }
 
 /// A member changed a group's disappearing timer: say so in its thread. Not for a change that
-/// waits, or that is nobody's, or that one of ours replaces.
+/// waits, or that is nobody's, or that a later one replaces.
 pub(crate) fn timer_chip(history: &mut History, event: &InboundEvent) {
     let InboundEvent::GroupTimerUpdate {
         sender_identity_key,
         group_id,
         disappearing_secs,
+        at,
     } = event
     else {
         return;
     };
     let applied = history.group(group_id).is_some_and(|g| {
-        // (Not if one set here replaces it, which nobody has been told of yet.)
-        g.disappearing_secs == *disappearing_secs
+        // (Without a time: not if one set here replaces it, which nobody has been told of yet.)
+        let stands = |at| g.stands(GroupSetting::Timer, at, sender_identity_key);
+        at.is_none_or(stands)
+            && g.disappearing_secs == *disappearing_secs
             && (history.is_own_device(sender_identity_key)
                 || history.member_speaking(g, sender_identity_key).is_some())
     });

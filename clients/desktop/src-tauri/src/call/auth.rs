@@ -78,10 +78,11 @@ pub(super) fn verified_member_device(
 /// The coordinator a call signal names (`claimed`), as this device knows them: the key says which
 /// member it is, and the name counts only if it is known to be, or to have been, theirs. Under
 /// one that is, the mailbox has to be the one it leads to; else they are reached under the name
-/// known here.
+/// known here. Nobody known here: see [`starter_before_us`].
 pub(super) fn verified_group_coordinator(
     client: &Client,
     history: &History,
+    group_id: &str,
     group: &GroupRecord,
     claimed: &GroupCoordinator,
 ) -> Option<GroupCoordinator> {
@@ -89,6 +90,16 @@ pub(super) fn verified_group_coordinator(
     if !client_core::callstate::valid_device_id(device_id) {
         return None;
     }
+    // (One taken out of the group meanwhile: the call goes by its starter until it ends. It names
+    // the call, no more: whoever says something in it has to be a member.)
+    let gone;
+    let group = match history.member_speaking(group, key) {
+        Some(_) => group,
+        None => {
+            gone = history.gone_from_group(group_id);
+            &gone
+        }
+    };
     let member = history.member_speaking(group, key)?;
     let username = history.member_device(group, member, &claimed.username, key, device_id)?;
     let reply_to_mailbox = client.device_mailbox(&username, device_id).ok()?;
@@ -100,6 +111,36 @@ pub(super) fn verified_group_coordinator(
         reply_to_mailbox,
         ..claimed.clone()
     })
+}
+
+/// Whoever started a call that runs, named by a member who is in it, and unknown here: they were
+/// taken out of the group before we came into it, and the call goes by its starter until it ends.
+/// It is the call's name and nothing else: what they say themselves counts for nothing, as for
+/// anybody outside the group. (The mailbox is handed on to the others as it is, so it has to be
+/// the one the name leads to.)
+pub(super) fn starter_before_us(
+    client: &Client,
+    history: &History,
+    claimed: &GroupCoordinator,
+) -> Option<GroupCoordinator> {
+    let (key, device_id) = (&claimed.identity_key, &claimed.device_id);
+    let named = !key.is_empty() && client_core::callstate::valid_device_id(device_id);
+    if !named || history.is_own_device(key) {
+        return None;
+    }
+    let mailbox = client.device_mailbox(&claimed.username, device_id).ok()?;
+    (mailbox == claimed.reply_to_mailbox).then(|| claimed.clone())
+}
+
+/// Whether the call `call_instance`, which we are in or know of, goes by `key` on `device_id`.
+pub(super) fn call_goes_by(s: &Session, call_instance: &str, key: &str, device_id: &str) -> bool {
+    let ours = s.group_call.as_ref();
+    let ours = ours.filter(|c| c.call_instance == call_instance);
+    let ours = ours.map(|c| &c.coordinator);
+    let mut by = ours
+        .into_iter()
+        .chain(s.group_seen.starter_of(call_instance));
+    by.any(|by| by.identity_key == key && by.device_id == device_id)
 }
 
 /// The mailbox to answer a member's device at: the one it `stated`, if one of the names known to be

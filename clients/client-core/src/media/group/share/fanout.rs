@@ -19,7 +19,7 @@ use super::link::Link;
 use crate::media::encode::{Emit, Encoded, Steer};
 use crate::media::fan::{Fan, Layer};
 use crate::media::send::{Outbound, Pacing};
-use crate::media::uplink::{self, Coded, Rung, Why, SCREEN};
+use crate::media::uplink::{Coded, Rung, Why};
 use crate::media::{pad, CELL_QUANTUM, MAX_CELL_PLAINTEXT, MAX_MEDIA_MESSAGE};
 
 /// The Fan, as the encoder's [`Steer`]; and whom the frame in hand was sent to.
@@ -110,6 +110,10 @@ impl Steer for FanSteer<'_> {
         self.fan.coded(frame, &self.sent_to, now);
     }
 
+    fn idle(&self) -> bool {
+        self.fan.viewers().all(|v| v.layer() == Layer::None)
+    }
+
     fn describe(&self, now: Instant) -> String {
         self.fan.describe(now)
     }
@@ -166,22 +170,28 @@ pub(super) fn cell_size(pace: u32) -> usize {
     }
 }
 
-/// Seal `au` for `link` in cells sized to its pace, and queue it. The cells' sequences and
-/// bytes, or `None` if the queue had no room (nothing queued; the seal's sequence moved on,
-/// and the far end will see the gap).
-pub(super) fn queue(link: &mut Link, au: &[u8], pace: u32) -> Option<((u64, u64), usize)> {
-    let first = link.seal.next_seq();
-    let cells = link.seal.seal_cells_sized(au, cell_size(pace)).ok()?;
+/// Seal `au`, of our track `slot`, for `link` in cells sized to its pace, and queue it. The
+/// cells' sequences and bytes, or `None` if the queue had no room (nothing queued; the seal's
+/// sequence moved on, and the far end will see the gap).
+pub(super) fn queue(
+    link: &mut Link,
+    slot: usize,
+    au: &[u8],
+    pace: u32,
+) -> Option<((u64, u64), usize)> {
+    let seal = &mut link.seals[slot];
+    let first = seal.next_seq();
+    let cells = seal.seal_cells_sized(au, cell_size(pace)).ok()?;
     let bytes: usize = cells.iter().map(Vec::len).sum();
-    let last = link.seal.next_seq().saturating_sub(1);
+    let last = seal.next_seq().saturating_sub(1);
     let pacing = &link.pacing;
     pacing.backlog.fetch_add(bytes, Ordering::Relaxed);
     let out = Outbound {
-        slot: SCREEN,
+        slot,
         first,
         cells,
         generation: pacing.abandon.load(Ordering::Relaxed),
-        share: pacing.shares[SCREEN].load(Ordering::Relaxed),
+        share: pacing.shares[slot].load(Ordering::Relaxed),
     };
     if link.cells.try_send(out).is_err() {
         pacing.backlog.fetch_sub(bytes, Ordering::Relaxed);
@@ -222,7 +232,7 @@ impl<'s> Emit<FanSteer<'s>> for FanEmit<'_> {
                 pad::pad(&mut copy, (padded as usize).min(MAX_MEDIA_MESSAGE / 4));
             }
             let pace = steer.fan.path_mut(id).map_or(0, |p| p.pace(now));
-            let Some((seqs, bytes)) = queue(link, &copy, pace) else {
+            let Some((seqs, bytes)) = queue(link, frame.slot, &copy, pace) else {
                 link.tally.full += 1;
                 link.abandon();
                 steer.fan.abandoned(id, now);
@@ -230,7 +240,7 @@ impl<'s> Emit<FanSteer<'s>> for FanEmit<'_> {
             };
             if let Some(path) = steer.fan.path_mut(id) {
                 path.queued(
-                    uplink::SCREEN,
+                    frame.slot,
                     seqs,
                     bytes as u32,
                     frame.opening,

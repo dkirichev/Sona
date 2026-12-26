@@ -28,6 +28,20 @@ pub(crate) fn caps_fresh(gc: &mut GroupCallCtl, key: &str, call_id: &str, create
     true
 }
 
+/// Whether `call_instance` is the call we are in, ring for, answer or start, and that is one of
+/// another group than `group_id`. A call is of one group, and who may be in it that group's
+/// members: its number under another group is not that call.
+fn of_another_group(s: &Session, call_instance: &str, group_id: &str) -> bool {
+    let calls = [
+        (s.group_call.as_ref()).map(|c| (&c.call_instance, &c.group_id)),
+        (s.group_incoming.as_ref()).map(|o| (&o.call_instance, &o.group_id)),
+        (s.group_claiming.as_ref()).map(|c| (&c.offer.call_instance, &c.offer.group_id)),
+        (s.group_starting.as_ref()).map(|c| (&c.call_instance, &c.group_id)),
+    ];
+    let mut calls = calls.into_iter().flatten();
+    calls.any(|(call, of)| call == call_instance && of != group_id)
+}
+
 /// An inbound group-call OFFER: the ring itself, and every later member's leg for a call
 /// already accepted. Split out of `signal.rs` (size ratchet) — the answer-side group
 /// controls live in `group_signal.rs`, and everything here is the offer path.
@@ -69,7 +83,9 @@ pub(crate) async fn handle_group_call_offer(
             ) {
                 return;
             }
-            let Some(group) = s.history.group(&group_id).cloned() else {
+            // (Not in a group we were taken out of: its calls are not ours any more.)
+            let group = s.history.group(&group_id).filter(|g| !g.left);
+            let Some(group) = group.cloned() else {
                 return;
             };
             if !verified_group_member(&s.history, &group, &sender_identity_key)
@@ -84,15 +100,20 @@ pub(crate) async fn handle_group_call_offer(
             {
                 return;
             }
+            if of_another_group(&s, &call_instance, &group_id) {
+                crate::diag!("[group] an offer for a call of another group: passed over");
+                return;
+            }
             let claimed = GroupCoordinator {
                 username: coordinator_username,
                 identity_key: coordinator_identity_key.clone(),
                 device_id: coordinator_device_id.clone(),
                 reply_to_mailbox: coordinator_reply_to_mailbox,
             };
-            let Some(coordinator) =
-                verified_group_coordinator(client, &s.history, &group, &claimed)
-            else {
+            let known = verified_group_coordinator(client, &s.history, &group_id, &group, &claimed);
+            // (Such a call is one that runs: nothing rings in the name of somebody unknown.)
+            let before_us = || super::auth::starter_before_us(client, &s.history, &claimed);
+            let Some(coordinator) = known.or_else(|| resume.then(before_us).flatten()) else {
                 return;
             };
             // Who it is, the key says: the name the group shows them under, not the one that came
@@ -110,6 +131,10 @@ pub(crate) async fn handle_group_call_offer(
             ) {
                 crate::diag!("[group] an offer older than its sender's leave: passed over");
                 return;
+            }
+            if resume {
+                let device = &sender_identity_key;
+                super::group_left::came_back(&mut s, &call_instance, device, created_at);
             }
             let active_match = s.group_call.as_ref().is_some_and(|call| {
                 call.call_instance == call_instance

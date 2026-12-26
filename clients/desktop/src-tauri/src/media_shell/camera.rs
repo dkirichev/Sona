@@ -51,6 +51,15 @@ pub fn pinned_camera() -> Option<String> {
 /// device that opens always agree.
 #[cfg(not(target_os = "android"))]
 pub fn list_cameras() -> Vec<crate::audio::DeviceOption> {
+    #[cfg(debug_assertions)]
+    if super::test_camera::size().is_some() {
+        let name = super::test_camera::NAME.to_string();
+        return vec![crate::audio::DeviceOption {
+            id: name.clone(),
+            is_default: true,
+            name,
+        }];
+    }
     let mut out: Vec<crate::audio::DeviceOption> = Vec::new();
     for c in nokhwa::query(nokhwa::utils::ApiBackend::Auto).unwrap_or_default() {
         let name = c.human_name();
@@ -87,6 +96,11 @@ fn camera_index() -> nokhwa::utils::CameraIndex {
 
 #[cfg(not(target_os = "android"))]
 pub(super) fn capture_camera(shared: &SlotShared) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    if let Some(size) = super::test_camera::size() {
+        super::test_camera::capture(shared, size);
+        return Ok(());
+    }
     use nokhwa::pixel_format::RgbFormat;
     use nokhwa::utils::{
         CameraFormat, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,

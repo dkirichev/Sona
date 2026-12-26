@@ -26,7 +26,10 @@ function loadEmojiData() {
 }
 
 // Recents + skin-tone preference. Plain emoji strings only — no message content, no
-// identities — so webview localStorage is the right tier (same as UI theme state).
+// identities — but they say something of whoever used the app: they go with the account.
+function forgetEmojiHabits() {
+  for (const k of [EMOJI_RECENT_KEY, EMOJI_FREQ_KEY, EMOJI_TONE_KEY]) try { localStorage.removeItem(k); } catch (_) { /* none */ }
+}
 const EMOJI_RECENT_KEY = 'sona-emoji-recent';
 const EMOJI_TONE_KEY = 'sona-emoji-tone';
 const EMOJI_TONES = ['', '\u{1F3FB}', '\u{1F3FC}', '\u{1F3FD}', '\u{1F3FE}', '\u{1F3FF}'];
@@ -123,7 +126,7 @@ function ensureEmojiDom() {
     renderEmojiGrid();
   });
   $('#ep-search').addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeEmojiPicker(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (cmpPanelOpen()) closeCmpPanel(true); else closeEmojiPicker(); }
   });
 }
 

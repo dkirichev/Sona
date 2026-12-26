@@ -2,10 +2,11 @@
 // The people in a group call, a tile each — ourselves included: their picture (or initial,
 // on their colour), their name, a ring while they are speaking, a crossed microphone while
 // they are muted, and in words whatever is not simply "in the call": ringing, connecting,
-// reconnecting, left, declined.
+// reconnecting, left, declined. While their camera is on and not watched here, their tile is its
+// box; a screen they share is a box of its own beside it (93-boxes.js).
 //
-// With nothing shared the tiles are the call's screen, a grid that refits to how many they
-// are and to the window. While somebody's share has the stage (86/89) they move to a strip
+// With nothing watched the tiles are the call's screen, a grid that refits to how many they
+// are and to the window. While a stream has the stage (86/89) they move to a strip
 // beside or under it, whichever leaves the picture larger; over a stage that is the whole
 // window — fullscreen, a call's own window — they are a row of faces that fades with the
 // other controls; folded into the corner, up to four faces stand for the call. What a click
@@ -24,7 +25,8 @@ const folk = {
   who: new Map(), // username → { state, since, gain, silenced } as `call_status` last had it
   speaking: new Set(), // usernames; ourselves as ME
   gone: new Map(), // username → { word, until }: just left or declined, said for a moment
-  tiles: new Map(), // username (ourselves: ME) → tile
+  tiles: new Map(), // username (ourselves: ME) → tile; and a screen's box, by `screenId`
+  order: [], // their tiles' keys, as they are shown
   as: '', // how they are laid out: 'grid' | 'aside' | 'pill' | ''
   asked: false, // `call_status` has said who is in this call
   ringing: false, // we are ringing the whole group: everybody has a tile before it does
@@ -32,6 +34,8 @@ const folk = {
 };
 // Our own tile's key: no username has a space.
 const ME = ' me';
+// The box of somebody's screen.
+const screenId = (u) => `${u} screen`;
 // How long "left", "declined" or "no answer" stays on a tile before it goes.
 const GONE_MS = 4000;
 const PEOPLE_POLL_MS = 2000;
@@ -183,6 +187,7 @@ function peopleFromStatus(g, asked) {
     if (!groupTouchedSince('speak:' + m.username, asked)) setSpeaking(m.username, !!m.speaking);
   }
   if (!groupTouchedSince('speak:' + ME, asked)) setSpeaking(ME, !!g.speaking);
+  paintOtherCall(g.other);
   for (const [u, w] of [...folk.who]) {
     if (listed.has(u) || groupTouchedSince('peer:' + u, asked)) continue;
     folk.who.delete(u);
@@ -212,31 +217,50 @@ function buildPerson(u) {
   const el = document.createElement('div');
   el.className = 'pt';
   el.dataset.person = u === ME ? '' : u;
-  el.tabIndex = 0;
-  el.setAttribute('role', 'button');
-  el.setAttribute('aria-haspopup', 'menu');
   el.innerHTML = '<span class="pt-face"><span class="avatar pt-av"></span>'
-    + `<span class="pt-mic" hidden>${icon('micoff')}</span></span>`
-    + '<span class="pt-words"><span class="pt-name"></span><span class="pt-mark" hidden></span></span>'
+    + `<span class="pt-mic" hidden>${icon('micoff')}</span><span class="pt-on" hidden></span></span>`
+    + `<span class="pt-words"><span class="pt-what"></span><span class="pt-moff">${icon('micoff')}</span><span class="pt-name"></span><span class="pt-mark" hidden></span></span>`
     + '<span class="pt-vol" hidden></span>'
     + `<button class="cv-ctl pt-menu" type="button" tabindex="-1" aria-label="Options">${icon('dots')}</button>`;
-  const t = { u, el, face: undefined, geo: '', shape: '', anim: null,
+  const t = { id: u, u, el, face: undefined, geo: '', shape: '', anim: null,
+    on: $('.pt-on', el), what: $('.pt-what', el),
     av: $('.pt-av', el), mic: $('.pt-mic', el), name: $('.pt-name', el), mark: $('.pt-mark', el), vol: $('.pt-vol', el) };
-  if (u === ME) { el.classList.add('pt-me'); $('#call-people').insertBefore(el, $('#people-hint')); }
+  t.veil = u === ME ? null : makeVeil(el);
+  return addTile(t);
+}
+// The box of a screen somebody shares.
+function buildScreen(u) {
+  const el = document.createElement('div');
+  el.className = 'pt pt-screen veiled';
+  el.innerHTML = '<span class="pt-words"><span class="vt-live">Live</span><span class="pt-name"></span></span>'
+    + `<button class="cv-ctl pt-menu" type="button" tabindex="-1" aria-label="Options">${icon('dots')}</button>`;
+  const t = { id: screenId(u), u, el, screen: true, geo: '', shape: '', anim: null, name: $('.pt-name', el) };
+  t.veil = makeVeil(el);
+  veilFor(t.veil, memberKey(u, 'screen'));
+  setText(t.name, u);
+  el.style.setProperty('--av-h', hue(u));
+  el.setAttribute('aria-label', el.title = `Watch ${u}'s screen`);
+  return addTile(t);
+}
+function addTile(t) {
+  t.el.tabIndex = 0;
+  t.el.setAttribute('role', 'button');
+  if (t.u === ME) { t.el.classList.add('pt-me'); $('#call-people').insertBefore(t.el, $('#people-hint')); }
   else {
     t.li = document.createElement('li');
-    t.li.appendChild(el);
+    t.li.appendChild(t.el);
     $('#call-members').appendChild(t.li);
   }
   wirePerson(t);
-  folk.tiles.set(u, t);
+  folk.tiles.set(t.id, t);
   return t;
 }
 function dropPerson(t) {
   if (volState.open === personMenuKey(t.u)) closeVolMenu();
   if (t.anim) t.anim.cancel();
+  if (t.veil) veilFor(t.veil, null);
   (t.li || t.el).remove();
-  folk.tiles.delete(t.u);
+  folk.tiles.delete(t.id);
 }
 
 // What is written on somebody's tile besides their name.
@@ -246,10 +270,21 @@ const WORDS = {
 };
 function personMark(u, state) {
   if (WORDS[state]) return { text: WORDS[state], cls: COMING.includes(state) ? 'coming' : state === 'reconnecting' ? 'away' : 'gone' };
-  if (u === ME) return callUi.screenOn ? { text: 'sharing', cls: 'live' } : null;
-  if (gshare.ready && gshare.caps.get(u) === false) return { text: "can't see shares (update)", cls: 'old' };
-  if (streamByKey(memberKey(u, 'screen'))) return { text: 'sharing', cls: 'live' };
+  if (u === ME) return myMark();
+  const on = state === 'in' && streamMark(u);
+  if (on) return on;
+  if (gshare.ready && gshare.caps.get(u) === false) return { text: "can't see shares (older version)", brief: 'older version', cls: 'old' };
+  if (gshare.ready && callUi.cameraOn && gshare.cams.get(u) === false) return { text: "can't see your camera (older version)", brief: 'older version', cls: 'old' };
   return null;
+}
+// What we send ourselves, and who has it.
+function myMark() {
+  const kinds = [callUi.screenOn && 'screen', callUi.cameraOn && 'camera'].filter(Boolean);
+  if (!kinds.length) return null;
+  return {
+    ...marked(kinds), icon: SHOWN[kinds[0]].icon, cls: 'live',
+    about: kinds.map((k) => `your ${k} is on${gshare.reach[k] ? `, ${watchedBy(gshare.reach[k])}` : ''}`).join(', '),
+  };
 }
 
 // Every tile as things stand: called on every change (from 80, 89 and 90 too), writes only
@@ -257,16 +292,20 @@ function personMark(u, state) {
 function paintMembers() {
   const show = peopleShown();
   const names = show ? [...peopleNow(), ME] : [];
+  // Each with the screen they share beside them, unless it has the stage.
+  const shares = (u) => u !== ME && personState(u) === 'in' && watch.key !== memberKey(u, 'screen') && !!streamByKey(memberKey(u, 'screen'));
+  const ids = names.flatMap((u) => (shares(u) ? [u, screenId(u)] : [u]));
   $('#call-members').hidden = names.length < 2;
   let moved = false;
-  for (const t of [...folk.tiles.values()]) if (!names.includes(t.u)) { dropPerson(t); moved = true; }
-  for (const u of names) {
-    if (!folk.tiles.has(u)) { buildPerson(u); moved = true; }
-    paintPerson(folk.tiles.get(u));
+  for (const t of [...folk.tiles.values()]) if (!ids.includes(t.id)) { dropPerson(t); moved = true; }
+  for (const id of ids) {
+    if (!folk.tiles.has(id)) { if (names.includes(id)) buildPerson(id); else buildScreen(id.slice(0, id.indexOf(' '))); moved = true; }
+    if (!folk.tiles.get(id).screen) paintPerson(folk.tiles.get(id));
   }
+  folk.order = ids;
   // In the order they are shown, for a keyboard and a screen reader too.
-  names.forEach((u, i) => {
-    const { li } = folk.tiles.get(u);
+  ids.forEach((id, i) => {
+    const { li } = folk.tiles.get(id);
     const at = $('#call-members').children[i];
     if (li && at !== li) $('#call-members').insertBefore(li, at || null);
   });
@@ -286,14 +325,31 @@ function paintPerson(t) {
   setText(t.name, name);
   const state = personState(u);
   const mark = personMark(u, state);
-  const said = mark ? mark.cls + mark.text : '';
+  const said = mark ? mark.cls + mark.icon + mark.text : '';
+  const had = `${t.said}`;
+  // Their camera, on and not on the stage: the tile is its box.
+  const cam = u !== ME && state === 'in' && memberKey(u, 'camera');
+  const box = cam && watch.key !== cam && streamByKey(cam) ? cam : null;
+  if (t.veil && t.veil.key !== box) {
+    veilFor(t.veil, box);
+    el.classList.toggle('veiled', !!box);
+    t.what.innerHTML = box ? icon('cam') : '';
+  }
   if (t.said !== said) {
     t.said = said;
     t.mark.hidden = !mark;
-    t.mark.innerHTML = !mark ? '' : (mark.cls === 'away' ? '<span class="spinner-sm"></span>' : mark.cls === 'live' ? icon('screen') : '')
-      + `<span>${escapeHtml(mark.text)}</span>`;
-    for (const c of ['coming', 'away', 'gone', 'old', 'live']) el.classList.toggle(`pt-${c}`, !!mark && mark.cls === c);
+    t.mark.innerHTML = !mark ? '' : (mark.cls === 'away' ? '<span class="spinner-sm"></span>' : icon(mark.icon || ''))
+      + `<span${mark.brief ? ` data-brief="${escapeHtml(mark.brief)}"` : ''}>${escapeHtml(mark.text)}</span>`;
+    const is = mark ? mark.cls.split(' ') : [];
+    // New on their tile: noticed out of the corner of an eye, and that is all.
+    const began = u !== ME && is.includes('live') && !el.classList.contains('pt-live');
+    for (const c of ['coming', 'away', 'gone', 'old', 'live', 'watched']) el.classList.toggle(`pt-${c}`, is.includes(c));
+    t.on.hidden = !is.includes('live');
+    t.on.innerHTML = is.includes('live') ? icon(mark.icon) : '';
+    if (began && folk.as && t.geo) pop(t.mark);
   }
+  // A word that came or went changes how the tile is laid out.
+  if (had !== `${t.said}` && t.geo) placePerson(t, t.box);
   el.classList.toggle('pt-dim', state !== 'in');
   // Their microphone, when their device says (an older version does not: nothing is shown).
   const muted = u === ME ? callUi.muted : memberMuted(u);
@@ -309,8 +365,9 @@ function paintPerson(t) {
     t.vol.innerHTML = icon(level === 'off' ? 'voloff' : 'vol');
     t.vol.dataset.level = level === 'off' ? 'muted for you' : level;
   }
-  const about = [name, mark && mark.text, muted && 'microphone muted', level === 'off' ? 'muted for you' : level && `played at ${level}`]
+  const about = [box ? `Watch ${name}'s camera` : name, mark && (mark.about || mark.text), muted && 'microphone muted', level === 'off' ? 'muted for you' : level && `played at ${level}`]
     .filter(Boolean).join(', ');
+  if (box) el.removeAttribute('aria-haspopup'); else el.setAttribute('aria-haspopup', 'menu');
   if (el.getAttribute('aria-label') !== about) { el.setAttribute('aria-label', about); el.title = about; }
   paintSpeaking(u);
 }
@@ -387,6 +444,8 @@ const GRID_SHAPE = { min: 0.82, wideMin: 1.2, max: 16 / 9, maxW: 620, maxH: 400 
 const ASIDE_SHAPE = { min: 0.82, max: 2.4, maxW: 260, maxH: 170 };
 // Beside a share: a row of face and name; without room for names, faces alone.
 const ASIDE_ROW_W = 158, ASIDE_ROW_H = 58, ASIDE_MIN_H = 41;
+// …and with a preview among them, its shape.
+const ASIDE_BOX_H = 89;
 // Under it: the same row, a face over its name, or the face alone.
 const UNDER_ROW_W = 128, UNDER_COL_W = 68, UNDER_COL_H = 84, UNDER_FACE = 50;
 
@@ -429,6 +488,7 @@ function peopleAside(W, H, a, maxW, thumbH) {
   const n = folk.tiles.size;
   if (!peopleShown() || !n) return null;
   const pic = (w, h) => Math.max(0, Math.min(w, maxW, h * a));
+  const rowH = [...folk.tiles.values()].some((t) => t.veil && t.veil.key) ? ASIDE_BOX_H : ASIDE_ROW_H;
   let best = null;
   const weigh = (side, need, cols, named) => {
     const w = side === 'beside' ? W - need - PT_GAP : W;
@@ -451,7 +511,7 @@ function peopleAside(W, H, a, maxW, thumbH) {
     const cols = Math.ceil(n / rows);
     const cw = (W - (cols - 1) * PT_GAP) / cols;
     const tall = (h) => rows * h + (rows - 1) * PT_GAP;
-    if (cw >= UNDER_ROW_W) weigh('under', tall(ASIDE_ROW_H - 4), cols, true);
+    if (cw >= UNDER_ROW_W) weigh('under', tall(rowH - 4), cols, true);
     else if (cw >= UNDER_COL_W) weigh('under', tall(UNDER_COL_H), cols, true);
     if (cw >= ASIDE_MIN_H) weigh('under', tall(UNDER_FACE), cols, false);
   }
@@ -473,7 +533,7 @@ function peopleAside(W, H, a, maxW, thumbH) {
   const grid = w > need * 1.5 && packPeople(n, w, H, ASIDE_SHAPE, PT_GAP);
   const fit = grid && grid.h >= UNDER_COL_H ? grid
     : { cols: best.cols, rows: best.rows, w: best.named ? Math.min(230, Math.floor((w - (best.cols - 1) * PT_GAP) / best.cols)) : UNDER_FACE,
-      h: Math.floor(Math.min(best.named ? ASIDE_ROW_H : UNDER_FACE, (H - (best.rows - 1) * PT_GAP) / best.rows)) };
+      h: Math.floor(Math.min(best.named ? rowH : UNDER_FACE, (H - (best.rows - 1) * PT_GAP) / best.rows)) };
   return { side, w: W - w - PT_GAP, h: H, area: { x: W - w, y: 0, w, h: H }, fit, thumbH };
 }
 function under(n, cols, W, need, rows, named) {
@@ -494,12 +554,13 @@ function layoutPeople(mode, covered, aside, boxes, motion) {
   P.hidden = !as;
   folk.as = as;
   if (!as) return;
-  const order = [...folk.tiles.values()].sort((a, b) => (a.u === ME) - (b.u === ME) || a.u.localeCompare(b.u));
+  const order = folk.order.map((id) => folk.tiles.get(id)).filter(Boolean);
   // A window too small even for the grid has the faces instead.
   const faces = () => {
     P.dataset.as = folk.as = 'pill';
     P.classList.toggle('over-full', mode === 'full');
-    for (const t of order) { setShape(t, 'mini', 32); t.geo = ''; for (const k of ['left', 'top', 'width', 'height']) t.el.style[k] = ''; }
+    // (Faces: a screen has none. The badge on its owner's leads to it.)
+    for (const t of order) { t.el.hidden = !!t.screen; setShape(t, 'mini', 32); t.geo = ''; for (const k of ['left', 'top', 'width', 'height']) t.el.style[k] = ''; }
   };
   const first = new Map();
   if (motion) for (const t of folk.tiles.values()) if (t.geo) first.set(t, t.el.getBoundingClientRect());
@@ -522,20 +583,24 @@ function layoutPeople(mode, covered, aside, boxes, motion) {
   const gap = as === 'aside' || area.w < 500 ? PT_GAP : PT_GAP + 2;
   const at = rowsOf(order.length, fit, { ...area, x: area.x + pl, y: area.y + pt }, gap);
   order.forEach((t, i) => placePerson(t, at[i]));
-  if (motion) for (const t of order) glide(t, first.get(t));
+  // (What had the stage until now goes back into its box from there.)
+  const from = (t) => (watch.from && t.veil && t.veil.key && watch.from.get(t.veil.key)) || first.get(t);
+  if (motion) for (const t of order) glide(t, from(t));
+}
+
+// Between the header of a call's own window and its bar.
+function windowRoom(W, H) {
+  const s = safeInsets();
+  const short = H < 420;
+  const y = (short ? 46 : 64) + s.top;
+  return { x: 16 + s.left, y, w: W - 32 - s.left - s.right,
+    h: H - y - (short ? CALLWIN_BAR_ROOM_SHORT : CALLWIN_BAR_ROOM) - 10 - s.bottom };
 }
 
 // The room the grid has: all of the stage above our own thumbnails, and in a call's own
 // window clear of its header and its floating bar.
 function gridArea(mode, W, H, pl, pt, boxes) {
-  const area = { x: 0, y: 0, w: W, h: H };
-  if (mode === 'window') {
-    const s = safeInsets();
-    const short = H < 420;
-    area.x = 16 + s.left; area.w = W - 32 - s.left - s.right;
-    area.y = (short ? 46 : 64) + s.top;
-    area.h = H - area.y - (short ? CALLWIN_BAR_ROOM_SHORT : CALLWIN_BAR_ROOM) - 10 - s.bottom;
-  }
+  const area = mode === 'window' ? windowRoom(W, H) : { x: 0, y: 0, w: W, h: H };
   let top = Infinity;
   for (const b of boxes.values()) top = Math.min(top, b.y - pt);
   if (top < area.y + area.h) area.h = Math.max(60, top - PT_GAP - area.y);
@@ -557,7 +622,10 @@ function gridArea(mode, W, H, pl, pt, boxes) {
 // over its name, or the face alone. (Beside a share a tile may be wider than a card.)
 function placePerson(t, b) {
   const s = t.el.style;
+  t.el.hidden = false;
+  t.box = b;
   t.el.classList.toggle('pt-tight', b.w < 180);
+  t.el.classList.toggle('pt-scant', b.w < 140);
   const geo = `${b.x},${b.y},${b.w},${b.h}`;
   if (t.geo !== geo) {
     t.geo = geo;
@@ -565,8 +633,16 @@ function placePerson(t, b) {
   }
   // (A card keeps room for a word between the face and the name in its corner; a low one has
   // both under the face instead.)
-  if (b.h >= 170 && b.w >= 120) setShape(t, 'card', Math.round(Math.min(b.h * 0.46, b.h - 104, b.w * 0.46, 120)));
-  else if (b.h >= 100 && b.w >= 90) setShape(t, 'snug', Math.round(Math.min(b.h - 60, b.w * 0.5, 76)));
+  if (b.h >= 170 && b.w >= 120) {
+    const face = Math.round(Math.min(b.h * 0.46, b.h - 104, b.w * 0.46, 120));
+    setShape(t, 'card', face);
+    // The word lies under the face, over the line the name has: on a low card the face makes room
+    // for it. (What an older version cannot see is two lines when narrow.)
+    const is = t.el.classList, word = !!t.mark && !t.mark.hidden && !is.contains('pt-live');
+    const under = !word ? 0 : is.contains('pt-old') && b.w < 250 ? 46 : 30;
+    const lift = under ? Math.max(0, Math.ceil(face / 2 + under + 36 - b.h / 2)) : 0;
+    s.setProperty('--lift', `${lift}px`);
+  } else if (b.h >= 100 && b.w >= 90) setShape(t, 'snug', Math.round(Math.min(b.h - 60, b.w * 0.5, 76)));
   else if (b.w >= 120) setShape(t, 'row', Math.max(28, Math.min(40, Math.round(b.h * 0.62))));
   else if (b.h >= 70 && b.w >= UNDER_COL_W - 2) setShape(t, 'col', b.h >= 80 ? 38 : 34);
   else setShape(t, 'mini', Math.max(32, Math.min(44, Math.round(Math.min(b.w, b.h) - 10))));
@@ -592,7 +668,7 @@ function glide(t, from) {
   const dx = from.left - b.left, dy = from.top - b.top, sx = from.width / b.width, sy = from.height / b.height;
   if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) return;
   t.anim = t.el.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` }, { transform: 'none' }],
-    { duration: SWAP_MS, easing: 'cubic-bezier(.2, .8, .25, 1)' });
+    { duration: watch.from ? WATCH_MS : SWAP_MS, easing: 'cubic-bezier(.2, .8, .25, 1)' });
 }
 
 // With no stream up the stage's own element has no size to watch: the people's does.

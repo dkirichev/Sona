@@ -191,6 +191,7 @@ impl Client {
             name: name.to_string(),
             disappearing_secs: Some(timer_secs.unwrap_or(0)),
             avatar,
+            beside: None,
         };
         self.fan_to_members(account, recipients, &payload).await
     }
@@ -224,6 +225,7 @@ impl Client {
             fwd: forwarded,
             sticker: None,
             after: None,
+            epoch: None,
         };
         self.fan_group(account, group, &payload).await
     }
@@ -277,6 +279,7 @@ impl Client {
             expire_secs,
             fwd: forwarded,
             after: None,
+            epoch: None,
         };
         self.fan_to_members(account, &group.members, &payload).await
     }

@@ -50,6 +50,7 @@ mod cmd;
 mod crash;
 // Making stickers.
 mod cutout;
+mod delivery_beside;
 mod delivery_link;
 mod delivery_service;
 mod device_key;
@@ -158,9 +159,7 @@ async fn send_group_attachment(
     group_id: &str,
     filename: String,
     data: Vec<u8>,
-    voice_secs: Option<u32>,
-    caption: Option<String>,
-    peaks: Vec<u8>,
+    mut about: cmd::files::About,
 ) -> Result<MsgView, String> {
     let client = {
         let s = state.inner.lock().await;
@@ -174,12 +173,8 @@ async fn send_group_attachment(
         .upload_attachment(&filename, &data)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(secs) = voice_secs {
-        attachment.voice = true;
-        attachment.duration_secs = secs;
-    }
-    attachment.caption = caption;
-    attachment.peaks = peaks;
+    let reply_to = about.reply_to.take();
+    about.put_on(&mut attachment);
 
     // The blob is at the relay; the reference to it is a message like any other.
     let draft = cmd::queue::Draft {
@@ -187,7 +182,7 @@ async fn send_group_attachment(
         username: String::new(),
         group: true,
         body: attachment.filename.clone(),
-        reply_to: None,
+        reply_to,
         attachment: Some(attachment),
         sticker: None,
         forwarded: false,
@@ -294,8 +289,8 @@ async fn attachment_ref(
 // Group calls. A full mesh of the 1:1 blind pair rooms — one room + one fresh key per
 // participant pair, tickets only ever inside that pair's ratchet session. The relay is
 // untouched and cannot tell a group-call leg from a 1:1 voice call while nobody shares.
-// Voice, plus screen shares with group sharing on (`call::group_media`); no camera (mesh
-// upload scales with group size); rationale in client-core/src/groupcall.rs.
+// Voice, plus cameras and screens with group sharing on (`call::group_media`), sent only to
+// who watches them (mesh upload scales with that); rationale in client-core/src/groupcall.rs.
 // ---------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------
@@ -550,6 +545,8 @@ pub fn run() {
             // Desktop tray: the way back in after close-to-tray, and the real quit.
             #[cfg(not(target_os = "android"))]
             {
+                #[cfg(target_os = "linux")]
+                callwin::learn_display();
                 use callwin::show_main;
                 use tauri::menu::{Menu, MenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -615,6 +612,8 @@ pub fn run() {
             cmd::search::search_messages,
             cmd::chat::thread,
             cmd::chat::open_chat,
+            cmd::mycode::my_code,
+            cmd::mycode::add_by_code,
             cmd::chat::accept_key_change,
             cmd::security::reset_secure_session,
             cmd::chat::mark_verified,
@@ -704,12 +703,15 @@ pub fn run() {
             cmd::chat::set_disappearing,
             cmd::chat::set_group_disappearing,
             cmd::devices::audit_own_key,
-            cmd::devices::link_start,
+            cmd::linking::link_start,
+            cmd::linking::link_resume,
+            cmd::linking::link_look,
+            cmd::linking::link_cancel,
             cmd::devices::attest_verdict,
             cmd::devices::authorize_device,
-            cmd::devices::complete_link_cmd,
-            cmd::devices::request_resync,
-            cmd::devices::poll_resync_cmd,
+            cmd::handover::handover_status,
+            cmd::handover::handover_again,
+            cmd::handover::handover_open,
             cmd::devices::fulfill_resync_cmd,
             cmd::devices::list_devices,
             cmd::devices::revoke_device,
@@ -731,7 +733,7 @@ pub fn run() {
             cmd::security::unlock_bio,
             cmd::security::os_presence_check,
             cmd::security::change_password,
-            cmd::security::change_username,
+            cmd::rename::change_username,
             cmd::security::delete_account,
             cmd::security::set_lock_after,
             cmd::security::set_pin_reminder,
@@ -747,6 +749,7 @@ pub fn run() {
             cmd::delivery::up_clear,
             cmd::files::clipboard_image,
             cmd::filedrop::dropped_file,
+            cmd::links::open_link,
             cmd::delivery::app_background,
             call::cmd::call_status,
             call::unlock::answer_with_app_credential,
@@ -756,6 +759,8 @@ pub fn run() {
             call::cmd::call_hangup,
             call::cmd::call_set_muted,
             call::capture::call_set_camera,
+            call::capture::call_camera_facing,
+            call::capture::call_flip_camera,
             call::capture::call_set_screen,
             call::capture::screen_pick,
             call::capture::screen_pick_cancel,
@@ -773,6 +778,8 @@ pub fn run() {
             call::frame_cmd::call_media_channel,
             call::frame_cmd::call_frame_ack,
             call::frame_cmd::call_tile_room,
+            call::group_watch::group_call_watch,
+            call::watch::call_watch,
             callwin::call_popout,
             callwin::call_popin,
             callwin::call_window_state,
@@ -784,8 +791,10 @@ pub fn run() {
             call::group::group_call_accept,
             call::group_end::group_call_decline,
             call::group_end::group_call_hangup,
+            call::group_other::group_call_switch,
             call::group_end::group_call_set_muted,
             call::group_people::group_call_faces,
+            call::face::call_face,
         ])
         .build(context)
         .expect("error while running Sona")

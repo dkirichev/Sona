@@ -4,11 +4,13 @@
 //! roster and sessions, real sealing of the self-sync terminal, the real self-sync, offer and
 //! terminal handlers; the engines and mailboxes played.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use client_core::callstate::{CallTerminalReason, CALL_RING_TIMEOUT_SECS, CALL_SIGNAL_TTL_SECS};
 use client_core::groupcall::GroupCallEvent;
+use client_core::media::MediaToggles;
 use serde_json::json;
 
 use super::group_recover::{Cadence, CADENCE};
@@ -218,14 +220,22 @@ async fn the_starter_moving_its_call_keeps_deciding_answers() {
 /// viewers see it stop — and A's legs close a moment after.
 #[tokio::test]
 async fn a_share_on_the_old_device_stops_before_it_leaves() {
+    stops_before_it_leaves(|toggles| toggles.screen_on.clone()).await;
+}
+
+/// The same with its camera.
+#[tokio::test]
+async fn a_camera_on_the_old_device_stops_before_it_leaves() {
+    stops_before_it_leaves(|toggles| toggles.camera_on.clone()).await;
+}
+
+async fn stops_before_it_leaves(of: fn(&MediaToggles) -> Arc<AtomicBool>) {
     let (mesh, a, b) = with_second_device("bob", CADENCE).await;
-    let screen = {
+    let shown = {
         let s = mesh.nodes[a].dev.inner.lock().await;
-        let toggles = &s.group_call.as_ref().unwrap().media.toggles;
-        toggles
-            .screen_on
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        toggles.screen_on.clone()
+        let shown = of(&s.group_call.as_ref().unwrap().media.toggles);
+        shown.store(true, std::sync::atomic::Ordering::Relaxed);
+        shown
     };
     let mut stopped = mesh.nodes[a]._stop.subscribe();
     let (call_instance, ring_id) = (
@@ -235,8 +245,8 @@ async fn a_share_on_the_old_device_stops_before_it_leaves() {
     notice(&mesh, a, b, &call_instance, &ring_id, now_secs()).await;
     assert!(mesh.nodes[a].dev.inner.lock().await.group_call.is_none());
     assert!(
-        !screen.load(std::sync::atomic::Ordering::Relaxed),
-        "still sharing"
+        !shown.load(std::sync::atomic::Ordering::Relaxed),
+        "still shown"
     );
     assert!(!*stopped.borrow_and_update(), "its legs closed at once");
     tokio::time::timeout(Duration::from_secs(2), stopped.changed())

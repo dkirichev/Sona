@@ -18,7 +18,10 @@ function renderReactions(el, m) {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'react-chip' + (r.mine ? ' mine' : '');
+    chip.dataset.emoji = r.emoji;
+    chip.dataset.n = r.count;
     chip.innerHTML = `<span>${escapeHtml(r.emoji)}</span>` + (r.count > 1 ? `<span class="rc-count">${r.count}</span>` : '');
+    chip.setAttribute('aria-pressed', String(!!r.mine));
     chip.onclick = (e) => { e.stopPropagation(); toggleReaction(m, r.emoji, !r.mine); };
     chip.oncontextmenu = details;
     // Keep the bubble's own long-press (message sheet) out of chip holds.
@@ -118,12 +121,15 @@ async function toggleReaction(m, emoji, add) {
 function openReactionPicker(x, y, m, anchor) {
   hideCtx();
   const p = $('#ctxmenu');
+  stopMotion(p); // the menu this was chosen from is gone before its place is taken
   p.innerHTML = '';
   p.className = 'react-picker';
   for (const e of quickReactionEmoji()) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = e;
     const mine = (m.reactions || []).some((r) => r.emoji === e && r.mine);
+    b.classList.toggle('mine', mine);
+    b.setAttribute('aria-pressed', String(mine));
     b.onclick = () => { hideCtx(); toggleReaction(m, e, !mine); };
     p.appendChild(b);
   }
@@ -150,6 +156,8 @@ function openReactionPicker(x, y, m, anchor) {
   const at = clampSafe(left, top, r.width, r.height);
   p.style.left = at.left + 'px';
   p.style.top = at.top + 'px';
+  p.firstChild.focus({ preventScroll: true }); // the arrows go on from here, as in the menu
+  menuOn(m.msg_id);
 }
 
 // ── Mobile long-press sheet: dim everything, keep the pressed message in focus, show
@@ -161,6 +169,8 @@ function openMsgSheet(m, el, items) {
   const react = !notOut(m); // nobody has it: nothing to react to yet
   const ov = $('#msheet');
   const top = $('#msheet-top'); // over the bubble; `ov`, the dim layer, is under it
+  comeBack(ov); comeBack(top); // (shut a moment ago, and still going)
+  ov.hidden = top.hidden = true;
   top.innerHTML = '';
   const row = document.createElement('div');
   row.className = 'react-picker msheet-emoji';
@@ -168,6 +178,8 @@ function openMsgSheet(m, el, items) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = e;
     const mine = (m.reactions || []).some((r) => r.emoji === e && r.mine);
+    b.classList.toggle('mine', mine);
+    b.setAttribute('aria-pressed', String(mine));
     b.onclick = (ev) => { ev.stopPropagation(); closeMsgSheet(); toggleReaction(m, e, !mine); };
     row.appendChild(b);
   }
@@ -216,8 +228,15 @@ function openMsgSheet(m, el, items) {
 function closeMsgSheet() {
   const ov = $('#msheet');
   const top = $('#msheet-top');
-  ov.hidden = top.hidden = true; top.innerHTML = '';
-  if (msheetEl) { msheetEl.classList.remove('msg-focus'); msheetEl.style.transform = ''; msheetEl = null; }
+  leave(ov, 'fade');
+  leave(top, 'fade', () => { top.innerHTML = ''; });
+  const el = msheetEl;
+  msheetEl = null;
+  if (!el) return;
+  const from = el.style.transform;
+  el.classList.remove('msg-focus');
+  el.style.transform = '';
+  if (from) moveOnce(el, [{ transform: from }, { transform: 'none' }], MOVE_OUT);
 }
 
 // Touch-first UI (no hover): long-press opens the focused message sheet; the hover
@@ -227,6 +246,7 @@ const TOUCH_UI = IS_ANDROID || window.matchMedia('(hover: none), (pointer: coars
 // Hover (desktop): react + reply + ⋮ buttons. Hold/right-click (touch): the focused
 // message sheet — emoji row above, actions below. Swipe right (touch): reply.
 function wireMsgActions(el, m) {
+  el.msg = m;
   const acts = document.createElement('span');
   acts.className = 'msg-act';
   const eb = document.createElement('button');
@@ -239,14 +259,16 @@ function wireMsgActions(el, m) {
   const db = document.createElement('button');
   db.innerHTML = icon('gear') && '<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></svg>';
   db.title = 'Options';
-  db.onclick = (e) => { e.stopPropagation(); showCtx(e.clientX, e.clientY, msgMenu(m, el)); };
+  db.onclick = (e) => { e.stopPropagation(); showCtx(e.clientX, e.clientY, msgMenu(m, el)); menuOn(m.msg_id); };
   // One that is not out has nothing to react to or answer.
   if (notOut(m)) acts.append(db);
   else acts.append(eb, rb, db);
   el.appendChild(acts);
-  const openMenu = (x, y) => TOUCH_UI
-    ? openMsgSheet(m, el, msgMenu(m, el, true))
-    : showCtx(x, y, msgMenu(m, el));
+  const openMenu = (x, y) => {
+    if (picked) return togglePick(m);
+    if (TOUCH_UI) openMsgSheet(m, el, msgMenu(m, el, true));
+    else { showCtx(x, y, msgMenu(m, el)); menuOn(m.msg_id); }
+  };
   el.oncontextmenu = (e) => { e.preventDefault(); e.stopPropagation(); openMenu(e.clientX, e.clientY); };
   onHold(el, openMenu);
   if (!notOut(m)) wireSwipeReply(el, m);
@@ -274,7 +296,7 @@ function wireSwipeReply(el, m) {
   el.addEventListener('touchstart', (e) => {
     // Not ours: multi-touch, the focused-message sheet, or a drag that starts on a
     // control with its own horizontal gesture (voice scrub bar, inline video).
-    if (e.touches.length !== 1 || !$('#msheet').hidden ||
+    if (e.touches.length !== 1 || !$('#msheet').hidden || picked ||
         (cur.kind === 'group' && cur.left) || // read-only thread: nothing to reply with
         e.target.closest('.vc-wave, .vc-btn, .vc-speed, .att-video')) { sx = null; return; }
     sx = e.touches[0].clientX; sy = e.touches[0].clientY;
@@ -302,7 +324,7 @@ function wireSwipeReply(el, m) {
     if (p >= 1 && !armed) {
       armed = true;
       el.classList.add('swipe-armed');
-      if (navigator.vibrate) try { navigator.vibrate(10); } catch (_) {}
+      buzz();
     } else if (p < 1 && armed) {
       armed = false;
       el.classList.remove('swipe-armed');
@@ -331,18 +353,19 @@ function msgMenu(m, anchorEl, skipReact) {
     },
   };
   if (notOut(m)) { // not out: ours to change or take back, nothing else
-    if (!m.attachment && !m.sticker) items.push(copy, { label: 'Edit', icon: 'edit', fn: () => editModal(m) });
+    if (!m.attachment && !m.sticker) items.push(copy, { label: 'Edit', icon: 'edit', fn: () => startEdit(m) });
     items.push({ label: 'Delete', icon: 'trash', danger: true, fn: () => deleteNotOut(m) });
     return items;
   }
   if (!skipReact && canSend) {
-    items.push({ label: 'React…', icon: 'check', fn: () => openReactionPicker(window.innerWidth / 2, window.innerHeight / 2, m, anchorEl) });
+    items.push({ label: 'React…', icon: 'smile', fn: () => openReactionPicker(window.innerWidth / 2, window.innerHeight / 2, m, anchorEl) });
   }
   if (canSend) items.push({ label: 'Reply', icon: 'back', fn: () => startReply(m) });
   if (!m.attachment && !m.sticker) items.push(copy);
   // Forward works for text AND attachments (the original blob is re-referenced —
   // nothing re-uploads); targets are chats, groups and note-to-self.
-  items.push({ label: 'Forward…', icon: 'send', fn: () => forwardModal(m) });
+  items.push({ label: 'Forward…', icon: 'send', fn: () => forwardModal([m]) });
+  items.push({ label: 'Select', icon: 'check', fn: () => startPicking(m) });
   // Pin: shared conversation metadata — synced to the peer / every member. In the
   // note thread it's a private bookmark (local only). Left groups: read-only.
   if (canSend) items.push({
@@ -361,134 +384,14 @@ function msgMenu(m, anchorEl, skipReact) {
     items.push({ label: 'Save as…', icon: 'down', fn: () => saveAtt(cur.peer, m.msg_id) });
   }
   items.push(...stickerMsgItems(m));
-  if (mine && canSend && !m.attachment && !m.sticker && Math.floor(Date.now() / 1000) - m.sent_at <= 300) {
-    items.push({ label: 'Edit', icon: 'edit', fn: () => editModal(m) });
+  if (canSend && mayEdit(m)) {
+    items.push({ label: 'Edit', icon: 'edit', fn: () => startEdit(m) });
   }
   items.push({
     label: mine && canSend ? 'Delete…' : 'Delete for me…', icon: 'trash', danger: true,
-    fn: () => deleteMsgModal(m),
+    fn: () => deleteMsgsModal([m]),
   });
   return items;
-}
-
-// ── Reply state ─────────────────────────────────────────────────────────────────
-let replyTo = null;
-function startReply(m) {
-  replyTo = m.msg_id;
-  $('#th-replytext').textContent = m.attachment ? '📎 ' + m.body : m.body;
-  $('#th-replybar').hidden = false;
-  $('#th-input').focus();
-}
-function clearReply() { replyTo = null; $('#th-replybar').hidden = true; }
-$('#th-replycancel').onclick = clearReply;
-
-function editModal(m) {
-  const isGroup = cur.kind === 'group';
-  const card = openModal(
-    `<h3>Edit message</h3>
-     <p>${cur.note ? 'Your other devices show the edit too.' : isGroup ? 'Every member sees the edit.' : 'Both sides see the edit.'} Possible for 5 minutes after sending.</p>
-     <input id="mo-edit" type="text" autocomplete="off" />
-     <button class="btn" id="mo-save">Save</button>
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  const inputEl = card.querySelector('#mo-edit');
-  inputEl.value = m.body;
-  inputEl.focus();
-  // The conversation the modal was opened in: `cur` may have moved by the time Save
-  // is pressed or the call returns, and the edit belongs to this message's thread.
-  const { peer, username } = cur;
-  const save = async () => {
-    const text = inputEl.value.trim();
-    if (await tooLong(text)) return;
-    closeModal();
-    if (!text || text === m.body) return;
-    try {
-      if (isGroup) await invoke('edit_group_message', { groupId: peer, msgId: m.msg_id, text });
-      else await invoke('edit_message', { username, peer, msgId: m.msg_id, text });
-      if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer);
-    } catch (e) { toast(say(e), 'err'); }
-  };
-  card.querySelector('#mo-save').onclick = save;
-  inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
-  card.querySelector('#mo-no').onclick = closeModal;
-}
-
-function deleteMsgModal(m) {
-  // Note thread: there is no "everyone" — a note is yours, on all your devices.
-  const note = cur.note && !m.system;
-  const mine = m.direction === 'outgoing' && !(cur.kind === 'group' && cur.left) && !cur.note;
-  const isGroup = cur.kind === 'group';
-  const { peer, username } = cur; // the thread the modal was opened in
-  const repaint = () => { if (cur.peer === peer) (isGroup ? renderGroupThread : renderThread)(peer); loadChats(); };
-  const card = openModal(
-    `<h3>Delete message?</h3>
-     <p>${mine ? `For everyone also removes it from ${isGroup ? "every member's device (their clients cooperate — they already hold the text)" : 'your other devices, and from theirs (their clients cooperate — they already hold the text)'}.` : note ? 'Removed here and from your other devices.' : 'Removed from this device only.'}</p>
-     <button class="btn btn-danger" id="mo-me">${note ? 'Delete' : 'Delete for me'}</button>
-     ${mine ? '<button class="btn btn-danger" id="mo-all">Delete for everyone</button>' : ''}
-     <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-  card.querySelector('#mo-me').onclick = async () => {
-    closeModal();
-    try {
-      if (isGroup) await invoke('delete_group_message', { groupId: peer, msgId: m.msg_id });
-      else await invoke(note ? 'delete_message_everyone' : 'delete_message', { username, peer, msgId: m.msg_id });
-      purgeMediaCache(m.msg_id);
-      repaint();
-    } catch (e) { toast(say(e), 'err'); }
-  };
-  const all = card.querySelector('#mo-all');
-  if (all) all.onclick = async () => {
-    closeModal();
-    try {
-      if (isGroup) await invoke('delete_group_message_everyone', { groupId: peer, msgId: m.msg_id });
-      else await invoke('delete_message_everyone', { username, peer, msgId: m.msg_id });
-      purgeMediaCache(m.msg_id);
-      repaint();
-    } catch (e) { toast(say(e), 'err'); }
-  };
-  card.querySelector('#mo-no').onclick = closeModal;
-}
-
-// Forward anything (text, file, image, voice) to any chat, group, or note-to-self.
-// The backend re-references the original encrypted blob and stamps the wire `fwd`
-// flag, so recipients see the "Forwarded" tag and nothing re-uploads.
-function forwardModal(m) {
-  invoke('conversations').then((convs) => {
-    const targets = convs.filter((c) => !c.note && ((c.kind === 'chat' && !c.blocked) || c.kind === 'group'));
-    const rows = [
-      `<button data-note="1"><div class="avatar" style="--av-h:${hue(NOTE_PEER)};width:26px;height:26px;font-size:12px">${icon('bookmark')}</div>Note to self</button>`,
-      ...targets.map((c, i) => {
-        const display = c.kind === 'group' ? c.username : (c.nickname || c.username);
-        const av = c.kind === 'group' ? icon('users') : escapeHtml(initial(display));
-        return `<button data-i="${i}"><div class="avatar" style="--av-h:${hue(c.kind === 'group' ? c.peer : c.username)};width:26px;height:26px;font-size:12px">${av}</div>${escapeHtml(display)}</button>`;
-      }),
-    ];
-    const card = openModal(
-      `<h3>Forward to…</h3>
-       <div class="modal-list">${rows.join('')}</div>
-       <button class="btn btn-ghost btn-sm" id="mo-no">Cancel</button>`);
-    const src = {
-      srcPeer: cur.kind === 'chat' ? cur.peer : null,
-      srcGroup: cur.kind === 'group' ? cur.peer : null,
-      msgId: m.msg_id,
-    };
-    const go = async (dst, display) => {
-      closeModal();
-      try {
-        await invoke('forward_message', { ...src, ...dst });
-        toast('Forwarded to ' + display, 'ok');
-        loadChats();
-        if (cur.peer) await (cur.kind === 'group' ? renderGroupThread(cur.peer) : renderThread(cur.peer));
-      } catch (e) { toast(say(e), 'err'); }
-    };
-    card.querySelector('[data-note]').onclick = () => go({ dstUsername: null, dstGroup: null }, 'Note to self');
-    card.querySelectorAll('[data-i]').forEach((b) => {
-      b.onclick = () => {
-        const t = targets[Number(b.dataset.i)];
-        const display = t.kind === 'group' ? t.username : (t.nickname || t.username);
-        go(t.kind === 'group' ? { dstUsername: null, dstGroup: t.peer } : { dstUsername: t.username, dstGroup: null }, display);
-      };
-    });
-    card.querySelector('#mo-no').onclick = closeModal;
-  }).catch((e) => toast(say(e), 'err'));
 }
 
 // Every pinned message of the open thread: tap a row to jump, ✕ to unpin.

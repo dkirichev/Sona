@@ -104,7 +104,10 @@ pub async fn group_call_hangup(state: tauri::State<'_, AppState>) -> Result<(), 
 
 /// See [`call_hangup_inner`] — group flavor, shared with the system-call path.
 pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Result<(), String> {
-    let mut s = inner.lock().await;
+    hang_up(&mut *inner.lock().await)
+}
+
+pub(super) fn hang_up(s: &mut Session) -> Result<(), String> {
     let Some(mut gc) = s.group_call.take() else {
         // Waiting on the coordinator's winner, or won and joining: the same button ends it,
         // so the state has a user-visible exit and not only a timer (see
@@ -118,26 +121,26 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
             if let Some(client) = s.client.clone() {
                 super::group_join::tell_coordinator(
                     &client,
-                    &mut s,
+                    s,
                     &pending,
                     client_core::callstate::CallTerminalReason::DeclinedHere,
                 );
             }
             eng().end_system_call(&pending.offer.ring_handle, telecom::cause::LOCAL);
             let _ = record_call_terminal(
-                &mut s,
+                s,
                 &pending.offer.call_instance,
                 &pending.offer.ring_id,
                 client_core::callstate::CallTerminalReason::DeclinedHere,
             );
-            super::group_seen::ring_over(&mut s, &pending.offer, false);
-            quiet_elsewhere(&mut s, &pending);
-            log_group_call_event(&mut s, &pending.offer.group_id, "📞 Group call ended");
+            super::group_seen::ring_over(s, &pending.offer, false);
+            quiet_elsewhere(s, &pending);
+            log_group_call_event(s, &pending.offer.group_id, "📞 Group call ended");
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
             return s.persist();
         }
         // On its way into the call its own was given up for.
-        if super::group_glare::hung_up(&mut s) {
+        if super::group_glare::hung_up(s) {
             return s.persist();
         }
         // Ringing a call that is not installed yet: it ends here, for everyone it rang, and
@@ -146,18 +149,23 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
             let client = s.client.clone();
             super::group_start::end_start(
                 client.as_ref(),
-                &mut s,
+                s,
                 start,
                 client_core::callstate::CallTerminalReason::CallerCancelled,
             );
             eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
             return s.persist();
         }
+        // Not that far yet — the members being looked up, or on the way back into the call that
+        // runs: nobody is rung and nobody hears us after this.
+        if super::group_start::withdraw(s) {
+            eng().emit("group_call", serde_json::json!({ "kind": "ended" }));
+        }
         return Ok(());
     };
     // The starter's hang-up ends the call only while it is the only one in it: then it is the
     // cancel every ringing device stops at. Otherwise it leaves, like anyone (`group_leave`).
-    let coordinator_here = local_group_coordinator(&s, &gc.coordinator);
+    let coordinator_here = local_group_coordinator(s, &gc.coordinator);
     let ends_call = coordinator_here && !super::group_leave::others_in(&s.history, &gc);
     log_group_end(
         &gc,
@@ -180,11 +188,11 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     };
     // Members still ringing may answer the call we leave running: their claims come to us.
     if coordinator_here && !ends_call {
-        super::group_leave::keep_arbitrating(&mut s, &mut gc);
+        super::group_leave::keep_arbitrating(s, &mut gc);
     }
     send_group_call_terminal_everywhere(
         &client,
-        &mut s,
+        s,
         &gc.group_id,
         &gc.call_instance,
         &gc.ring_id,
@@ -193,20 +201,20 @@ pub(crate) async fn group_call_hangup_inner(inner: &Arc<Mutex<Session>>) -> Resu
     );
     // A-23: through `record_call_terminal`, so the group hangup's tombstone lives as long as
     // the user asked rather than the anti-replay floor.
-    let _ = record_call_terminal(&mut s, &gc.call_instance, &gc.ring_id, reason);
+    let _ = record_call_terminal(s, &gc.call_instance, &gc.ring_id, reason);
     // What the group's call button offers from now (`group_seen`): nothing, when our hang-up
     // ended the call for everyone; else the call goes on without us — joinable again. A
     // return that never reached anyone leaves what we believed before it.
     let never_heard = !gc.clock.ever_heard() && gc.connected.lock().unwrap().is_empty();
     match gc.rejoin.as_ref().and_then(|r| r.was.clone()) {
-        _ if ends_call => super::group_seen::over(&mut s, &gc.call_instance),
-        Some(was) if never_heard => super::group_seen::restore(&mut s, was, &gc),
-        _ => super::group_seen::left_call(&mut s, &gc),
+        _ if ends_call => super::group_seen::over(s, &gc.call_instance),
+        Some(was) if never_heard => super::group_seen::restore(s, was, &gc),
+        _ => super::group_seen::left_call(s, &gc),
     }
     // The starter leaving a call others are in, before it heard any of them, left a call
     // that was answered: "Group call", not "Unanswered group call".
     let left_answered = coordinator_here && !ends_call;
-    log_group_call_end(&mut s, &gc.group_id, !left_answered, &gc.clock);
+    log_group_call_end(s, &gc.group_id, !left_answered, &gc.clock);
     s.persist()?;
     Ok(())
 }
@@ -240,8 +248,7 @@ pub async fn group_call_set_muted(
     muted: bool,
 ) -> Result<(), String> {
     let s = state.inner.lock().await;
-    mute_of(&s).ok_or("no active group call")?.set_user(muted);
-    crate::callwin::muted(muted); // the call's other window shows it too
+    super::sounds::press(mute_of(&s).ok_or("no active group call")?, muted);
     Ok(())
 }
 

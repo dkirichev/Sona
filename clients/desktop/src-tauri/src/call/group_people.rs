@@ -108,8 +108,8 @@ pub(crate) fn people(s: &Session, gc: &GroupCallCtl, now: u64) -> Vec<Person> {
         .filter(|member| !is_me(member))
         .filter_map(|member| Some(person(s, gc, &member.username, standing(member)?)))
         .collect();
-    // Heard, though the group's list here does not name them (they were just added, or
-    // taken out, and the call goes on).
+    // Heard, though the group's list here does not name them: they were just added, and the list
+    // is on its way. (Somebody taken out is let go of: `outcall`.)
     for name in &here {
         if !people.iter().any(|p| p.username == *name) {
             people.push(person(s, gc, name, Standing::In));

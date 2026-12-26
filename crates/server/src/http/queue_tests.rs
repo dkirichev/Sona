@@ -313,7 +313,7 @@ async fn a_retry_that_stores_what_the_first_write_lost_hands_it_over_once() {
     let mut late = socket(&state, "retry-recipient");
     let holders = |state: &AppState| {
         let inner = state.lock_inner();
-        Arc::strong_count(inner.store.held(&env.to, "m-1").unwrap().1)
+        Arc::strong_count(inner.store.held(&env).unwrap().2)
     };
     let before = holders(&state);
     let retry = tokio::spawn(app(state.clone()).oneshot(post(&env, "10.0.2.2")));

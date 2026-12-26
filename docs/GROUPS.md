@@ -81,9 +81,27 @@ step, and goes out after that — to every device of every member and your own o
 order things were done, before anything written later. So all of it works without a network,
 but for what needs a key that is not known here (adding somebody never written to, handing
 the admin's part on). Somebody who is added gets what is written from then on, not what was
-written before and has yet to go out. Whoever is removed is told as well. Leaving deletes
+written before and has yet to go out, and hears nothing of what is done to an older message: an
+edit or a deletion goes to those who have the message. Your device goes by the member list it
+knew as you wrote. Whoever is removed is told as well. The thread says who was added and who
+was removed: every device writes that line itself, from the list it takes. Leaving deletes
 the group from your device at once; what you had written to it before goes out first, then
 the others hear that you left.
+
+**When two people change the same thing.** A new name, timer or picture and each pin say when
+they were made, inside the encryption. If two members change the same one at the same moment,
+or one of them did it hours ago without a network, the later change stands on every device,
+whoever told it first and whichever arrives first. A change made with another one in view is
+the later of the two even if that device's clock is behind. The member list carries those
+times along, so that whoever is let in, for the first time or again, ends with the same as
+everybody else; and a member who changed something while somebody was being let in tells the
+newcomer of it.
+
+**When a leave and a new member list cross.** Somebody who leaves says which member list they
+had, and the admin's device says beside each list since which one every member is in the group.
+So a list signed before the admin could hear of the leave does not bring them back, whichever
+of the two arrives first, and one signed to let them in again does, on all their devices. The
+admin's device then signs one more list without whoever left, by itself.
 
 ## When a member changes their username
 
@@ -140,70 +158,80 @@ steps out quietly — "The call moved to your other device" — and its call but
 "Join call" to take it back the same way. The other members hear you from the new device;
 nobody sees you leave.
 
+**Who is taken out of the group is out of its call.** From v0.1.76, as each device takes in the
+list of members without them, it ends its connection with them both ways: no voice, camera or
+screen to them or from them. Their own app leaves the call and says "You were removed from the
+group"; if it was still ringing, it stops. Leaving the group while in its call does the same. Let
+in again while the call runs, they join it with the group's call button like anybody. Members on
+v0.1.75 and before keep their connection with somebody taken out until that one's app leaves,
+which theirs does by itself from v0.1.76.
+
 **Locking the app leaves the call.** Locking Sona while in a call (a group call or a 1:1
 call, connected or reconnecting) hangs up as pressing the red button does: the others see
 you leave at once, and after the unlock no call is shown. With the network down at that
 moment the leave is sent when it is back; if it stays down for more than a minute nobody is
 told, and the others see you drop when their own wait for you runs out.
 
-### Screen sharing in group calls
+### Cameras and screen sharing in group calls
 
 Group share is on by default. The `SONA_GROUP_SHARE` environment variable switches it (`0` off, `1` on; on Android the system property `debug.sona.gshare`).
 
-Any member can share a screen or a window, with its sound, using the same share button
-and picker as in a 1:1 call; several members can share at once.
+Any member can turn the camera on, share a screen or a window with its sound, or both at
+once, using the same buttons and picker as in a 1:1 call; several members can at the same
+time.
 
-* **A stage and thumbnails.** One share is shown large, on the stage; every other share
-  is a small live thumbnail, about one picture a second. Click a thumbnail to put it on
-  the stage. The first share started takes the stage; a new share never takes it from one
-  already there; your pick sticks until that share ends. At most five thumbnails on a
-  desktop, four in a call's own window, two on a phone, a short window or in fullscreen;
-  the rest behind a "+N" chip.
-* **Each share is encoded once** and sent to each member over that pair's own room: the
-  full picture to members who have it on their stage, the thumbnail to everyone else. A
-  share you put on your stage is asked for in full after half a second and let go twenty
-  seconds after it leaves the stage (see [`THREAT_MODEL.md`](THREAT_MODEL.md), "Group
-  calls & group screen share", for what the relay can infer from that). The share on your
-  stage keeps its full picture and sound while the window is minimised or the call is in
-  its corner bubble.
-* **Sound of the share on the stage only**, with its own volume and mute per sharer
-  (50 % to start, for that call). Voices are not affected. A share that is not on the
-  stage says "Heard when it is on the stage".
-* **Who sees your share.** Your own share's tile says "Seen by k of m", and how many
-  members' devices cannot see shares at all; its menu names them.
-* **The members' tiles** say "sharing", "reconnecting…" (their connection dropped; their
-  share tile keeps its last picture until they are back) or "can't see shares (update)".
-* **Android** views shares like the desktop, and shares through the same screen-capture
-  permission as in a 1:1 call.
+* **Click to watch.** A camera that is on and a screen that is shared are each a box in the
+  call's grid, with the member's name in its corner and a very blurry preview: 64 numbers
+  every two minutes, reduced to that on the sender's device. A click anywhere on a box
+  watches it. You watch one stream at a time, one member's camera or one member's screen:
+  choosing another ends the first, and "Stop watching" (a right-click, or a long press on a
+  phone) ends it. Nothing takes the stage by itself. A 1:1 call has the same boxes. If the member's connection drops, the picture is
+  back when they are, without another click.
+* **Only who watches is sent the picture.** A camera or a screen is encoded once, only while
+  somebody watches it, and sent to each viewer over that pair's own room. What you stop
+  watching stops coming within a second. (See [`THREAT_MODEL.md`](THREAT_MODEL.md), "Group
+  calls, cameras & screen share", for what the relay can infer from that.) What you watch
+  keeps its full picture and sound while the window is minimized or the call is in its
+  corner bubble.
+* **A share's sound comes with watching it**, with its own volume and mute per sharer (50 %
+  to start, for that call). Voices are not affected.
+* **Who is watching.** You are told who watches your camera and who watches your screen, and
+  whose device cannot see them.
+* **The members' tiles** say when a member's connection dropped ("reconnecting…") and when
+  their version cannot see shares or cameras.
+* **Android** works like the desktop, with the same camera and screen-capture permissions as
+  in a 1:1 call.
 
 **Slow connections degrade in a fixed order.** Each pair's link is measured and paced as
 in a 1:1 call (voice comes first, and the picture is held back rather than queued in front
-of it); one encoder means one picture size for everyone watching a share:
-1. Thumbnails come less often — down to one every 8 s — while the sharer's upload is
-   queueing, or for a member whose own voice is arriving late.
+of it); one encoder for each stream means one picture size for everyone watching it:
+1. Small pictures (below) come less often — down to one every 8 s — while the sender's
+   upload is queueing, or for a member whose own voice is arriving late.
 2. The full picture drops size and frame rate for everyone watching it: it runs at what
-   the slowest of their links carries.
+   the slowest of their links carries. Somebody's camera and screen, both watched, share
+   their upload by the number of people watching each.
 3. The share's sound is dropped for a viewer whose link is too slow for it, as in a 1:1
    call.
 4. A viewer whose own link holds everyone else down (two or more steps for 15 s, or
-   under the smallest step) is moved to the thumbnail, with "Slow connection — showing a
-   preview, retrying" on the stage, and tried again after a minute, then less and less
-   often (up to every eight minutes).
-5. If the sharer's own upload cannot carry the smallest step to its viewers, they all get
-   the thumbnail, and the sharer is told "Your connection can't carry your share to N
-   people".
+   under the smallest step) is moved to a small picture, about one a second, is told so,
+   and is tried again after a minute, then less and less often (up to every eight minutes).
+5. If the sender's own upload cannot carry the smallest step to its viewers, they all get
+   the small picture, and the sender is told.
 
-**Mixed versions.** A member whose app cannot share in group calls (an older version, or
-group share off) stays in the call with voice, and is never sent anything else; the others
-see "can't see shares (update)" on them.
+**Mixed versions.** Cameras need v0.1.76 on both sides: a member on an older version is
+never told of a camera or sent one, and you see that they cannot see yours. Members on
+v0.1.70 to v0.1.75 see screens the way those versions show them — a small preview of every
+share without asking, the full picture of the one on their stage — and you see their shares
+once you click "Watch". A member whose app cannot share in group calls at all (older still,
+or group share off) stays in the call with voice, and is never sent anything else.
 
 ## Honest limits
 
 * Fan-out costs N envelopes per message; `MAX_GROUP_MEMBERS = 256` bounds the signed
   epoch (group *calls* cap at 8).
-* Group calls carry no camera, and you hear one share's sound at a time (the one on your
-  stage).
-* While a member shares, the voice of the sharer with the most full-picture viewers can
+* You see one camera or screen at a time in a group call, and hear only the sound of the
+  share you watch.
+* While a member's camera or screen is watched, the voice of the sender with the most viewers can
   arrive a few tens of milliseconds later than with nobody sharing (more in the share's
   first half minute, while it finds its size). A member still on v0.1.69 can keep an
   early burst of extra voice delay for the rest of the call; updating cures it.

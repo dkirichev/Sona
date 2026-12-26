@@ -80,6 +80,8 @@ pub struct CallMedia {
     /// How long a session on this leg waits for the peer to join; see
     /// [`CallMedia::set_join_giveup`].
     join_giveup: std::time::Duration,
+    /// Set by whoever handed the leg out, once it is to end ([`CallMedia::end_when`]).
+    ended: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// A WebSocket leg that has received nothing at all — no frame, no pong — for this long is
@@ -417,16 +419,6 @@ fn force_ws_media() -> bool {
         .unwrap_or(false)
 }
 
-/// The relay's QUIC discovery document (`GET /v1/call/quic`).
-#[derive(serde::Deserialize)]
-struct QuicInfoResp {
-    enabled: bool,
-    #[serde(default)]
-    port: u16,
-    #[serde(default)]
-    cert_sha256: String,
-}
-
 impl Client {
     /// The relay-room URL for a call id (same host as the delivery socket).
     pub fn call_ws_url(&self, call_id: &str) -> String {
@@ -439,16 +431,24 @@ impl Client {
     /// to WebSocket silently; the choice is invisible to the engine and the peer (the
     /// relay bridges transports).
     pub async fn join_call(&self, call_id: &str) -> Result<CallMedia> {
-        if let Some(quic) = self.try_join_call_quic(call_id).await {
-            return Ok(CallMedia {
-                inner: MediaTransport::Quic(quic),
-                // The QUIC join negotiates on its own control stream and does not upgrade
-                // first, so it has nothing to hold back here.
-                pending: None,
-                join_giveup: crate::media::PEER_JOIN_GIVEUP,
-            });
+        let nowhere = match self.try_join_call_quic(call_id).await {
+            Ok(quic) => {
+                return Ok(CallMedia {
+                    inner: MediaTransport::Quic(quic),
+                    // The QUIC join negotiates on its own control stream and does not upgrade
+                    // first, so it has nothing to hold back here.
+                    pending: None,
+                    join_giveup: crate::media::PEER_JOIN_GIVEUP,
+                    ended: None,
+                });
+            }
+            Err(nowhere) => nowhere,
+        };
+        let media = self.join_call_ws(call_id).await?;
+        if let Some(to) = nowhere {
+            self.quic_got_nowhere(to);
         }
-        self.join_call_ws(call_id).await
+        Ok(media)
     }
 
     /// Join over WebSocket explicitly (fallback path; also useful in tests).
@@ -469,6 +469,7 @@ impl Client {
             },
             pending: None,
             join_giveup: crate::media::PEER_JOIN_GIVEUP,
+            ended: None,
         };
         // Not joined until the relay says so. The upgrade proves only that the socket opened,
         // and every server-side refusal happens after it — so accepting the upgrade as a join
@@ -506,62 +507,31 @@ impl Client {
         Ok(media)
     }
 
-    /// Best-effort QUIC attempt: discovery + connect + join, all inside one short
-    /// timeout. Any failure (endpoint disabled, old relay, UDP blocked, bad pin)
-    /// returns `None` and costs the call nothing but the timeout.
-    async fn try_join_call_quic(&self, call_id: &str) -> Option<crate::quicmedia::QuicMedia> {
+    /// Whether this client may go to the relay over QUIC at all.
+    pub(crate) fn may_use_quic(&self) -> bool {
         // SOCKS proxy set: QUIC is UDP, which neither SOCKS5-over-TCP nor Tor carries —
         // a direct connect would bypass the proxy and leak the real IP it is hiding.
         // Skip straight to the relay-bridged WebSocket media path (proxied).
-        if self.proxy_active() || force_ws_media() {
-            return None;
+        !self.proxy_active()
+            && !force_ws_media()
+            // This network has already been measured losing UDP outright (see
+            // `quicmedia::demote_quic_media`). Trying it again costs the first ten seconds of
+            // the next call before it fails the same way.
+            && !crate::quicmedia::quic_media_demoted()
+    }
+
+    /// Best-effort QUIC attempt: discovery + connect + join, all inside one short
+    /// timeout. Any failure (endpoint disabled, old relay, UDP blocked, bad pin)
+    /// is an error and costs the call nothing but the timeout — and that not every time: where
+    /// nothing came back, the next calls do not try (`quicfind`).
+    async fn try_join_call_quic(
+        &self,
+        call_id: &str,
+    ) -> std::result::Result<crate::quicmedia::QuicMedia, Option<std::net::SocketAddr>> {
+        if !self.may_use_quic() || self.quic_is_closed() {
+            return Err(None);
         }
-        // This network has already been measured losing UDP outright (see
-        // `quicmedia::demote_quic_media`). Trying it again costs the first ten seconds of
-        // the next call before it fails the same way.
-        if crate::quicmedia::quic_media_demoted() {
-            return None;
-        }
-        tokio::time::timeout(crate::quicmedia::CONNECT_TIMEOUT, async {
-            let info: QuicInfoResp = self
-                .http
-                .get(format!("{}/v1/call/quic", self.base_url))
-                .send()
-                .await
-                .ok()?
-                .json()
-                .await
-                .ok()?;
-            if !info.enabled || info.port == 0 {
-                return None;
-            }
-            use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
-            let hash: [u8; 32] = STANDARD_NO_PAD
-                .decode(&info.cert_sha256)
-                .ok()?
-                .try_into()
-                .ok()?;
-            let host = reqwest::Url::parse(&self.base_url)
-                .ok()?
-                .host_str()?
-                .to_string();
-            let addr = tokio::net::lookup_host((host.as_str(), info.port))
-                .await
-                .ok()?
-                .next()?;
-            crate::quicmedia::QuicMedia::connect(
-                addr,
-                &host,
-                hash,
-                call_id,
-                self.access_token.as_deref(),
-            )
-            .await
-            .ok()
-        })
-        .await
-        .ok()
-        .flatten()
+        self.join_over_quic(call_id).await
     }
 }
 
@@ -661,8 +631,32 @@ impl CallMedia {
         }
     }
 
+    /// The leg ends as soon as `ended` says `true`: its next event is `Closed`, whatever else has
+    /// arrived, and the engine that runs it lets it go as one whose room is gone. (A sender that
+    /// is dropped says nothing.)
+    pub fn end_when(&mut self, ended: tokio::sync::watch::Receiver<bool>) {
+        self.ended = Some(ended);
+    }
+
     /// Await the next room event. Cancel-safe (a dropped future loses nothing).
     pub async fn next_event(&mut self) -> Result<CallWireEvent> {
+        let Some(mut ended) = self.ended.clone() else {
+            return self.next_room_event().await;
+        };
+        let told = async move {
+            let nobody_says = ended.wait_for(|ended| *ended).await.is_err();
+            if nobody_says {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = told => Ok(CallWireEvent::Closed),
+            event = self.next_room_event() => event,
+        }
+    }
+
+    async fn next_room_event(&mut self) -> Result<CallWireEvent> {
         // The `joined` the join itself read, handed over once so the session sees the same
         // event stream it always did.
         if let Some(pending) = self.pending.take() {

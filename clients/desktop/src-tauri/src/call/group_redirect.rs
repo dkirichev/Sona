@@ -247,8 +247,9 @@ async fn follow(inner: Arc<Mutex<Session>>, client: Arc<Client>, group_id: Strin
     }
     // What the button does: the running call it believes in (or, gone by now, a fresh one).
     let joined = super::group::group_call_start_inner(&inner, &group_id).await;
-    slot.release().await;
-    if let Err(error) = joined {
+    // (Hung up on the way: whoever did has ended it.)
+    let ours = slot.release().await;
+    if let Some(error) = joined.err().filter(|_| ours) {
         eng().emit(
             "group_call",
             serde_json::json!({ "kind": "ended", "error": error }),

@@ -52,6 +52,16 @@ impl ChatPayload {
             } => ChatPayload::Knock {
                 from: sender_username,
             },
+            InboundEvent::TimerUpdate {
+                sender_identity_key: _,
+                sender_username,
+                disappearing_secs,
+                at,
+            } => ChatPayload::Timer {
+                secs: disappearing_secs,
+                at,
+                from: sender_username,
+            },
             InboundEvent::MessageEdited {
                 sender_identity_key: _,
                 sender_username,
@@ -153,9 +163,11 @@ impl ChatPayload {
                 sender_identity_key: _,
                 peer_key,
                 disappearing_secs,
+                set,
             } => ChatPayload::SelfTimer {
                 peer_key,
                 secs: disappearing_secs,
+                set,
             },
             InboundEvent::SelfMessagePinned {
                 sender_identity_key: _,
@@ -170,7 +182,12 @@ impl ChatPayload {
             InboundEvent::SelfProfileUpdate {
                 sender_identity_key: _,
                 avatar,
-            } => ChatPayload::SelfProfile { avatar },
+                set,
+            } => ChatPayload::SelfProfile { avatar, set },
+            InboundEvent::SelfNews {
+                sender_identity_key: _,
+                news,
+            } => ChatPayload::SelfNews(news),
             InboundEvent::ForwardedIncoming {
                 sender_identity_key: _,
                 from_key,

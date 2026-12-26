@@ -340,11 +340,27 @@ mod wire_tests {
             duration_secs: 0,
             caption: Some("look at this".into()),
             peaks: vec![1, 2, 3],
+            px: Some((1200, 800)),
+            reply: None,
         };
         let json = serde_json::to_string(&a).unwrap();
         let back: AttachmentRef = serde_json::from_str(&json).unwrap();
         assert_eq!(back.caption.as_deref(), Some("look at this"));
-        assert_eq!(back.peaks, vec![1, 2, 3]);
+        assert_eq!(back, a);
+
+        // A client from before `px` reads the same message, without it.
+        #[derive(serde::Deserialize)]
+        struct V0175 {
+            blob_id: String,
+            caption: Option<String>,
+            peaks: Vec<u8>,
+        }
+        let theirs: V0175 = serde_json::from_str(&json).unwrap();
+        assert_eq!((theirs.blob_id.as_str(), theirs.peaks.len()), ("b", 3));
+        assert_eq!(theirs.caption, back.caption);
+        // What is no picture says nothing of it: byte for byte what it was.
+        let file = AttachmentRef { px: None, ..a };
+        assert!(!serde_json::to_string(&file).unwrap().contains("px"));
 
         // Legacy attachment: no caption/peaks keys at all.
         let legacy =
@@ -352,5 +368,20 @@ mod wire_tests {
         let old: AttachmentRef = serde_json::from_str(legacy).unwrap();
         assert_eq!(old.caption, None);
         assert!(old.peaks.is_empty());
+        assert_eq!(old.picture_size(), None);
+
+        // What a sender says of it is not taken at its word.
+        for (px, taken) in [
+            ((3000, 2000), true),
+            ((0, 10), false),
+            ((10, 0), false),
+            ((u32::MAX, 1), false),
+        ] {
+            let said = AttachmentRef {
+                px: Some(px),
+                ..old.clone()
+            };
+            assert_eq!(said.picture_size().is_some(), taken, "{px:?}");
+        }
     }
 }

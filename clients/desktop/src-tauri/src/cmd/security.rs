@@ -88,7 +88,7 @@ pub async fn verify_password(
 pub(crate) fn check_pin_counting(s: &mut Session, pin: &str) -> Result<SealKey, String> {
     let path = s.quick_pin_path();
     let blob = std::fs::read(&path)
-        .map_err(|_| "no unlock PIN is set — add one in Settings → Security")?;
+        .map_err(|_| "no unlock PIN is set — add one in Settings → App lock")?;
     let dk = device_key().ok_or("OS key store unavailable — use your password")?;
     match quick::unwrap_seal_key_pin(pin, &dk, &blob) {
         Ok(key) => {
@@ -363,7 +363,7 @@ pub(crate) fn ceremony_gate(
     }
     if !s.quick_pin_path().exists() {
         return Err(format!(
-            "account changes require an unlock PIN of {}+ characters — set one in Settings → Security first",
+            "account changes require an unlock PIN of {}+ characters — set one in Settings → App lock first",
             quick::CEREMONY_MIN_PIN_LEN
         ));
     }
@@ -436,170 +436,6 @@ pub async fn change_password(
     Ok(bio_dropped)
 }
 
-/// Change the username. Full ceremony, then: swap the account id, publish a fresh KT
-/// claim + registration under the new name (the relay's first-come rule rejects taken
-/// names — we revert on failure), record the old name (its mailbox keeps being drained),
-/// and tell every contact over the existing E2E sessions so their address books follow.
-#[tauri::command]
-pub async fn change_username(
-    state: tauri::State<'_, AppState>,
-    current_password: String,
-    pin: String,
-    new_username: String,
-    confirm_unlink: bool,
-) -> Result<String, String> {
-    let new_username = new_username.trim().to_string();
-    let mut s = state.inner.lock().await;
-    s.account.as_ref().ok_or("locked")?;
-    ceremony_gate(&mut s, &current_password, &pin)?;
-    let client = s.client.clone().ok_or("not configured")?;
-
-    // Product limit: at most MAX_RENAMES_PER_WEEK changes per rolling week (the relay
-    // additionally backstops the release side per signing key).
-    {
-        let (used, next_free) = s.history.renames_in_window(now_secs());
-        if used >= client_core::history::MAX_RENAMES_PER_WEEK {
-            let wait = next_free
-                .map(|t| t.saturating_sub(now_secs()))
-                .unwrap_or(0)
-                .max(1);
-            return Err(format!(
-                "username-change limit reached ({} per week) — next change possible in ~{}",
-                client_core::history::MAX_RENAMES_PER_WEEK,
-                human_duration(wait)
-            ));
-        }
-    }
-
-    // Contacts to notify (skip blocked): gathered before mutating anything.
-    let notify: Vec<(String, String)> = s
-        .history
-        .contacts()
-        .into_iter()
-        .filter(|(_, p)| !p.blocked)
-        .map(|(u, p)| (u, p.identity_key))
-        .collect();
-
-    // Renaming is a single-device ceremony: device rosters and device mailboxes are
-    // derived from the username hash, and linked devices cannot re-sign their roster
-    // records for the new hash from here. Non-primary devices are refused outright;
-    // linked devices are unlinked first — but only with the user's explicit,
-    // count-aware confirmation from the UI dialog.
-    if !s.history.is_primary_device() {
-        return Err("only the primary device can change the username".into());
-    }
-    // A primary transfer in flight means the primary role itself is moving — renaming
-    // under it invites split-brain. Finish (or let it lapse) first.
-    if s.history.pending_demotion().is_some() || s.history.pending_promotion().is_some() {
-        return Err("a primary transfer is in progress — finish it before renaming".into());
-    }
-    {
-        let sess = &mut *s;
-        let account = sess.account.as_ref().ok_or("locked")?;
-        let username = account.account_id().to_string();
-        let me = client
-            .resolve_account_devices(&mut sess.history, &username)
-            .await
-            .map_err(|e| e.to_string())?;
-        let others = me.devices.iter();
-        let others = others.filter(|d| d.device_id != client_core::PRIMARY_DEVICE_ID);
-        let linked: Vec<String> = others.clone().map(|d| d.device_id.clone()).collect();
-        if !linked.is_empty() {
-            if !confirm_unlink {
-                // Structured refusal the UI turns into an "are you sure" dialog: how many, and
-                // the groups whose members only one of them can change.
-                let run = others.flat_map(|d| sess.history.groups_run_by(&d.identity_key));
-                let run = run.collect::<Vec<_>>().join(", ");
-                return Err(format!("confirm_unlink:{}:{run}", linked.len()));
-            }
-            // Confirmed: revoke every linked device (each gets kicked onto the relink
-            // screen), then re-verify the roster really is primary-only before the
-            // point of no return.
-            for device_id in &linked {
-                client
-                    .revoke_device(account, &mut sess.history, device_id)
-                    .await
-                    .map_err(|e| format!("could not unlink device: {e}"))?;
-            }
-            let me = client
-                .resolve_account_devices(&mut sess.history, &username)
-                .await
-                .map_err(|e| e.to_string())?;
-            if me.devices.len() > 1 {
-                return Err("a device is still linked — try again".into());
-            }
-        }
-    }
-
-    let account = s.account.as_mut().ok_or("locked")?;
-    let old_username = account.account_id().to_string();
-    if new_username == old_username {
-        return Err("that is already your username".into());
-    }
-    account.rename(&new_username).map_err(|e| e.to_string())?;
-    // Registration appends the KT claim for the new name; a taken name (or any relay
-    // refusal) fails the whole ceremony and we revert to the old identity.
-    if let Err(e) = client.register(account, 20).await {
-        let _ = account.rename(&old_username);
-        s.persist()?; // the ratchet minted keys during the attempt — keep state coherent
-        return Err(format!("could not claim that username: {e}"));
-    }
-
-    // Point of no return: new name registered. On record first, with what the contacts are told.
-    s.history.note_own_rename(&old_username, &new_username);
-    s.history.note_own_name(&new_username);
-    s.history.note_rename_time(now_secs());
-    let sess = &mut *s;
-    let account = sess.account.as_mut().ok_or("locked")?;
-    let mut failed = 0usize;
-    // The members of our groups as well, contacts or not: the group shows them by it.
-    let mut notify = notify;
-    notify.extend(sess.history.members_to_tell());
-    notify.sort_by(|a, b| a.1.cmp(&b.1));
-    notify.dedup_by(|a, b| a.1 == b.1);
-    for (username, key) in &notify {
-        if !account.ratchet_ref().has_session(key) {
-            continue; // they'll learn the new name from the next message's `from` field
-        }
-        let contact = contact_for(username, key);
-        // (Nor is there room for everybody of a very long list in the outbox.)
-        let told = (sess.history.outbox_has_room())
-            .then(|| client.seal_rename(account, &sess.history, &contact, &new_username));
-        match told {
-            Some(Ok(copies)) => sess.history.outbox_push_to(key, copies),
-            _ => failed += 1,
-        }
-    }
-    let saved = s.persist();
-    // Old mailbox stays ours (same keys) and keeps draining; the release starts the 7-day clock
-    // after which the old name becomes claimable by anyone (we can take it back any time before
-    // that).
-    let account = s.account.as_ref().ok_or("locked")?;
-    let released = client.release_username(account, &old_username).await;
-    let release_failed = released.is_err();
-    // Re-subscribe: main loop moves to the new hash; the old name joins the alias drains.
-    spawn_subscriber(&state.inner, &mut s);
-    saved?;
-    // The groups we are the admin of list us by it from now on.
-    crate::group_list::kick(&state.inner, &client, &mut s);
-    let mut notes = Vec::new();
-    if failed > 0 {
-        notes.push(format!(
-            "{failed} contact notice(s) failed — they'll still see the new name on your next message"
-        ));
-    }
-    if release_failed {
-        notes.push(format!(
-            "'{old_username}' could not be released and stays reserved to you"
-        ));
-    }
-    if notes.is_empty() {
-        Ok(new_username)
-    } else {
-        Ok(format!("{new_username} ({})", notes.join("; ")))
-    }
-}
-
 /// Wipe every trace of the account from this device: sealed vault, sealed history,
 /// every quick-unlock blob, and the prefs (reset to defaults — they may reference the
 /// dead push endpoint / unlock blobs). The relay config stays: it is the pinned trust
@@ -662,7 +498,7 @@ pub(super) fn wipe_local_account(s: &mut Session) {
     s.group_starting = None;
     crate::call::group_glare::clear(s);
     crate::call::group_seen::clear(s);
-    s.pending_link = None;
+    super::linking::forget(s);
     s.last_presence_ok = None;
 }
 
@@ -835,12 +671,7 @@ pub async fn set_privacy(
     require_unlock_to_answer: Option<bool>,
 ) -> Result<(), String> {
     let mut s = state.inner.lock().await;
-    if let Some(v) = send_typing {
-        s.prefs.send_typing = v;
-    }
-    if let Some(v) = send_receipts {
-        s.prefs.send_receipts = v;
-    }
+    cmd::own::shows(&state.inner, &mut s, send_receipts, send_typing)?;
     if let Some(v) = notif_level {
         if matches!(v.as_str(), "sender_message" | "sender" | "generic") {
             s.prefs.notif_level = v;

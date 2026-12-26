@@ -80,7 +80,11 @@ impl Client {
         self.post_roster(roster, keyproof::own_key_proof(account))
             .await
     }
-    async fn post_roster(&self, roster: &KtRosterEntry, proof: Option<KeyProof>) -> Result<()> {
+    pub(crate) async fn post_roster(
+        &self,
+        roster: &KtRosterEntry,
+        proof: Option<KeyProof>,
+    ) -> Result<()> {
         #[derive(Serialize)]
         struct Body<'a> {
             #[serde(flatten)]

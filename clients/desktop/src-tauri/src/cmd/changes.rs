@@ -336,4 +336,4 @@ pub(crate) fn say_untold(convo: &str, change: &Change, why: &str) {
 
 #[cfg(test)]
 #[path = "changes_tests.rs"]
-mod changes_tests;
+pub(super) mod changes_tests;

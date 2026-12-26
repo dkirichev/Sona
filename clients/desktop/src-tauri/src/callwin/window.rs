@@ -24,6 +24,18 @@ const WATCH_MISSES: u32 = 2;
 /// secret: a rectangle and a flag.
 const SAVED_FILE: &str = "call-window.json";
 
+/// Does this desktop tell a program where its windows are? Wayland does not.
+static POSITIONS_KNOWN: AtomicBool = AtomicBool::new(true);
+
+/// Asked once, at start, on the main thread: GTK answers nowhere else. The display GTK is
+/// on decides, not the session: under XWayland positions are known.
+#[cfg(target_os = "linux")]
+pub(crate) fn learn_display() {
+    use gtk::prelude::DisplayExtManual;
+    let wayland = gtk::gdk::Display::default().is_some_and(|d| d.backend().is_wayland());
+    POSITIONS_KNOWN.store(!wayland, Relaxed);
+}
+
 fn plan() -> MutexGuard<'static, Plan> {
     static PLAN: OnceLock<Mutex<Plan>> = OnceLock::new();
     PLAN.get_or_init(Mutex::default)
@@ -246,13 +258,16 @@ fn placement(app: &tauri::AppHandle) -> Option<Saved> {
     // The main window's frame, for a first pop-out to open beside rather than over it — not
     // when it is out of sight (in the tray, minimised): there is nothing to keep in view.
     let shown = main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false);
-    let frame = match (shown, main.outer_position(), main.outer_size()) {
-        (true, Ok(p), Ok(s)) if s.width > 0 && s.height > 0 => Some(plan::Rect {
-            x: p.x,
-            y: p.y,
-            w: s.width,
-            h: s.height,
-        }),
+    let frame = match (main.outer_position(), main.outer_size()) {
+        (Ok(p), Ok(s)) if shown => plan::main_frame(
+            POSITIONS_KNOWN.load(Relaxed),
+            plan::Rect {
+                x: p.x,
+                y: p.y,
+                w: s.width,
+                h: s.height,
+            },
+        ),
         _ => None,
     };
     plan::place(remembered, &screens, anchor, frame)

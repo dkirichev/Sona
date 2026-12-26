@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use crate::call::{
     join_room, leave_room, lossy_ok, peer_of, Member, MemberTx, RateBudget, MAX_FRAME_BYTES,
 };
+use crate::http::ws::{Holder, SocketKind, WsSlot};
 use crate::state::AppState;
 
 // Wire constants + cell framing are shared with the clients via `protocol-types`
@@ -44,6 +45,17 @@ pub use protocol_types::quicwire::{frame_cells, parse_cells, ALPN, MAX_STREAM_GR
 
 /// A client that opens a connection must present its call id promptly.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much one member may have on its way to the relay, or waiting there unread: over all its
+/// streams, and in one. Two seconds of all it may send ([`crate::call::RATE_BYTES_PER_SEC`]),
+/// so at a round trip of 200 ms ten times what a call can fill; and three times the largest
+/// group ([`MAX_STREAM_GROUP_BYTES`]).
+const RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+
+/// How long one group may take to arrive. As long as a silent connection lives: a group that
+/// takes longer is no picture of a call any more, and those behind it wait for it.
+const GROUP_WITHIN: Duration = Duration::from_secs(30);
 
 /// What the HTTP discovery endpoint advertises.
 #[derive(Clone)]
@@ -148,6 +160,8 @@ pub fn start(state: AppState, port: u16) -> Result<QuicInfo, String> {
     // One control stream from the client plus per-frame media streams.
     transport.max_concurrent_uni_streams(64u32.into());
     transport.max_concurrent_bidi_streams(4u32.into());
+    transport.receive_window(RECEIVE_WINDOW.into());
+    transport.stream_receive_window(STREAM_RECEIVE_WINDOW.into());
     server_cfg.transport_config(Arc::new(transport));
 
     let endpoint =
@@ -193,6 +207,17 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
         conn.close(5u32.into(), b"address not allowed");
         return;
     }
+    let peer_key = crate::auth::pseudonymize(
+        &crate::access::budget_of(&conn.remote_address().ip().to_string()),
+        &state.config.rate_salt,
+    );
+    // One address has so many connections and no more, whether they join a room or not. (A
+    // client that gets none takes the WebSocket path.) Held until this one is over.
+    let holder = Holder::budget(&peer_key);
+    let Some(_slot) = WsSlot::claim(&state, &holder, SocketKind::Quic) else {
+        conn.close(6u32.into(), b"too many connections");
+        return;
+    };
     // ── Join: the client's first bidi stream carries the 32-hex call id. ──
     let Ok(Ok((ctrl_send, mut ctrl_recv))) =
         tokio::time::timeout(JOIN_TIMEOUT, conn.accept_bi()).await
@@ -260,12 +285,8 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
 
     // Per-client join rate limit, mirroring the WebSocket `call_upgrade` path (M-4). The
     // WS leg keys on the proxy's `X-Real-IP`; QUIC is published straight to the client, so
-    // the socket peer address *is* the client — pseudonymize it under the same salt and
-    // charge the same `call:` bucket so neither transport is an un-throttled way in.
-    let peer_key = crate::auth::pseudonymize(
-        &conn.remote_address().ip().to_string(),
-        &state.config.rate_salt,
-    );
+    // the socket peer address *is* the client (`peer_key`): charge the same `call:` bucket so
+    // neither transport is an un-throttled way in.
     {
         let key = format!("call:{peer_key}");
         let mut inner = state.lock_inner();
@@ -380,7 +401,11 @@ async fn handle_connection(conn: quinn::Connection, state: AppState) {
                 let Ok(mut s) = conn.accept_uni().await else {
                     break;
                 };
-                let Ok(group) = s.read_to_end(MAX_STREAM_GROUP_BYTES).await else {
+                let group = s.read_to_end(MAX_STREAM_GROUP_BYTES);
+                let Ok(group) = tokio::time::timeout(GROUP_WITHIN, group).await else {
+                    continue; // (dropped, which tells the sender to stop)
+                };
+                let Ok(group) = group else {
                     break; // oversized group — protocol violation
                 };
                 if !spend(group.len()) {

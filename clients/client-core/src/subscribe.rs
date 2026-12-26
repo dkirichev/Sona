@@ -199,6 +199,8 @@ pub struct Subscription {
     ws: WsStream,
     /// When anything last arrived (frame, ping, pong) — feeds the read watchdog.
     last_inbound: tokio::time::Instant,
+    /// … and that alone (the watchdog's goes on when nobody listened).
+    spoke: tokio::time::Instant,
     /// For whoever holds a [`Heard`].
     proof: std::sync::Arc<Proof>,
     /// Hears when a [`Heard`] wants a newer one.
@@ -325,6 +327,7 @@ impl Subscription {
         Subscription {
             ws,
             last_inbound: now,
+            spoke: now,
             wanted: wanted.subscribe(),
             proof: std::sync::Arc::new(Proof {
                 ns: Default::default(),
@@ -351,6 +354,17 @@ impl Subscription {
     /// Ping at the next wait for a frame, unless that was done since `at`.
     pub fn ping_after(&self, at: tokio::time::Instant) {
         self.proof.ask(at);
+    }
+
+    /// When anything last came over this socket: a frame, a ping, the answer to one. (Came to
+    /// whoever reads here: it may have waited for them, and the relay is gone since.)
+    pub fn spoke(&self) -> tokio::time::Instant {
+        self.spoke
+    }
+
+    /// When the last ping was sent that has its answer here: until then the relay was there.
+    pub fn proved(&self) -> tokio::time::Instant {
+        self.epoch + std::time::Duration::from_nanos(self.answered)
     }
 
     fn give_proof(&self) {
@@ -433,6 +447,7 @@ impl Subscription {
                 frame = self.ws.next() => {
                     let Some(frame) = frame else { return Ok(None) };
                     self.last_inbound = tokio::time::Instant::now();
+                    self.spoke = self.last_inbound;
                     match frame.map_err(|e| ClientError::Ws(e.to_string()))? {
                         WsMessage::Text(text) => return Ok(Some(text.to_string())),
                         WsMessage::Ping(p) => {

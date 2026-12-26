@@ -134,6 +134,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 clients/desktop/scripts/check-safe-area.py
+      # Colours, sizes and handlers written into markup are dropped by the page's own policy,
+      # without a word. (An avatar's colour was, for a long time.)
+      - run: ./scripts/check-page-csp.sh
 
   # Keep the monoliths from coming back: fail if a non-exempt source file grows
   # past the line cap (see scripts/no-monolith.sh for the exempt list + rationale).

@@ -16,43 +16,41 @@ function groupPeerChanged(p) {
   groupTouch('peer:' + u);
   if (p.kind === 'peer_connected') {
     if (typeof p.gshare === 'boolean') gshare.caps.set(u, p.gshare);
-    memberBack(u, false);
+    if (typeof p.gcam === 'boolean') gshare.cams.set(u, p.gcam);
+    memberBack(u, null);
   } else {
     // A leave the shell could not tell from a drop counts as a drop: the shell is bringing
     // the leg back, and a member who does not come back is let go after RESUME_MS. "lost":
     // the shell gave up waiting for them — gone like a leave, though they may
     // still come back with a new peer_connected.
     const reason = p.kind === 'peer_declined' || p.reason === 'left' || p.reason === 'lost' ? 'left' : 'dropped';
-    const key = memberKey(u, 'screen');
-    const s = streamByKey(key);
     if (reason === 'dropped' && gshare.ready) {
       const a = gshare.away.get(u);
       if (a) clearTimeout(a.backTimer);
       gshare.away.set(u, { at: a ? a.at : Date.now(), backTimer: 0 });
-      if (s) streamAway(s);
+      for (const s of streamsOf(u)) streamAway(s);
     } else {
       const a = gshare.away.get(u);
       if (a) clearTimeout(a.backTimer);
       gshare.away.delete(u);
-      if (s) groupStreamDown(s.id, reason);
-      else if (gshare.gone.has(key)) noteGone(key, null, reason);
+      for (const s of streamsOf(u)) groupStreamDown(s.id);
     }
   }
   personChanged(p); // their tile (92-people.js)
   paintMembers();
 }
 
-// Their leg is up again. `streamSeen`: the shell announced their stream on it, which is
-// the stream back too (89 has done that part). Otherwise a stream still marked away gets
+// Their leg is up again. `seen`: the kind of stream the shell announced on it, which is
+// that stream back too (89 has done that part). Any other still marked away gets
 // AWAY_BACK_MS to show itself.
-function memberBack(u, streamSeen) {
+function memberBack(u, seen) {
   const a = gshare.away.get(u);
   if (a) { clearTimeout(a.backTimer); gshare.away.delete(u); }
-  const s = streamByKey(memberKey(u, 'screen'));
-  if (s && s.away && !streamSeen) {
+  for (const s of streamsOf(u)) {
+    if (!s.away || s.kind === seen) continue;
     clearTimeout(s.backTimer);
     s.backTimer = setTimeout(() => {
-      if (gshare.streams.get(s.id) === s && s.away) groupStreamDown(s.id, 'stopped');
+      if (gshare.streams.get(s.id) === s && s.away) groupStreamDown(s.id);
     }, AWAY_BACK_MS);
   }
   if (a) paintMembers();
@@ -64,7 +62,7 @@ function groupTick() {
   const now = Date.now();
   let changed = false;
   for (const s of [...gshare.streams.values()]) {
-    if (s.away && now - s.away > RESUME_MS) groupStreamDown(s.id, 'stopped');
+    if (s.away && now - s.away > RESUME_MS) groupStreamDown(s.id);
   }
   for (const [u, a] of [...gshare.away]) {
     if (now - a.at > RESUME_MS) { clearTimeout(a.backTimer); gshare.away.delete(u); folk.who.delete(u); changed = true; }
@@ -73,8 +71,9 @@ function groupTick() {
 }
 
 // The window hidden (minimised, another app in front on a phone) changes nothing the
-// shell hears: the share on the stage keeps its full stream and its sound, as a 1:1
-// call's share does — people share music and video and switch windows. No animation
+// shell hears: what is watched keeps its full stream and its sound, as a 1:1 call's
+// share does — people share music and video and switch windows. (But for a camera that is
+// watched on a phone: 94-watch.js.) No animation
 // frame runs meanwhile, which is all `groupUnwatched` is for.
 // Back on screen, the page catches up with whatever happened while it was asleep.
 const groupUnwatched = () => document.visibilityState === 'hidden';
@@ -85,8 +84,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ── A reload, or the window back ─────────────────────────────────────────────────────
-// What `call_status` says the call carries, made the page's: the shares, who can see
-// them, ours. Run on a webview reload (80's resyncCall) and when the window comes back;
+// What `call_status` says the call carries, made the page's: the cameras and shares, who
+// can see them, what is watched, ours. Run on a webview reload (80's resyncCall) and when the window comes back;
 // either way, what the page holds that the shell no longer lists goes. `asked`: the
 // event count (89's gshare.tick) when the answer was asked for — what an event changed
 // since then, the event has the last word on (the answer was taken before it). A reload
@@ -98,14 +97,14 @@ function resyncGroupStage(ga, asked) {
   if (Array.isArray(ga.members)) peopleFromStatus(ga, asked);
   if (!ga.video_ready) { if (gshare.ready) setGroupReady(false); return; }
   const newer = (what) => groupTouchedSince(what, asked);
-  if (ga.caps && typeof ga.caps === 'object') {
-    const caps = new Map(Object.entries(ga.caps).map(([u, can]) => [u, !!can]));
-    for (const [u, can] of gshare.caps) if (newer('peer:' + u)) caps.set(u, can);
-    gshare.caps = caps;
+  for (const which of ['caps', 'cams']) {
+    if (!ga[which] || typeof ga[which] !== 'object') continue;
+    const can = new Map(Object.entries(ga[which]).map(([u, does]) => [u, !!does]));
+    for (const [u, does] of gshare[which]) if (newer('peer:' + u)) can.set(u, does);
+    gshare[which] = can;
   }
-  if (!newer('reach')) {
-    gshare.reach = ga.reach ? { seen: names(ga.reach.seen), cant: names(ga.reach.cant), limited: names(ga.reach.limited) } : null;
-  }
+  if (!newer('reach')) gshare.reach = { screen: reachOf(ga.reach), camera: reachOf(ga.camera_reach) };
+  callUi.cameraOn = !!ga.camera_on;
   callUi.screenOn = !!ga.screen_on;
   callUi.screenAudioOn = !!ga.screen_audio_on;
   // Members the shell is bringing back, if it says (an older shell does not).
@@ -116,6 +115,8 @@ function resyncGroupStage(ga, asked) {
     }
   }
   if (!gshare.ready) setGroupReady(true);
+  // Before the streams: each finds its tile (or none) by it.
+  if (!newer('watch') && !watch.waiting) setWatch(watchKeyOf(ga.watching));
   const listed = new Set();
   for (const s of Array.isArray(ga.streams) ? ga.streams : []) {
     if (!s || !s.username) continue;
@@ -124,11 +125,12 @@ function resyncGroupStage(ga, asked) {
     memberStreamOn({ ...s, on: true }, true);
     listed.add(`${Number(s.id)}:${s.username}`);
   }
+  for (const p of Array.isArray(ga.previews) ? ga.previews : []) if (p && p.username) previewSaid(memberKey(p.username, p.stream), p);
   for (const s of [...gshare.streams.values()]) {
     if (listed.has(`${s.id}:${s.username}`) || s.away) continue;
     if (newer('stream:' + s.key)) continue; // announced since the answer was taken
     if (gshare.away.has(s.username)) streamAway(s);
-    else groupStreamDown(s.id, 'stopped');
+    else groupStreamDown(s.id);
   }
   for (const s of gshare.streams.values()) if (gshare.away.has(s.username)) streamAway(s);
   setCallButtons();
@@ -168,9 +170,15 @@ function paintGroupCallBtn(running) {
   b.innerHTML = icon('phone') + (running ? '<span>Join call</span>' : '');
 }
 
+// How often the shell has said it of the open group: a thread read before that knows less
+// (renderGroupThread).
+let runningSaid = 0;
+
 // The shell's `running` for a group: the open group's button follows it.
 function groupRunning(p) {
-  if (cur.kind === 'group' && cur.peer === p.group_id) paintGroupCallBtn(!!p.running);
+  if (cur.kind !== 'group' || cur.peer !== p.group_id) return;
+  runningSaid++;
+  paintGroupCallBtn(!!p.running);
 }
 
 // We are getting into the running call: nobody is rung, so no ringback.

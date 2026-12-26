@@ -16,7 +16,7 @@ function mentionCtx() {
   const inp = $('#th-input');
   const caret = inp.selectionStart ?? inp.value.length;
   const before = inp.value.slice(0, caret);
-  const m = /(^|[\s(])@([A-Za-z0-9_.-]*)$/.exec(before);
+  const m = /(^|[\s(])@([\p{L}\p{N}_.-]*)$/u.exec(before);
   if (!m) return null;
   return { start: caret - m[2].length - 1, query: m[2].toLowerCase() };
 }
@@ -48,8 +48,9 @@ function renderMentions() {
     b.type = 'button';
     b.className = 'm-item' + (i === 0 ? ' active' : '');
     b.innerHTML =
-      `<div class="avatar" style="--av-h:${hue(u)};width:24px;height:24px;font-size:11px">${escapeHtml(initial(u))}</div>
+      `<div class="avatar av-sm" data-hue="${escapeHtml(u)}">${escapeHtml(initial(u))}</div>
        <span>${escapeHtml(u)}</span>`;
+    paintHues(b);
     // pointerdown (not click): fires before the composer loses focus, so the caret
     // position used for the insertion is still the one the user typed at.
     b.onpointerdown = (e) => { e.preventDefault(); pickMention(u); };

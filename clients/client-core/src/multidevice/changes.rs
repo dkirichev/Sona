@@ -121,7 +121,12 @@ impl Client {
     /// The devices of the contact `username` as far as they are known here. (A pin that has moved
     /// to another key is not whom the conversation `convo` is with: that is the one device that
     /// has the conversation's key, where it reads now.)
-    fn known_devices(&self, history: &History, username: &str, convo: &str) -> Result<Vec<Target>> {
+    pub(super) fn known_devices(
+        &self,
+        history: &History,
+        username: &str,
+        convo: &str,
+    ) -> Result<Vec<Target>> {
         match history.pinned_roster(username) {
             Some(pin) if pin.primary_key == convo => self.mailboxes(username, &pin.devices),
             _ => {
@@ -254,6 +259,19 @@ impl Client {
         let payload = ChatPayload::Rename {
             new_username: new_username.to_string(),
         };
+        self.seal_for_contact(account, history, contact, &payload)
+    }
+
+    /// Tell one contact, as [`seal_rename`](Self::seal_rename), that our list of devices has the
+    /// number `seq` now, and a device less on it.
+    pub fn seal_devices_changed(
+        &self,
+        account: &mut Account,
+        history: &History,
+        contact: &Contact,
+        seq: u64,
+    ) -> Result<Vec<Envelope>> {
+        let payload = ChatPayload::DevicesChanged { seq };
         self.seal_for_contact(account, history, contact, &payload)
     }
 

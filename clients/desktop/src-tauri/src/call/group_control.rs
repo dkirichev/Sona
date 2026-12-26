@@ -29,6 +29,8 @@ pub(crate) fn send_group_call_terminal_everywhere(
 pub(crate) struct Told<'a> {
     /// One member only, by the key of a device of theirs; else every member.
     pub(crate) only: Option<&'a str>,
+    /// Or this one alone, who is not in the group any more.
+    pub(crate) gone: Option<&'a client_core::GroupMember>,
     /// The call of the group our own is given up for.
     pub(crate) moved_to: &'a str,
 }
@@ -43,7 +45,11 @@ pub(crate) fn send_group_call_terminal_to(
     ring_id: &str,
     coordinator: &GroupCoordinator,
     reason: client_core::callstate::CallTerminalReason,
-    Told { only, moved_to }: Told<'_>,
+    Told {
+        only,
+        gone,
+        moved_to,
+    }: Told<'_>,
 ) {
     let Some(mut group) = s.history.group(group_id).cloned() else {
         return;
@@ -51,6 +57,9 @@ pub(crate) fn send_group_call_terminal_to(
     if let Some(only) = only {
         let member = s.history.member_speaking(&group, only).cloned();
         group.members.retain(|m| Some(m) == member.as_ref());
+    }
+    if let Some(gone) = gone {
+        group.members = vec![gone.clone()];
     }
     let multi = s.multi_device;
     let actor_device_id = s.history.self_device_id();
@@ -200,6 +209,13 @@ pub(crate) async fn send_offers_for_group(
         let account = sess.account.as_mut().ok_or("locked")?;
         for member in members {
             if sess.history.name_taken(group_id, &member.username) {
+                continue;
+            }
+            // (Taken out while everybody's devices were looked up.)
+            let gone = sess
+                .history
+                .gone_with_device(group_id, &member.identity_key);
+            if gone.is_some() {
                 continue;
             }
             let ticket = client_core::call::CallTicket::mint();

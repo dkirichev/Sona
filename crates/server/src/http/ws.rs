@@ -1,4 +1,5 @@
 use super::*;
+use crate::droplog::What;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Frames the client sends over the socket.
@@ -40,12 +41,12 @@ pub(crate) async fn ws_upgrade(
     }
     // The per-client socket cap needs a trusted client key — same fail-closed rule as
     // every other keyed limiter.
-    let Some(client) = client_key(&headers, &state) else {
+    let Some(holder) = Holder::of(&headers, &state) else {
         return (StatusCode::FORBIDDEN, "no trusted client address").into_response();
     };
     ws.max_message_size(MAX_DELIVERY_FRAME_BYTES)
         .max_frame_size(MAX_DELIVERY_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, client))
+        .on_upgrade(move |socket| handle_socket(socket, state, holder))
 }
 
 /// Cap on a single frame from a delivery-socket client. Axum/tungstenite default to a
@@ -91,7 +92,9 @@ pub(crate) async fn call_upgrade(
     // The join limiter bounds the *rate*, not the *count* — and a paired room lives up
     // to 6 h, so without a concurrency cap sockets accumulate (SP-08). Claimed here and
     // released by the RAII slot when the socket ends, same as the delivery path.
-    let Some(slot) = WsSlot::claim(&state, &client, SocketKind::Call) else {
+    let slot = Holder::of(&headers, &state)
+        .and_then(|holder| WsSlot::claim(&state, &holder, SocketKind::Call));
+    let Some(slot) = slot else {
         return (StatusCode::TOO_MANY_REQUESTS, "too many call sockets").into_response();
     };
     ws.max_message_size(MAX_CALL_FRAME_BYTES)
@@ -136,36 +139,85 @@ pub(crate) const MAX_UNREAD_BYTES: usize = 2 * crate::store::MAX_MAILBOX_BYTES;
 pub(crate) enum SocketKind {
     Delivery,
     Call,
+    /// A connection to the QUIC endpoint, in a room or not.
+    Quic,
 }
 
 /// RAII slot in the per-client socket count: dropping it (any exit path, including
 /// panics and the auth-deadline return) releases the slot.
 pub(crate) struct WsSlot {
     state: AppState,
-    client: String,
+    holder: Holder,
     kind: SocketKind,
 }
 
+/// Whose a socket is: the address it comes from, and over IPv6 the network that address is of.
+/// Counted by address, or a whole office on one network would share the sockets of one home;
+/// the network has a wide limit of its own besides.
+#[derive(Clone)]
+pub(crate) struct Holder {
+    address: String,
+    network: Option<String>,
+}
+
+/// How many addresses' worth of sockets one IPv6 network may hold.
+const ADDRESSES_A_NETWORK: usize = 16;
+
+impl Holder {
+    pub(crate) fn of(headers: &HeaderMap, state: &AppState) -> Option<Holder> {
+        let named = client_address(headers, state)?;
+        let budget = crate::access::budget_of(named);
+        let key = |of: &str| crate::auth::pseudonymize(of, &state.config.rate_salt);
+        Some(match budget.ends_with("/64") {
+            true => Holder {
+                address: key(named),
+                network: Some(key(&budget)),
+            },
+            false => Holder {
+                address: key(&budget),
+                network: None,
+            },
+        })
+    }
+
+    /// Whoever has this budget ([`crate::access::budget_of`]), pseudonymized: one count.
+    pub(crate) fn budget(key: &str) -> Holder {
+        Holder {
+            address: key.to_owned(),
+            network: None,
+        }
+    }
+
+    /// Each count this holder's sockets are in, and how many times an address's limit it may reach.
+    fn counts(&self) -> impl Iterator<Item = (&String, usize)> {
+        let network = self.network.iter().map(|n| (n, ADDRESSES_A_NETWORK));
+        std::iter::once((&self.address, 1)).chain(network)
+    }
+}
+
 impl WsSlot {
-    /// Claim a slot for `client`, or `None` if it is already at the cap.
-    pub(crate) fn claim(state: &AppState, client: &str, kind: SocketKind) -> Option<Self> {
+    /// Claim a slot for `holder`, or `None` if it is already at the cap.
+    pub(crate) fn claim(state: &AppState, holder: &Holder, kind: SocketKind) -> Option<Self> {
         let mut inner = state.lock_inner();
         let cap = match kind {
             SocketKind::Delivery => state.config.max_ws_per_client,
-            SocketKind::Call => state.config.max_call_ws_per_client,
+            SocketKind::Call | SocketKind::Quic => state.config.max_call_ws_per_client,
         };
         let counts = match kind {
             SocketKind::Delivery => &mut inner.ws_count,
             SocketKind::Call => &mut inner.call_ws_count,
+            SocketKind::Quic => &mut inner.quic_count,
         };
-        let n = counts.entry(client.to_string()).or_insert(0);
-        if *n >= cap {
+        let held = |of: &String| counts.get(of).copied().unwrap_or(0);
+        if holder.counts().any(|(of, times)| held(of) >= cap * times) {
             return None;
         }
-        *n += 1;
+        for (of, _) in holder.counts() {
+            *counts.entry(of.clone()).or_insert(0) += 1;
+        }
         Some(Self {
             state: state.clone(),
-            client: client.to_string(),
+            holder: holder.clone(),
             kind,
         })
     }
@@ -177,21 +229,30 @@ impl Drop for WsSlot {
         let counts = match self.kind {
             SocketKind::Delivery => &mut inner.ws_count,
             SocketKind::Call => &mut inner.call_ws_count,
+            SocketKind::Quic => &mut inner.quic_count,
         };
-        if let Some(n) = counts.get_mut(&self.client) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                counts.remove(&self.client);
+        for (of, _) in self.holder.counts() {
+            if let Some(n) = counts.get_mut(of) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(of);
+                }
             }
         }
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
+async fn handle_socket(socket: WebSocket, state: AppState, holder: Holder) {
     // One address must not hoard sockets (each one costs a task + fd). Multiple
     // devices/tabs behind one NAT share the cap, so it is generous, not tight.
-    let Some(_slot) = WsSlot::claim(&state, &client, SocketKind::Delivery) else {
-        return; // over the cap — drop the socket
+    let Some(_slot) = WsSlot::claim(&state, &holder, SocketKind::Delivery) else {
+        // Over the cap — drop the socket.
+        let refused = What {
+            refused: 1,
+            ..What::default()
+        };
+        state.lock_inner().dropped.note(refused, now());
+        return;
     };
     let (mut sink, mut stream) = socket.split();
 
@@ -229,7 +290,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
     // ── Step 2: register a live channel and flush anything queued. ──
     let (tx, mut live) = unbounded_channel::<String>();
     subscribe(&mut state.lock_inner(), &authed_hash, &tx);
-    // What it has been sent and has not read is counted ([`MAX_UNREAD_BYTES`]).
+    // What it has been sent and has not read is counted ([`MAX_UNREAD_BYTES`]); this ends with
+    // `true` if that is too much.
     let (to_write, mut rx) = unbounded_channel::<String>();
     let unread = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let written = unread.clone();
@@ -237,10 +299,14 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
         while let Some(frame) = live.recv().await {
             let bytes = frame.len();
             let before = unread.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-            if before + bytes > MAX_UNREAD_BYTES || to_write.send(frame).is_err() {
+            if before + bytes > MAX_UNREAD_BYTES {
+                return true;
+            }
+            if to_write.send(frame).is_err() {
                 break;
             }
         }
+        false
     });
 
     // ── Step 3: pump. One task forwards queued/live frames to the client; the main
@@ -280,6 +346,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
     // The read loop also ends when the forward task does: a revocation kick drops this
     // connection's sender from `live`, which ends the forward task — without this select
     // the revoked socket would linger until the client went away on its own.
+    let mut behind = false;
     loop {
         let msg = tokio::select! {
             m = stream.next() => match m {
@@ -287,7 +354,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
                 _ => break,
             },
             _ = &mut forward => break,
-            _ = &mut intake => break, // it does not read what it is sent
+            ended = &mut intake => {
+                behind = ended.unwrap_or(false); // it does not read what it is sent
+                break;
+            }
         };
         match msg {
             Message::Text(t) => {
@@ -306,6 +376,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client: String) {
     forward.abort();
     intake.abort();
     let mut inner = state.lock_inner();
+    let behind = What {
+        behind: behind.into(),
+        ..What::default()
+    };
+    inner.dropped.note(behind, now());
     if let Some(senders) = inner.live.get_mut(&authed_hash) {
         senders.retain(|s| !s.same_channel(&tx));
         if senders.is_empty() {
@@ -359,16 +434,16 @@ pub(crate) fn take(inner: &mut Inner, hash: &IdentityHash, msg_id: String) {
     // mailbox's bounds shed). An ack of anything else writes nothing — without this, an
     // account flooding its own socket with acks for ids it never held queued a delete per
     // frame on the writer, ahead of everyone else's messages.
-    if !inner.store.ack(hash, &msg_id, now()) {
+    let Some(row) = inner.store.take(hash, &msg_id, now()) else {
         return;
-    }
+    };
     // Not waited for: a crash before it commits redelivers the message after the restart,
     // which at-least-once allows (as a crash just before the ack arrived would). Submitted
     // after the message's own insert, so never applied before it.
     let _ = inner.queue(
         vec![crate::db::queue::Op::Delete {
             target: hash.as_str().to_owned(),
-            msg_id,
+            row,
         }],
         None,
         false,

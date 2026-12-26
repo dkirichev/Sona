@@ -52,7 +52,11 @@ pub enum InboundEvent {
     /// The peer changed the disappearing-messages timer for the conversation.
     TimerUpdate {
         sender_identity_key: String,
+        /// See [`InboundEvent::MessageEdited::sender_username`].
+        sender_username: String,
         disappearing_secs: Option<u64>,
+        /// When they set it (milliseconds since 1970), if their version says so.
+        at: Option<u64>,
     },
     /// The peer deleted the conversation for both sides.
     ChatDeleted {
@@ -106,6 +110,9 @@ pub enum InboundEvent {
         name: String,
         disappearing_secs: Option<u64>,
         avatar: Option<String>,
+        /// What goes beside the epoch, unsigned (`history::Beside`); `None` from v0.1.75 and
+        /// before.
+        beside: Option<crate::history::Beside>,
     },
     /// A message sent to a group we're in.
     GroupMessage {
@@ -125,6 +132,8 @@ pub enum InboundEvent {
         /// From our own other device only: the message this one followed there (see
         /// `ChatPayload::SelfText::after`). `None` from anyone else and from older senders.
         after: Option<String>,
+        /// …and the number of the list of members it was written under.
+        epoch: Option<u64>,
     },
     /// A member edited one of their earlier group messages.
     GroupMessageEdited {
@@ -146,11 +155,15 @@ pub enum InboundEvent {
         sender_identity_key: String,
         group_id: String,
         name: String,
+        /// When, on that device's clock; `None` from v0.1.75 and before.
+        at: Option<u64>,
     },
     /// The sender left the group; drop them from the roster.
     GroupMemberLeft {
         sender_identity_key: String,
         group_id: String,
+        /// The number of the last list of members they had; `None` from v0.1.75 and before.
+        epoch: Option<u64>,
     },
     /// An attachment sent to a group we're in. Download + decrypt with
     /// [`Client::download_attachment`], exactly like a 1:1 [`InboundEvent::Attachment`].
@@ -167,12 +180,21 @@ pub enum InboundEvent {
         /// From our own other device only: the message this one followed there (see
         /// `ChatPayload::SelfText::after`). `None` from anyone else and from older senders.
         after: Option<String>,
+        /// …and the number of the list of members it was written under.
+        epoch: Option<u64>,
     },
     /// A member changed the group's disappearing-messages timer. `None` = off.
     GroupTimerUpdate {
         sender_identity_key: String,
         group_id: String,
         disappearing_secs: Option<u64>,
+        /// As in [`InboundEvent::GroupRenamed::at`].
+        at: Option<u64>,
+    },
+    /// The sender's list of devices changed ([`ChatPayload::DevicesChanged`]).
+    DevicesChanged {
+        sender_identity_key: String,
+        seq: u64,
     },
     /// The peer changed their username (same identity key, new name).
     Renamed {
@@ -192,12 +214,22 @@ pub enum InboundEvent {
         sender_identity_key: String,
         group_id: String,
         avatar: Option<String>,
+        /// As in [`InboundEvent::GroupRenamed::at`].
+        at: Option<u64>,
     },
     /// One of our OWN other devices changed our profile picture (self-sync); adopt it so
     /// every device shows the same picture. Honored only from a verified own device.
     SelfProfileUpdate {
         sender_identity_key: String,
         avatar: Option<String>,
+        /// When it was set, and on which device ([`ChatPayload::SelfProfile`]).
+        set: Option<(u64, String)>,
+    },
+    /// What one of our own other devices tells beside messages. Honored only from a verified own
+    /// device.
+    SelfNews {
+        sender_identity_key: String,
+        news: crate::history::OwnNews,
     },
     /// Protocol-v2 call offer. Ephemeral media capability material must never enter
     /// history or the Android call-control store.
@@ -376,6 +408,16 @@ pub enum InboundEvent {
         provisioning_id: String,
         link_secret_b64: String,
     },
+    /// The same from a device that takes them in parts. If what it shows is the key it got when
+    /// it was linked, it is given them ([`History::grant_handover`](crate::History::grant_handover));
+    /// else the password is asked for ([`History::answer_handover`](crate::History::answer_handover)).
+    HandoverAsked {
+        sender_identity_key: String,
+        provisioning_id: String,
+        link_secret_b64: String,
+        shown: String,
+        since: Option<u64>,
+    },
     /// Our primary device offered to make THIS device the account's primary (see
     /// [`ChatPayload::PrimaryTransfer`]). The shell must verify the sender is our own
     /// current primary, confirm with the user + account password, then call
@@ -423,6 +465,8 @@ pub enum InboundEvent {
         sender_identity_key: String,
         peer_key: String,
         disappearing_secs: Option<u64>,
+        /// When it was set, and on which device.
+        set: Option<(u64, String)>,
     },
     /// A group member toggled an emoji reaction on a group message.
     GroupReaction {
@@ -452,6 +496,8 @@ pub enum InboundEvent {
         group_id: String,
         msg_id: String,
         pin: bool,
+        /// As in [`InboundEvent::GroupRenamed::at`].
+        at: Option<u64>,
     },
     /// The peer is (or stopped) typing in a 1:1 conversation. Ephemeral — never persisted.
     Typing {
@@ -501,6 +547,11 @@ impl InboundEvent {
                 sender_username,
                 ..
             }
+            | InboundEvent::TimerUpdate {
+                sender_identity_key,
+                sender_username,
+                ..
+            }
             | InboundEvent::CallOfferedV2 {
                 sender_identity_key,
                 sender_username,
@@ -542,6 +593,7 @@ impl InboundEvent {
                 | InboundEvent::SelfTimerUpdate { .. }
                 | InboundEvent::SelfMessagePinned { .. }
                 | InboundEvent::SelfProfileUpdate { .. }
+                | InboundEvent::SelfNews { .. }
                 | InboundEvent::ForwardedIncoming { .. }
                 | InboundEvent::SelfCallTerminalV2 { .. }
         )
@@ -651,6 +703,10 @@ impl InboundEvent {
                 sender_identity_key,
                 ..
             }
+            | InboundEvent::DevicesChanged {
+                sender_identity_key,
+                ..
+            }
             | InboundEvent::ProfileUpdate {
                 sender_identity_key,
                 ..
@@ -660,6 +716,10 @@ impl InboundEvent {
                 ..
             }
             | InboundEvent::SelfProfileUpdate {
+                sender_identity_key,
+                ..
+            }
+            | InboundEvent::SelfNews {
                 sender_identity_key,
                 ..
             }
@@ -720,6 +780,10 @@ impl InboundEvent {
                 ..
             }
             | InboundEvent::SyncRequested {
+                sender_identity_key,
+                ..
+            }
+            | InboundEvent::HandoverAsked {
                 sender_identity_key,
                 ..
             }

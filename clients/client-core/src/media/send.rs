@@ -71,6 +71,22 @@ pub(crate) struct Pacing {
     pub(crate) taken: AtomicU32,
 }
 
+impl Pacing {
+    /// Bytes waiting in the pacer.
+    pub(crate) fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Relaxed)
+    }
+
+    /// The share of the last half second the send task waited on the transport (0 with
+    /// nothing waiting: a figure from the last busy stretch says nothing now).
+    pub(crate) fn blocked(&self) -> f32 {
+        match self.backlog() {
+            0 => 0.0,
+            _ => self.blocked.load(Ordering::Relaxed) as f32 / 1000.0,
+        }
+    }
+}
+
 /// What a bounded transport may hold unsent ([`Pacing::unsent_ms`]): never less than this
 /// (a few packets; under it a slow pace would stall on every cell), and never more than two
 /// of the largest cells — what it holds when the link falls is in front of the voice at the

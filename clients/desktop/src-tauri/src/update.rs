@@ -528,7 +528,7 @@ fn with_update_bridge(
     ) -> Result<(), String>,
 ) -> Result<(), String> {
     use jni::objects::{JClass, JObject, JValue};
-    let ctx = ndk_context::android_context();
+    let ctx = client_core::android_context::android_context();
     let vm =
         unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|e| format!("JavaVM: {e}"))?;
     let mut env = vm

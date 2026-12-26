@@ -156,6 +156,7 @@ async fn place(
             claims: Vec::new(),
             busy: Vec::new(),
         });
+        s.word.awaited();
         // Envelope preparation advances ratchets even if every relay post fails. And nothing is
         // posted that is not on the disk.
         s.persist().map_err(|error| {
@@ -249,6 +250,21 @@ async fn place(
             created_at,
             retention,
         );
+        // With the save that is due here anyway: one before the offers would have them wait for the
+        // key store, and that can take longer than all the rest.
+        let placed = client_core::keptring::KeptRing {
+            call_instance_id: call_instance_id.clone(),
+            offer_id: offer_id.clone(),
+            ring_handle: ring_handle.clone(),
+            convo: contact.identity_key.clone(),
+            group: false,
+            from: contact.username.clone(),
+            name: contact.username.clone(),
+            rang_at: created_at,
+            ring_expires_at,
+            starter: None,
+        };
+        super::placed::rings(&mut s, placed);
         // The last silent exit on this path. Everything else after the offers go out now
         // reports itself, and a round was already lost to an abort that wrote nothing down —
         // so this one says so too rather than being ruled out by argument next time.

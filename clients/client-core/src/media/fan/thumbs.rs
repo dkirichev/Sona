@@ -74,15 +74,17 @@ impl Fan {
     /// third of their rate for the whole of it (the engine's cases, `fan3gates`), and never
     /// came back while trials went on, since coming back took ten seconds clear for each
     /// step.
-    pub(super) fn pace_thumbs(&mut self, now: Instant) {
+    pub(super) fn pace_thumbs(&mut self, other: Option<&Fan>, now: Instant) {
         if !self.rules.thumb_gate {
             return;
         }
         let lasting = self.rules.thin_lasting;
-        // (Every pair with a recent report: one that has none says nothing either way.)
+        // (Every pair with a recent report, on either of our streams: one that has none says
+        // nothing either way.)
         let shared = self
             .viewers
             .iter()
+            .chain(other.into_iter().flat_map(|o| o.viewers.iter()))
             .filter_map(|v| v.path.late(now))
             .map(|d| d.as_millis() as u64)
             .min()
@@ -116,12 +118,7 @@ impl Fan {
             || self
                 .thumb_at
                 .is_none_or(|at| now.saturating_duration_since(at) >= every / thumbs);
-        // (Not a viewer moved here for its own link: its holds are its link's.)
-        let calm = !self.rules.thumb_gate
-            || self
-                .viewers
-                .iter()
-                .all(|v| !v.path.holding() || (v.layer == Layer::Thumb && v.own_link));
+        let calm = !self.rules.thumb_gate || !(self.held_up() || self.beside.held_up);
         spaced
             && calm
             && self.viewer(id).is_some_and(|v| {
@@ -129,7 +126,7 @@ impl Fan {
                     && v.thumb_at.is_none_or(|at| {
                         now.saturating_duration_since(at) >= every.max(v.thin.every)
                     })
-                    && v.path.may_send(SCREEN, backlog, now)
+                    && v.path.may_send(self.stream.slot, backlog, now)
             })
     }
 

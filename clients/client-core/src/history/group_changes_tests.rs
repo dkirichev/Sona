@@ -181,7 +181,10 @@ fn a_large_picture_goes_after_the_list_and_not_with_it() {
         );
         let mut h = History::new();
         h.start_group(&first, "walks", 1).unwrap();
-        let picture = format!("data:image/png;base64,{}", "A".repeat(size));
+        let picture = format!(
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB{}",
+            "A".repeat(size)
+        );
         assert!(h.set_group_avatar(G, Some(picture.clone())));
         let bob = kt_log::GroupMemberEntry {
             username: "bob".into(),

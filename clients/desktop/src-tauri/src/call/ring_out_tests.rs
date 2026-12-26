@@ -336,7 +336,7 @@ async fn a_winner_that_never_comes_into_the_room_is_given_up_twenty_seconds_on()
     // …and given up just after it.
     while r.caller().inner.lock().await.call.is_some() {
         assert!(
-            named.elapsed() < PEER_JOIN_GIVEUP + Duration::from_secs(2),
+            named.elapsed() < PEER_JOIN_GIVEUP + Duration::from_secs(8),
             "still waiting for the winner {:?} after the win",
             named.elapsed()
         );

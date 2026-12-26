@@ -77,7 +77,7 @@ function paintPeerMuted() {
   $('#call-mutednote').hidden = !on;
   // (Written only when it changes: the note is announced to a screen reader.)
   for (const el of $$('.muted-note .mn-name')) {
-    if (on && el.textContent !== callUi.username) el.textContent = callUi.username;
+    if (on && el.textContent !== callWho()) el.textContent = callWho();
   }
   $('#call-avmuted').hidden = !on;
   $('#cm-muted').hidden = !on; // (a group call's says who: 92-people.js, below)

@@ -22,6 +22,7 @@ pub async fn app_status(state: tauri::State<'_, AppState>) -> Result<StatusView,
         base_url: s.config.as_ref().map(|c| c.base_url.clone()),
         revoked: s.account.is_some() && s.history.revoked(),
         private_relay: s.config.as_ref().is_some_and(|c| c.access_token.is_some()),
+        linking: s.account.is_none() && super::linking::unfinished(&s),
     })
 }
 
@@ -254,13 +255,8 @@ pub async fn create_account(
         None => s.multi_device = false,
     }
     let id = account.account_id().to_string();
-    let my_key = account.ratchet_ref().identity_key();
-    let my_signing_key = account.ratchet_ref().signing_key();
-    // A freshly created account is its own primary — seed the self key (see
-    // `install_unlocked_account`).
-    let mut history = History::new();
-    history.know_this_device(&my_key, &my_signing_key);
-    begin_here(&mut s, account, history);
+    // A freshly created account is its own primary: `begin_here` seeds the self key.
+    begin_here(&mut s, account, History::new());
     s.persist()?;
     spawn_subscriber(&state.inner, &mut s);
     drop(s);
@@ -282,7 +278,10 @@ pub async fn create_account(
 /// nothing of the one before is left, and calls have their store from the first one on. (An
 /// unlock is what gives them it otherwise: a ring or an ended call of this process would be
 /// written nowhere.)
-pub(crate) fn begin_here(s: &mut Session, account: Account, history: History) {
+pub(crate) fn begin_here(s: &mut Session, account: Account, mut history: History) {
+    // (Which device this is: a change made here goes by its key, before the first unlock too.)
+    let ratchet = account.ratchet_ref();
+    history.know_this_device(&ratchet.identity_key(), &ratchet.signing_key());
     s.account = Some(account);
     s.history = history;
     crate::attr_heal::forget(s);
@@ -299,6 +298,8 @@ pub(crate) async fn finish_unlock(
 ) -> Result<String, String> {
     let id = install_unlocked_account(inner, s, account).await?;
     spawn_subscriber(inner, s);
+    // Chats that were on their way to or from another device of ours go on.
+    super::handover::kick(inner, s);
     // Delivery mode C+P / P: (re-)register the push endpoint — idempotent upsert, and
     // it self-heals a rotated FCM token (§6.4 token lifecycle).
     spawn_push_registration(inner);
@@ -406,6 +407,10 @@ pub(crate) async fn install_unlocked_account(
     // How everything is sent depends on it: the relay's last answer, or (none kept yet) a
     // bounded ask.
     super::unlock_steps::install_multi_device(s).await;
+    // (Left over if this was closed at the very moment it became a device of the account.)
+    if !s.history.revoked() {
+        super::linking::forget(s);
+    }
     if s.prefs.pin_attempts != 0 {
         s.prefs.pin_attempts = 0;
         let _ = s.save_prefs();

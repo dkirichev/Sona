@@ -59,7 +59,9 @@ impl ChatPayload {
                 change,
                 theirs,
             },
-            ChatPayload::Timer { secs } => InboundEvent::TimerUpdate {
+            ChatPayload::Timer { secs, at, from } => InboundEvent::TimerUpdate {
+                sender_username: from,
+                at,
                 sender_identity_key: sender,
                 disappearing_secs: secs,
             },
@@ -99,12 +101,14 @@ impl ChatPayload {
                 name,
                 disappearing_secs,
                 avatar,
+                beside,
             } => InboundEvent::GroupRosterUpdate {
                 sender_identity_key: sender,
                 epoch,
                 name,
                 disappearing_secs,
                 avatar,
+                beside,
             },
             ChatPayload::GroupText {
                 group_id,
@@ -115,6 +119,7 @@ impl ChatPayload {
                 fwd,
                 sticker,
                 after,
+                epoch,
             } => InboundEvent::GroupMessage {
                 sender_identity_key: sender,
                 group_id,
@@ -126,6 +131,7 @@ impl ChatPayload {
                 forwarded: fwd,
                 sticker,
                 after,
+                epoch,
             },
             ChatPayload::GroupEdit {
                 group_id,
@@ -144,14 +150,16 @@ impl ChatPayload {
                 group_id,
                 msg_id,
             },
-            ChatPayload::GroupRename { group_id, name } => InboundEvent::GroupRenamed {
+            ChatPayload::GroupRename { group_id, name, at } => InboundEvent::GroupRenamed {
                 sender_identity_key: sender,
                 group_id,
                 name,
+                at,
             },
-            ChatPayload::GroupLeave { group_id } => InboundEvent::GroupMemberLeft {
+            ChatPayload::GroupLeave { group_id, epoch } => InboundEvent::GroupMemberLeft {
                 sender_identity_key: sender,
                 group_id,
+                epoch,
             },
             ChatPayload::GroupFile {
                 group_id,
@@ -160,6 +168,7 @@ impl ChatPayload {
                 expire_secs,
                 fwd,
                 after,
+                epoch,
             } => InboundEvent::GroupAttachment {
                 sender_identity_key: sender,
                 group_id,
@@ -169,11 +178,17 @@ impl ChatPayload {
                 expire_secs,
                 forwarded: fwd,
                 after,
+                epoch,
             },
-            ChatPayload::GroupTimer { group_id, secs } => InboundEvent::GroupTimerUpdate {
+            ChatPayload::GroupTimer { group_id, secs, at } => InboundEvent::GroupTimerUpdate {
                 sender_identity_key: sender,
                 group_id,
                 disappearing_secs: secs,
+                at,
+            },
+            ChatPayload::DevicesChanged { seq } => InboundEvent::DevicesChanged {
+                sender_identity_key: sender,
+                seq,
             },
             ChatPayload::Rename { new_username } => InboundEvent::Renamed {
                 sender_identity_key: sender,
@@ -183,10 +198,15 @@ impl ChatPayload {
                 sender_identity_key: sender,
                 avatar,
             },
-            ChatPayload::GroupAvatar { group_id, avatar } => InboundEvent::GroupAvatarUpdate {
+            ChatPayload::GroupAvatar {
+                group_id,
+                avatar,
+                at,
+            } => InboundEvent::GroupAvatarUpdate {
                 sender_identity_key: sender,
                 group_id,
                 avatar,
+                at,
             },
             ChatPayload::CallOfferV2 {
                 call_instance_id,
@@ -436,10 +456,24 @@ impl ChatPayload {
             ChatPayload::SyncRequest {
                 provisioning_id,
                 link_secret_b64,
+                shown: None,
+                ..
             } => InboundEvent::SyncRequested {
                 sender_identity_key: sender,
                 provisioning_id,
                 link_secret_b64,
+            },
+            ChatPayload::SyncRequest {
+                provisioning_id,
+                link_secret_b64,
+                shown: Some(shown),
+                since,
+            } => InboundEvent::HandoverAsked {
+                sender_identity_key: sender,
+                provisioning_id,
+                link_secret_b64,
+                shown,
+                since,
             },
             ChatPayload::PrimaryTransfer { entry, demoted } => {
                 InboundEvent::PrimaryTransferOffered {
@@ -493,14 +527,24 @@ impl ChatPayload {
                 emoji,
                 add,
             },
-            ChatPayload::SelfTimer { peer_key, secs } => InboundEvent::SelfTimerUpdate {
+            ChatPayload::SelfTimer {
+                peer_key,
+                secs,
+                set,
+            } => InboundEvent::SelfTimerUpdate {
+                set,
                 sender_identity_key: sender,
                 peer_key,
                 disappearing_secs: secs,
             },
-            ChatPayload::SelfProfile { avatar } => InboundEvent::SelfProfileUpdate {
+            ChatPayload::SelfProfile { avatar, set } => InboundEvent::SelfProfileUpdate {
                 sender_identity_key: sender,
                 avatar,
+                set,
+            },
+            ChatPayload::SelfNews(news) => InboundEvent::SelfNews {
+                sender_identity_key: sender,
+                news,
             },
             ChatPayload::GroupReaction {
                 group_id,
@@ -534,11 +578,13 @@ impl ChatPayload {
                 group_id,
                 msg_id,
                 pin,
+                at,
             } => InboundEvent::GroupMessagePinned {
                 sender_identity_key: sender,
                 group_id,
                 msg_id,
                 pin,
+                at,
             },
             ChatPayload::Typing { typing } => InboundEvent::Typing {
                 sender_identity_key: sender,

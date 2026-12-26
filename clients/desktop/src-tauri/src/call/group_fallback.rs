@@ -28,6 +28,7 @@
 //! presses of "Join call" on them can; the first one's word to its siblings makes that a
 //! race of well under a second.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -53,18 +54,23 @@ pub(crate) const WAITS: Waits = Waits {
     starter_left: WAIT_LEFT,
 };
 
-/// We answered `call_instance`'s ring (claim `claim_nonce`): get in by ourselves if nobody
-/// names a winner in time.
-pub(crate) fn arm(
+/// We answered a ring (`answer`: its call and the claim's nonce) with `claim`, good until
+/// `until`: get in by ourselves if nobody names a winner in time, counted from when the relay has
+/// the claim (`group_answer`).
+pub(super) fn arm(
     inner: &Arc<Mutex<Session>>,
     client: &Arc<Client>,
-    call_instance: &str,
-    claim_nonce: &str,
+    answer: (&str, &str),
+    claim: HashSet<crate::outbox::ControlKey>,
+    until: u64,
 ) {
     let (inner, client) = (inner.clone(), client.clone());
-    let (call_instance, claim_nonce) = (call_instance.to_string(), claim_nonce.to_string());
+    let (call_instance, claim_nonce) = (answer.0.to_string(), answer.1.to_string());
     eng().spawn(async move {
-        watch(&inner, &client, &call_instance, &claim_nonce, WAITS, rejoin).await;
+        let sent = super::group_answer::taken(&inner, &call_instance, &claim_nonce, &claim, until);
+        if sent.await {
+            watch(&inner, &client, &call_instance, &claim_nonce, WAITS, rejoin).await;
+        }
     });
 }
 
@@ -123,7 +129,7 @@ pub(crate) async fn watch<J, F>(
             Next::Join(seen, slot) => {
                 let group_id = seen.group_id.clone();
                 let joined = join(inner.clone(), *seen).await;
-                slot.release().await;
+                let ours = slot.release().await;
                 if let Err(error) = joined {
                     crate::diag!(
                         "[group] call {}: could not get in: {error}",
@@ -133,6 +139,9 @@ pub(crate) async fn watch<J, F>(
                     // (Not when the vault locked meanwhile: nothing is written then.)
                     if s.account.is_some() {
                         log_group_call_event(&mut s, &group_id, "📞 Group call ended");
+                    }
+                    if !ours {
+                        return; // hung up on the way: whoever did has ended it on the page
                     }
                     let over = error == super::group_rejoin::CALL_OVER;
                     eng().emit(

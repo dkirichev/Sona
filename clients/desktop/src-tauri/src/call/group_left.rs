@@ -21,6 +21,10 @@
 //!   devices have two clocks, and somebody can hang up on the one and come back on the other at
 //!   once: another device's offer is old only if it is clearly older ([`TWO_CLOCKS`]).
 //!
+//! The other way round, a leave can come after the offer of the return that followed it: then it
+//! says nothing any more ([`overtaken`]). It used to mark that person as gone until their next
+//! word, seconds later or never, while they were getting in.
+//!
 //! Whole seconds are compared, and somebody can leave and come back within one: the offers of a
 //! return are stamped later than our own last leave ([`stamp`]). An older version stamps them as
 //! they are; its second word, seconds later, is taken.
@@ -36,9 +40,16 @@ const TWO_CLOCKS: u64 = 5;
 /// Leaves kept at once: several full calls' worth.
 const KEPT: usize = 64;
 
-/// The leaves this device was told of, and its own (`SeenCalls::leaves`).
+/// The leaves this device was told of, and its own (`SeenCalls::leaves`), and the returns.
 #[derive(Default)]
-pub(crate) struct Leaves(Vec<KeptLeave>);
+pub(crate) struct Leaves(Vec<KeptLeave>, Vec<Return>);
+
+/// The newest `resume` offer of `device` for a call.
+struct Return {
+    call_instance: String,
+    device: String,
+    at: u64,
+}
 
 impl Leaves {
     /// A lock's: what is worth keeping for the unlock.
@@ -62,7 +73,12 @@ impl Leaves {
 
 /// An offer sent before `leave` can still be valid at `now`.
 fn matters(leave: &KeptLeave, now: u64) -> bool {
-    leave.at + CALL_SIGNAL_TTL_SECS + 2 * CALL_CLOCK_SKEW_SECS >= now
+    still_to_come(leave.at, now)
+}
+
+/// What was sent before `at` can still arrive, and be valid, at `now`.
+fn still_to_come(at: u64, now: u64) -> bool {
+    at + CALL_SIGNAL_TTL_SECS + 2 * CALL_CLOCK_SKEW_SECS >= now
 }
 
 /// This device tells the call's members, or its starter, that it is not in `call_instance` (any
@@ -114,6 +130,41 @@ pub(crate) fn outdated(
                 created_at <= l.at
             } else {
                 l.whole && l.member == member && created_at + TWO_CLOCKS < l.at
+            }
+    })
+}
+
+/// A `resume` offer of `device`, stamped `at` and not [`outdated`]: it is in `call_instance`.
+pub(crate) fn came_back(s: &mut Session, call_instance: &str, device: &str, at: u64) {
+    let now = now_secs();
+    let returns = &mut s.group_seen.leaves.1;
+    let same = |r: &Return| r.call_instance == call_instance && r.device == device;
+    if returns.iter().any(|r| same(r) && r.at >= at) {
+        return;
+    }
+    // (As long as a leave from before it can still arrive.)
+    returns.retain(|r| still_to_come(r.at, now) && !same(r));
+    if returns.len() >= KEPT {
+        returns.remove(0);
+    }
+    returns.push(Return {
+        call_instance: call_instance.into(),
+        device: device.into(),
+        at,
+    });
+}
+
+/// Whether the leave of `call_instance` that `device` said at `at` is older than a return of its
+/// member's this device has been told of: they are in the call. (Another device's return has to be
+/// clearly later, as in [`outdated`].)
+pub(crate) fn overtaken(s: &Session, call_instance: &str, device: &str, at: u64) -> bool {
+    let member = s.history.attribute_device(device);
+    s.group_seen.leaves.1.iter().any(|r| {
+        r.call_instance == call_instance
+            && if r.device == device {
+                r.at > at
+            } else {
+                r.at > at + TWO_CLOCKS && s.history.attribute_device(&r.device) == member
             }
     })
 }

@@ -259,15 +259,21 @@ impl Account {
     /// validates and swaps the id, which changes [`Account::identity_hash`] and what
     /// [`Account::kt_claim_entry`](crate::kt) signs.
     pub fn rename(&mut self, new_username: &str) -> Result<(), AccountError> {
-        let new_username = new_username.trim();
-        if new_username.is_empty() || new_username.len() > 64 {
+        let new_username = Self::checked_username(new_username)?;
+        self.changes = next_change();
+        self.account_id = new_username.to_string();
+        Ok(())
+    }
+
+    /// `username` as an account can go by it, or why it cannot.
+    pub fn checked_username(username: &str) -> Result<&str, AccountError> {
+        let username = username.trim();
+        if username.is_empty() || username.len() > 64 {
             return Err(AccountError::WeakPassword(
                 "username must be 1..=64 characters".into(),
             ));
         }
-        self.changes = next_change();
-        self.account_id = new_username.to_string();
-        Ok(())
+        Ok(username)
     }
 }
 

@@ -111,6 +111,7 @@ fn group_text(device: &str, id: &str, sent_at: u64) -> InboundEvent {
         forwarded: false,
         sticker: None,
         after: None,
+        epoch: None,
     }
 }
 
@@ -812,4 +813,40 @@ fn merging_threads_that_disagree_keeps_this_devices_order() {
     }
     h.merge_from(&other);
     assert_eq!(thread(&h), ["a", "x", "b", "c"]);
+}
+
+/// Two devices of ours that each wrote something before they had the other's: one without a
+/// network, or both at the same moment. The thread is one on both.
+#[test]
+fn what_two_of_my_devices_wrote_after_the_same_message_stands_alike_on_both() {
+    let (mut phone, mut laptop) = (two_of_us(), two_of_us());
+    for h in [&mut phone, &mut laptop] {
+        h.apply_at(&text(PEER, "hello", T), T);
+    }
+    // The laptop's, and an answer to it, while the phone has no network…
+    send(&mut laptop, "from the laptop", T + 10);
+    laptop.record_system(PEER, "Disappearing messages: 1 day", T + 11);
+    laptop.apply_at(&text(PEER, "answer", T + 20), T + 20);
+    // …which is back, and sends what was typed there before it has any of that.
+    send(&mut phone, "from the phone", T + 60);
+    let copy = |id: &str, at: u64, after: &str| own_copy_after(PEER, id, at, after);
+    phone.apply_at(&copy("from the laptop", T + 10, "hello"), T + 61);
+    phone.apply_at(&text(PEER, "answer", T + 20), T + 61);
+    laptop.apply_at(&copy("from the phone", T + 60, "hello"), T + 61);
+    let shown = |h: &History| -> Vec<String> {
+        let all = h.messages(PEER).iter().filter(|m| !m.system);
+        all.map(|m| m.msg_id.clone()).collect()
+    };
+    let talk = ["hello", "from the laptop", "from the phone", "answer"];
+    assert_eq!(
+        (shown(&phone), shown(&laptop)),
+        (talk.map(String::from).into(), talk.map(String::from).into())
+    );
+    // Both at the same second.
+    send(&mut laptop, "b", T + 100);
+    send(&mut phone, "a", T + 100);
+    phone.apply_at(&copy("b", T + 100, "answer"), T + 101);
+    laptop.apply_at(&copy("a", T + 100, "answer"), T + 101);
+    assert_eq!(shown(&phone)[4..], ["a", "b"]);
+    assert_eq!(shown(&phone), shown(&laptop));
 }

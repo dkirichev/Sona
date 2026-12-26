@@ -48,6 +48,8 @@ openh264-sys2 = { version = "0.9", default-features = false }
 # streams for video frames. Certificate trust = exact-hash pin fetched from the relay's
 # HTTP API (see media::quic docs); ring only, matching the rest of the tree.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# (Names one type of quinn's own that quinn does not: `congestion::Controller` takes it.)
+quinn-proto = { version = "0.11", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # One socket option on a group call's WebSocket legs (`TCP_NOTSENT_LOWAT`, see
 # callmedia::CellSender::bound_unsent). Already in the tree through tokio, same version.
@@ -83,11 +85,10 @@ test-hooks = []
 keyring = { version = "3", default-features = false, features = ["sync-secret-service", "windows-native"], optional = true }
 
 # On Android the device key is wrapped by a non-exportable Android Keystore key —
-# reached over JNI (there is no NDK C API for the Keystore). Tauri provides the
-# JavaVM/context through ndk-context.
+# reached over JNI (there is no NDK C API for the Keystore), with the JavaVM and context
+# in `android_context` (not the `ndk-context` crate: that slot is tao's).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-ndk-context = "0.1"
 
 [dev-dependencies]
 # Run the real relay in-process for end-to-end tests. Test-only — never shipped to a client.

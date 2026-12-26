@@ -224,14 +224,21 @@ impl Client {
         account: &Account,
         history: &History,
     ) -> Result<AuditOutcome> {
-        let hash = account.identity_hash().as_str().to_string();
+        let me = account.identity_hash();
+        let entry = self.own_entry_to_audit(me.as_str());
+        Ok(Self::judge_own_entry(account, history, entry.await?))
+    }
+
+    /// What [`audit_own_key`](Self::audit_own_key) asks the relay for, without holding anything: the
+    /// entry the log has for the name with this `hash`.
+    pub async fn own_entry_to_audit(&self, hash: &str) -> Result<Option<KtEntry>> {
         let resp = self
             .http
             .get(format!("{}/v1/kt/proof/{hash}", self.base_url))
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
-            return Ok(AuditOutcome::NotRegistered);
+            return Ok(None);
         }
         let proof: KtProofResponse = resp.error_for_status()?.json().await?;
         if !verify_sth_b64(&self.pinned_kt_key, &proof.sth) {
@@ -240,21 +247,33 @@ impl Client {
         if !verify_inclusion_b64(&proof.sth, &proof.entry, proof.index, &proof.proof_b64) {
             return Err(ClientError::KtVerification(KtCheck::NotInLog));
         }
+        Ok(Some(proof.entry))
+    }
+
+    /// …and whether it is ours.
+    pub fn judge_own_entry(
+        account: &Account,
+        history: &History,
+        entry: Option<KtEntry>,
+    ) -> AuditOutcome {
+        let Some(entry) = entry else {
+            return AuditOutcome::NotRegistered;
+        };
         let intact = if history.is_primary_device() {
-            proof.entry.identity_key == account.ratchet_ref().identity_key()
-                && proof.entry.signing_key == account.ratchet_ref().signing_key()
+            entry.identity_key == account.ratchet_ref().identity_key()
+                && entry.signing_key == account.ratchet_ref().signing_key()
         } else if let Some(primary_key) = history.self_primary_key() {
-            proof.entry.identity_key == primary_key
+            entry.identity_key == primary_key
         } else {
             // A linked device without a pinned primary key can't attribute the binding.
             false
         };
         if intact {
-            Ok(AuditOutcome::Ok)
+            AuditOutcome::Ok
         } else {
-            Ok(AuditOutcome::RogueKey {
-                published_identity_key: proof.entry.identity_key,
-            })
+            AuditOutcome::RogueKey {
+                published_identity_key: entry.identity_key,
+            }
         }
     }
 }

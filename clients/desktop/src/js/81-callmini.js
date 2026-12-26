@@ -94,7 +94,7 @@ function keepThreadClear(th, top, y, h) {
   // The jump-to-latest button (bottom right) stays above the bubble in that corner.
   const scr = box.closest('.screen'), fab = $('#th-jump');
   if (scr && fab) {
-    const base = scr.getBoundingClientRect().bottom - (parseFloat(getComputedStyle(fab).bottom) || 0);
+    const base = box.getBoundingClientRect().bottom - 12; // (where it stands: `.jump-fab`)
     const lift = want.b && callMini.corner.includes('r') ? Math.max(0, Math.ceil(base - (y - 8))) : 0;
     scr.style.setProperty('--cm-fab-lift', `${lift}px`);
   }
@@ -149,7 +149,7 @@ function paintMiniState() {
     // when it has one.
     if (!callMini.moved) {
       if (callUi.away) showCallWindow();
-      else setCollapsed(false);
+      else foldCall(false);
     }
   };
   el.addEventListener('pointerup', drop);
@@ -167,7 +167,7 @@ function paintMiniState() {
     for (const s of $$('.screen')) mo.observe(s, { attributes: true, attributeFilter: ['class'] });
   }
 })();
-$('#call-collapse').onclick = () => setCollapsed(true);
-$('#cm-expand').onclick = () => setCollapsed(false);
+$('#call-collapse').onclick = () => foldCall(true);
+$('#cm-expand').onclick = () => foldCall(false);
 $('#cm-hangup').onclick = () => $('#call-hangup').click();
 $('#cm-mute').onclick = () => $('#call-mute').click();

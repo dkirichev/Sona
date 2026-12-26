@@ -12,38 +12,16 @@ function vbShow(mode) { // 'init' | 'rec' | 'preview' | null (hidden)
   $('#vb-init').hidden = mode !== 'init';
   $('#vb-stop').hidden = mode !== 'rec';
   $('#vb-dot').hidden = mode !== 'rec';
+  $('#vb-level').hidden = mode !== 'rec';
+  $('#vb-note').hidden = mode === 'rec';
+  if (mode === 'rec') paintLevel([]);
   $('#vb-play').hidden = mode !== 'preview';
   $('#vb-send').hidden = mode !== 'preview';
   $('#vb-note').textContent =
     mode === 'preview' ? 'Ready to send' :
-    mode === 'init' ? 'Starting microphone…' : 'Recording…';
+    mode === 'init' ? 'Starting microphone…' : '';
 }
 
-// Mic supports both gestures: a quick TAP starts recording and leaves the bar up for a
-// manual stop/send; a PRESS-AND-HOLD records only while held and drops to preview on
-// release. Pointer events cover mouse, touch and pen alike.
-const HOLD_MS = 350;
-let micDownAt = 0;
-(() => {
-  const mic = $('#th-mic');
-  mic.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    if (!cur.peer || cur.keyChanged || vrec) return;
-    micDownAt = Date.now();
-    try { mic.setPointerCapture(e.pointerId); } catch (_) {}
-    startVoice();
-  });
-  const release = () => {
-    if (!micDownAt) return;
-    const held = Date.now() - micDownAt;
-    micDownAt = 0;
-    // Held past the threshold ⇒ push-to-talk: stop into preview. Short tap ⇒ keep
-    // recording so stop/send stay under the user's control.
-    if (held >= HOLD_MS && vrec && !vrec.starting && !vrec.blob) stopVoice();
-  };
-  mic.addEventListener('pointerup', (e) => { e.preventDefault(); release(); });
-  mic.addEventListener('pointercancel', () => { micDownAt = 0; });
-})();
 async function startVoice() {
   if (!cur.peer || cur.keyChanged || vrec) return; // 1:1 and groups alike
   closeCmpPanel(); // the recording bar replaces the composer — the panel goes with it
@@ -134,11 +112,12 @@ async function startVoice() {
       let max = 0;
       for (const v of vrec.pkBuf) max = Math.max(max, Math.abs(v - 128));
       vrec.peaks.push(max); // 0..128
+      paintLevel(vrec.peaks);
     }
     const s = Math.floor((Date.now() - vrec.startedAt) / 1000);
-    $('#vb-time').textContent = mss(s);
+    setText($('#vb-time'), mss(s));
     if (s >= VOICE_MAX_SECS && !vrec.blob) stopVoice();
-  }, 250);
+  }, 100);
 }
 
 // 0..255 bars from raw magnitudes. The reference level is the 95th percentile, NOT the
@@ -169,8 +148,8 @@ function downsamplePeaks(samples, buckets) {
   return scalePeaks(out);
 }
 // The real waveform: decode the finished recording and take per-bucket RMS. This is
-// deterministic — unlike the live analyser, which sampled one 128-sample window every
-// 250 ms (missing most of the audio) and reads flat when Android leaves the tap
+// deterministic — unlike the live analyser, which samples one 128-sample window every
+// 100 ms (missing most of the audio) and reads flat when Android leaves the tap
 // AudioContext suspended. RMS over everything the mic actually recorded is what the
 // spikes should look like. Subsampled (every 4th sample) — a 3-minute note stays fast.
 async function peaksFromBlob(blob, buckets) {
@@ -291,12 +270,12 @@ $('#vb-send').onclick = async () => {
   if (!vrec || !vrec.blob) return;
   const { blob, mime, duration, finalPeaks } = vrec;
   cancelVoice(); // hide the bar immediately; the optimistic bubble takes over
-  await sendVoiceBlob({ blob, mime, duration, peaks: finalPeaks });
+  await sendVoiceBlob({ blob, mime, duration, peaks: finalPeaks, replyTo: takeReply() });
 };
 
 // The voice send itself (send button + failed-bubble Retry share it). A failure parks
 // the note as a red Retry/Discard bubble — the recording is never lost to a repaint.
-async function sendVoiceBlob({ blob, mime, duration, peaks }) {
+async function sendVoiceBlob({ blob, mime, duration, peaks, replyTo: rt }) {
   const username = cur.username, peer = cur.peer;
   const isGroup = cur.kind === 'group';
   const sentFromKey = draftKey();
@@ -313,14 +292,14 @@ async function sendVoiceBlob({ blob, mime, duration, peaks }) {
       groupId: isGroup ? peer : null,
       // Flat junk (suspended-capture zeros) must not travel: recipients synthesize or
       // decode a real shape from the audio instead.
-      dataB64: b64, mime, durationSecs: duration, peaks: flatPeaks(peaks) ? [] : peaks,
+      dataB64: b64, mime, durationSecs: duration, peaks: flatPeaks(peaks) ? [] : peaks, replyTo: rt || null,
     });
     if (cur.peer === peer) await (isGroup ? renderGroupThread(peer) : renderThread(peer));
     loadChats();
   } catch (err) {
     optimistic.remove();
     if (!isGroup && say(err) === 'KEY_CHANGED') return openThread(username, peer);
-    noteFailedSend({ kind: 'voice', blob, mime, duration, peaks }, sentFromKey);
+    noteFailedSend({ kind: 'voice', blob, mime, duration, peaks, replyTo: rt || null }, sentFromKey);
     if (cur.peer === peer) await (isGroup ? renderGroupThread(peer) : renderThread(peer));
     toast('Send failed: ' + say(err), 'err');
   }
@@ -394,12 +373,12 @@ function fitBars(p, n) {
 // Build the waveform — real peaks when we have them (from the message, or decoded on a
 // previous play), a synthesized shape otherwise. Rendered as one scalable SVG (bars in
 // a fixed viewBox that stretches with the chip), so a long note can NEVER overflow the
-// bubble the way per-bar min-widths did. Rects keep the .wb class + --i index that the
+// bubble the way per-bar min-widths did. Rects keep the .wb class that the
 // progress painter and the playing-equalizer animation key off.
 function waveBars(p) {
   const rects = p.map((v, i) => {
     const h = Math.max(10, (v / 255) * 100);
-    return `<rect class="wb" style="--i:${i}" x="${i * 3}" y="${(100 - h) / 2}" width="2" height="${h}" rx="1"></rect>`;
+    return `<rect class="wb" x="${i * 3}" y="${(100 - h) / 2}" width="2" height="${h}" rx="1"></rect>`;
   }).join('');
   return `<svg viewBox="0 0 ${p.length * 3 - 1} 100" preserveAspectRatio="none" aria-hidden="true">${rects}</svg>`;
 }
@@ -524,112 +503,18 @@ async function toggleVoice(m, chip, startFrac = 0) {
       dur.textContent = mss(m.duration_secs);
     }
     nowPlaying = null;
+    playNextVoice(m);
   };
   const total = audio.duration && isFinite(audio.duration) ? audio.duration : m.duration_secs || 1;
   audio.currentTime = startFrac > 0 ? startFrac * total : 0;
   await audio.play();
 }
 
-// ── Attachment queue: drag-drop, paste, multi-select. Files sit in a chip strip above
-// the composer until Send; a caption typed alongside rides the FIRST attachment (E).
-let attachQueue = []; // { file, name, isImage, thumb }
-function renderQueue() {
-  const q = $('#th-queue');
-  q.innerHTML = '';
-  q.hidden = attachQueue.length === 0;
-  attachQueue.forEach((it, i) => {
-    const chip = document.createElement('div');
-    chip.className = 'aq-chip';
-    if (it.thumb) chip.innerHTML = `<img class="aq-thumb" src="${it.thumb}" alt="" />`;
-    else chip.innerHTML = `<span class="aq-ico">${icon('file')}</span>`;
-    const name = document.createElement('span');
-    name.className = 'aq-name'; name.textContent = it.name;
-    chip.appendChild(name);
-    const rm = document.createElement('button');
-    rm.className = 'aq-rm'; rm.type = 'button'; rm.innerHTML = icon('x'); rm.title = 'Remove';
-    rm.onclick = () => { if (it.thumb) URL.revokeObjectURL(it.thumb); attachQueue.splice(i, 1); renderQueue(); };
-    chip.appendChild(rm);
-    q.appendChild(chip);
-  });
-  updateCmp(); // queued files count as "composing" — the main button becomes send
+// One voice message after another, as they were spoken: at the end of one, the next goes on if
+// it follows directly, and is theirs as well.
+function playNextVoice(m) {
+  const at = bubbleOf(m.msg_id), next = at && at.nextElementSibling;
+  if (m.direction === 'outgoing' || !next || !next.msg || !next.msg.voice || next.msg.direction === 'outgoing') return;
+  const chip = next.querySelector('.voice-chip');
+  if (chip) toggleVoice(next.msg, chip).catch(() => {});
 }
-// A file the system gave us and will not let us read, now or later: Android's photo picker does
-// that with the first picture ever chosen on a phone. Chosen again, it is fine.
-const FILE_GONE = 'This file couldn’t be read. Please choose it once more.';
-const fileGone = async (f) => f instanceof Blob && f.slice(0, 1).arrayBuffer().then(() => false, () => true);
-function enqueueFiles(files) {
-  for (const f of files) {
-    if (f.size > 10 * 1024 * 1024) { toast(`"${f.name}" is over 10 MB`, 'err'); continue; }
-    const isImage = (f.type || '').startsWith('image/') || IMG_EXT.test(f.name || '');
-    // Snapshot the bytes NOW, while the picker's grant on the underlying file is
-    // fresh. A queued File read later (after earlier uploads, or after the activity
-    // cycled behind the picker) can throw NotReadableError on Android — the
-    // content-provider reference behind the File object does not live forever.
-    const bytes = f.arrayBuffer();
-    const it = { file: f, bytes, name: f.name || 'image.png', isImage, thumb: isImage ? URL.createObjectURL(f) : null };
-    // Said while it can still be chosen again, not after "send". (Sent already: said there.)
-    bytes.catch(async () => {
-      if (!(await fileGone(f)) || !attachQueue.includes(it)) return;
-      if (it.thumb) URL.revokeObjectURL(it.thumb);
-      attachQueue.splice(attachQueue.indexOf(it), 1);
-      renderQueue();
-      toast(FILE_GONE, 'err');
-    });
-    attachQueue.push(it);
-  }
-  renderQueue();
-  $('#th-input').focus();
-}
-function clearQueue() {
-  for (const it of attachQueue) if (it.thumb) URL.revokeObjectURL(it.thumb);
-  attachQueue = [];
-  renderQueue();
-}
-// One attachment over the E2E pipeline, with an optimistic bubble. On failure the file
-// is parked as a red Retry/Discard bubble (the File object stays in memory) — used by
-// both the queue send and the failed-bubble Retry. Returns 'key_changed' when the 1:1
-// send aborted on a key change (the caller stops its loop).
-async function sendOneFile(it, cap) {
-  const isGroup = cur.kind === 'group';
-  const peer = cur.peer, username = cur.username;
-  const sentFromKey = draftKey();
-  const box = $('#th-thread');
-  const optimistic = bubble({ direction: 'outgoing', body: it.name, sent_at: Math.floor(Date.now() / 1000), attachment: true, caption: cap }, true);
-  box.appendChild(optimistic);
-  box.scrollTop = box.scrollHeight;
-  try {
-    // Prefer the bytes snapshotted at enqueue time; if that read itself failed,
-    // fall back to a fresh read of the File (its grant may still be alive).
-    const buf = it.bytes
-      ? await it.bytes.catch(() => it.file.arrayBuffer())
-      : await it.file.arrayBuffer();
-    const b64 = toB64(new Uint8Array(buf));
-    await invoke('send_file', {
-      username: isGroup ? '' : username,
-      groupId: isGroup ? peer : null,
-      filename: it.name, dataB64: b64, caption: cap,
-    });
-  } catch (err) {
-    optimistic.remove();
-    if (!isGroup && say(err) === 'KEY_CHANGED') { openThread(username, peer); return 'key_changed'; }
-    noteFailedSend({ kind: 'file', file: it.file, bytes: it.bytes, name: it.name, caption: cap }, sentFromKey);
-    toast(`Send failed for "${it.name}": ` + say(err), 'err');
-  }
-  return 'done';
-}
-// Send the queued files sequentially over the existing attachment path; caption on the 1st.
-// One bad upload parks itself for Retry and must not eat the files after it.
-async function sendQueue(caption) {
-  if (cur.keyChanged) { toast('Verify the new key first', 'err'); return; }
-  const items = attachQueue.slice();
-  clearQueue();
-  const isGroup = cur.kind === 'group';
-  const peer = cur.peer;
-  for (let i = 0; i < items.length; i++) {
-    const cap = i === 0 ? (caption || null) : null;
-    if ((await sendOneFile(items[i], cap)) === 'key_changed') return;
-  }
-  if (cur.peer === peer) await (isGroup ? renderGroupThread(peer) : renderThread(peer));
-  loadChats();
-}
-

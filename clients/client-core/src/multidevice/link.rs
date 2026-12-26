@@ -1,5 +1,10 @@
 use super::*;
-use crate::api::keyproof::own_key_proof;
+
+/// A sealed history in one piece, and what leads to it, each with its place on the relay.
+pub struct WholePiece {
+    history: (String, Vec<u8>),
+    pointer: (String, Vec<u8>),
+}
 
 impl Client {
     /// Resolve an account's devices from its **KT-verified, anti-rollback-pinned** roster.
@@ -244,6 +249,19 @@ impl Client {
             // Keystore call needs JNI, which this crate's pure-Rust path can't reach —
             // see `attach_link_attestation`.
             attest_id: None,
+            parts: handover::PARTS,
+        }
+    }
+
+    /// (New device) A new code for the same device: the earlier one was shown and not used, or its
+    /// time ran out. If the earlier one was approved after all, the device is listed already and
+    /// approving this one lists it no second time.
+    pub fn renew_link_request(&self, earlier: &LinkRequest) -> LinkRequest {
+        LinkRequest {
+            link_secret_b64: csync::link_secret_b64(&csync::generate_link_secret()),
+            provisioning_id: random_hex_id(),
+            attest_id: None,
+            ..earlier.clone()
         }
     }
 
@@ -337,12 +355,15 @@ impl Client {
             crate::attest::link_attest_challenge(&req.device_id, &req.record.identity_key);
         crate::attest::verify_hw_attestation(chain_b64, &challenge)
     }
-    /// (Primary device) Authorize a scanned [`LinkRequest`]: publish a new roster epoch
-    /// enrolling the device, seal + upload the current history under the account password
-    /// and the link secret, and PUT the provisioning blob for the new device to fetch.
+    /// (Primary device) Authorize a scanned [`LinkRequest`]: enrol the device
+    /// ([`enroll_device`](Self::enroll_device)) and put its chats on the relay, sealed so that
+    /// the account password and the link secret open them: in parts ([`hand_over`](Self::hand_over)),
+    /// or for a new device that does not take parts in one piece
+    /// ([`whole_piece`](Self::whole_piece)).
     ///
     /// `password` is the **account** password/PIN gating history sync (the user enters it
-    /// to authorize). Returns the new roster epoch.
+    /// to authorize). Returns the new roster epoch. After an error the same request can be
+    /// authorized again.
     pub async fn authorize_link(
         &self,
         account: &Account,
@@ -350,85 +371,55 @@ impl Client {
         req: &LinkRequest,
         password: &str,
     ) -> Result<u64> {
-        let username = account.account_id().to_string();
-        let username_hash = account.identity_hash().as_str().to_string();
-        // No plaintext username travels in the request (an intercepted code must not reveal
-        // who is linking). We don't need one to bind the account: the device record's
-        // proof-of-possession is signed over THIS account's username hash, so a request made
-        // for any other account fails `req.record.verify(&username_hash)` below.
-        if req.device_id == PRIMARY_DEVICE_ID || !req.record.device_id_well_formed() {
-            return Err(ClientError::Protocol("malformed device id".into()));
+        let seq = self.enroll_device(account, history, req).await?;
+        if req.takes_parts() {
+            history.start_handover(account, req, password)?;
+            self.hand_over(history, now()).await?;
+        } else {
+            let piece = self.whole_piece(account, history, req, password)?;
+            self.put_whole(piece).await?;
         }
-        if req.record.device_id != req.device_id || !req.record.verify(&username_hash) {
-            return Err(ClientError::Protocol(
-                "device proof-of-possession invalid".into(),
-            ));
-        }
+        Ok(seq)
+    }
+
+    /// (Primary device) The chats in one piece, for a new device that does not take parts (older
+    /// than 0.1.76): the history sealed under the account password and the link secret, and the
+    /// provisioning blob that leads to it. As many of the last messages as one piece may hold.
+    ///
+    /// Network-free: [`put_whole`](Self::put_whole) puts it on the relay.
+    pub fn whole_piece(
+        &self,
+        account: &Account,
+        history: &History,
+        req: &LinkRequest,
+        password: &str,
+    ) -> Result<WholePiece> {
         let link_secret = csync::link_secret_from_b64(&req.link_secret_b64)
             .ok_or_else(|| ClientError::Protocol("bad link secret".into()))?;
-
-        // Fetch our current full roster (need the existing devices' signed records to
-        // re-publish); build the next epoch = existing devices + the new one.
-        let (mut records, next_seq) = match self.fetch_own_roster(&username_hash).await? {
-            Some(prev) => {
-                let seq = prev.seq + 1;
-                (prev.devices, seq)
-            }
-            None => (
-                vec![account.device_record(&username_hash, PRIMARY_DEVICE_ID, now())],
-                0,
-            ),
-        };
-        if records.iter().any(|d| d.device_id == req.record.device_id) {
-            return Err(ClientError::Protocol("device already linked".into()));
-        }
-        if records.len() + 1 > MAX_DEVICES {
-            return Err(ClientError::Protocol("device limit reached".into()));
-        }
-        records.push(req.record.clone());
-        let roster = account.kt_roster_entry(next_seq, records.clone(), now());
-        self.publish_own_roster(account, &roster).await?;
-
-        // Update our own multi-device state.
-        let primary_key = account.ratchet_ref().identity_key();
-        history.set_self_device(PRIMARY_DEVICE_ID, true);
-        history.set_self_keys(&primary_key, &account.ratchet_ref().signing_key());
-        history.set_self_roster_seq(next_seq);
-        let rdevices: Vec<RosterDevice> = records
-            .iter()
-            .map(|d| RosterDevice {
-                device_id: d.device_id.clone(),
-                identity_key: d.identity_key.clone(),
-                signing_key: d.signing_key.clone(),
-            })
-            .collect();
-        // pin_roster is monotonic; our own publish never rolls back. The binding did
-        // not change here — carry its pinned position forward.
-        let bseq = history
-            .pinned_roster(&username)
-            .map(|p| p.binding_seq)
-            .unwrap_or(0);
-        let _ = history.pin_roster(&username, bseq, next_seq, &primary_key, rdevices);
-
-        // Seal + upload history, then PUT the provisioning pointer under the link secret.
-        let history_sync_id = self.export_history(history, password, &link_secret).await?;
+        let plain = history.export_within(csync::MOST_IN_ONE_PIECE);
+        let sealed = csync::seal_history(password, &link_secret, &plain)
+            .map_err(|e| ClientError::Crypto(e.to_string()))?;
+        let id = random_hex_id();
         let prov = Provisioning {
-            username: username.clone(),
-            history_sync_id,
-            primary_key,
+            username: account.account_id().to_string(),
+            history_sync_id: id.clone(),
+            primary_key: account.ratchet_ref().identity_key(),
         };
         let prov_json = serde_json::to_vec(&prov).expect("Provisioning serializes");
         let prov_blob = csync::seal_provisioning(&link_secret, &prov_json)
             .map_err(|e| ClientError::Crypto(e.to_string()))?;
-        let resp = self
-            .http
-            .put(format!("{}/v1/sync/{}", self.base_url, req.provisioning_id))
-            .body(prov_blob)
-            .send()
-            .await?;
-        crate::ensure_ok(resp).await?;
-        Ok(next_seq)
+        Ok(WholePiece {
+            history: (id, sealed),
+            pointer: (req.provisioning_id.clone(), prov_blob),
+        })
     }
+
+    /// Put `piece` where the new device looks for it.
+    pub async fn put_whole(&self, piece: WholePiece) -> Result<()> {
+        self.put_piece(&piece.history.0, piece.history.1).await?;
+        self.put_piece(&piece.pointer.0, piece.pointer.1).await
+    }
+
     /// (New device) Complete linking after the primary authorized us: fetch the
     /// provisioning pointer + sealed history (decrypting with the account password/PIN +
     /// the link secret), import history, register our one-time keys on our device mailbox,
@@ -437,108 +428,38 @@ impl Client {
     /// Returns the imported [`History`] (with this device's identity set). The `req` is the
     /// [`LinkRequest`] this device generated. Handles the "primary offline / blob not yet
     /// uploaded" case as a plain 404 the caller can retry.
+    ///
+    /// All of it in one go, for a caller without a disk. A shell takes the steps one by one
+    /// ([`find_link`](Self::find_link), [`open_link`](Self::open_link), …) and saves in between.
     pub async fn complete_link(
         &self,
         account: &mut Account,
         req: &LinkRequest,
         password: &str,
     ) -> Result<LinkResult> {
-        let link_secret = csync::link_secret_from_b64(&req.link_secret_b64)
-            .ok_or_else(|| ClientError::Protocol("bad link secret".into()))?;
-
-        // Provisioning pointer (404 = primary hasn't finished authorizing yet — retry).
-        let resp = self
-            .http
-            .get_once(format!("{}/v1/sync/{}", self.base_url, req.provisioning_id))
-            .send()
-            .await?;
-        if resp.status().as_u16() == 404 {
+        let Some(found) = self.find_link(req).await? else {
             return Err(ClientError::Status(404));
-        }
-        let prov_blob = resp.error_for_status()?.bytes().await?;
-        let prov_json = csync::open_provisioning(&link_secret, &prov_blob)
-            .map_err(|_| ClientError::Crypto("provisioning decrypt failed".into()))?;
-        let prov: Provisioning =
-            serde_json::from_slice(&prov_json).map_err(|e| ClientError::Protocol(e.to_string()))?;
-
-        // Sealed history (404 = expired past TTL — caller should request a re-export).
-        let mut history = History::new();
-        let hist_resp = self
-            .http
-            .get_once(format!(
-                "{}/v1/sync/{}",
-                self.base_url, prov.history_sync_id
-            ))
-            .send()
-            .await?;
-        let mut history_synced = false;
-        if hist_resp.status().as_u16() != 404 {
-            let hist_blob = hist_resp.error_for_status()?.bytes().await?;
-            match csync::open_history(password, &link_secret, &hist_blob) {
-                Ok(plain) => {
-                    if let Some(imported) = History::import_plaintext(&plain) {
-                        history.merge_from(&imported);
-                    }
-                    history_synced = true;
-                }
-                Err(_) => {
-                    // Wrong password/PIN — surface clearly so the UI can re-prompt.
-                    return Err(ClientError::Crypto(
-                        "history decrypt failed (wrong password/PIN)".into(),
-                    ));
-                }
+        };
+        let mut out = self.open_link(account, req, &found, password).await?;
+        while let Next::Part(part) = self.next_part(&out.history, 0).await? {
+            if !out.history.take_part(*part, now()) {
+                break;
             }
         }
-
-        // This device's identity + attribution. Pin our own roster so is_own_device works.
-        history.set_self_device(&req.device_id, false);
-        history.set_self_primary_key(&prov.primary_key);
-        let me = self
-            .resolve_account_devices(&mut history, &prov.username)
+        let username = account.account_id().to_string();
+        self.publish_linked(account, &username, &req.device_id)
             .await?;
-        if me.primary_key == prov.primary_key {
-            history.adopt_self(&me);
-        }
+        // So that the primary can pass on at once what only it is sent (see
+        // [`forward_inbound`](Self::forward_inbound)). Best effort: it is said again.
+        let _ = self.greet_primary(account, &mut out.history).await;
+        Ok(out)
+    }
 
-        // Our key proof: whoever looks the account up can check this device's keys from now on.
-        // Best effort (an older relay takes none); every unlock looks after it again.
-        if let Some(proof) = own_key_proof(account) {
-            let _ = self.publish_key_proof(&proof).await;
-        }
-
-        // Publish our one-time keys on our device mailbox so senders can reach us.
-        self.replenish_device_keys(account, &prov.username, &req.device_id, 20)
-            .await?;
-
-        // Establish a session to the PRIMARY and send a no-op hello, so the primary gains a
-        // session to us and can immediately forward legacy-sender messages (see
-        // [`forward_inbound`](Self::forward_inbound)) without a network fetch.
-        let primary_mailbox = IdentityHash::from_identifier(&prov.username)
-            .as_str()
-            .to_string();
-        if self
-            .ensure_device_session(account, &primary_mailbox, &prov.primary_key)
-            .await
-            .is_ok()
-        {
-            let hello = ChatPayload::SelfSeen {
-                peer_key: String::new(),
-                ids: Vec::new(),
-            };
-            if let Ok(env) = seal_payload_to(
-                account,
-                &primary_mailbox,
-                &prov.primary_key,
-                &hello,
-                &random_msg_id(),
-            ) {
-                let _ = self.post_envelope(&env).await;
-            }
-        }
-        Ok(LinkResult {
-            history,
-            history_synced,
-        })
+    async fn greet_primary(&self, account: &mut Account, history: &mut History) -> Result<()> {
+        let primary = history.self_primary_key().unwrap_or_default().to_string();
+        let bundle = self.primary_bundle(account.account_id(), &primary).await?;
+        let hello = self.greeting(account, history, Some(&bundle))?;
+        self.post_envelope(&hello).await
     }
     pub(crate) fn device_mailbox_from_hash(
         &self,

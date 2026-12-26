@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::{offload, peer_slot, playout, stamp, video, MediaSink, Track, TrackOpen};
+use super::{offload, peer_slot, playout, preview, stamp, video, MediaSink, Track, TrackOpen};
 
 /// Bytes of queued cells past which the decode task stops decoding and starts skipping,
 /// and the depth it skips down to.
@@ -36,13 +36,16 @@ pub(crate) type Opened = (Track, u64, std::time::Instant, bool);
 /// The task itself, until `dec_rx`'s senders are gone. `dec_queued` is the bytes of cells
 /// queued for it (the socket side adds, this side takes off); `open_cam`/`open_scr` open
 /// the peer's camera and screen cells; what is opened goes to `ack_tx`, keyframe requests
-/// to `kfreq_tx`, decoded frames to `sink` when their moment comes.
+/// to `kfreq_tx`, decoded frames to `sink` when their moment comes — those `unwatched` lets
+/// through, if there is one.
+#[allow(clippy::too_many_arguments)] // one of each, as its two callers have them
 pub(crate) async fn run<K: MediaSink>(
     mut dec_rx: tokio::sync::mpsc::UnboundedReceiver<DecodeMsg>,
     dec_queued: Arc<AtomicUsize>,
     mut open_cam: TrackOpen,
     mut open_scr: TrackOpen,
     sink: Arc<std::sync::Mutex<K>>,
+    mut unwatched: Option<preview::Unwatched>,
     ack_tx: tokio::sync::mpsc::UnboundedSender<Opened>,
     kfreq_tx: tokio::sync::mpsc::UnboundedSender<Track>,
 ) {
@@ -64,6 +67,12 @@ pub(crate) async fn run<K: MediaSink>(
         let now = std::time::Instant::now();
         for (slot, track) in HELD_TRACKS.into_iter().enumerate() {
             if let Some(frame) = held[slot].pop_due(now) {
+                if unwatched
+                    .as_mut()
+                    .is_some_and(|u| !u.shows(track, &frame, now))
+                {
+                    continue;
+                }
                 let sink = sink.clone();
                 codec
                     .run(move || {

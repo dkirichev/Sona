@@ -36,8 +36,41 @@ async function loadEarlier() {
   }
 }
 
+// ── Staying where the reader is ─────────────────────────────────────────────────
+// At the end of the thread, or near enough that what comes next is meant to be seen.
+const atEnd = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+// Something in the thread is about to change its height (a picture that has come): whoever
+// was at the end stays at the end, and whoever reads further up keeps the line they are on.
+// (A webview may do the second by itself: it is measured, not assumed.)
+function holdPlace(change) {
+  const box = $('#th-thread');
+  const end = atEnd(box), top = box.getBoundingClientRect().top;
+  const line = end ? null : [...box.children].find((c) => c.getBoundingClientRect().bottom > top);
+  const was = line ? line.getBoundingClientRect().bottom : 0;
+  change();
+  if (end) box.scrollTop = box.scrollHeight;
+  else if (line && line.isConnected) box.scrollTop += line.getBoundingClientRect().bottom - was;
+}
+// The same when it is the thread's own room that changes: a reply bar, a recording, the emoji
+// panel, a keyboard, a longer text in the field. (By then it has: where the reader was is
+// known from the last scroll.)
+let wasAtEnd = true;
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => {
+    const box = $('#th-thread');
+    if (wasAtEnd && box.clientHeight) box.scrollTop = box.scrollHeight;
+    updateJumpFab();
+  }).observe($('#th-thread'));
+}
+
 // Jump-to-bottom FAB + count of messages that arrived while scrolled up (G).
 let newSinceScroll = 0;
+// `total`: how many the conversation has (not the window: paging older ones in is not new).
+function countNew(total, nearBottom) {
+  if (cur.lastCount == null) newSinceScroll = 0; // just opened: what was counted was another chat's
+  if (!nearBottom && cur.lastCount != null && total > cur.lastCount) newSinceScroll += total - cur.lastCount;
+  cur.lastCount = total;
+}
 function threadScrolledUp() {
   const box = $('#th-thread');
   return box.scrollHeight - box.scrollTop - box.clientHeight > 120;
@@ -72,6 +105,7 @@ function updateStickyDate() {
 }
 let stickyHideTimer;
 function onThreadScroll() {
+  wasAtEnd = atEnd($('#th-thread'));
   updateJumpFab();
   // Somebody looks through what was said before: not at the end, where every new message scrolls.
   if (updateStickyDate() && threadScrolledUp()) $('#th-stickydate').classList.add('show');

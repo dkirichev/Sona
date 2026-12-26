@@ -65,6 +65,7 @@ pub(crate) async fn call_accept_inner(inner: &Arc<Mutex<Session>>) -> Result<(),
         return Ok(());
     }
     crate::diag!("[call] answered here: claim sent to the caller, waiting for its winner");
+    s.word.awaited();
     // The caller takes it until its ring has run out.
     let mut calls = s.call_store.registry.records().iter();
     let ring_ends = calls

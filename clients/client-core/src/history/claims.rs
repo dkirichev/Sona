@@ -715,6 +715,7 @@ impl History {
     /// device learns the account's from its own account's roster — the one that lists this
     /// device with the key only this device signs with.
     pub fn know_this_device(&mut self, identity_key: &str, signing_key: &str) {
+        self.this_device = Some(identity_key.to_string());
         if self.is_primary_device() {
             self.set_self_keys(identity_key, signing_key);
             return;

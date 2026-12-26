@@ -174,3 +174,60 @@ async fn a_call_signal_does_not_wait_for_a_queue_that_is_stuck() {
     assert_eq!(t.inner.lock().await.history.outbox_len(), 60);
     t.asked.let_posts_in();
 }
+
+/// Answered here and hung up again before the caller has said whose the call is: our linked
+/// device, which still rings, is told that it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hang_up_right_after_the_answer_stops_the_ring_on_our_other_device() {
+    let t = linked();
+    let call = client_core::callstate::random_call_id();
+    let offer_id = client_core::callstate::random_call_id();
+    t.inner.lock().await.claiming = Some(PendingClaim {
+        offer: PendingOffer {
+            call_instance_id: call.clone(),
+            offer_id: offer_id.clone(),
+            ring_handle: client_core::callstate::random_call_id(),
+            call_id: client_core::callstate::random_call_id(),
+            key_b64: String::new(),
+            username: "bob".into(),
+            peer_key: t.bob_key.clone(),
+            caller_device_id: client_core::PRIMARY_DEVICE_ID.into(),
+            caller_reply_to_mailbox: "b".repeat(64),
+            expires_at: now_secs() + 40,
+            caps: Vec::new(),
+        },
+        claim_nonce: "n".into(),
+        answering_device_id: client_core::PRIMARY_DEVICE_ID.into(),
+    });
+    call_hangup_inner(&t.inner).await.unwrap();
+    drain_call_outbox(&t.inner, &t.client).await;
+    let ours = |t: &Linked| {
+        let posted = t.asked.posted.lock().unwrap();
+        let to = |e: &&serde_json::Value| e["to"].as_str() == Some(t.linked_mailbox.as_str());
+        posted.iter().filter(to).cloned().collect::<Vec<_>>()
+    };
+    until("a word for the linked device", async || {
+        !ours(&t).is_empty()
+    })
+    .await;
+    let mut linked = t.linked.lock().await;
+    let said = ours(&t).into_iter().find_map(|envelope| {
+        let frame = serde_json::json!({ "type": "message", "envelope": envelope }).to_string();
+        match client_core::decode_frame(&frame, &mut linked) {
+            client_core::Decoded::Event { event, .. } => match event {
+                InboundEvent::SelfCallTerminalV2 {
+                    call_instance_id,
+                    offer_id,
+                    reason,
+                    ..
+                } => Some((call_instance_id, offer_id, reason)),
+                _ => None,
+            },
+            _ => None,
+        }
+    });
+    assert_eq!(
+        said,
+        Some((call, offer_id, CallTerminalReason::DeclinedElsewhere))
+    );
+}

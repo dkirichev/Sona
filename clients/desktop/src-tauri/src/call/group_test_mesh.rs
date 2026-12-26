@@ -286,6 +286,7 @@ impl Device {
             won: None,
             offers_out: false,
             carried: Default::default(),
+            warming: Default::default(),
         });
         nonce
     }
